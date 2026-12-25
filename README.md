@@ -31,9 +31,9 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 
 | Tool | What you get |
 | --- | --- |
-| **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up. |
-| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Press Tab to take a search into files, or type a path such as `~/Doc` and press Tab for the rest. |
-| **Clipboard history** | Text, links, colors, images and files from the last 30 days. Pin what you need. Copies that an app marks as a password are never kept. |
+| **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up, and one typing mistake such as `safair` still gets you there. |
+| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Words can come in any order and name its folders too, and with nothing typed you see the files you used last. Press Tab to take a search into files, or type a path such as `~/Doc` and press Tab for the rest. |
+| **Clipboard history** | Text, links, colors, images and files from the last 30 days. Tab shows one kind at a time, and so does a word such as `image`. Pin what you need. Copies that an app marks as a password are never kept. |
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
 | **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
 | **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` to find what is holding that port, and `quit safari` to quit an app. |
@@ -41,7 +41,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | **Calculator** | Math, units, currencies, dates and time zones, answered as you type and written the way your Mac writes numbers. |
 | **The web and words** | `github.com` and `localhost:3000` open in your browser, `define zest` asks your Mac’s dictionary, and what blast doesn’t find you can search the web for. Nothing is sent before you press Return. |
 | **Snippets** | Text you use often, with places to fill in. Type a keyword such as `;sig` in any app to expand it, once you turn that on. |
-| **Notes** | Markdown files in a folder of yours. `note buy milk` adds a line without opening anything. |
+| **Notes** | Markdown files in a folder of yours, such as an Obsidian vault. Search finds them by name and by what is in them. `note buy milk` adds a line without opening anything. |
 | **Emoji and symbols** | Find them by name or by feeling. |
 | **Text formats** | Pretty JSON, change case, Base64, URL encoding, a new UUID. |
 | **Your Mac** | Lock, sleep, restart, dark mode, volume, Wi-Fi, Bluetooth, keep awake, pick a color, eject disks, empty the Trash. |
