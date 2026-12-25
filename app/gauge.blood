@@ -2,6 +2,9 @@
 ///
 /// While a screen shows them it reads once a second. Else it keeps one reading every five seconds, for the graphs of This Mac
 /// and the menu bar, and nothing at all when the person wants neither or the display sleeps.
+///
+/// macOS could move that wait to save power, by a lower rank for this thread or a timer policy. Both were tried, and with either
+/// the thread is among the last to run on a Mac that has too much to do. That is when people ask, so it has neither.
 namespace blast
 
 pub enum ProcJob {
@@ -17,8 +20,6 @@ pub enum ProcJob {
     Ask
     /// What to keep while nobody looks.
     Keep(Keeping)
-    /// blast opened, or closed. While it is open somebody may ask at any moment.
-    Awake(bool)
 }
 
 pub enum ProcDone {
@@ -43,7 +44,6 @@ priv struct Gauge {
     keeping: Keeping = Keeping {}
     /// This Mac shows, and not only the processes.
     mac: bool = false
-    awake: bool = false
     /// When the processes are to be read next.
     due: u64 = 0
     /// What the menu bar shows now.
@@ -60,13 +60,8 @@ priv fn Gauge.wait(g: Gauge) -> Option<u64> needs { blast.procs.Kernel } {
 /// Does what it is asked, and what is due, until its lane closes. In a test, which is `apart`, no address is read.
 pub fn serve_gauge(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
     let g = Gauge { watch: blast.procs.Watch.new(), vitals: blast.procs.Vitals.new() }
-    let late = false
     loop {
-        let wait = g.wait()
-        // Only a wait for nothing but the next kept reading may be a little longer.
-        let may = !g.awake && g.watch.next() is .None && wait is .Some(_)
-        if may != late { blast.procs.may_be_late(may); late = may }
-        let job: Option<ProcJob> = match wait {
+        let job: Option<ProcJob> = match g.wait() {
             .None => try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => return }
             .Some(ns) => match jobs.recv_timeout(std.num.max(ns, 1)) {
                 .Ok(job) => .Some(job)
@@ -114,7 +109,6 @@ priv fn Gauge.take(mut g: Gauge, job: ProcJob, jobs: std.sync.Channel<ProcJob>, 
             if !keeping.past { g.vitals.forget() }
             g.tell_bar(done)
         }
-        .Awake(on) => g.awake = on
     }
 }
 
