@@ -14,12 +14,39 @@ Saving any file in the folder reloads the plugin. If the new version has a mista
 | `name` | Required |
 | `description` | |
 | `commands` | Required, at least one. Each has `run` (the function in `main.js`) and `title`, and may have `words` (other words that find it) and `text` (what to type after it, for a command that takes typed text) |
-| `actions` | Actions on other things. Each has `run`, `title` and `on`: `file`, `process`, `clip` or `selection`. The permission of the same name is needed |
+| `actions` | Actions on other things. Each has `run`, `title` and `on`: `file`, `process`, `clip` or `selection`. The permission of the same name is needed. On `clip` and `selection`, `when` is optional: with `"error"` blast offers the action only for text that looks like an error message, and with `"link"` only for one address of a web page. It looks at the first 20,000 bytes |
 | `rows` | `{ "run": "threads", "every": 60 }`: the function that gives rows for the main search, and after how many seconds they are old |
 | `permissions` | See below |
-| `preferences` | Each has `id`, `title` and `type`: `text`, `secret`, `check` or `choice` (with `options`). `default` and `needed` are optional. Secrets are kept in a file that only the person can read |
+| `preferences` | Each has `id`, `title` and `type`: `text`, `secret`, `check`, `choice` (with `options`), `program` or `scheme` (both with `for`, see below). `default` and `needed` are optional. Secrets are kept in a file that only the person can read |
 
 The folder's name is the plugin's id: letters, digits, `-` and `_`.
+
+### Letting the person choose a program or an app
+
+A person may have several programs of one name, or an app that was built from another and has links of its own. Two types of preference let them choose. `for` names the permission that the choice belongs to:
+
+```
+"permissions": ["run:t3", "open:t3code"],
+"preferences": [
+  { "id": "program", "title": "The t3 command", "type": "program", "for": "run:t3" },
+  { "id": "scheme", "title": "What the app's links start with", "type": "scheme", "for": "open:t3code" }
+]
+```
+
+- `program`: `blast.run("t3", ...)` starts the file that the person chose, and the first `t3` on the path until then. A shell, `env`, `xargs` and `osascript` cannot be chosen.
+- `scheme`: `blast.preferences.scheme` is what the person chose, and `t3code` until then. Start every link with it: `blast.preferences.scheme + "://threads/1"`.
+
+The choice is part of the permission. When it changes, in the settings window or in the file behind it, blast refuses the calls that need the permission until the person allows it again. Neither type can have a `default`, and a permission has one preference at most.
+
+Some links act by themselves when they open. No plugin can list them, and no person can choose them:
+
+| Links | What they do |
+| --- | --- |
+| `javascript` `vbscript` `data` `applescript` | Hold code |
+| `file` | Open any file or program |
+| `ssh` `telnet` `x-man-page` `iterm2` `warp` | Start a terminal, which connects or runs a command |
+| `shortcuts` `shortcuts-production` `workflow` `kmtrigger` `btt` `hammerspoon` `alfred` `raycast` | Run a shortcut, a macro, a script or a command |
+| `smb` `cifs` `afp` `nfs` `ftp` | Mount a disk from elsewhere |
 
 ## main.js
 
@@ -39,14 +66,14 @@ A function returns nothing, or exactly one of these. All of them may have `title
 | --- | --- |
 | `{ list: [row], search, empty }` | Rows. blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
 | `{ detail: "markdown", facts: [{ title, value }], actions }` | A page |
-| `{ form: [field], submit: "save", with }` | A form. `submit` names the function that gets `input.values` |
+| `{ form: [field], text, submit: "save", with }` | A form. `submit` names the function that gets `input.values`. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
 | `{ done: "Saved" }` | One line, and blast closes |
 
 - A row has `title`, and may have `detail`, `side` (at the right edge), `words` and `actions`.
 - An action has `title` and one of `open: "https://..."`, `copy: "text"`, `paste: "text"`, or `run: "function"` with an optional `with: anything`. Return does the first.
 - A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice` (with `options`). `value`, `hint` and `needed` are optional.
 
-The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and blast shows it first while nothing is typed. blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press.
+The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and blast shows it first while nothing is typed. blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press. It also keeps the moment when it asked, and says how old the rows are when that matters, so leave words such as "2 minutes ago" out of them.
 
 ## What blast does for a plugin
 
@@ -57,7 +84,7 @@ Every call returns a promise. A refused call throws an error that says why.
 | `blast.open(address)` | `open` for web pages, `open:SCHEME` for another app's links | Opens it |
 | `blast.copy(text)`, `blast.paste(text)` | `copy`, `paste` | The clipboard, and the app in front |
 | `blast.web(address, { method, headers, body })` | `web:HOST` for each host, with `:PORT` if the address has one | Gives `{ status, headers, text, json() }`. Only `https`, except on this Mac. 30 seconds and 4 MB at most |
-| `blast.run(program, [arguments], { input })` | `run:PROGRAM` | Gives `{ code, text, errors }`. No shell reads the arguments. 60 seconds and 1 MB at most |
+| `blast.run(program, [arguments], { input })` | `run:PROGRAM` | Starts the first program of that name on the path, or the one the person chose. Gives `{ code, text, errors }`. No shell reads the arguments. 60 seconds and 1 MB at most |
 | `blast.folder()` | `folder` | The front window's folder when the person ran the command, or `null` |
 | `blast.selection()` | `selection` | The text that was selected then, or `null` |
 | `blast.turnOn({ title, run, every, awake })` | `background`, and `awake` to keep the Mac awake | Calls the function `run` every `every` seconds (10 or more) until `blast.turnOff()`, or until the person turns it off. An error it throws turns it off too |

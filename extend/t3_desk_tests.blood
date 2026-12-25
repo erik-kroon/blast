@@ -1,0 +1,251 @@
+/// A desk to test the T3 Code plugin at: blast's plugin host as the app uses it, the plugin's own files in the real
+/// engine, and a stand-in for `t3`. The real `t3` cannot be reached, because the stand-in's folder is all of the path.
+///
+/// The engine runs on a thread of the test, and two `cat` carry the messages that `blast-plugins` would get.
+namespace blast.extend
+
+priv struct Desk {
+    root: str
+    f: Folders
+    h: Host
+    runs: u64
+    /// The title of what a command showed last.
+    title: str
+    /// How long `t3` may take.
+    limit_ms: u64
+    /// All that came besides what a command showed.
+    news: Vec<PluginNews>
+}
+
+/// Keeps the arguments and the input of each call in `calls/`, and prints the file in `says/` that is called what the
+/// call was, or what its first two words were. `.err` is for a failure, and `.slow` for no answer at all.
+priv const STAND_IN: str = r#"#!/bin/bash
+cd "${0%/*}" || exit 9
+printf '%s\037' "$@" > "calls/$$"
+for a; do [ "$a" = - ] && /bin/cat > "calls/$$.in"; done
+key="$*"; key="${key//\//:}"
+for k in all "$key" "$1 $2"; do
+  [ -e "says/$k.slow" ] && exec /bin/sleep 30
+  [ -e "says/$k.err" ] && { /bin/cat "says/$k.err" >&2; exit 1; }
+  [ -e "says/$k" ] && exec /bin/cat "says/$k"
+done
+echo "the stand-in has no answer to: $*" >&2; exit 3
+"#
+
+/// A desk in the folder `root`, with everything allowed. `run_engine` has to run beside it.
+priv fn desk_at(root: str) -> Desk needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let f = Folders { root: "$root/blast", home: root.clone() }
+    f.make()?
+    for dir in ["${f.plugins()}/t3", "$root/bin/calls", "$root/bin/says"] { std.sys.Fs.make_dir_all(dir)? }
+    for e in std.sys.Fs.list("plugins/t3")? { if e.name.starts_with(".") { continue }; std.sys.Fs.write("${f.plugins()}/t3/${e.name}", std.sys.Fs.read("plugins/t3/${e.name}")?)? }
+    save("$root/bin/t3", STAND_IN, EXE)?
+    std.sys.write_text("$root/helper.sh", "/bin/cat '$root/answers' & exec /bin/cat > '$root/asks'\n")?
+    let pipes = std.sys.command("/usr/bin/mkfifo")
+    pipes.args = ["$root/asks", "$root/answers"]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(pipes)
+    let d = Desk { root: root.clone(), f, h: Host.new(f, ["/bin/sh", "$root/helper.sh"], Grants.none()), runs: 0, title: "", limit_ms: 10_000, news: [] }
+    let _ = d.h.perform(.List)
+    allow_but(mut d, "")
+    d
+}
+
+/// Ends the helper, and then the engine: it waits for another helper, and gets one with nothing to say.
+priv fn leave(move d: Desk) needs { std.sys.Fs, std.sys.Process } {
+    let Desk { h, root, .. } = move d
+    h.close()
+    let _ = try std.sys.write_text("$root/over", "")
+    if (try std.sys.Fs.open("$root/asks", .Append)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// What `blast-plugins` does, for one helper after another.
+priv fn run_engine(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    while !(std.sys.Fs.exists("$root/over") ?? true) { let _: Option<()> = try serve_helper(root) }
+}
+
+priv fn serve_helper(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, blast.plugins.BadMessage, std.json.Bad } {
+    let host = blast.plugins.Host.new(20_000)
+    let asks = std.sys.Fs.open("$root/asks", .Read)?
+    defer std.sys.Fs.close_quiet(move asks)
+    if std.sys.Fs.exists("$root/over")? { return }
+    let answers = std.sys.Fs.open("$root/answers", .Append)?
+    defer std.sys.Fs.close_quiet(move answers)
+    let inbox = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(asks, mut inbox, 65_536)? > 0 {
+        let .Some(body) = blast.plugins.unframed(inbox)? else { continue }
+        inbox.clear()
+        std.sys.Fs.write_all(answers, blast.plugins.framed(host.answer(std.json.decode<blast.plugins.Ask>(body)?)))?
+        host.renew()
+    }
+}
+
+/// Does what the settings window would: allows all that the plugin asks for now, except `one`.
+priv fn allow_but(mut d: Desk, one: str) needs { std.sys.Fs } {
+    let .Some(p) = read_plugin("${d.f.plugins()}/t3").plugin else { return }
+    let asked = p.asks(read_preferences(d.f, p))
+    asked.retain { a => a != one }
+    let g = Grants.none()
+    let _ = try g.allow(p, asked, d.f, "key")
+    d.h.grants = move g
+}
+
+/// Does an ask and all that follows from it, as the app and its workers would.
+priv fn carry(mut d: Desk, move ask: PluginAsk) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let came = d.h.perform(move ask)
+    carry_on(mut d, move came)
+}
+
+priv fn carry_on(mut d: Desk, move came: Vec<PluginNews>) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<PluginNews> = []
+    while came.len() > 0 {
+        let next: Vec<PluginNews> = []
+        for n in move came {
+            match move n {
+                .Start { ticket, work } => next.append_move(d.h.perform(.Worked { ticket, answer: call_t3(d, work) }))
+                other => out.push(move other)
+            }
+        }
+        came = move next
+    }
+    let _ = d.h.save()
+    out
+}
+
+priv fn call_t3(d: Desk, work: Work) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match work { .Program(q) => run_program(q, "${d.root}/bin", Environment { vars: [] }, d.limit_ms, { => true }), .Web(_) => .Err("this plugin has no use for the web") }
+}
+
+/// Runs one of the plugin's functions for the person. One that failed gives `.Said` with `failed: ` and why.
+priv fn go(mut d: Desk, name: str, input: Input = Input {}, folder: str = "", selection: str = "") -> View needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    d.runs += 1
+    let context = blast.core.Context { folder: if folder.is_empty() { .None } else { .Some(folder.clone()) }, selection: if selection.is_empty() { .None } else { .Some(selection.clone()) } }
+    let came = carry(mut d, .Run { run: d.runs, plugin: "t3", name: name.clone(), input: input.clone(), context })
+    shown_in(mut d, move came)
+}
+
+/// The view among the news. The rest is kept in `news`.
+priv fn shown_in(mut d: Desk, move came: Vec<PluginNews>) -> View {
+    let view: View = .Nothing
+    for n in move came {
+        match move n {
+            .Shown { shown, faults, .. } => { assert told(faults) == []; d.title = shown.title.clone(); view = shown.view.clone() }
+            .Failed { why, .. } => view = .Said("failed: $why")
+            other => d.news.push(move other)
+        }
+    }
+    view
+}
+
+/// Picks the action called `title`. For one that only blast can do, gives what blast was asked to open.
+priv fn pick(mut d: Desk, actions: [PluginAction], title: str) -> View needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(i) = actions.find_index({ a => a.title == title }) else { return .Said("there is no action $title") }
+    match actions[i].does {
+        .Run { name, with } => go(mut d, name, Input { with: with.clone() })
+        .Act(act) => {
+            let said = ""
+            for n in d.h.perform(.Act { plugin: "t3", act: act.clone() }) { match n { .Do { act: .Open(to), .. } => said = "opens $to", .Refused { why, .. } => said = "refused: $why", _ => {} } }
+            .Said(said)
+        }
+    }
+}
+
+/// Presses Return in a form, after changing some of its fields.
+priv fn submit(mut d: Desk, view: View, changes: [(str, str)]) -> View needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (name, input) = filled(view, changes)
+    go(mut d, name, input)
+}
+
+/// The function that a form names, and what it gets.
+priv fn filled(view: View, changes: [(str, str)]) -> (str, Input) {
+    let f = form_in(view)
+    for c in changes { assert f.fields.any({ x => x.id == c.0 }) }
+    let values: Vec<(PluginField, str)> = []
+    for x in f.fields {
+        let value = x.value.clone()
+        for c in changes { if c.0 == x.id { value = c.1.clone() } }
+        values.push((x.clone(), value))
+    }
+    match f.submit.does { .Run { name, with } => (name.clone(), Input { values, with: with.clone() }), .Act(_) => ("", Input {}) }
+}
+
+/// The rows for the main search, as when blast opens after a while. `None` when the ones before stay.
+priv fn rows_now(mut d: Desk) -> Option<Vec<PluginRow>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    d.h.asked = []
+    let out: Option<Vec<PluginRow>> = .None
+    for n in carry(mut d, .Opened) {
+        match n {
+            .Rows { rows, faults, .. } => { assert told(faults) == []; out = .Some(rows.clone()) }
+            .RowsFailed { why, .. } => d.news.push(.RowsFailed { plugin: "t3", why: why.clone() })
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Each call that reached `t3` since the last look: its arguments, and after `<` its input.
+priv fn calls(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let folder = "${d.root}/bin/calls"
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.ends_with(".in") { continue }
+        let call = (std.sys.Fs.read_text("$folder/${e.name}") ?? "").replace("\x1f", " ").trim()
+        if read_text("$folder/${e.name}.in", 1_000_000) is .Some(input) { call = "$call < $input"; remove_quiet("$folder/${e.name}.in") }
+        remove_quiet("$folder/${e.name}")
+        out.push(call)
+    }
+    out.sort()
+    out
+}
+
+/// What `t3` prints for a call from now on. `call` is its arguments, or only the first two, or `all`.
+priv fn says(d: Desk, call: str, text: str) needs { std.sys.Fs } { answer_with(d, call, "", text) }
+priv fn fails_with(d: Desk, call: str, text: str) needs { std.sys.Fs } { answer_with(d, call, ".err", text) }
+priv fn answer_with(d: Desk, call: str, kind: str, text: str) needs { std.sys.Fs } {
+    forget(d, call)
+    assert (try std.sys.write_text("${d.root}/bin/says/${call.replace("/", ":")}$kind", text)).is_ok()
+}
+priv fn forget(d: Desk, call: str) needs { std.sys.Fs } { for kind in ["", ".err", ".slow"] { remove_quiet("${d.root}/bin/says/${call.replace("/", ":")}$kind") } }
+
+/// A thread as `t3 thread list --json` prints it. `more` replaces some of it, such as `"status":"running"`.
+priv fn a_thread(id: str, project: str, title: str, more: str = "") -> str { thread_called(id, project, std.json.encode(title), more) }
+priv fn thread_called(id: str, project: str, title_json: str, more: str) -> str {
+    let extra = if more.is_empty() { "" } else { ",$more" }
+    "{\"threadId\":\"$id\",\"projectId\":\"$project\",\"title\":$title_json,\"link\":\"https://app.t3.codes/threads/env-1/$id\",\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-5.5\",\"settled\":false,\"waitingForInput\":false,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"$extra}"
+}
+
+/// `t3` has the project `id` at `folder`, with these threads.
+priv fn has_project(d: Desk, id: str, folder: str, threads: [str]) needs { std.sys.Fs } {
+    for name in [id.clone(), folder.clone()] { says(d, "thread list --project $name --json", "[${std.text.join(threads.to_vec(), ",")}]") }
+}
+
+/// The same, and the person has chosen that blast shows it.
+priv fn follows(mut d: Desk, id: str, folder: str, threads: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    has_project(d, id, folder, threads)
+    let form = go(mut d, "follow", Input {}, folder)
+    assert submit(mut d, form, []) == .Said("blast shows the threads of ${file_name(folder)}")
+    let _ = calls(d)
+}
+
+/// `t3 thread show` for a thread that said `text` last.
+priv fn said_last(d: Desk, id: str, text: str, more: str) needs { std.sys.Fs } {
+    let shown = "{\"thread\":{\"status\":\"running\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-5.5\",\"branch\":\"pump\",\"worktreePath\":null,$more},\"messages\":[{\"role\":\"user\",\"text\":\"Go\"},{\"role\":\"assistant\",\"text\":${std.json.encode(text)}}],\"error\":null}"
+    for count in ["3", "6"] { says(d, "thread show $id --messages $count --json", shown) }
+}
+
+priv fn stored(d: Desk) -> str needs { std.sys.Fs } { read_text(storage_path(d.f, "t3"), STORE_BYTES) ?? "" }
+
+priv fn list_in(v: View) -> Vec<PluginItem> { if v is .List(l) { l.items.clone() } else { [] } }
+priv fn detail_in(v: View) -> PluginDetail { if v is .Detail(p) { p.clone() } else { PluginDetail { markdown: "", facts: [], actions: [] } } }
+priv fn form_in(v: View) -> PluginForm { if v is .Form(f) { f.clone() } else { PluginForm { text: "", fields: [], submit: PluginAction { title: "", does: .Run { name: "", with: "null" } } } } }
+priv fn titles_in(v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in list_in(v) { out.push(i.title.clone()) }
+    out
+}
+priv fn value_in(v: View, id: str) -> str {
+    for f in form_in(v).fields { if f.id == id { return f.value.clone() } }
+    "there is no field $id"
+}
+priv fn item_called(items: [PluginItem], title: str) -> PluginItem {
+    for i in items { if i.title == title { return i.clone() } }
+    PluginItem { title: "there is no $title", detail: "", side: "", words: "", actions: [] }
+}

@@ -27,7 +27,7 @@ const run = async (blast, args, input) => {
   try {
     answer = await blast.run("t3", folder ? [...args, "--base-dir", folder] : args, input === undefined ? {} : { input });
   } catch (e) {
-    if (/no program called t3/.test(e.message)) throw trouble("other", "There is no t3 command on this Mac's path. T3 Code's installation guide says how to add it.");
+    if (/no program called t3/.test(e.message)) throw trouble("other", "There is no t3 command on this Mac's path. T3 Code's installation guide says how to add it, or choose it for T3 Code in blast's settings.");
     throw trouble(kindOf(e.message), e.message);
   }
   if (answer.code === 0) return answer.text;

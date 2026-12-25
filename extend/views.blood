@@ -32,7 +32,12 @@ pub struct PluginList {
 
 @derive(Eq, Show) pub struct PluginItem { pub title: str, pub detail: str, pub side: str, pub words: str, pub actions: Vec<PluginAction> }
 @derive(Eq, Show) pub struct PluginDetail { pub markdown: str, pub facts: Vec<(str, str)>, pub actions: Vec<PluginAction> }
-@derive(Eq, Show) pub struct PluginForm { pub fields: Vec<PluginField>, pub submit: PluginAction }
+@derive(Eq, Show) pub struct PluginForm {
+    /// Plain text to read above the fields. `""` when there is none. It can be long: the screen scrolls it.
+    pub text: str
+    pub fields: Vec<PluginField>
+    pub submit: PluginAction
+}
 
 /// The first action is what Return does.
 @derive(Eq, Show) pub struct PluginAction { pub title: str, pub does: Does }
@@ -62,7 +67,7 @@ pub fn read_view(file: str, line: u64, json: str, functions: [str]) -> (Shown, V
     let out = Shown { view: .Nothing, title: "", replace: false }
     let .Some(n) = r.root() else { return (move out, move r.faults) }
     if n.kind is .Null { return (move out, []) }
-    if !r.object(n, "the view", ["title", "replace", "list", "search", "empty", "detail", "facts", "actions", "form", "submit", "with", "done"]) { return (move out, move r.faults) }
+    if !r.object(n, "the view", ["title", "replace", "list", "search", "empty", "detail", "facts", "actions", "form", "text", "submit", "with", "done"]) { return (move out, move r.faults) }
     out.title = r.text(n, "the view", "title", false, TEXT)
     out.replace = r.flag(n, "the view", "replace")
     let kinds: Vec<str> = []
@@ -147,7 +152,7 @@ priv fn Reader.function(mut r: Reader, n: Node, key: str, place: str, name: str,
 priv fn Reader.form(mut r: Reader, n: Node, functions: [str]) -> View {
     let name = r.text(n, "the view", "submit", true)
     r.function(n, "submit", "the view", name, functions)
-    let f = PluginForm { fields: [], submit: PluginAction { title: "Submit", does: .Run { name, with: r.with(n) } } }
+    let f = PluginForm { text: r.long_text(n), fields: [], submit: PluginAction { title: "Submit", does: .Run { name, with: r.with(n) } } }
     let .Some(all) = r.list(n, "the view", "form", true) else { return .Form(move f) }
     for i in 0..all.items.len() {
         let c: view Node = all.items[i]
@@ -166,6 +171,15 @@ priv fn Reader.form(mut r: Reader, n: Node, functions: [str]) -> View {
     .Form(move f)
 }
 
+/// The text above a form. The start of one that is too long is worth more than nothing, as long as it says so.
+priv fn Reader.long_text(mut r: Reader, n: Node) -> str {
+    let text = r.text(n, "the view", "text", false, std.u64.MAX)
+    if text.len() <= LONG { return text }
+    r.note_at(.TooLarge, n, "text", "`text` of the view is longer than $LONG bytes", "Shorten it")
+    let shown: str = text[..text.floor_char_boundary(LONG)].clone()
+    "$shown\n\n[The text goes on. blast shows the first ${LONG / 1024} KB.]"
+}
+
 /// A row in the main search that a plugin offers. It stays until the plugin offers others.
 @derive(Eq, Show)
 pub struct PluginRow {
@@ -174,12 +188,15 @@ pub struct PluginRow {
     pub item: PluginItem
     /// Waits for the person: blast shows it first while nothing is typed.
     pub waiting: bool
+    /// When blast asked for it, by the clock on the wall, which also counts the time that the Mac sleeps. What the
+    /// row says is no older than this.
+    pub made: std.time.Timestamp
 }
 
 priv const KEPT_ROWS: u64 = 200
 
 /// Reads what a plugin's `rows` function returned: `{ rows: [...] }`.
-pub fn read_rows(file: str, line: u64, json: str, functions: [str]) -> (Vec<PluginRow>, Vec<Fault>) {
+pub fn read_rows(file: str, line: u64, json: str, functions: [str], made: std.time.Timestamp) -> (Vec<PluginRow>, Vec<Fault>) {
     let r = Reader.of_data(file, line, json)
     let out: Vec<PluginRow> = []
     let .Some(n) = r.root() else { return (move out, move r.faults) }
@@ -191,7 +208,7 @@ pub fn read_rows(file: str, line: u64, json: str, functions: [str]) -> (Vec<Plug
         let place = "rows[$i]"
         let before = r.faults.len()
         if !r.object(c, place, ["id", "title", "detail", "side", "words", "waiting", "actions"]) { continue }
-        let row = PluginRow { id: r.text(c, place, "id", true), item: r.item(c, place, functions), waiting: r.flag(c, place, "waiting") }
+        let row = PluginRow { id: r.text(c, place, "id", true), item: r.item(c, place, functions), waiting: r.flag(c, place, "waiting"), made }
         if row.item.actions.is_empty() && r.faults.len() == before { r.note(.MissingField, c, "$place has no action, so Return would do nothing", "Add `actions`") }
         if out.any({ o => o.id == row.id }) { r.note_at(.Duplicate, c, "id", "two rows are called `${row.id}`", "Give each its own id") }
         if r.faults.len() == before { out.push(move row) }
@@ -247,7 +264,7 @@ pub fn Act.needs(a: Act) -> Result<str, str> {
         .Paste(_) => .Ok("paste")
         .Open(to) => match scheme(to) {
             .Some("https") | .Some("http") => .Ok("open")
-            .Some(s) => if s == "javascript" || s == "data" { .Err("a $s: link cannot be opened") } else { .Ok("open:$s") }
+            .Some(s) => match acts(s) { .Some(why) => .Err(why), .None => .Ok("open:$s") }
             .None => .Err("`$to` is not an address: start it with https://")
         }
     }

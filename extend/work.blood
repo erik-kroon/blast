@@ -4,7 +4,14 @@ namespace blast.extend
 pub enum Work { Web(WebRequest), Program(ProgramRequest) }
 
 @derive(Eq, Show)
-pub struct ProgramRequest { pub name: str, pub args: Vec<str>, pub input: str, pub home: str }
+pub struct ProgramRequest {
+    pub name: str
+    /// The file the person chose for it. `""` for the first one on the path.
+    pub file: str = ""
+    pub args: Vec<str>
+    pub input: str
+    pub home: str
+}
 
 priv const PROGRAM_MS: u64 = 60_000
 priv const PROGRAM_BYTES: u64 = 1_048_576
@@ -16,7 +23,7 @@ pub enum Worked { Done(Result<std.json.Value, str>), Next(Work) }
 pub fn do_step(w: Work, path: str, e: Environment, wanted: () -> bool) -> Worked needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match w {
         .Web(q) => try { match fetch(q, e, wanted)? { .Answer(a) => .Done(.Ok(a.json())), .Onward(next) => .Next(.Web(next)) } } catch { WebFault { why } => .Done(.Err(why)) }
-        .Program(q) => .Done(run_program(q, path, e, wanted))
+        .Program(q) => .Done(run_program(q, path, e, PROGRAM_MS, wanted))
     }
 }
 
@@ -52,20 +59,25 @@ pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
     for dir in path.split(":") {
         if !dir.starts_with("/") { continue }
         let file = "$dir/$name"
-        let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) else { continue }
-        if stat.kind is .File && stat.mode & 73 != 0 { return .Some(file) }
+        if can_start(file) { return .Some(file) }
     }
     .None
 }
 
-priv fn run_program(q: ProgramRequest, path: str, e: Environment, wanted: () -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some(file) = find_program(q.name, path) else { return .Err("there is no program called ${q.name} on this Mac's path") }
+priv fn can_start(file: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) else { return false }
+    stat.kind is .File && stat.mode & 73 != 0
+}
+
+priv fn run_program(q: ProgramRequest, path: str, e: Environment, within_ms: u64, wanted: () -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found = if q.file.is_empty() { find_program(q.name, path) } else { Option.Some(q.file.clone()) }
+    let .Some(file) = found else { return .Err("there is no program called ${q.name} on this Mac's path") }
     let cmd = std.sys.command(file)
     cmd.args = q.args.clone()
     cmd.cwd = q.home.clone()
     cmd.env = .Some(e.with([("PATH", path.clone())]))
     let .Ok(c) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) else { return .Err("${q.name} did not start") }
-    let until = std.sys.Clock.now() + PROGRAM_MS * MS
+    let until = std.sys.Clock.now() + within_ms * MS
     // A program that does not read its input still gets to answer.
     if q.input.len() > 0 { let _ = try c.write_all(q.input) }
     c.close_stdin()
@@ -82,14 +94,14 @@ priv fn run_program(q: ProgramRequest, path: str, e: Environment, wanted: () -> 
             }
         }
         if out.len() > PROGRAM_BYTES { stopped = "${q.name} wrote more than 1 MB"; break }
-        if std.sys.Clock.now() >= until { stopped = "${q.name} took longer than ${PROGRAM_MS / 1000} seconds and was stopped"; break }
+        if std.sys.Clock.now() >= until { stopped = "${q.name} took longer than ${within_ms / 1000} seconds and was stopped"; break }
         if !wanted() { stopped = "nobody waits for it any more"; break }
     }
     let errors = std.bytes.Bytes.new()
     while errors.len() < PROGRAM_BYTES { match (try c.read_stderr_within(mut errors, 0)) { .Ok(0) | .Err(_) => break, .Ok(_) => {} } }
     c.abort()
     if stopped.len() > 0 { return .Err(stopped) }
-    let code: i64 = match how { .Some(.Code(n)) => n.to_i64(), .Some(_) => -1, .None => return .Err("${q.name} took longer than ${PROGRAM_MS / 1000} seconds and was stopped") }
+    let code: i64 = match how { .Some(.Code(n)) => n.to_i64(), .Some(_) => -1, .None => return .Err("${q.name} took longer than ${within_ms / 1000} seconds and was stopped") }
     let o = std.json.object()
     o.push("code", std.json.Value.from_i64(code))
     o.push("text", .Str(std.text.from_utf8_lossy(out)))

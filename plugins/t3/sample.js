@@ -12,8 +12,8 @@ const thread = (n, project, title, state, minutes, more) => ({
 });
 
 exports.threads = () => [
-  thread(1, exports.projects[0], "Plan the watering schedule", "Needs input", 4, { asks: true, ask: "question", said: "I can water by weekday or by soil moisture. Which do you want?" }),
-  thread(2, exports.projects[1], "Remove unused photos", "Needs input", 9, { asks: true, ask: "approval", said: "" }),
+  thread(1, exports.projects[0], "Plan the watering schedule", "Needs input", 4, { asks: true, ask: "question", last: "There are 12 beds and two ways to do this.\n\nI can water by weekday or by soil moisture. Which do you want?" }),
+  thread(2, exports.projects[1], "Remove unused photos", "Needs input", 9, { asks: true, ask: "approval", last: "" }),
   thread(3, exports.projects[1], "Add a shopping list", "Working", 1),
   thread(4, exports.projects[0], "Fix the seed importer", "Done", 130),
   thread(5, exports.projects[0], "Rename the beds", "Settled", 4000),

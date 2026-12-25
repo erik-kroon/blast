@@ -53,7 +53,7 @@ priv fn put(f: blast.extend.Folders, id: str, manifest: str, code: str) needs { 
 /// Allows the plugin everything it asks for, as the settings window would.
 priv fn allow(f: blast.extend.Folders, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let g = blast.extend.Grants.load(f, KEY)
-    if blast.extend.read_plugin("${f.plugins()}/$id").plugin is .Some(p) { g.allow(p, p.permissions, f, KEY)? }
+    if blast.extend.read_plugin("${f.plugins()}/$id").plugin is .Some(p) { g.allow(p, p.asks(blast.extend.read_preferences(f, p)), f, KEY)? }
 }
 
 priv fn host(f: blast.extend.Folders, helper: str) -> blast.extend.Host needs { std.sys.Fs } { blast.extend.Host.new(f, [helper.clone()], blast.extend.Grants.load(f, KEY)) }
@@ -100,7 +100,8 @@ priv const DEMO: str = r#"{ "blast": 1, "name": "Demo",
   "commands": [{ "run": "list", "title": "List" }, { "run": "plain", "title": "Plain" }, { "run": "copy", "title": "Copy" }, { "run": "page", "title": "Page" }, { "run": "hang", "title": "Hang" }, { "run": "say", "title": "Say" }, { "run": "where", "title": "Where" }, { "run": "stay", "title": "Stay" }],
   "actions": [{ "run": "about", "title": "About", "on": "file" }],
   "rows": { "run": "rows" },
-  "permissions": ["copy", "web:api.example.com", "run:echo", "folder", "selection", "file", "background", "awake"] }"#
+  "permissions": ["copy", "web:api.example.com", "run:echo", "folder", "selection", "file", "background", "awake"],
+  "preferences": [{ "id": "echo", "title": "Echo", "type": "program", "for": "run:echo" }] }"#
 
 priv const CODE: str = r#"
 exports.list = async (input, blast) => {
@@ -136,7 +137,7 @@ priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Proce
     bad += expect("listing starts no helper", "${brief(h.perform(.List))} ${h.helper_pid() ?? 0}", "listed 1 0 0")
     let (all, _) = blast.extend.list_plugins(f.plugins())
     bad += expect("its commands are rows", blast.extend.plugin_rows(all)[0].0.row.key, "plugin:demo.list")
-    bad += told("nothing is allowed at first", blast.extend.Grants.load(f, KEY).missing(all[0]) == all[0].permissions, "")
+    bad += told("nothing is allowed at first", blast.extend.Grants.load(f, KEY).missing(all[0], []) == all[0].permissions, "")
     bad += expect("a list shows", brief(go(mut h, 1, "demo", "list")), "1 list 50 0")
     bad += expect("a permission the person has not given is refused", brief(go(mut h, 2, "demo", "copy")), "not allowed copy; 2 failed Error: blast.copy is not allowed yet: allow \"copy\" for Demo in blast's settings\n    at <anonymous> (main.js:14:48)")
     allow(f, "demo")?
@@ -165,6 +166,17 @@ priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Proce
             bad += expect("and its output comes back", brief(h.perform(.Worked { ticket, answer })), "8 said $(id) b c\n")
         }
     }
+
+    // ---- the person chooses another program
+    let mine = "$root/echo"
+    save_script(mine, "#!/bin/sh\necho mine\n", 493)?
+    blast.extend.set_preference(f, "demo", "echo", mine)?
+    bad += told("another program is not started before the person allows it", brief(go(mut h, 18, "demo", "say")).starts_with("not allowed run:echo=$mine; 18 failed"), "")
+    let asked_for = all[0].asks(blast.extend.read_preferences(f, all[0]))
+    bad += expect("the settings window can say which one it is", blast.extend.permission_text(asked_for[2]), "Run the program $mine, which can do whatever you can do with it")
+    allow(f, "demo")?
+    let _ = h.perform(.Allowed { grants: blast.extend.Grants.load(f, KEY) })
+    for n in go(mut h, 19, "demo", "say") { if n is .Start { ticket, work: w } { bad += expect("and then it is", brief(h.perform(.Worked { ticket, answer: blast.extend.do_work(w, "/bin:/usr/bin", around()) })), "19 said mine\n") } }
 
     // ---- saving a new version
     std.sys.write_text("${f.plugins()}/demo/main.js", "exports.list = () => {\n  retrun 1;\n};\n")?
@@ -383,6 +395,9 @@ priv fn agents(helper: str, root: str) -> u64 needs { std.tasks.Tasks, std.sys.F
     std.sys.Fs.make_dir_all("$root/bin")?
     save_script("$root/bin/t3", T3, 493)?
     std.sys.write_text("$root/.zprofile", "export PATH=\"$root/bin:$$PATH\"\n")?
+    // The shell reads its files in HOME. With the person's own it would find the real `t3`, which nothing here may call.
+    let found = blast.extend.find_program("t3", blast.extend.login_path(root, around())) ?? "nothing"
+    if found != "$root/bin/t3" { return told("run this with HOME=$root SHELL=/bin/zsh", false, "t3 would be $found") }
     let grants = blast.extend.Grants.load(f, KEY)
     let e = around()
     let asks = std.sync.Channel.unbounded<blast.extend.PluginAsk>()

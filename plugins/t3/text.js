@@ -44,15 +44,6 @@ exports.block = (text) => {
 // `text` with nothing in it that Markdown would read.
 exports.plain = (text) => text.replace(/[\\\u0060*_<]|\[|\]/g, "\\$&");
 
-const FAULTS = [
-  /\b(error|exception|traceback|panic(ked)?|fatal|failed|failure|segfault|segmentation fault|stack trace|unresolved|unhandled)\b/i,
-  /\w(Error|Exception)\b/,
-  /\b(cannot|could not|can.t|unable to|no such|not found|not defined|permission denied|refused|timed out)\b/i,
-  /\bexit(ed)? (with )?(code|status) [1-9]/i,
-  /^\s+at .+:\d+/m,
-];
-exports.isError = (text) => FAULTS.some((f) => f.test(text.slice(0, 20000)));
-
 const both = (big, one, small, other) => big + " " + one + (small > 0 ? " " + small + " " + other : "");
 
 // A length of time, such as `2 h 5 min`.

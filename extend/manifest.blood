@@ -26,7 +26,12 @@ pub struct PluginCommand {
 }
 
 /// An action on something else. The function gets that one thing, and only when the person picks the action.
-@derive(Eq, Show) pub struct PluginOffer { pub run: str, pub title: str, pub on: Thing }
+@derive(Eq, Show) pub struct PluginOffer { pub run: str, pub title: str, pub on: Thing, pub when: When = .Always }
+
+/// Whether blast offers the action for `item`. It runs for nothing else.
+pub fn PluginOffer.fits(o: PluginOffer, item: Item) -> bool {
+    o.on == item.thing() && match item { .Clip { text } | .Selection { text } => o.when.holds(text), _ => true }
+}
 
 @derive(Copy, Eq, Show) pub enum Thing { File, Process, Clip, Selection }
 
@@ -37,7 +42,7 @@ pub fn Thing.name(t: Thing) -> str { match t { .File => "file", .Process => "pro
 /// than `every_s`.
 @derive(Eq, Show) pub struct PluginRows { pub run: str, pub every_s: u64 }
 
-@derive(Copy, Eq, Show) pub enum Asks { Text, Secret, Check, Choice }
+@derive(Copy, Eq, Show) pub enum Asks { Text, Secret, Check, Choice, Program, Scheme }
 
 @derive(Eq, Show)
 pub struct Preference {
@@ -45,9 +50,11 @@ pub struct Preference {
     pub title: str
     pub kind: Asks
     pub options: Vec<str>
-    /// The value before the person sets one: `true` or `""` for a check.
+    /// The value before the person sets one: `true` or `""` for a check, and what plugin.json names for a scheme.
     pub initial: str
     pub needed: bool
+    /// The permission that a program or a scheme is for, such as `run:t3`.
+    pub fills: str = ""
 }
 
 /// The version of the contract in PLUGINS.md.
@@ -129,18 +136,20 @@ pub fn read_manifest(id: str, file: str, text: str) -> (Option<Plugin>, Vec<Faul
         for i in 0..all.items.len() {
             let c: view Node = all.items[i]
             let place = "actions[$i]"
-            if !r.object(c, place, ["run", "title", "on"]) { continue }
+            if !r.object(c, place, ["run", "title", "on", "when"]) { continue }
             if c.member("on") is .None { r.missing(c, place, "on") }
             let on: Thing = match r.choice(c, place, "on", ["file", "process", "clip", "selection"]) { "process" => .Process, "clip" => .Clip, "selection" => .Selection, _ => .File }
             if !p.permissions.contains(on.name()) { r.note_at(.PermissionNotListed, c, "on", "$place gets a ${on.name()}, and `permissions` does not list that", "Add \"${on.name()}\" to `permissions`") }
-            p.actions.push(PluginOffer { run: r.function_of(c, place), title: r.text(c, place, "title", true), on })
+            let when: When = if c.member("when") is .None { .Always } else { match r.choice(c, place, "when", ["error", "link"]) { "link" => .Link, _ => .Error } }
+            if when != .Always && (on is .File | .Process) { r.note_at(.BadValue, c, "when", "$place has `when`, and a ${on.name()} has no text to look at", "Take `when` out") }
+            p.actions.push(PluginOffer { run: r.function_of(c, place), title: r.text(c, place, "title", true), on, when })
         }
     }
     if n.member("rows") is .Some(c) {
         if r.object(c, "rows", ["run", "every"]) { p.rows = .Some(PluginRows { run: r.function_of(c, "rows"), every_s: r.seconds(c, "rows", 60) }) }
     }
     if r.list(n, "plugin.json", "preferences", false) is .Some(all) {
-        for i in 0..all.items.len() { r.preference(all.items[i], "preferences[$i]", mut p.preferences) }
+        for i in 0..all.items.len() { r.preference(all.items[i], "preferences[$i]", p.permissions, mut p.preferences) }
     }
     if r.faults.is_empty() { (.Some(move p), []) } else { (.None, move r.faults) }
 }
@@ -158,12 +167,12 @@ pub fn Reader.seconds(mut r: Reader, n: Node, place: str, usual: u64) -> u64 {
     m.number.to_u64()
 }
 
-priv fn Reader.preference(mut r: Reader, n: Node, place: str, mut out: Vec<Preference>) {
-    if !r.object(n, place, ["id", "title", "type", "options", "default", "needed"]) { return }
-    let kind = r.choice(n, place, "type", ["text", "secret", "check", "choice"])
+priv fn Reader.preference(mut r: Reader, n: Node, place: str, permissions: [str], mut out: Vec<Preference>) {
+    if !r.object(n, place, ["id", "title", "type", "options", "default", "needed", "for"]) { return }
+    let kind = r.choice(n, place, "type", ["text", "secret", "check", "choice", "program", "scheme"])
     let p = Preference {
         id: r.text(n, place, "id", true), title: r.text(n, place, "title", true), options: [], initial: "", needed: r.flag(n, place, "needed")
-        kind: match kind { "secret" => .Secret, "check" => .Check, "choice" => .Choice, _ => .Text }
+        kind: match kind { "secret" => .Secret, "check" => .Check, "choice" => .Choice, "program" => .Program, "scheme" => .Scheme, _ => .Text }
     }
     if p.id.len() > 0 && !function_name(p.id) { r.note_at(.BadValue, n, "id", "`id` of $place cannot name a preference", "Use letters, digits and _, and start with a letter") }
     if out.any({ o => o.id == p.id }) { r.note_at(.Duplicate, n, "id", "two preferences are called `${p.id}`", "Give one of them another id") }
@@ -171,7 +180,24 @@ priv fn Reader.preference(mut r: Reader, n: Node, place: str, mut out: Vec<Prefe
     if p.kind == .Check { p.initial = if r.flag(n, place, "default") { "true" } else { "" } } else { p.initial = r.text(n, place, "default", false, 2000) }
     if p.kind == .Choice && p.initial.len() > 0 && !p.options.contains(p.initial) { r.faults.push(unknown(.BadValue, r.file, r.line_of(n), "`default` of $place is not one of its options", p.initial, p.options)) }
     if p.kind == .Secret && p.initial.len() > 0 { r.note_at(.BadValue, n, "default", "a secret cannot have a default, because anyone can read plugin.json", "Take `default` out") }
+    r.filled(n, place, permissions, out, mut p)
     out.push(move p)
+}
+
+/// Reads `for`: the permission that a program or a scheme is chosen for.
+priv fn Reader.filled(mut r: Reader, n: Node, place: str, permissions: [str], others: [Preference], mut p: Preference) {
+    let (head, example): (str, str) = match p.kind { .Program => ("run:", "run:t3"), .Scheme => ("open:", "open:obsidian"), _ => ("", "") }
+    if head.is_empty() {
+        if n.member("for") is .Some(m) { r.note(.BadValue, m, "`for` of $place is only for a program or a scheme", "Take `for` out") }
+        return
+    }
+    if p.initial.len() > 0 { r.note_at(.BadValue, n, "default", "`default` of $place would choose for the person", "Take `default` out") }
+    p.fills = r.text(n, place, "for", true)
+    p.initial = if p.kind == .Scheme { p.fills.strip_prefix(head) ?? "" } else { "" }
+    if p.fills.is_empty() { return }
+    if !p.fills.starts_with(head) { r.note_at(.BadValue, n, "for", "`for` of $place must name a `$head` permission", "Write one from `permissions`, such as $example"); return }
+    if !permissions.any({ w => w == p.fills }) { r.note_at(.PermissionNotListed, n, "for", "$place is for ${p.fills}, and `permissions` does not list that", "Add \"${p.fills}\" to `permissions`") }
+    if others.any({ o => o.fills == p.fills }) { r.note_at(.Duplicate, n, "for", "two preferences are for ${p.fills}", "Keep one of them") }
 }
 
 pub fn function_name(name: str) -> bool {
@@ -186,8 +212,6 @@ pub fn function_name(name: str) -> bool {
 
 /// Permissions that are one word.
 pub const PERMISSIONS: [str; 10] = ["open", "copy", "paste", "file", "process", "clip", "selection", "folder", "background", "awake"]
-/// Programs that would turn an argument back into a command.
-priv const SHELLS: [str; 11] = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "xargs", "osascript"]
 
 /// What is wrong with a permission. Besides the ones in `PERMISSIONS` there are `open:SCHEME` for another app's
 /// links, `web:HOST` for one host exactly, with `:PORT` when it is not the usual one, and `run:PROGRAM`.
@@ -201,12 +225,12 @@ pub fn permission_fault(p: str) -> Option<Fault> {
     }
     if head == "run" {
         if !plain_name(rest) { return .Some(fault(.UnknownPermission, "", 0, "`$rest` is not the name of a program", "Write its name alone, without a folder")) }
-        if SHELLS.any({ k => k == rest }) { return .Some(fault(.UnknownPermission, "", 0, "a plugin cannot run `$rest`, which runs any other program", "Name the program itself")) }
+        if is_shell(rest) { return .Some(fault(.UnknownPermission, "", 0, "a plugin cannot run `$rest`, which runs any other program", "Name the program itself")) }
         return .None
     }
     if head == "open" && rest.len() > 0 {
-        if scheme("$rest:") is .Some(s) { if s == rest && s != "javascript" && s != "data" { return .None } }
-        return .Some(fault(.UnknownPermission, "", 0, "`$rest` is not a kind of link that can be opened", "Write what comes before the colon, in lowercase, such as open:obsidian"))
+        let .Some(why) = scheme_fault(rest) else { return .None }
+        return .Some(fault(.UnknownPermission, "", 0, why, "Name another app's links, such as open:obsidian, or take it out"))
     }
     let known: Vec<str> = ["web:HOST", "run:PROGRAM", "open:SCHEME"]
     for k in PERMISSIONS { known.push(k.clone()) }
@@ -225,7 +249,7 @@ pub fn is_host(host: str) -> bool {
     true
 }
 
-/// What a permission lets a plugin do, for the settings window.
+/// What a permission lets a plugin do, for the settings window. It takes one of `Plugin.asks`, and names the choice.
 pub fn permission_text(p: str) -> str {
     match p {
         "open" => "Open web pages in the browser"
@@ -239,7 +263,8 @@ pub fn permission_text(p: str) -> str {
         "background" => "Go on working after blast hides, until you turn it off"
         "awake" => "Keep this Mac awake while it does"
         _ => {
-            let what = match (try p.split_once(":")) { .Ok(c) => c.after.clone(), .Err(_) => p.clone() }
+            let (permission, choice) = chosen(p)
+            let what = if choice.len() > 0 { choice } else { match (try permission.split_once(":")) { .Ok(c) => c.after.clone(), .Err(_) => permission } }
             if p.starts_with("web:") { "Exchange data with $what" } else if p.starts_with("run:") && runs_anything(what) { "Do anything you can do on this Mac, through $what" } else if p.starts_with("run:") { "Run the program $what, which can do whatever you can do with it" } else { "Open $what: links in the app that handles them" }
         }
     }
@@ -251,11 +276,4 @@ priv const RUNNERS: [str; 24] = [
     "python", "ruby", "node", "bun", "deno", "npx", "swift", "expect"
 ]
 
-/// `python3.13` counts as `python`, and a path as its last part.
-priv fn runs_anything(program: str) -> bool {
-    let name = std.text.ascii_lower_str(std.path.file_name(program) ?? program)
-    let end = name.len()
-    while end > 0 && (name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' || name.byte(end - 1) == '.' || name.byte(end - 1) == '-') { end -= 1 }
-    let bare: view str = name[..end]
-    RUNNERS.any({ r => r == bare })
-}
+priv fn runs_anything(program: str) -> bool { let name = bare_name(program); RUNNERS.any({ r => r == name }) }

@@ -1,0 +1,85 @@
+/// What the person chooses for a permission: the file that `run:NAME` starts, and the scheme of the links that
+/// `open:SCHEME` opens.
+///
+/// The choice is part of what the person allows. The sealed file holds both, as `run:t3=/opt/t3/bin/t3` or
+/// `open:t3code=garden`, so a choice that changes later, by whatever hand, has not been allowed.
+namespace blast.extend
+
+/// `p`'s permissions as the person is asked for them, each with its choice. `values` are from `read_preferences`.
+pub fn Plugin.asks(p: Plugin, values: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in p.permissions {
+        let asked = w.clone()
+        for c in p.preferences {
+            if c.fills != w { continue }
+            for v in values { if v.0 == c.id && v.1 != c.initial { asked = "$w=${v.1}" } }
+        }
+        out.push(asked)
+    }
+    out
+}
+
+/// `run:t3` and `/opt/t3/bin/t3` in `run:t3=/opt/t3/bin/t3`. The second is `""` when nothing was chosen.
+priv fn chosen(asked: str) -> (str, str) {
+    match (try asked.split_once("=")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (asked.clone(), "") }
+}
+
+/// The permission that a call needs to use `asked`: a program keeps its name, and a link goes by its scheme.
+priv fn reach(asked: str) -> str {
+    let (permission, choice) = chosen(asked)
+    if choice.len() > 0 && permission.starts_with("open:") { "open:$choice" } else { permission }
+}
+
+/// Why the person's choice cannot be used, or nothing when it can. For the settings window, before it saves one.
+/// blast asks again each time the choice is used.
+pub fn Preference.refuses(w: Preference, value: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if value.is_empty() { return .None }
+    match w.kind { .Program => program_fault(at_home(value, home)), .Scheme => scheme_fault(value), _ => .None }
+}
+
+priv fn program_fault(file: str) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..file.len() { if file.byte(i) < 32 { return .Some("the path of a program is one line") } }
+    if !file.starts_with("/") { return .Some("`$file` is not a full path") }
+    if !can_start(file) { return .Some("there is no program at $file") }
+    // A link called `t3` may lead to a shell.
+    let real = std.path.resolve(file) ?? file
+    if is_shell(file) || is_shell(real) { return .Some("a plugin cannot run $real, which runs any other program") }
+    .None
+}
+
+/// Programs that would turn an argument back into a command.
+priv const SHELLS: [str; 11] = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "xargs", "osascript"]
+
+priv fn is_shell(program: str) -> bool { let name = bare_name(program); SHELLS.any({ s => s == name }) }
+
+/// `python` for `/usr/bin/Python3.13`: the last part, without its version, in lowercase as the disk ignores case.
+priv fn bare_name(program: str) -> str {
+    let name = std.text.ascii_lower_str(file_name(program))
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' || name.byte(end - 1) == '.' || name.byte(end - 1) == '-') { end -= 1 }
+    name[..end].clone()
+}
+
+/// Links that act by themselves when they open, and what they do. A yes to "open links" is no yes to that, so no
+/// plugin can have them and no person can choose them.
+priv const ACTING: [(str, str); 23] = [
+    ("javascript", "runs code that the link holds"), ("vbscript", "runs code that the link holds"), ("data", "runs code that the link holds")
+    ("applescript", "holds a script for this Mac"), ("file", "opens any file or program on this Mac")
+    ("ssh", "starts a terminal that connects elsewhere"), ("telnet", "starts a terminal that connects elsewhere"), ("x-man-page", "runs a command in a terminal")
+    ("iterm2", "runs a command in a terminal"), ("warp", "runs a command in a terminal")
+    ("shortcuts", "runs a shortcut"), ("shortcuts-production", "runs a shortcut"), ("workflow", "runs a shortcut")
+    ("kmtrigger", "runs a macro"), ("btt", "runs a macro"), ("hammerspoon", "runs a script"), ("alfred", "runs a workflow"), ("raycast", "runs a command")
+    ("smb", "mounts a disk from elsewhere"), ("cifs", "mounts a disk from elsewhere"), ("afp", "mounts a disk from elsewhere"), ("nfs", "mounts a disk from elsewhere"), ("ftp", "mounts a disk from elsewhere")
+]
+
+priv fn acts(name: str) -> Option<str> {
+    for a in ACTING { if a.0 == name { return .Some("a plugin cannot open a $name: link, which ${a.1}") } }
+    .None
+}
+
+/// Why links of the scheme `name` cannot be opened under `open:SCHEME`, or nothing when they can.
+priv fn scheme_fault(name: str) -> Option<str> {
+    if scheme("$name:") != .Some(name.clone()) { return .Some("`$name` is not what a link starts with, in lowercase and without the colon") }
+    if name == "http" || name == "https" { return .Some("web pages have a permission of their own, `open`") }
+    acts(name)
+}

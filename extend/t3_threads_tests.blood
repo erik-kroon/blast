@@ -1,0 +1,232 @@
+/// Finding, reading and answering threads, also with 500 of them and with text that means harm.
+namespace blast.extend
+
+priv const ASKS: str = "\"status\":\"running\",\"waitingForInput\":true"
+priv const ONE_QUESTION: str = "\"pendingQuestionRequestIds\":[\"q\"],\"pendingRequestCount\":1"
+
+/// Titles as they stand in JSON: hidden, turned round, broken, huge, and made to look like something else.
+priv const HOSTILE: [str; 11] = [
+    r#""\u202eevil\u202c\u200b""#, r#""line one\nline two\u2028three""#, r#""\ud800 half""#, r#""</title><script>alert(1)</script>""#, r#""**bold** ![x](https://evil.example/p.png)""#, r#"" \t ""#
+    r#""\u001b[31mred\u0007""#, r#""\udb40\udc41\udb40\udc42hidden""#, r#""\"}],\"rows\":[]""#, r#""$(touch /tmp/x) `id`""#, r#""\ud83d\udc69\u200d\ud83c\udf3e farm""#
+]
+
+/// `n` threads that are done.
+priv fn done_threads(n: u64, project: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n { out.push(a_thread("$project-$i", project, "Thread number $i")) }
+    out
+}
+
+/// Two projects with four threads that wait, one at work, one settled, and 500 in all.
+priv fn busy_projects(mut d: Desk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let garden = done_threads(480, "p-1")
+    for i in 0..HOSTILE.len() { garden.push(thread_called("bad-$i", "p-1", HOSTILE[i], "")) }
+    garden.push(a_thread("long", "p-1", std.text.repeat("x", 5000)))
+    garden.push(a_thread("ask-1", "p-1", "Choose a pump", ASKS))
+    let recipes = [
+        a_thread("old", "p-2", "Long over", "\"settled\":true"), a_thread("work", "p-2", "At work", "\"status\":\"running\"")
+        a_thread("ask-2", "p-2", "Run a command", ASKS), a_thread("ask-3", "p-2", "Many questions", ASKS), a_thread("ask-4", "p-2", "Pick a colour", ASKS)
+        a_thread("late", "p-2", "New soup"), a_thread("cold", "p-2", "Cold soup")
+    ]
+    follows(mut d, "p-1", "/w/garden", garden)
+    follows(mut d, "p-2", "/w/recipes", recipes)
+    said_last(d, "ask-1", "Two pumps fit.\n\n**Which one?** ![x](https://evil.example/p.png)", ONE_QUESTION)
+    said_last(d, "ask-2", "", "\"pendingRequestCount\":1")
+    said_last(d, "ask-3", "Well?", "\"pendingQuestionRequestIds\":[\"a\",\"b\"],\"pendingRequestCount\":2")
+    said_last(d, "ask-4", "Red or blue?", ONE_QUESTION)
+}
+
+priv fn row_called(rows: [PluginRow], title: str) -> PluginItem {
+    for r in rows { if r.item.title == title { return r.item.clone() } }
+    item_called([], title)
+}
+
+test "blast shows the projects that the person chose, and the front window's" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            let none = go(mut d, "threads")
+            assert titles_in(none) == ["Choose the projects that blast shows"]
+            assert rows_now(mut d) == .Some([])
+            has_project(d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            let front = go(mut d, "threads", Input {}, "/w/garden")
+            assert titles_in(front) == ["Choose the projects that blast shows", "Alpha"]
+            fails_with(d, "thread list --project /nowhere --json", "No T3 Code project matches '/nowhere'.")
+            let form = go(mut d, "follow")
+            let _ = submit(mut d, form, [("folder", "/nowhere")])
+            assert d.title == "Not added"
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            has_project(d, "p-2", "/w/recipes", [])
+            assert submit(mut d, form, [("folder", "/w/recipes/"), ("name", "Cooking")]) == .Said("blast shows the threads of Cooking")
+            let projects = go(mut d, "projects")
+            assert titles_in(projects) == ["Cooking", "garden", "Show another project"]
+            let fewer = pick(mut d, list_in(projects)[0].actions, "Stop Showing It")
+            assert titles_in(fewer) == ["garden", "Show another project"]
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "threads that wait come first, with the agent's last words, and no title does harm" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            busy_projects(mut d)
+            let before = std.sys.Clock.wall()
+            let rows = rows_now(mut d) ?? []
+            // Two lists, and one look at each thread that waits.
+            assert calls(d).len() == 6
+            assert rows.len() == 200
+            let first: Vec<str> = []
+            for r in rows.view_of()[..4] { assert r.waiting; first.push(r.item.title.clone()) }
+            first.sort()
+            assert first == ["Choose a pump", "Many questions", "Pick a colour", "Run a command"]
+            assert !rows[4].waiting && rows[4].item.title == "At work" && rows[4].item.side == "Working"
+            assert rows.all({ r => r.made >= before && r.made <= std.sys.Clock.wall() })
+            let pump = row_called(rows, "Choose a pump")
+            assert pump.detail == "garden · Last said: Two pumps fit. **Which one?** ![x](https://evil.example/p.png)"
+            let approval = row_called(rows, "Run a command")
+            assert approval.detail == "recipes · Wants your approval: give it in T3 Code" && approval.actions[0].does == .Act(.Open("t3code://threads/env-1/ask-2"))
+            assert row_called(rows, "Many questions").actions[0].title == "Open in T3 Code"
+
+            let all = go(mut d, "threads")
+            let titles = titles_in(all)
+            assert titles.len() == 500 && titles[499] == "Long over"
+            for x in titles {
+                assert x.len() > 0 && x.len() <= 400
+                for c in x.chars() { assert c >= 32 && !(c >= 0x200b && c <= 0x200c) && !(c >= 0x2028 && c <= 0x202e) && c < 0xe0000 }
+            }
+            assert titles.contains("Untitled thread") && titles.contains("👩\u{200d}🌾 farm") && titles.contains("line one line two three")
+
+            // Nothing that anyone wrote is kept.
+            for word in ["Thread number", "pump", "colour", "evil", "soup"] { assert !stored(d).contains(word) }
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "an answer is typed under the agent's whole message, and goes on Return" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            let ask = a_thread("ask-1", "p-1", "Choose a pump", ASKS)
+            let work = a_thread("work", "p-1", "At work", "\"status\":\"running\"")
+            follows(mut d, "p-1", "/w/garden", [ask, work, a_thread("done", "p-1", "Finished")])
+            let lines: Vec<str> = []
+            for i in 0..400 { lines.push("Reason $i for the *small* pump.") }
+            let message = std.text.join(lines, "\n")
+            said_last(d, "ask-1", message, ONE_QUESTION)
+            let rows = rows_now(mut d) ?? []
+            let pump = row_called(rows, "Choose a pump")
+            let _ = calls(d)
+            let form = pick(mut d, pump.actions, "Answer")
+            assert d.title == "Answer: Choose a pump"
+            assert form_in(form).text == "The agent's last message:\n\n$message"
+            assert calls(d) == []
+            let _ = submit(mut d, form, [("text", " \n")])
+            assert calls(d) == []
+
+            fails_with(d, "thread send", "Thread ask-1 is waiting on a question this message does not answer. Answer it in T3 Code.")
+            let refused = submit(mut d, form, [("text", "green")])
+            assert d.title == "Not sent"
+            assert detail_in(refused).markdown.contains("does not answer") && detail_in(refused).markdown.contains("green")
+            let again = pick(mut d, detail_in(refused).actions, "Try Again")
+            assert value_in(again, "text") == "green" && form_in(again).text == form_in(form).text
+            let _ = calls(d)
+            says(d, "thread send", "{\"delivery\":\"answered\"}")
+            assert submit(mut d, again, [("text", "The small one")]) == .Said("Answered")
+            assert calls(d) == ["thread send ask-1 - --json < The small one"]
+            says(d, "thread send", "{\"delivery\":\"queued\"}")
+            assert submit(mut d, form, [("text", "Again")]) == .Said("Queued: the thread still waits for something else")
+            let busy = pick(mut d, row_called(rows, "At work").actions, "Send a Message")
+            assert submit(mut d, busy, [("text", "More")]) == .Said("Sent. The agent reads it when its turn is over")
+            says(d, "thread send", "{\"delivery\":\"started\"}")
+            let idle = pick(mut d, row_called(rows, "Finished").actions, "Send a Message")
+            assert submit(mut d, idle, [("text", "More")]) == .Said("Sent")
+            for word in ["pump", "Reason", "green", "small", "More"] { assert !stored(d).contains(word) }
+
+            // A message too long to show says so at its end.
+            said_last(d, "ask-1", std.text.repeat("long ", 30_000), ONE_QUESTION)
+            let huge = pick(mut d, row_called(rows_now(mut d) ?? [], "Choose a pump").actions, "Answer")
+            assert form_in(huge).text.len() > 99_000 && form_in(huge).text.ends_with("[The message goes on. Read the rest in T3 Code.]")
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "a thread can be read, opened and settled" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            said_last(d, "a", "Two pumps fit.\n\n![x](https://evil.example/p.png)", "\"pendingRequestCount\":0")
+            let alpha = list_in(go(mut d, "threads"))[0].clone()
+            let page = detail_in(pick(mut d, alpha.actions, "Read the Last Messages"))
+            assert page.markdown.contains("**Agent**\n\nTwo pumps fit.") && !page.markdown.contains("![")
+            assert page.facts == [("Project", "garden"), ("State", "Working"), ("Model", "codex / gpt-5.5"), ("Branch", "pump")]
+            let form = pick(mut d, page.actions, "Send a Message")
+            assert form_in(form).text.contains("Two pumps fit.")
+            assert pick(mut d, alpha.actions, "Open in T3 Code") == .Said("opens t3code://threads/env-1/a")
+            let _ = calls(d)
+            says(d, "thread settle a --json", "{\"threadId\":\"a\",\"settled\":true}")
+            assert pick(mut d, alpha.actions, "Settle") == .Said("Settled")
+            assert calls(d) == ["thread settle a --json"]
+            fails_with(d, "thread settle a --json", "ERROR\n  Unknown subcommand \"settle\" for \"t3 thread\"")
+            let old = pick(mut d, alpha.actions, "Settle")
+            assert detail_in(old).markdown.contains("Update T3 Code")
+
+            let _ = try set_preference(d.f, "t3", "opens", "Opens its project")
+            let row = row_called(rows_now(mut d) ?? [], "Alpha")
+            assert row.detail == "garden · Opens its project, not the thread"
+            let _ = calls(d)
+            says(d, "app /w/garden", "")
+            assert pick(mut d, row.actions, "Open Its Project in T3 Code") == .Said("Opened garden in T3 Code")
+            assert calls(d) == ["app /w/garden"]
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "over 1 MB of threads are read from the plain list, and a list stops at 1000 rows" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            let _ = go(mut d, "threads")
+            says(d, "thread list --project p-1 --json", std.text.repeat("x", 1_100_000))
+            says(d, "thread list --project p-1", "w-1  needs input  Waits\nm-1  completed    More  or less\nnot a thread\n")
+            let all = list_in(go(mut d, "threads"))
+            assert all.len() == 2 && all[0].title == "Waits" && all[0].side == "Needs input" && all[1].title == "More or less"
+            assert all[1].actions[0].does == .Act(.Open("t3code://threads/env-1/m-1"))
+            has_project(d, "p-1", "/w/garden", done_threads(1100, "p-1"))
+            let cut = go(mut d, "threads")
+            assert list_in(cut).len() == 1000 && d.title == "Threads, the first 1000 of 1100"
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
