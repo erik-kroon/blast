@@ -291,7 +291,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U15 Text and menu screens
 
 - [ ] Needs: U13, U9, U12
-- [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`, `mac/menus/`
+- [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
+- [ ] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
 - [ ] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
 - [ ] Result: `export` finds and presses the front app's export item. An app's menu bar icon opens from search
 - [ ] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
@@ -326,7 +327,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U18 Text expansion
 
 - [ ] Needs: U12, U16
-- [ ] Edits: `mac/typing/`, `app/expand.blood`
+- [ ] Edits: `app/expand.blood`. `mac/typing/` is done
 - [ ] Builds: snippet keywords that expand in any app. It is off until the user turns it on
 - [ ] Result: typing `;sig` in a test app writes the signature
 - [ ] Unit: typed text is kept only as long as the longest keyword and is never saved
