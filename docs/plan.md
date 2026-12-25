@@ -247,11 +247,11 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U20 Ardia tabs
 
-- [ ] Needs: U1
-- [ ] Edits: `mac/browser/`
-- [ ] Builds: the list of tabs open in Ardia, and switching to one, copying its link, and closing it
+- [x] Needs: U1
+- [x] Edits: `mac/browser/`
+- [x] Builds: the list of tabs open in Ardia, and switching to one, copying its link, and closing it
 - [ ] Result: typing part of a page's title or address finds the open tab, and Return brings it forward
-- [ ] Unit: private windows are never listed. Titles and addresses never reach the disk, a log, or learned history. A tab that has closed since it was listed is reported, and nothing else is closed
+- [x] Unit: private windows are never listed. Titles and addresses never reach the disk, a log, or learned history. A tab that has closed since it was listed is reported, and nothing else is closed
 - [ ] Live: with a stand-in for Ardia, list, switch, and close. The real one needs Erik to allow it once in macOS
 - [ ] Perf: list 200 tabs. Fails over 50 ms, if the wait ever holds up the window or a key press, or if blast starts Ardia
 
@@ -363,7 +363,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [ ] Needs: everything, with U22 last
 - [ ] Edits: `scripts/`, `README.md`
-- [ ] Builds: a signed `Blast.app` and the final measurements
+- [ ] Builds: a signed `Blast.app` and the final measurements. Its `Info.plist` says why blast controls other apps, and the signature allows it, or macOS refuses without asking
 - [ ] Result: Erik can quit Tinycast
 - [ ] Unit: the full test suite passes from a clean checkout
 - [ ] Live: the ranking cases, one task per screen, and a restart of the Mac
