@@ -32,3 +32,32 @@ test "a folder shows what is in it, biggest first, and its small folders once th
         assert l.inside("$home/nowhere", 9, true).shut == .Some(.Gone)
     }
 }
+
+test "a folder too small to be kept goes to the Trash and comes back with its size, and the one around it is right" {
+    provide { std.sys.Host, Disk, blast.files.Policy, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("space")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        for (path, bytes) in [("code/large/a", 5_000_000u64), ("code/small/deep/b", 90_000), ("code/small/c", 50_000)] {
+            std.sys.Fs.make_dir_all(std.path.parent("$home/$path")?)?
+            fill("$home/$path", bytes)?
+        }
+        let none: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move none)
+        let l = Looker.new(Survey.new(home, [], true, 1_800_000_000))
+        while !l.is_done() { l.work(std.u64.MAX, none) }
+        let _ = l.inside("$home/code", 9, true)
+        while !l.is_done() { l.work(std.u64.MAX, none) }
+        let sizes = [match i.weight { .Some(w) => w.bytes, .None => 0 } for i in l.inside("$home/code", 9, true).items]
+        // What is in the small one goes, as somebody who went into it would have it.
+        std.sys.Fs.rename("$home/code/small/deep", "$home/bin")?
+        l.went("$home/code/small/deep", 1)
+        let without = l.inside("$home/code", 9, true)
+        assert !without.busy && without.items[1].weight is .Some(w) && w.bytes < sizes[1] && w.bytes >= 50_000 && l.survey.trash().0 == sizes[1] - w.bytes
+        std.sys.Fs.rename("$home/bin", "$home/code/small/deep")?
+        l.came_back("$home/code/small/deep")
+        let again = l.inside("$home/code", 9, true)
+        assert !again.busy && [match i.weight { .Some(w) => w.bytes, .None => 0 } for i in again.items] == sizes && l.survey.trash().0 == 0
+        assert names(l.inside("$home/code/small", 9, true)) == ["deep", "c"]
+    }
+}
