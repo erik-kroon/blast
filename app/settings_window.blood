@@ -24,8 +24,8 @@ pub struct Room {
     pub form: Option<SettingsForm> = .None
     pub facts: Facts = Facts {}
     pub maker: Maker = Maker {}
-    /// Who has the keys that the person wants somewhere else: the row they want them for, and the keys.
-    priv take: Option<(str, str)> = .None
+    /// What it changes to take keys from what has them.
+    priv take: Vec<Edit> = []
     /// The control whose work a worker is doing, for what may have to be said about it.
     priv asked: str = ""
 }
@@ -228,6 +228,7 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
         "down" => b.move_entry(rest, false)
         "unpin" => b.change_list(.Pins, rest, false)
         "clear" => b.change([edit_hotkey(rest, "")])
+        "unhide" => b.change([edit_hidden(rest, false)])
         "alias-drop" => b.change([edit_item(rest, "alias", .None)])
         "folder-drop" => b.change_list(.Folders, rest, false)
         "never-drop" => b.change_list(.ClipNever, rest, false)
@@ -274,26 +275,22 @@ pub fn Blast.name_here(b: Blast, c: blast.mac.panel.Chord) -> str {
 /// The person pressed `keys` for the control `id`.
 priv fn Blast.take_keys(mut b: Blast, id: str, keys: str) {
     if b.room.recording != id { return }
-    let key = id["keys:".len()..].clone()
     b.stop_recording()
-    if keys.is_empty() { b.say_under(id, "blast can’t use that key.", .None); return }
-    let unfit = match act_of(key) { .Some(verb) => unfit_act(verb, keys), .None => unfit_keys(keys) }
-    if unfit is .Some(why) { b.say_under(id, why, .None); return }
-    if b.settings.keys_of(key) == keys { return }
-    let shown = spaced_keys(keys)
-    let holders = b.settings.holders(keys, key)
-    if holders.is_empty() { b.change([edit_hotkey(key, keys)]); return }
-    // Nothing can take the one that opens blast.
-    if holders.contains(OPEN) { b.say_under(id, "$shown opens blast. Change that one first.", .None); return }
-    b.room.take = .Some((key.clone(), keys.clone()))
-    b.say_under(id, "$shown is used by ${b.title_for(holders[0])}.", .Some(blast.mac.settings.Button { id: "take", title: "Use it here" }))
+    match b.weigh_keys(id["keys:".len()..].clone(), keys) {
+        .Same => {}
+        .Free(edits) => b.change(edits.clone())
+        .Unfit(why) => b.say_under(id, why, .None)
+        .Held { says, edits } => {
+            b.room.take = edits.clone()
+            b.say_under(id, says, .Some(blast.mac.settings.Button { id: "take", title: "Use it here" }))
+        }
+    }
 }
 
 /// Moves the keys from the row that has them to the one that the person wants them for.
 priv fn Blast.take_over(mut b: Blast) {
-    let .Some((key, keys)) = std.mem.take(mut b.room.take) else { return }
-    let edits: Vec<Edit> = [edit_hotkey(holder, "") for holder in b.settings.holders(keys, key) if holder != OPEN]
-    edits.push(edit_hotkey(key, keys))
+    let edits = std.mem.take(mut b.room.take)
+    if edits.is_empty() { return }
     b.room.say = .None
     b.change(move edits)
 }
@@ -330,8 +327,7 @@ priv fn Blast.finish_form(mut b: Blast) {
             let (key, _) = b.alias_target(f.value("what"))
             let typed = f.value("alias").trim()
             if key.is_empty() { "Write the name of an app or a command." }
-            else if typed.is_empty() || typed.contains(" ") { "An alias is one word." }
-            else if b.settings.aliases.find_index({ a => a.typed == typed && a.key != key }) is .Some(i) { "“$typed” is the alias of ${b.line_for(b.settings.aliases[i].key).row.title} already." }
+            else if b.unfit_alias(key, typed) is .Some(why) { why }
             else { b.change([edit_item(key, "alias", .Some(typed))]); b.room.form = .None; "" }
         }
         .Skip => {
