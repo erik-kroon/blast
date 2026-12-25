@@ -1,0 +1,45 @@
+namespace blast.extend
+
+priv const LINKS: str = r#"[
+  { "name": "Search Google", "keyword": "g", "target": "https://www.google.com/search?q={query}" },
+  { "name": "Work", "target": "~/work" },
+  { "name": "Notes for", "keyword": "n", "target": "~/notes/{query}.md" }
+]"#
+
+test "a keyword and some text open a search" {
+    let (links, faults) = read_links("links.json", LINKS)
+    assert faults == []
+    let hit = link_for(links, "G  blood language ") ?? (9, "")
+    assert hit == (0, "blood language")
+    assert links[0].open(hit.1, "/Users/me") == .Address("https://www.google.com/search?q=blood%20language")
+    assert link_for(links, "gx blood") is .None
+    assert link_for(links, "") is .None
+}
+
+test "typed text cannot change where an address leads" {
+    let (links, _) = read_links("links.json", LINKS)
+    assert links[0].open("a&b=c#d/../?é", "") == .Address("https://www.google.com/search?q=a%26b%3Dc%23d%2F..%2F%3F%C3%A9")
+}
+
+test "folders and files start at home, and take text as it is" {
+    let (links, _) = read_links("links.json", LINKS)
+    assert links[1].open("", "/Users/me") == .Path("/Users/me/work")
+    assert links[2].open("my plan", "/Users/me") == .Path("/Users/me/notes/my plan.md")
+    assert !links[1].takes_text() && links[2].takes_text()
+}
+
+test "an entry with a mistake is reported with its line, and the others work" {
+    let (links, faults) = read_links("links.json", "[\n  { \"name\": \"A\", \"target\": \"/a\" },\n  { \"name\": \"B\",\n    \"taget\": \"/b\" },\n  { \"name\": \"C\", \"target\": \"example.com\" },\n  { \"name\": \"A\", \"target\": \"/d\" }\n]")
+    assert links.len() == 1 && links[0].name == "A"
+    assert faults.len() == 4
+    assert faults[0].code == "unknown-field" && faults[0].line == 4 && faults[0].closest == .Some("target")
+    assert faults[1].code == "missing-field"
+    assert faults[2].code == "bad-value" && faults[2].line == 5
+    assert faults[3].code == "duplicate" && faults[3].line == 6
+}
+
+test "a file that is not JSON names the line" {
+    let (links, faults) = read_links("links.json", "[\n  { \"name\": \"A\" \"target\": \"/a\" }\n]")
+    assert links.is_empty() && faults.len() == 1
+    assert faults[0].code == "not-json" && faults[0].line == 2
+}

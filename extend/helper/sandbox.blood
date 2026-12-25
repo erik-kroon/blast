@@ -1,0 +1,123 @@
+/// One plugin's sandbox: a JavaScript engine that is given no host functions at all.
+///
+/// Finding the plugin's own file and line in an error is adapted from Blood Type's
+/// `libs/plugins/sandbox.blood` (MIT).
+namespace blast.plugins
+
+pub struct Sandbox { priv engine: ps.Runtime, priv places: Places, priv modules: Vec<Module>, priv steps: u64, priv call_ms: u64 }
+
+/// Which line of the engine's one program each file starts on.
+priv struct Places { paths: Vec<str> = [], starts: Vec<u64> = [] }
+
+/// Why a plugin can't go on, worded for its author.
+@derive(Eq, Show) pub struct Broken { pub why: str }
+
+/// How long one call may run. blast waits longer than this before it gives up on the helper.
+pub const CALL_MS: u64 = 2_000
+/// How many steps one engine serves. It keeps every array, function and map it ever made, so each step is a little
+/// slower than the one before it.
+priv const STEPS: u64 = 48
+priv const HEAP_BYTES: u64 = 67_108_864
+priv const SOURCE_BYTES: u64 = 8_388_608
+
+/// Runs `modules`, and says which functions `main.js` exports. No call into it may take longer than `call_ms`.
+pub fn Sandbox.start(modules: [Module], call_ms: u64) -> (Sandbox, Vec<str>) needs { std.sys.Clock } fails { Broken } {
+    let source = std.bytes.Bytes.with_capacity(RUNTIME.len() + 4096)
+    source.push_str(RUNTIME)
+    let places = Places {}
+    let line = newlines(RUNTIME) + 1
+    for m in modules {
+        // On the file's own first line, so its lines count from there.
+        source.push_str("\n$$blast.modules[${std.json.encode(m.path)}] = function (module, exports, require) {")
+        line += 1
+        places.paths.push(m.path.clone())
+        places.starts.push(line)
+        source.push_str(m.text)
+        source.push_str("\n};")
+        line += newlines(m.text) + 1
+    }
+    source.push_str("\n$$blast.host;")
+    let engine = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.max_source_bytes = SOURCE_BYTES
+    limits.has_timeout_ms = true
+    limits.timeout_ms = call_ms
+    limits.has_max_heap_bytes = true
+    limits.max_heap_bytes = HEAP_BYTES
+    if ps.rt_set_limits(mut engine, limits) is .Some(why) { fail Broken { why } }
+    let program = source.to_str() catch { std.Malformed { .. } => fail Broken { why: "a file is not text" } }
+    let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } { ps.rt_session_start(mut engine, program) }
+    if !out.ok { fail Broken { why: places.said(out.error) } }
+    let box = Sandbox { engine: move engine, places: move places, modules: modules.to_vec(), steps: 0, call_ms }
+    let exported = box.call("start", "[]")?
+    let names = std.json.decode<Vec<str>>(exported) catch { std.json.Bad { .. } => fail Broken { why: "main.js exports nothing" } }
+    (move box, names)
+}
+
+/// Calls `name` of the runtime, then hands over what came of it: the fields of `Answer.Stepped`, as JSON.
+pub fn Sandbox.step(mut b: Sandbox, name: str, args: str) -> str needs { std.sys.Clock } fails { Broken } {
+    let _ = b.call(name, args)?
+    let step = b.call("take", "[]")?
+    b.steps += 1
+    if !step.contains(PROGRAM) { return step }
+    // An error or a log line names a place in the one program: read it, and name the plugin's file.
+    let said = std.json.decode<Said>(step) catch { std.json.Bad { .. } => fail Broken { why: "the plugin's answer did not read" } }
+    for d in mut said.done { if d.error is .Some(why) { d.error = .Some(b.places.relocate(why)) } }
+    for l in mut said.logs { l = b.places.relocate(l) }
+    std.json.encode(said)
+}
+
+/// Starts afresh once the engine has served enough, unless something in the plugin still waits. Its variables go
+/// back to how `main.js` sets them, as they also do when the helper has been idle.
+pub fn Sandbox.renew(mut b: Sandbox) needs { std.sys.Clock } fails { Broken } {
+    if b.steps < STEPS || b.call("idle", "[]")? != "true" { return }
+    let (fresh, _) = Sandbox.start(b.modules, b.call_ms)?
+    b = move fresh
+}
+
+@derive(std.Json) priv struct Said { calls: Vec<Call>, done: Vec<Done>, logs: Vec<str> }
+/// What the engine calls the program in a trace.
+priv const PROGRAM: str = "<program>:"
+
+priv fn Sandbox.call(mut b: Sandbox, name: str, args: str) -> str needs { std.sys.Clock } fails { Broken } {
+    let ran = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } { ps.rt_session_call(mut b.engine, name, args) }
+    if !ran.ok { fail Broken { why: b.places.said(ran.error) } }
+    ran.value_json.clone()
+}
+
+priv fn newlines(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Line `line` of the program as a file and the line there. The runtime's own lines have none.
+priv fn Places.find(p: Places, line: u64) -> Option<(str, u64)> {
+    let i = p.starts.len()
+    while i > 0 {
+        i -= 1
+        if p.starts[i] <= line { return .Some((p.paths[i].clone(), line - p.starts[i] + 1)) }
+    }
+    .None
+}
+
+priv fn Places.said(p: Places, e: ps.Diagnostic) -> str {
+    if e.has_loc {
+        if p.find(e.line.to_u64()) is .Some(at) { return "${at.0}:${at.1}: ${e.message}" }
+    }
+    p.relocate(e.message)
+}
+
+/// Names the plugin's files in a stack trace, and leaves out the runtime's lines.
+priv fn Places.relocate(p: Places, trace: str) -> str {
+    let kept: Vec<str> = []
+    for line in trace.split("\n") {
+        let cut = try { line.split_once(PROGRAM)? } catch { std.NotFound { .. } => { kept.push(line.clone()); continue } }
+        let rest = cut.after.split(":")
+        if p.find(std.num.parse_u64(rest[0]) ?? 0) is .Some(at) {
+            let tail = if rest.len() > 1 { ":${rest[1]}" } else { "" }
+            kept.push("${cut.before}${at.0}:${at.1}${tail}")
+        }
+    }
+    std.text.join(kept, "\n")
+}

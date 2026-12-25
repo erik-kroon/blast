@@ -1,0 +1,89 @@
+/// Tells which of the person's files changed, without looking for changes: macOS reports them (FSEvents).
+namespace blast.extend
+
+/// Waits on `Folders.root`. Close it with `Watch.close`.
+pub struct Watch {
+    priv handles: std.sys.DarwinWatchHandles
+    priv stream: std.sys.DarwinWatchCtx
+    priv root: str
+    priv path: std.bytes.Bytes
+}
+
+/// What to read again.
+@derive(Eq, Show)
+pub struct Changes {
+    pub links: bool = false
+    pub commands: bool = false
+    pub scripts: bool = false
+    /// Folder names in `plugins/`.
+    pub plugins: Vec<str> = []
+    /// Reports were lost, or the folder itself moved: read everything again. After a move, open a new watch.
+    pub all: bool = false
+    pub moved: bool = false
+}
+
+pub fn Changes.none(c: Changes) -> bool { !c.links && !c.commands && !c.scripts && c.plugins.is_empty() && !c.all }
+
+/// Fails when macOS allows no watch, as inside a sandbox. blast then reads the folders only when it starts.
+pub fn Watch.open(root: str) -> Watch needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Reports carry the path as the disk has it.
+    let .Some(real) = std.sys.pal_watch_darwin_canonical(root) else { fail std.sys.IoError { kind: .NotFound, path: root.clone() } }
+    let handles = std.sys.pal_watch_darwin_open()?
+    match move std.sys.pal_watch_darwin_stream_open(handles, real) {
+        .Some(stream) => Watch { handles: move handles, stream: move stream, root: real, path: std.bytes.Bytes.new() }
+        .None => {
+            std.sys.pal_watch_darwin_close(move handles)
+            fail std.sys.IoError { kind: .Denied, path: root.clone() }
+        }
+    }
+}
+
+priv const QUIET_MS: u64 = 40
+priv const SETTLE_MS: u64 = 400
+
+/// Waits up to `within_ms` for a change. One save, or a checkout of many files, comes back as one answer.
+pub fn Watch.wait(mut w: Watch, within_ms: u64) -> Changes needs { std.sys.Fs, std.sys.Clock } {
+    let c = Changes {}
+    if !w.woke(within_ms) { return c }
+    let began = std.sys.Clock.now()
+    loop {
+        w.drain(mut c)
+        if !w.woke(QUIET_MS) || std.sys.Clock.now() - began > SETTLE_MS * MS { break }
+    }
+    w.drain(mut c)
+    c
+}
+
+priv fn Watch.woke(w: Watch, within_ms: u64) -> bool needs { std.sys.Fs } { std.sys.pal_watch_darwin_wait(w.handles, std.num.min(within_ms, 2_000_000_000).to_i32()) ?? false }
+
+priv fn Watch.drain(mut w: Watch, mut c: Changes) needs { std.sys.Fs } {
+    while std.sys.pal_watch_darwin_next(w.stream, mut w.path) is .Some(r) {
+        if r.flags & std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED != 0 { c.moved = true; c.all = true } else if r.flags & std.sys.PAL_WATCH_DARWIN_LOST != 0 { c.all = true }
+        let path = w.path.to_str() ?? ""
+        let inside = "${w.root}/"
+        if path.starts_with(inside) { c.sort(path.strip_prefix(inside) ?? "") }
+    }
+    if std.sys.pal_watch_darwin_take_overrun(w.stream) > 0 { c.all = true }
+}
+
+/// Files what changed at `path`, which is seen from the root. Names that start with a dot are nobody's:
+/// editors save through them.
+pub fn Changes.sort(mut c: Changes, path: str) {
+    let parts = path.split("/")
+    if parts.any({ p => p.starts_with(".") }) { return }
+    match parts[0] {
+        "links.json" => c.links = true
+        "commands.json" => c.commands = true
+        "scripts" => c.scripts = true
+        "plugins" => if parts.len() > 1 { if !c.plugins.contains(parts[1]) { c.plugins.push(parts[1].clone()) } }
+        _ => {}
+    }
+}
+
+pub fn Watch.close(move w: Watch) needs { std.sys.Fs } {
+    let Watch { handles, stream, .. } = move w
+    std.sys.pal_watch_darwin_stream_stop(handles, stream)
+    std.sys.pal_watch_darwin_queue_barrier(handles)
+    std.sys.pal_watch_darwin_ctx_free(move stream)
+    std.sys.pal_watch_darwin_close(move handles)
+}

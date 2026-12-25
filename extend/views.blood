@@ -1,0 +1,254 @@
+/// What a plugin's function returns: a list, a detail or a form, as data that blast draws. Everything in it is
+/// checked, because a plugin wrote it. A row with a mistake is reported and left out.
+namespace blast.extend
+
+@derive(Eq, Show)
+pub struct Shown {
+    pub view: View
+    pub title: str
+    /// Takes the place of the screen it came from, and is not put on top of it.
+    pub replace: bool
+}
+
+@derive(Eq, Show)
+pub enum View {
+    /// Nothing to show: the command is done.
+    Nothing
+    /// Done, with a line to say so.
+    Said(str)
+    List(PluginList)
+    Detail(PluginDetail)
+    Form(PluginForm)
+}
+
+@derive(Eq, Show)
+pub struct PluginList {
+    pub items: Vec<PluginItem>
+    /// The function to call with `query` each time the text changes. `""` when blast filters the rows itself.
+    pub search: str
+    /// What to say when there are no rows.
+    pub empty: str
+}
+
+@derive(Eq, Show) pub struct PluginItem { pub title: str, pub detail: str, pub side: str, pub words: str, pub actions: Vec<PluginAction> }
+@derive(Eq, Show) pub struct PluginDetail { pub markdown: str, pub facts: Vec<(str, str)>, pub actions: Vec<PluginAction> }
+@derive(Eq, Show) pub struct PluginForm { pub fields: Vec<PluginField>, pub submit: PluginAction }
+
+/// The first action is what Return does.
+@derive(Eq, Show) pub struct PluginAction { pub title: str, pub does: Does }
+
+@derive(Eq, Show)
+pub enum Does {
+    Act(Act)
+    /// Calls the function `name`. `with` is JSON that comes back to it as `input.with`.
+    Run { name: str, with: str }
+}
+
+/// What only blast can do. Each needs a permission.
+@derive(Eq, Show) pub enum Act { Open(str), Copy(str), Paste(str) }
+
+@derive(Copy, Eq, Show) pub enum FieldKind { Text, Area, Secret, Check, Choice }
+
+@derive(Eq, Show)
+pub struct PluginField { pub id: str, pub title: str, pub kind: FieldKind, pub value: str, pub hint: str, pub options: Vec<str>, pub needed: bool }
+
+priv const ROWS: u64 = 1000
+priv const TEXT: u64 = 500
+priv const LONG: u64 = 524_288
+
+/// Reads what the function on `line` of `file` returned. `functions` are the ones a row may call.
+pub fn read_view(file: str, line: u64, json: str, functions: [str]) -> (Shown, Vec<Fault>) {
+    let r = Reader.of_data(file, line, json)
+    let out = Shown { view: .Nothing, title: "", replace: false }
+    let .Some(n) = r.root() else { return (move out, move r.faults) }
+    if n.kind is .Null { return (move out, []) }
+    if !r.object(n, "the view", ["title", "replace", "list", "search", "empty", "detail", "facts", "actions", "form", "submit", "with", "done"]) { return (move out, move r.faults) }
+    out.title = r.text(n, "the view", "title", false, TEXT)
+    out.replace = r.flag(n, "the view", "replace")
+    let kinds: Vec<str> = []
+    for k in ["list", "detail", "form", "done"] { if n.member(k) is .Some(_) { kinds.push(k.clone()) } }
+    if kinds.len() != 1 {
+        r.note(.BadValue, n, if kinds.is_empty() { "the view has no list, detail, form or done" } else { "the view has ${std.text.join(kinds, " and ")}" }, "Return exactly one of them")
+        return (move out, move r.faults)
+    }
+    out.view = match kinds[0] {
+        "done" => .Said(r.text(n, "the view", "done", false, TEXT))
+        "list" => r.rows(n, functions)
+        "detail" => .Detail(PluginDetail { markdown: r.text(n, "the view", "detail", false, LONG), facts: r.facts(n), actions: r.actions(n, "the view", functions) })
+        _ => r.form(n, functions)
+    }
+    (move out, move r.faults)
+}
+
+priv fn Reader.rows(mut r: Reader, n: Node, functions: [str]) -> View {
+    let l = PluginList { items: [], search: r.text(n, "the view", "search", false), empty: r.text(n, "the view", "empty", false, TEXT) }
+    if l.search.len() > 0 { r.function(n, "search", "the view", l.search, functions) }
+    let .Some(all) = r.list(n, "the view", "list", true) else { return .List(move l) }
+    if all.items.len() > ROWS { r.note(.TooLarge, all, "the list has ${all.items.len()} rows, and blast shows $ROWS", "Return fewer, and use `search` to find the rest") }
+    for i in 0..std.num.min(all.items.len(), ROWS) {
+        let c: view Node = all.items[i]
+        let place = "list[$i]"
+        let before = r.faults.len()
+        if !r.object(c, place, ["title", "detail", "side", "words", "actions"]) { continue }
+        let item = r.item(c, place, functions)
+        if r.faults.len() == before { l.items.push(move item) }
+    }
+    .List(move l)
+}
+
+priv fn Reader.item(mut r: Reader, c: Node, place: str, functions: [str]) -> PluginItem {
+    PluginItem {
+        title: r.text(c, place, "title", true, TEXT), detail: r.text(c, place, "detail", false, TEXT), side: r.text(c, place, "side", false, TEXT)
+        words: r.text(c, place, "words", false, 2000), actions: r.actions(c, place, functions)
+    }
+}
+
+priv fn Reader.facts(mut r: Reader, n: Node) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(all) = r.list(n, "the view", "facts", false) else { return out }
+    for i in 0..all.items.len() {
+        let place = "facts[$i]"
+        if r.object(all.items[i], place, ["title", "value"]) { out.push((r.text(all.items[i], place, "title", true, TEXT), r.text(all.items[i], place, "value", true, TEXT))) }
+    }
+    out
+}
+
+priv fn Reader.actions(mut r: Reader, n: Node, place: str, functions: [str]) -> Vec<PluginAction> {
+    let out: Vec<PluginAction> = []
+    let .Some(all) = r.list(n, place, "actions", false) else { return out }
+    for i in 0..all.items.len() {
+        let c: view Node = all.items[i]
+        let here = "$place.actions[$i]"
+        if !r.object(c, here, ["title", "open", "copy", "paste", "run", "with"]) { continue }
+        let title = r.text(c, here, "title", true, TEXT)
+        let kinds: Vec<str> = []
+        for k in ["open", "copy", "paste", "run"] { if c.member(k) is .Some(_) { kinds.push(k.clone()) } }
+        if kinds.len() != 1 { r.note(.BadValue, c, "$here must have one of open, copy, paste and run", "Keep one of them"); continue }
+        let what = r.text(c, here, kinds[0], true, LONG)
+        let does: Does = match kinds[0] {
+            "open" => .Act(.Open(what))
+            "copy" => .Act(.Copy(what))
+            "paste" => .Act(.Paste(what))
+            _ => { r.function(c, "run", here, what, functions); .Run { name: what, with: r.with(c) } }
+        }
+        out.push(PluginAction { title, does })
+    }
+    out
+}
+
+priv fn Reader.with(r: Reader, n: Node) -> str { match n.member("with") { .Some(w) => r.json(w), .None => "null" } }
+
+priv fn Reader.function(mut r: Reader, n: Node, key: str, place: str, name: str, functions: [str]) {
+    if name.is_empty() || functions.any({ f => f == name }) { return }
+    let at = match n.member(key) { .Some(m) => r.line_of(m), .None => r.line_of(n) }
+    r.faults.push(unknown(.NoFunction, r.file, at, "`$key` of $place names `$name`, which main.js does not export", name, functions))
+}
+
+priv fn Reader.form(mut r: Reader, n: Node, functions: [str]) -> View {
+    let name = r.text(n, "the view", "submit", true)
+    r.function(n, "submit", "the view", name, functions)
+    let f = PluginForm { fields: [], submit: PluginAction { title: "Submit", does: .Run { name, with: r.with(n) } } }
+    let .Some(all) = r.list(n, "the view", "form", true) else { return .Form(move f) }
+    for i in 0..all.items.len() {
+        let c: view Node = all.items[i]
+        let place = "form[$i]"
+        if !r.object(c, place, ["id", "title", "type", "value", "hint", "options", "needed"]) { continue }
+        let kind: FieldKind = match r.choice(c, place, "type", ["text", "area", "secret", "check", "choice"]) { "area" => .Area, "secret" => .Secret, "check" => .Check, "choice" => .Choice, _ => .Text }
+        let options: Vec<str> = []
+        if r.list(c, place, "options", kind == .Choice) is .Some(o) { for v in o.items { if v.kind is .Str { options.push(v.text.clone()) } else { r.note(.WrongType, v, "an option of $place must be text", "Put it in quotes") } } }
+        let field = PluginField {
+            id: r.text(c, place, "id", true), title: r.text(c, place, "title", true, TEXT), kind, hint: r.text(c, place, "hint", false, TEXT), options, needed: r.flag(c, place, "needed")
+            value: if kind == .Check { if r.flag(c, place, "value") { "true" } else { "" } } else { r.text(c, place, "value", false, LONG) }
+        }
+        if f.fields.any({ o => o.id == field.id }) { r.note_at(.Duplicate, c, "id", "two fields are called `${field.id}`", "Give one of them another id") }
+        f.fields.push(move field)
+    }
+    .Form(move f)
+}
+
+/// A row in the main search that a plugin offers. It stays until the plugin offers others.
+@derive(Eq, Show)
+pub struct PluginRow {
+    /// Names the row in keys and in what blast learns, so it has to stay the same for the same thing.
+    pub id: str
+    pub item: PluginItem
+    /// Waits for the person: blast shows it first while nothing is typed.
+    pub waiting: bool
+}
+
+priv const KEPT_ROWS: u64 = 200
+
+/// Reads what a plugin's `rows` function returned: `{ rows: [...] }`.
+pub fn read_rows(file: str, line: u64, json: str, functions: [str]) -> (Vec<PluginRow>, Vec<Fault>) {
+    let r = Reader.of_data(file, line, json)
+    let out: Vec<PluginRow> = []
+    let .Some(n) = r.root() else { return (move out, move r.faults) }
+    if !r.object(n, "what it returned", ["rows"]) { return (move out, move r.faults) }
+    let .Some(all) = r.list(n, "what it returned", "rows", true) else { return (move out, move r.faults) }
+    if all.items.len() > KEPT_ROWS { r.note(.TooLarge, all, "there are ${all.items.len()} rows, and blast keeps $KEPT_ROWS for a plugin", "Return the ones that matter most") }
+    for i in 0..std.num.min(all.items.len(), KEPT_ROWS) {
+        let c: view Node = all.items[i]
+        let place = "rows[$i]"
+        let before = r.faults.len()
+        if !r.object(c, place, ["id", "title", "detail", "side", "words", "waiting", "actions"]) { continue }
+        let row = PluginRow { id: r.text(c, place, "id", true), item: r.item(c, place, functions), waiting: r.flag(c, place, "waiting") }
+        if row.item.actions.is_empty() && r.faults.len() == before { r.note(.MissingField, c, "$place has no action, so Return would do nothing", "Add `actions`") }
+        if out.any({ o => o.id == row.id }) { r.note_at(.Duplicate, c, "id", "two rows are called `${row.id}`", "Give each its own id") }
+        if r.faults.len() == before { out.push(move row) }
+    }
+    (move out, move r.faults)
+}
+
+/// The one thing that the person picked a plugin's action for.
+@derive(Eq, Show)
+pub enum Item { File { path: str }, Process { pid: u64, name: str }, Clip { text: str }, Selection { text: str } }
+
+pub fn Item.thing(i: Item) -> Thing { match i { .File { .. } => .File, .Process { .. } => .Process, .Clip { .. } => .Clip, .Selection { .. } => .Selection } }
+
+/// What a function is called with.
+@derive(Eq, Show)
+pub struct Input {
+    /// The text typed for a command that takes some, or into a list that searches by itself.
+    pub query: str = ""
+    /// A form's values, by field.
+    pub values: Vec<(PluginField, str)> = []
+    /// JSON that a row's action or a form carried.
+    pub with: str = "null"
+    pub item: Option<Item> = .None
+}
+
+pub fn Input.json(i: Input, trial: bool) -> std.json.Value {
+    let values = std.json.object()
+    for v in i.values { values.push(v.0.id, if v.0.kind == .Check { .Bool(v.1 == "true") } else { .Str(v.1.clone()) }) }
+    let o = std.json.object()
+    o.push("query", .Str(i.query.clone()))
+    o.push("values", std.json.ObjectBuilder.finish(move values))
+    o.push("with", std.json.Value.parse(i.with) ?? .Null)
+    o.push("item", match i.item { .Some(x) => x.json(), .None => .Null })
+    o.push("trial", .Bool(trial))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn Item.json(i: Item) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", .Str(i.thing().name()))
+    match i {
+        .File { path } => o.push("path", .Str(path.clone()))
+        .Process { pid, name } => { o.push("pid", std.json.Value.from_u64(pid)); o.push("name", .Str(name.clone())) }
+        .Clip { text } | .Selection { text } => o.push("text", .Str(text.clone()))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// The permission an act needs, or why it cannot be done at all.
+pub fn Act.needs(a: Act) -> Result<str, str> {
+    match a {
+        .Copy(_) => .Ok("copy")
+        .Paste(_) => .Ok("paste")
+        .Open(to) => match scheme(to) {
+            .Some("https") | .Some("http") => .Ok("open")
+            .Some(s) => if s == "javascript" || s == "data" { .Err("a $s: link cannot be opened") } else { .Ok("open:$s") }
+            .None => .Err("`$to` is not an address: start it with https://")
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace blast.extend
+
+test "only a query that starts with > is a command" {
+    assert typed_command("> ls -la ") == .Some("ls -la")
+    assert typed_command(">") is .None
+    assert typed_command(" > ls") is .None
+    assert typed_command("ls > x") is .None
+}
+
+test "typed text reaches a saved command as an argument" {
+    provide { Real } {
+        let (saved, faults) = read_commands("commands.json", r#"[{ "name": "Say", "keyword": "say", "command": "printf '[%s]' \"$1\"" }]"#)
+        assert faults == []
+        let j = start(saved[0].program("a\"; touch /tmp/no; $(id)", "/", Environment.read()), Environment.read())?
+        let said = Transcript {}
+        loop { match j.next(8000) { .Output(t) => said.add(t), _ => break } }
+        j.close()
+        assert said.plain().ends_with("[a\"; touch /tmp/no; $(id)]")
+    }
+}
+
+test "a saved command with a mistake is left out" {
+    let (saved, faults) = read_commands("commands.json", "[\n{ \"name\": \"A\", \"command\": \"x\", \"confirm\": \"yes\" },\n{ \"name\": \"B\", \"comand\": \"x\" },\n{ \"name\": \"C\", \"command\": \"x\", \"folder\": \"here\" },\n{ \"name\": \"D\", \"command\": \"x\" }]")
+    assert saved.len() == 1 && saved[0].name == "D"
+    let codes: Vec<str> = []
+    for f in faults { codes.push("${f.line} ${f.code}") }
+    assert codes == ["2 wrong-type", "3 unknown-field", "3 missing-field", "4 bad-value"]
+}
+
+test "history keeps each command once, newest first, in a file only the person can read" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.join("blast")?, home: "/" }
+        let h = History.load(f)
+        for c in ["ls", "pwd", "ls"] { h.add(c, f)? }
+        let again = History.load(f)
+        assert again.commands == ["ls", "pwd"]
+        assert std.sys.Fs.stat(History.path(f))?.mode & 511 == 384
+        assert std.sys.Fs.stat(f.data())?.mode & 511 == 448
+        for i in 0..300 { h.add("c$i", f)? }
+        assert h.commands.len() == HISTORY_MOST && h.commands[0] == "c299"
+        h.clear(f)?
+        assert History.load(f).commands.is_empty()
+    }
+}

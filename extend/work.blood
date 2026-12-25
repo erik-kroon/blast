@@ -1,0 +1,128 @@
+/// The slow things blast does for a plugin, away from the plugin host: a web request, or a program.
+namespace blast.extend
+
+pub enum Work { Web(WebRequest), Program(ProgramRequest) }
+
+@derive(Eq, Show)
+pub struct ProgramRequest { pub name: str, pub args: Vec<str>, pub input: str, pub home: str }
+
+priv const PROGRAM_MS: u64 = 60_000
+priv const PROGRAM_BYTES: u64 = 1_048_576
+
+/// What a step of the work came to: its answer, as the plugin gets it, or the step after it.
+pub enum Worked { Done(Result<std.json.Value, str>), Next(Work) }
+
+/// Does one step and waits for it, so it belongs on a worker. Stops once `wanted` says no.
+pub fn do_step(w: Work, path: str, e: Environment, wanted: () -> bool) -> Worked needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match w {
+        .Web(q) => try { match fetch(q, e, wanted)? { .Answer(a) => .Done(.Ok(a.json())), .Onward(next) => .Next(.Web(next)) } } catch { WebFault { why } => .Done(.Err(why)) }
+        .Program(q) => .Done(run_program(q, path, e, wanted))
+    }
+}
+
+/// Does all of the work, for a caller that waits for it whatever happens.
+pub fn do_work(w: Work, path: str, e: Environment) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let step = w.clone()
+    loop {
+        match do_step(step, path, e, { => true }) { .Done(answer) => return answer, .Next(next) => step = next }
+    }
+}
+
+/// Reads what a plugin gave to `blast.run`.
+pub fn read_program(name: str, args: Option<std.json.Value>, options: Option<std.json.Value>, home: str) -> Result<ProgramRequest, str> {
+    let out = ProgramRequest { name: name.clone(), args: [], input: "", home: home.clone() }
+    match args {
+        .Some(.List(all)) => for i in 0..all.len() {
+            let .Str(a) = all[i] else { return .Err("the arguments of blast.run must be a list of text") }
+            if a.contains("\0") { return .Err("an argument cannot hold a zero byte") }
+            out.args.push(a.clone())
+        }
+        .Some(.Null) | .None => {}
+        _ => return .Err("the arguments of blast.run must be a list of text")
+    }
+    if options is .Some(o) {
+        if o is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] != "input" { return .Err("blast.run knows only the option `input`, not `${keys[i]}`") } } } else if !(o is .Null) { return .Err("the third argument of blast.run must be an object") }
+        if o.get_view("input") is .Some(i) { if i is .Str(text) { out.input = text.clone() } else { return .Err("`input` of blast.run must be text") } }
+    }
+    .Ok(out)
+}
+
+/// The file that `name` stands for on `path`.
+pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let file = "$dir/$name"
+        let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) else { continue }
+        if stat.kind is .File && stat.mode & 73 != 0 { return .Some(file) }
+    }
+    .None
+}
+
+priv fn run_program(q: ProgramRequest, path: str, e: Environment, wanted: () -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(file) = find_program(q.name, path) else { return .Err("there is no program called ${q.name} on this Mac's path") }
+    let cmd = std.sys.command(file)
+    cmd.args = q.args.clone()
+    cmd.cwd = q.home.clone()
+    cmd.env = .Some(e.with([("PATH", path.clone())]))
+    let .Ok(c) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) else { return .Err("${q.name} did not start") }
+    let until = std.sys.Clock.now() + PROGRAM_MS * MS
+    // A program that does not read its input still gets to answer.
+    if q.input.len() > 0 { let _ = try c.write_all(q.input) }
+    c.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let how: Option<std.sys.Exit> = .None
+    let stopped = ""
+    loop {
+        match (try c.read_stdout_within(mut out, 100 * MS)) {
+            .Ok(0) => { how = (try c.wait_within(until - std.num.min(until, std.sys.Clock.now()))).ok() ?? .None; break }
+            .Ok(_) => {}
+            .Err(_) => {
+                how = (try c.try_wait()).ok() ?? .None
+                if how is .Some(_) { let _ = try c.read_stdout_within(mut out, 0); break }
+            }
+        }
+        if out.len() > PROGRAM_BYTES { stopped = "${q.name} wrote more than 1 MB"; break }
+        if std.sys.Clock.now() >= until { stopped = "${q.name} took longer than ${PROGRAM_MS / 1000} seconds and was stopped"; break }
+        if !wanted() { stopped = "nobody waits for it any more"; break }
+    }
+    let errors = std.bytes.Bytes.new()
+    while errors.len() < PROGRAM_BYTES { match (try c.read_stderr_within(mut errors, 0)) { .Ok(0) | .Err(_) => break, .Ok(_) => {} } }
+    c.abort()
+    if stopped.len() > 0 { return .Err(stopped) }
+    let code: i64 = match how { .Some(.Code(n)) => n.to_i64(), .Some(_) => -1, .None => return .Err("${q.name} took longer than ${PROGRAM_MS / 1000} seconds and was stopped") }
+    let o = std.json.object()
+    o.push("code", std.json.Value.from_i64(code))
+    o.push("text", .Str(std.text.from_utf8_lossy(out)))
+    o.push("errors", .Str(std.text.from_utf8_lossy(errors)))
+    .Ok(std.json.ObjectBuilder.finish(move o))
+}
+
+/// The `PATH` that the person's own shell sets up, where `npm`, `bun` and others put their programs. An app that
+/// starts at login gets a short one. The shell reads its files, which can take a second, so ask once and keep it.
+///
+/// Adapted from Blood Type's `libs/os/run.blood` (MIT): `env` prints it joined by `:` whatever the shell, and the
+/// mark skips what the shell's files print.
+pub fn login_path(home: str, e: Environment) -> str needs { std.sys.Process } {
+    let usual = e.get("PATH")
+    let mark = "__BLAST_ENV__"
+    let shell = e.get("SHELL")
+    let cmd = std.sys.command(if shell.starts_with("/") { shell } else { "/bin/zsh" })
+    cmd.args = ["-l", "-i", "-c", "echo $mark; /usr/bin/env"]
+    cmd.cwd = home.clone()
+    cmd.env = .Some(e.with([]))
+    cmd.timeout_ns = 5000 * MS
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    how.stderr = .Null
+    let .Ok(c) = try std.sys.spawn_io(cmd, how) else { return usual }
+    let .Ok(out) = try c.close() else { return usual }
+    let said = match (try out.stdout.split_once(mark)) { .Ok(p) => p.after.clone(), .Err(_) => return usual }
+    let theirs = path_in(said.lines()) ?? usual
+    for dir in usual.split(":") { if !":$theirs:".contains(":$dir:") { theirs = "$theirs:$dir" } }
+    theirs
+}
+
+priv fn path_in(environment: [str]) -> Option<str> {
+    for v in environment { if v.starts_with("PATH=/") { return .Some(v.strip_prefix("PATH=") ?? "") } }
+    .None
+}

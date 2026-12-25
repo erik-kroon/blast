@@ -1,0 +1,116 @@
+namespace blast.extend
+
+priv fn told(faults: [Fault]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in faults { out.push("${f.line} ${f.code} ${f.closest ?? "-"}") }
+    out
+}
+
+priv const GOOD: str = r#"{
+  "blast": 1,
+  "name": "Agents",
+  "description": "Runs agents",
+  "commands": [{ "run": "start", "title": "Start an Agent", "words": "t3 new", "text": "What should it do?" }],
+  "actions": [{ "run": "explain", "title": "Explain", "on": "process" }],
+  "rows": { "run": "threads", "every": 30 },
+  "permissions": ["run:t3", "process", "web:api.example.com", "web:localhost:3000", "open", "open:t3code", "background", "awake"],
+  "preferences": [
+    { "id": "token", "title": "Token", "type": "secret", "needed": true },
+    { "id": "model", "title": "Model", "type": "choice", "options": ["a", "b"], "default": "b" },
+    { "id": "loud", "title": "Loud", "type": "check", "default": true }
+  ]
+}"#
+
+test "a manifest says what a plugin adds" {
+    let (read, faults) = read_manifest("agents", "plugin.json", GOOD)
+    assert told(faults) == []
+    let .Some(p) = read else { assert false; return }
+    assert p.commands == [PluginCommand { run: "start", title: "Start an Agent", words: "t3 new", text: "What should it do?" }]
+    assert p.actions == [PluginOffer { run: "explain", title: "Explain", on: .Process }]
+    assert p.rows == .Some(PluginRows { run: "threads", every_s: 30 })
+    assert p.permissions.len() == 8
+    assert p.preferences[0].needed && p.preferences[1].initial == "b" && p.preferences[2].initial == "true"
+}
+
+test "every mistake in a manifest is reported, with its line and the right name" {
+    let (p, faults) = read_manifest("agents", "plugin.json", r#"{
+  "blast": 2,
+  "nmae": "Agents",
+  "commands": [
+    { "run": "start it", "title": "Start" },
+    { "run": "a", "titel": "A" }
+  ],
+  "actions": [{ "run": "b", "title": "B", "on": "proces" }],
+  "rows": { "run": "c", "every": 1 },
+  "permissions": ["cpoy", "web:https://x.com", "web:*.x.com", "run:/bin/ls", "run:bash", "open:javascript", 3, "copy", "copy"],
+  "preferences": [{ "id": "k", "title": "K", "type": "secret", "default": "x" }]
+}"#)
+    assert p is .None
+    assert told(faults) == [
+        "3 unknown-field name", "2 bad-value -", "1 missing-field -"
+        "5 bad-value -", "6 unknown-field title", "6 missing-field -"
+        "10 unknown-permission copy", "10 unknown-permission -", "10 unknown-permission -", "10 unknown-permission -", "10 unknown-permission -", "10 unknown-permission -", "10 wrong-type -", "10 duplicate -"
+        "8 bad-value process", "8 permission-not-listed -"
+        "9 bad-value -", "11 bad-value -"
+    ]
+}
+
+test "a permission names one host or program exactly" {
+    for ok in ["web:api.github.com", "web:127.0.0.1:8080", "run:t3", "open:obsidian", "folder"] { assert permission_fault(ok) is .None }
+    for bad in ["web:", "web:API.com", "web:x.com/", "web:a@b.com", "web:x..com", "web:.com", "web:x.com:0", "web:x.com:99999", "run:", "run:../x", "run:a b", "run:zsh", "run:env", "open:", "open:data", "all", ""] { assert permission_fault(bad) is .Some(_) }
+}
+
+test "code that will fail when it runs is found before that" {
+    let (read, _) = read_manifest("agents", "plugin.json", GOOD)
+    let .Some(p) = read else { assert false; return }
+    let faults = read_code("main.js", r#"import x from "y";
+// blast.nothing() in a comment, and "blast.nope" below in text
+const s = "blast.nope()", t = `blast.nope ${s}`;
+exports.start = async (input, blast) => {
+  await blast.runn("t3");
+  await blast.run("t3", ["x"]);
+  await blast.run("gh", ["x"]);
+  await blast.storage.gte("a");
+  await blast.web("https://api.example.com/x");
+  await blast.web(`https://other.com/${s}`);
+  await blast.web("http://localhost:3000/");
+  await blast.copy("x");
+  await fetch("https://api.example.com");
+  setTimeout(() => {}, 1);
+  this.fetch(1);
+  await blast.turnOn({ title: "x" });
+  await blast.selection();
+};
+"#, p)
+    assert told(faults) == [
+        "1 not-available -", "5 unknown-service run", "7 permission-not-listed -", "8 unknown-service get", "10 permission-not-listed -", "12 permission-not-listed -"
+        "13 not-available -", "14 not-available -", "17 permission-not-listed -"
+    ]
+    assert faults[4].fix.contains("web:other.com")
+}
+
+test "a function is found by its line" {
+    assert line_of_function("\nexports.ab = 1;\nexports.a = 2;", "a") == 3
+    assert line_of_function("x", "a") == 0
+}
+
+/// The first block of `kind` after `from` in PLUGINS.md.
+priv fn block(text: str, kind: str) -> str {
+    let after = match (try text.split_once("```$kind\n")) { .Ok(p) => p.after.clone(), .Err(_) => return "" }
+    match (try after.split_once("\n```")) { .Ok(p) => p.before.clone(), .Err(_) => "" }
+}
+
+test "the example in PLUGINS.md has no mistakes, and every code is listed there" {
+    provide { Real } {
+        let guide = std.sys.Fs.read_text("extend/PLUGINS.md")?
+        let (read, faults) = read_manifest("hacker-news", "plugin.json", block(guide, "json"))
+        assert told(faults) == []
+        let .Some(p) = read else { assert false; return }
+        let code = block(guide, "js")
+        assert told(read_code("main.js", code, p)) == []
+        for c in p.commands { assert line_of_function(code, c.run) > 0 }
+        for c in CODES { assert guide.contains("`${c.name()}`") }
+        for w in PERMISSIONS { assert guide.contains("`$w`") }
+        for s in SERVICES { assert guide.contains("blast.$s") }
+    }
+}

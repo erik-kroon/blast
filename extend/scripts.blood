@@ -1,0 +1,240 @@
+/// Scripts: every executable in the scripts folder is a command. A header in Raycast's open script command
+/// format gives it a title, arguments and a way to show its output.
+///
+/// The format: https://github.com/raycast/script-commands (MIT). Nothing of its code is here.
+namespace blast.extend
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// All of the output, as it arrives. A script without a header works like this.
+    Full
+    /// The last line, when it is done.
+    Compact
+    /// The last line, after blast has hidden.
+    Silent
+    /// The first line, in the script's own row, run again every `refresh_s` seconds while blast shows.
+    Inline
+}
+
+@derive(Copy, Eq, Show) pub enum Ask { Text, Password, Choice }
+
+@derive(Eq, Show)
+pub struct Argument {
+    pub ask: Ask
+    pub hint: str
+    pub optional: bool
+    pub encoded: bool
+    /// Titles and values.
+    pub choices: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct Script {
+    pub path: str
+    /// The file's name, which is its key too.
+    pub file: str
+    pub title: str
+    /// Its package, or the description.
+    pub detail: str
+    pub mode: Mode
+    pub refresh_s: u64
+    pub folder: str
+    pub confirm: bool
+    pub arguments: Vec<Argument>
+    /// Whether macOS can start the file. One without `#!` is given to `/bin/sh`.
+    direct: bool
+    /// Cleared by a mistake that would give the script something other than what the person typed.
+    works: bool
+}
+
+priv const FIELDS: [str; 15] = [
+    "schemaVersion", "title", "mode", "packageName", "icon", "iconDark", "currentDirectoryPath", "needsConfirmation", "refreshTime"
+    "argument1", "argument2", "argument3", "author", "authorURL", "description"
+]
+priv const MODES: [str; 4] = ["fullOutput", "compact", "silent", "inline"]
+priv const HEADER_BYTES: u64 = 16_384
+priv const REFRESH_LEAST_S: u64 = 10
+
+/// The scripts in `folder`, by file name, and what is wrong with the rest.
+pub fn list_scripts(folder: str, home: str) -> (Vec<Script>, Vec<Fault>) needs { std.sys.Fs } {
+    let out: Vec<Script> = []
+    let faults: Vec<Fault> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") { continue }
+        let (script, wrong) = read_script("$folder/${e.name}", home)
+        if script is .Some(s) { out.push(s.clone()) }
+        faults.append_move(move wrong)
+    }
+    (move out, move faults)
+}
+
+/// One script, unless it is no script or a mistake keeps it from working, and every mistake in its header.
+pub fn read_script(path: str, home: str) -> (Option<Script>, Vec<Fault>) needs { std.sys.Fs } {
+    let name = file_name(path)
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return (.None, [fault(.Missing, path, 0, "there is no file here", "Check the name")]) }
+    if !(stat.kind is .File) { return (.None, []) }
+    let head = read_start(path, HEADER_BYTES) ?? std.bytes.Bytes.new()
+    let text = std.text.from_utf8_lossy(head)
+    let runs = stat.mode & 73 != 0
+    let fields = header(text)
+    if !runs {
+        // A picture or a note is no mistake. A file with a header was meant to run.
+        return (.None, if fields.is_empty() { [] } else { [fault(.NotExecutable, path, 0, "the file is not executable", "Run: chmod +x \"$path\"")] })
+    }
+    if name.contains(".template.") { return (.None, [fault(.Template, path, 0, "this is a template, with values that are still to be filled in", "Fill them in, and take .template out of the name")]) }
+    let (script, faults) = read_header(path, name, fields, home)
+    script.direct = text.starts_with("#!") || !head.view_of().any({ b => b != 0 && b < 128 }) || is_program(head)
+    (if script.works { .Some(script) } else { .None }, faults)
+}
+
+/// Whether the file is a compiled program, by its first four bytes.
+priv fn is_program(b: [u8]) -> bool {
+    b.len() >= 4 && ((b[0] == 0xcf && b[1] == 0xfa) || (b[0] == 0xca && b[1] == 0xfe))
+}
+
+priv struct Line { field: str, value: str, at: u64 }
+
+/// Every `@raycast.` line in a comment.
+priv fn header(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    for l in text.lines() {
+        at += 1
+        let line = l.trim()
+        let body = if line.starts_with("#") { line[1..].trim() } else if line.starts_with("//") { line[2..].trim() } else { continue }
+        if !body.starts_with("@raycast.") { continue }
+        let rest: str = body[9..].clone()
+        let (field, value) = match (try rest.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.trim()), .Err(_) => (rest.trim(), "") }
+        out.push(Line { field, value, at })
+    }
+    out
+}
+
+priv fn read_header(path: str, name: str, fields: [Line], home: str) -> (Script, Vec<Fault>) {
+    let here = std.path.parent(path) ?? "/"
+    let s = Script { path: path.clone(), file: name.clone(), title: titled(name), detail: "", mode: .Full, refresh_s: 0, folder: here.clone(), confirm: false, arguments: [], direct: true, works: true }
+    let faults: Vec<Fault> = []
+    let inline_at: u64 = 0
+    let last_argument: u64 = 0
+    for f in fields {
+        // Many public scripts write `packagename`, and Raycast takes it.
+        let known = FIELDS.find_index({ k => std.text.ascii_lower_str(k) == std.text.ascii_lower_str(f.field) })
+        if known is .None && f.field != "platform" { faults.push(unknown(.UnknownField, path, f.at, "a header has no field `@raycast.${f.field}`", f.field, FIELDS)); continue }
+        let field = match known { .Some(i) => FIELDS[i].clone(), .None => "platform" }
+        if f.value.is_empty() && field != "icon" { faults.push(fault(.BadValue, path, f.at, "`@raycast.$field` has no value", "Write one after it, or take the line out")); continue }
+        match field {
+            "title" => s.title = f.value.clone()
+            "packageName" => s.detail = f.value.clone()
+            "description" => if s.detail.is_empty() { s.detail = f.value.clone() }
+            "needsConfirmation" => {
+                if f.value != "true" && f.value != "false" { faults.push(fault(.BadValue, path, f.at, "`@raycast.needsConfirmation` cannot be `${f.value}`", "Write true or false")) }
+                // Anything but a clear no asks first.
+                s.confirm = f.value != "false"
+            }
+            "currentDirectoryPath" => {
+                let to = at_home(f.value, home)
+                s.folder = if to.starts_with("/") { to } else { std.path.normalize(std.path.join(here, to)) }
+            }
+            "mode" => {
+                match f.value {
+                    "fullOutput" => s.mode = .Full
+                    "compact" => s.mode = .Compact
+                    "silent" => s.mode = .Silent
+                    "inline" => { s.mode = .Inline; inline_at = f.at }
+                    other => faults.push(unknown(.BadValue, path, f.at, "`@raycast.mode` cannot be `$other`", other, MODES))
+                }
+            }
+            "refreshTime" => match seconds(f.value) {
+                .Some(n) => s.refresh_s = std.num.max(n, REFRESH_LEAST_S)
+                .None => faults.push(fault(.BadValue, path, f.at, "`@raycast.refreshTime` cannot be `${f.value}`", "Write a number and s, m, h or d, such as 10m"))
+            }
+            "schemaVersion" => if f.value != "1" { faults.push(fault(.BadValue, path, f.at, "blast knows only version 1 of the header", "Write @raycast.schemaVersion 1")) }
+            "platform" => if f.value != "macos" { s.works = false; faults.push(fault(.BadValue, path, f.at, "this script is for ${f.value}", "Take the line out if it works on a Mac")) }
+            "argument1" | "argument2" | "argument3" => {
+                let number = (field.byte(8) - '0').to_u64()
+                if number != last_argument + 1 { s.works = false; faults.push(fault(.BadValue, path, f.at, "argument $number does not follow argument $last_argument", "Number the arguments from 1, in order")) }
+                last_argument = number
+                let r = Reader.of_data(path, f.at, f.value)
+                match r.argument("argument $number") { .Some(a) => s.arguments.push(a), .None => s.works = false }
+                faults.append_move(move r.faults)
+            }
+            _ => {}
+        }
+    }
+    if s.mode == .Inline && s.refresh_s == 0 {
+        faults.push(fault(.MissingField, path, inline_at, "inline mode needs `@raycast.refreshTime`, so the script runs in compact mode", "Add a line such as: # @raycast.refreshTime 10m"))
+        s.mode = .Compact
+    }
+    (move s, move faults)
+}
+
+/// One argument, unless its line cannot be understood. A field that means nothing is only reported.
+priv fn Reader.argument(mut r: Reader, place: str) -> Option<Argument> {
+    let .Some(n) = r.root() else { r.faults[r.faults.len() - 1].what = "$place is not JSON"; return .None }
+    if !r.object(n, place, ["type", "placeholder", "optional", "percentEncoded", "data", "secure"]) { return .None }
+    let kind = r.choice(n, place, "type", ["text", "password", "dropdown"])
+    let secret = r.flag(n, place, "secure")
+    let a = Argument {
+        ask: if kind == "dropdown" { .Choice } else if kind == "password" || secret { .Password } else { .Text }
+        hint: r.text(n, place, "placeholder", false), optional: r.flag(n, place, "optional"), encoded: r.flag(n, place, "percentEncoded"), choices: []
+    }
+    if a.ask != .Choice { return .Some(a) }
+    if r.list(n, place, "data", true) is .Some(data) {
+        for d in data.items {
+            if !r.object(d, "a choice of $place", ["title", "value"]) { continue }
+            a.choices.push((r.text(d, "a choice of $place", "title", true), r.text(d, "a choice of $place", "value", false, 2000)))
+        }
+    }
+    if a.choices.is_empty() { .None } else { .Some(a) }
+}
+
+/// `resize-images.sh` as `Resize Images`.
+priv fn titled(name: str) -> str {
+    let stem = match (try name.rsplit_once(".")) { .Ok(p) => if p.before.is_empty() { name.clone() } else { p.before.clone() }, .Err(_) => name.clone() }
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if b == '-' || b == '_' || b == ' ' { out.push_byte(' '); first = true } else {
+            out.push_byte(if first { std.text.ascii_upper(b) } else { b })
+            first = false
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+/// `10m` as 600.
+priv fn seconds(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() < 2 { return .None }
+    let n = std.num.parse_u64(t[..t.len() - 1].trim()) ?? 0
+    let unit: u64 = match t.byte(t.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86_400, _ => return .None }
+    if n == 0 || n > 10_000 { .None } else { .Some(n * unit) }
+}
+
+/// The argument at `at` must be filled in before the script can run.
+@derive(Eq, Show) pub struct NeedsArgument { pub at: u64, pub hint: str }
+
+/// How to run the script. `values` go to it one by one, in the order of `arguments`, and no shell reads them.
+pub fn Script.program(s: Script, values: [str]) -> Program fails { NeedsArgument } {
+    let args: Vec<str> = if s.direct { [] } else { [s.path.clone()] }
+    for i in 0..s.arguments.len() {
+        let a: view Argument = s.arguments[i]
+        let value: str = if i < values.len() { values[i].clone() } else { "" }
+        if value.is_empty() && !a.optional { fail NeedsArgument { at: i, hint: a.hint.clone() } }
+        args.push(if a.encoded { percent_encoded(value) } else { value })
+    }
+    Program { path: if s.direct { s.path.clone() } else { "/bin/sh" }, args, folder: s.folder.clone(), merged: s.mode == .Full }
+}
+
+/// What to show once the script is over: its output, or the line its mode asks for. A failure shows its last line.
+pub fn Script.says(s: Script, out: Transcript, errors: str, how: Ended) -> str {
+    if how == .Well {
+        return match s.mode { .Full => out.plain(), .Compact | .Silent => out.last_line(), .Inline => out.first_line() }
+    }
+    if s.mode == .Full { return out.plain() }
+    let last = out.last_line()
+    let said = if last.is_empty() { last_line_of(errors) } else { last }
+    if said.len() > 0 { return said }
+    match how { .Code(code) => "${s.title} failed with code $code", _ => "${s.title} was stopped" }
+}

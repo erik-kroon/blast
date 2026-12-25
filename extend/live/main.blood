@@ -1,0 +1,588 @@
+/// Checks that need the real `blast-plugins`, real processes and macOS's own file reports. Not part of blast.
+///
+///     blood build blast.plugins.main -o build/blast-plugins
+///     blood build blast.extend.live.main -o build/extend-live
+///     build/extend-live plugins build/blast-plugins FOLDER
+///
+/// FOLDER must be empty or missing. Everything happens inside it.
+namespace blast.extend.live
+
+priv const MS: u64 = 1_000_000
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let failed: u64 = try {
+        if args.len() == 3 && args[0] == "plugins" { plugins(args[1], args[2])? }
+        else if args.len() == 3 && args[0] == "trouble" { trouble(args[1], args[2])? }
+        else if args.len() == 3 && args[0] == "timer" { timer(args[1], args[2])? }
+        else if args.len() == 3 && args[0] == "idle" { idle(args[1], args[2])? }
+        else if args.len() == 4 && args[0] == "web" { web(args[1], args[2], args[3])? }
+        else if args.len() == 4 && args[0] == "example" { example(args[1], args[2], args[3])? }
+        else if args.len() == 3 && args[0] == "agents" { provide { std.tasks.PoolTasks } { agents(args[1], args[2])? } }
+        else if args.len() == 3 && args[0] == "bench" { bench(args[1], args[2])? }
+        else if args.len() == 2 && args[0] == "rest" { provide { std.tasks.PoolTasks } { rest(args[1])? } }
+        else if args.len() == 2 && args[0] == "watch" { watch(args[1])? }
+        else if args.len() == 2 && args[0] == "scripts" { scripts(args[1])? }
+        else { std.sys.Stdio.eprintln("extend-live plugins|trouble|timer|idle|agents|bench HELPER FOLDER, web HELPER FOLDER ADDRESS, example HELPER FOLDER GUIDE, rest FOLDER, watch FOLDER, scripts FOLDER"); 2 }
+    } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not use $path"); 1 } }
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// Prints one result, and gives 1 when it is a failure.
+priv fn told(name: str, ok: bool, detail: str) -> u64 needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${if ok { "ok  " } else { "FAIL" }} $name${if detail.is_empty() { "" } else { ": $detail" }}\n")
+    if ok { 0 } else { 1 }
+}
+
+priv fn around() -> blast.extend.Environment needs { std.sys.Env } { blast.extend.Environment.read() }
+
+priv const KEY: str = "live"
+
+priv fn folders(root: str) -> blast.extend.Folders needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = blast.extend.Folders { root: "$root/blast", home: root.clone() }
+    f.make()?
+    f
+}
+
+priv fn put(f: blast.extend.Folders, id: str, manifest: str, code: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${f.plugins()}/$id")?
+    std.sys.write_text("${f.plugins()}/$id/plugin.json", manifest)?
+    std.sys.write_text("${f.plugins()}/$id/main.js", code)?
+}
+
+/// Allows the plugin everything it asks for, as the settings window would.
+priv fn allow(f: blast.extend.Folders, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let g = blast.extend.Grants.load(f, KEY)
+    if blast.extend.read_plugin("${f.plugins()}/$id").plugin is .Some(p) { g.allow(p, p.permissions, f, KEY)? }
+}
+
+priv fn host(f: blast.extend.Folders, helper: str) -> blast.extend.Host needs { std.sys.Fs } { blast.extend.Host.new(f, [helper.clone()], blast.extend.Grants.load(f, KEY)) }
+
+priv fn nowhere() -> blast.core.Context { blast.core.Context {} }
+
+priv fn go(mut h: blast.extend.Host, run: u64, id: str, name: str) -> Vec<blast.extend.PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    h.perform(.Run { run, plugin: id.clone(), name: name.clone(), input: blast.extend.Input {}, context: nowhere() })
+}
+
+/// The news in a few words each, to compare.
+priv fn brief(all: [blast.extend.PluginNews]) -> str {
+    let out: Vec<str> = []
+    for n in all {
+        out.push(match n {
+            .Listed { plugins, faults } => "listed ${plugins.len()} ${faults.len()}"
+            .Shown { run, shown, faults, .. } => match shown.view {
+                .List(l) => "$run list ${l.items.len()} ${faults.len()}"
+                .Said(t) => "$run said $t"
+                .Nothing => "$run nothing"
+                _ => "$run other"
+            }
+            .Failed { run, why, .. } => "$run failed $why"
+            .Rows { plugin, rows, .. } => "rows ${blast.extend.kept_rows(plugin, rows).len()}"
+            .RowsFailed { why, .. } => "rows failed $why"
+            .Do { act, .. } => match act { .Open(t) => "open $t", .Copy(t) => "copy $t", .Paste(t) => "paste $t" }
+            .On { title, awake, .. } => "on $title $awake"
+            .Off { why, .. } => "off ${why ?? "-"}"
+            .NotAllowed { permission, .. } => "not allowed $permission"
+            .Refused { why, .. } => "refused $why"
+            .Loaded { plugin } => "loaded ${plugin.id}"
+            .Faulty { faults, kept, .. } => "faulty ${faults[0].code}:${faults[0].line} $kept"
+            .Gone { .. } => "gone"
+            .Said { line, .. } => "log $line"
+            .Start { work, .. } => match work { .Web(q) => "web ${q.address}", .Program(q) => "program ${q.name}" }
+        })
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn expect(name: str, got: str, want: str) -> u64 needs { std.sys.Stdio } { told(name, got == want, if got == want { "" } else { "got [$got], not [$want]" }) }
+
+priv const DEMO: str = r#"{ "blast": 1, "name": "Demo",
+  "commands": [{ "run": "list", "title": "List" }, { "run": "plain", "title": "Plain" }, { "run": "copy", "title": "Copy" }, { "run": "page", "title": "Page" }, { "run": "hang", "title": "Hang" }, { "run": "say", "title": "Say" }, { "run": "where", "title": "Where" }, { "run": "stay", "title": "Stay" }],
+  "actions": [{ "run": "about", "title": "About", "on": "file" }],
+  "rows": { "run": "rows" },
+  "permissions": ["copy", "web:api.example.com", "run:echo", "folder", "selection", "file", "background", "awake"] }"#
+
+priv const CODE: str = r#"
+exports.list = async (input, blast) => {
+  const seen = (await blast.storage.get("seen")) || 0;
+  await blast.storage.set("seen", seen + 1);
+  const rows = [];
+  for (let i = 0; i < 50; i++) rows.push({ title: "Row " + i, detail: "seen " + seen, side: String(i), actions: [{ title: "Open", open: "https://example.com/" + i }] });
+  return { list: rows };
+};
+exports.plain = () => {
+  const rows = [];
+  for (let i = 0; i < 50; i++) rows.push({ title: "Row " + i, detail: "plain", side: String(i), actions: [{ title: "Open", open: "https://example.com/" + i }] });
+  return { list: rows };
+};
+exports.copy = async (input, blast) => { await blast.copy("text"); return { done: "copied" }; };
+exports.page = async (input, blast) => ({ done: (await blast.web("https://api.example.com/")).status });
+exports.hang = () => { while (true) {} };
+exports.say = async (input, blast) => ({ done: (await blast.run("echo", ["$(id)", "b c"])).text });
+exports.where = async (input, blast) => ({ done: (await blast.folder()) + "|" + (await blast.selection()) });
+exports.stay = async (input, blast) => { await blast.turnOn({ title: "Waiting", run: "tick", every: 10, awake: true }); return { done: "on" }; };
+exports.tick = async (input, blast) => { await blast.turnOff(); };
+exports.about = (input) => ({ done: input.item.kind + " " + input.item.path });
+exports.rows = async (input, blast) => ({ rows: [{ id: "a", title: "Waits", waiting: true, actions: [{ title: "Go", run: "list" }] }] });
+"#
+
+priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    let bad: u64 = 0
+    put(f, "demo", DEMO, CODE)?
+    let h = host(f, helper)
+    defer h.close()
+
+    bad += expect("listing starts no helper", "${brief(h.perform(.List))} ${h.helper_pid() ?? 0}", "listed 1 0 0")
+    let (all, _) = blast.extend.list_plugins(f.plugins())
+    bad += expect("its commands are rows", blast.extend.plugin_rows(all)[0].0.row.key, "plugin:demo.list")
+    bad += told("nothing is allowed at first", blast.extend.Grants.load(f, KEY).missing(all[0]) == all[0].permissions, "")
+    bad += expect("a list shows", brief(go(mut h, 1, "demo", "list")), "1 list 50 0")
+    bad += expect("a permission the person has not given is refused", brief(go(mut h, 2, "demo", "copy")), "not allowed copy; 2 failed Error: blast.copy is not allowed yet: allow \"copy\" for Demo in blast's settings\n    at <anonymous> (main.js:14:48)")
+    allow(f, "demo")?
+    let _ = h.perform(.Allowed { grants: blast.extend.Grants.load(f, KEY) })
+    let asked = go(mut h, 3, "demo", "copy")
+    bad += expect("blast does what is allowed", brief(asked), "copy text")
+    let ticket = match asked[0] { .Do { ticket, .. } => ticket, _ => 0 }
+    bad += expect("and the plugin goes on", brief(h.perform(.Did { ticket, why: .None })), "3 said copied")
+
+    let context = blast.core.Context { app: "x", folder: .Some("/work"), selection: .Some("some text") }
+    bad += expect("the folder and the selection reach a command", brief(h.perform(.Run { run: 4, plugin: "demo", name: "where", input: blast.extend.Input {}, context })), "4 said /work|some text")
+    bad += expect("and no later one", brief(go(mut h, 5, "demo", "where")), "5 said null|null")
+    let one = blast.extend.Input { item: .Some(.File { path: "/a b" }) }
+    bad += expect("an action gets its one thing", brief(h.perform(.Run { run: 6, plugin: "demo", name: "about", input: one, context: nowhere() })), "6 said file /a b")
+    let other = blast.extend.Input { item: .Some(.Clip { text: "secret" }) }
+    bad += expect("and nothing of another kind", brief(h.perform(.Run { run: 7, plugin: "demo", name: "about", input: other, context: nowhere() })), "7 failed `about` is no action for a clip")
+
+    bad += expect("rows come when blast opens", brief(h.perform(.Opened)), "rows 1")
+    bad += expect("and not again at once", brief(h.perform(.Opened)), "")
+
+    let work = go(mut h, 8, "demo", "say")
+    bad += expect("a program is started with a list of arguments", brief(work), "program echo")
+    for n in work {
+        if n is .Start { ticket, work: w } {
+            let answer = blast.extend.do_work(w, "/bin:/usr/bin", around())
+            bad += expect("and its output comes back", brief(h.perform(.Worked { ticket, answer })), "8 said $(id) b c\n")
+        }
+    }
+
+    // ---- saving a new version
+    std.sys.write_text("${f.plugins()}/demo/main.js", "exports.list = () => {\n  retrun 1;\n};\n")?
+    bad += expect("a version that does not start is reported", brief(h.perform(.Changed { plugin: "demo" })), "faulty bad-javascript:2 true")
+    bad += expect("and the one before it goes on", brief(go(mut h, 16, "demo", "list")), "16 list 50 0")
+    std.sys.write_text("${f.plugins()}/demo/main.js", CODE.replace("i < 50", "i < 3"))?
+    bad += expect("a good version is loaded", brief(h.perform(.Changed { plugin: "demo" })), "loaded demo")
+    bad += expect("and runs", brief(go(mut h, 17, "demo", "list")), "17 list 3 0")
+    std.sys.write_text("${f.plugins()}/demo/plugin.json", DEMO.replace("\"awake\"]", "\"awake\", \"paste\"]"))?
+    let _ = h.perform(.Changed { plugin: "demo" })
+    bad += expect("a permission that is new is not covered", brief(h.perform(.Act { plugin: "demo", act: .Paste("x") })), "not allowed paste; refused this action is not allowed yet: allow \"paste\" for Demo in blast's settings")
+
+    let _ = h.save()
+
+    // ---- a trial
+    let store = "${f.data()}/plugins/demo/storage.json"
+    let before = blast.extend.read_text(store, 1000) ?? ""
+    let seen = h.look("demo", "list", blast.extend.Input {}, around())
+    bad += told("a trial shows a list", match seen.shown { .Some(s) => s.view is .List(_), .None => false }, "")
+    bad += told("and saves nothing", (blast.extend.read_text(store, 1000) ?? "") == before && before.len() > 0, before)
+    let acts = h.look("demo", "copy", blast.extend.Input {}, around())
+    bad += told("and acts on nothing", acts.shown is .None && acts.faults.len() == 1 && acts.faults[0].line == 14, if acts.faults.is_empty() { "" } else { acts.faults[0].text() })
+    bad += told("a trial of rows gives rows", h.look("demo", "rows", blast.extend.Input {}, around()).rows.len() == 1, "")
+    bad += told("a good plugin has no mistakes", h.check("demo").is_empty(), "")
+
+    std.sys.Fs.remove_tree("${f.plugins()}/demo")?
+    bad += expect("a removed plugin is gone", brief(h.perform(.Changed { plugin: "demo" })), "gone")
+    bad
+}
+
+/// A helper that is killed, loops or freezes.
+priv fn trouble(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    put(f, "demo", DEMO, CODE)?
+    allow(f, "demo")?
+    let bad: u64 = 0
+    let h = host(f, helper)
+    defer h.close()
+    let waits = go(mut h, 9, "demo", "copy")
+    bad += told("a call waits", brief(waits) == "copy text", "")
+    let pid = h.helper_pid() ?? 0
+    let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+    bad += expect("a killed helper fails its command", brief(go(mut h, 10, "demo", "list")), "9 failed the plugin program ended; 10 failed the plugin program ended")
+    let began = std.sys.Clock.now()
+    bad += expect("and the next one starts it again", brief(go(mut h, 11, "demo", "list")), "11 list 50 0")
+    bad += told("quickly", std.sys.Clock.now() - began < 100 * MS, "${(std.sys.Clock.now() - began) / 1000} us")
+    bad += told("as a new process", (h.helper_pid() ?? 0) != pid, "")
+    let loops = std.sys.Clock.now()
+    let stopped = brief(go(mut h, 12, "demo", "hang"))
+    bad += told("an endless loop is stopped", stopped.starts_with("12 failed"), "after ${(std.sys.Clock.now() - loops) / MS} ms: $stopped")
+    bad += expect("and the plugin still works", brief(go(mut h, 13, "demo", "list")), "13 list 50 0")
+    let _ = try std.sys.Process.kill((h.helper_pid() ?? 0).to_u64(), 17)
+    let froze = std.sys.Clock.now()
+    let frozen = brief(go(mut h, 14, "demo", "list"))
+    bad += told("a frozen helper is given up", frozen == "14 failed the plugin stopped answering", "after ${(std.sys.Clock.now() - froze) / MS} ms: $frozen")
+    bad += expect("and replaced", brief(go(mut h, 15, "demo", "list")), "15 list 50 0")
+    bad
+}
+
+/// A timer that a command turned on.
+priv fn timer(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    put(f, "demo", DEMO, CODE)?
+    allow(f, "demo")?
+    let bad: u64 = 0
+    let h = host(f, helper)
+    defer h.close()
+    bad += expect("a command can turn something on", brief(go(mut h, 18, "demo", "stay")), "on Waiting true; 18 said on")
+    let wait = h.tick_in_ms() ?? 0
+    bad += told("its timer is set", wait > 9000 && wait <= 10_001, "$wait ms")
+    std.sys.Clock.sleep(std.time.millis(10_050))
+    bad += expect("which runs, and turns it off", brief(h.tick()), "off -")
+    bad
+}
+
+priv fn alive(pid: u32) -> bool needs { std.sys.Process } { pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok() }
+
+/// Uses the workers as blast does, and waits for the helper to go away by itself.
+priv fn idle(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    put(f, "demo", DEMO, CODE)?
+    let h = host(f, helper)
+    let bad = expect("a list shows", brief(go(mut h, 1, "demo", "list")), "1 list 50 0")
+    let pid = h.helper_pid() ?? 0
+    let began = std.sys.Clock.now()
+    let gone: u64 = 0
+    let ticks: u64 = 0
+    while std.sys.Clock.now() - began < 75_000 * MS {
+        let wait = h.tick_in_ms() ?? 1000
+        std.sys.Clock.sleep(std.time.millis(std.num.min(wait, 60_100).to_i64()))
+        let _ = h.tick()
+        ticks += 1
+        if !alive(pid) { gone = (std.sys.Clock.now() - began) / MS; break }
+    }
+    bad += told("the helper ends after a minute without use", gone >= 60_000 && gone < 62_000, "$gone ms, $ticks wakes")
+    bad += expect("and starts again when needed", brief(go(mut h, 2, "demo", "list")), "2 list 50 0")
+    h.close()
+    bad
+}
+
+priv fn web(helper: str, root: str, address: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    let bad: u64 = 0
+    let place = blast.extend.Address.read(address) catch { blast.extend.WebFault { .. } => blast.extend.Address { secure: false, host: "" } }
+    put(f, "net", r#"{ "blast": 1, "name": "Net", "commands": [{ "run": "get", "title": "Get", "text": "Path" }], "permissions": ["web:HOST"] }"#.replace("HOST", place.host), r#"
+exports.get = async (input, blast) => {
+  const [method, path] = input.query.split(" ");
+  try {
+    const r = await blast.web("ADDRESS" + path, { method, headers: { Authorization: "Bearer \"q\" \\ s", "X-A": "b" }, body: method === "GET" ? undefined : { a: "é\n@x" } });
+    return { done: r.status + " " + r.headers["content-type"] + " " + r.text };
+  } catch (e) { return { done: "error " + e.message }; }
+};"#.replace("ADDRESS", address))?
+    allow(f, "net")?
+    let h = host(f, helper)
+    defer h.close()
+    let (run, made): (u64, u64) = (0, 0)
+    for c in [
+        ("GET /echo", "200 text/plain GET|Bearer \"q\" \\ s|b|")
+        ("POST /echo", "200 text/plain POST|Bearer \"q\" \\ s|b|{\"a\":\"é\\n@x\"}")
+        ("GET /missing", "404 text/plain no")
+        ("GET /onward", "200 text/plain GET|Bearer \"q\" \\ s|b|")
+        ("GET /away", "error ${place.host} sent the request on to example.com, which needs the permission web:example.com")
+        ("GET /big", "error the answer is over 4 MB")
+        ("GET /drop", "error Empty reply from server")
+    ] {
+        run += 1
+        let input = blast.extend.Input { query: c.0.clone() }
+        let news = h.perform(.Run { run, plugin: "net", name: "get", input, context: nowhere() })
+        for n in news { if n is .Start { ticket, work } { made += 1; bad += expect(c.0, brief(h.perform(.Worked { ticket, answer: blast.extend.do_work(work, "", around()) })), "$run said ${c.1}") } }
+    }
+    bad + told("every request was made", made == 7, "$made of $run")
+}
+
+priv fn block(text: str, kind: str) -> str {
+    let after = match (try text.split_once("```$kind\n")) { .Ok(p) => p.after.clone(), .Err(_) => return "" }
+    match (try after.split_once("\n```")) { .Ok(p) => p.before.clone(), .Err(_) => "" }
+}
+
+/// Runs the example in PLUGINS.md: a trial, a form, storage and rows.
+priv fn example(helper: str, root: str, guide: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    let text = blast.extend.read_text(guide, 1_000_000) ?? ""
+    put(f, "hn", block(text, "json"), block(text, "js"))?
+    let bad: u64 = 0
+    let h = host(f, helper)
+    defer h.close()
+    for x in h.check("hn") { bad += told("check", false, x.text()) }
+    let top = h.look("hn", "top", blast.extend.Input {}, around())
+    let titles: str = match top.shown { .Some(s) => match s.view { .List(l) => l.items[0].title.clone(), _ => "" }, .None => "" }
+    bad += told("a trial shows made-up stories", titles == "Show HN: A launcher" && top.faults.is_empty(), titles)
+    let note = h.look("hn", "add", blast.extend.Input { query: "https://example.com/a" }, around())
+    let form: Option<blast.extend.PluginForm> = match note.shown { .Some(s) => match s.view { .Form(x) => .Some(x.clone()), _ => .None }, .None => .None }
+    let .Some(x) = form else { return bad + told("typed text opens a form", false, "") }
+    bad += told("typed text opens a form", x.fields[0].kind == .Area && x.fields[1].options.len() == 2, "")
+    let with = match x.submit.does { .Run { with, .. } => with.clone(), _ => "" }
+    let filled = blast.extend.Input { values: [(x.fields[0].clone(), "why\nnot"), (x.fields[1].clone(), "Today")], with }
+    let _ = h.perform(.List)
+    bad += expect("the form is saved", brief(h.perform(.Run { run: 1, plugin: "hn", name: "keep", input: filled, context: nowhere() })), "1 said Kept for later")
+    bad += expect("and comes back as a row that waits", brief(h.perform(.Opened)), "rows 1")
+    bad += expect("and in its list", brief(go(mut h, 2, "hn", "kept")), "2 list 1 0")
+    let gone = blast.extend.Input { with: "\"https://example.com/a\"" }
+    bad += expect("until it is removed", brief(h.perform(.Run { run: 3, plugin: "hn", name: "remove", input: gone, context: nowhere() })), "3 list 0 0")
+    bad
+}
+
+priv const AGENTS: str = r#"{ "blast": 1, "name": "Agents",
+  "commands": [{ "run": "start", "title": "Start an Agent", "text": "What should it do?" }, { "run": "limits", "title": "Usage Limits" }, { "run": "awake", "title": "Stay Awake Until Agents Finish" }],
+  "actions": [{ "run": "ask", "title": "Ask an Agent About This", "on": "selection" }],
+  "rows": { "run": "threads", "every": 30 },
+  "permissions": ["run:t3", "folder", "selection", "background", "awake"] }"#
+
+priv const AGENTS_CODE: str = r#"
+const t3 = async (blast, args, input) => {
+  const r = await blast.run("t3", args, input === undefined ? {} : { input });
+  if (r.code !== 0) throw new Error(r.errors.trim() || "t3 failed");
+  return JSON.parse(r.text);
+};
+exports.start = async (input, blast) => ({ done: "Started " + (await t3(blast, ["start", "--in", await blast.folder()], input.query)).title });
+exports.ask = async (input, blast) => ({ done: "Started " + (await t3(blast, ["start", "--in", "/"], input.item.text)).title });
+exports.limits = async (input, blast) => ({ detail: "", facts: (await t3(blast, ["limits"])).map((l) => ({ title: l.name, value: l.used + "%" })) });
+exports.threads = async (input, blast) => ({ rows: (await t3(blast, ["list"])).map((t) => ({ id: t.id, title: t.title, detail: t.state, waiting: t.state === "waiting", actions: [{ title: "Open", open: "https://example.com/" + t.id }] })) });
+exports.awake = async (input, blast) => { await blast.turnOn({ title: "Awake until agents finish", run: "tick", every: 10, awake: true }); };
+exports.tick = async (input, blast) => { if (!(await t3(blast, ["list"])).some((t) => t.state === "working")) await blast.turnOff(); };
+"#
+
+/// Stands in for the `t3` command line: a few hundred milliseconds for every call.
+priv const T3: str = r#"#!/bin/sh
+sleep 0.3
+case "$1" in
+  list) if [ -e "$(dirname "$0")/finished" ]; then s=done; else s=working; fi
+    printf '[{"id":"a","title":"Fix the build","state":"waiting"},{"id":"b","title":"Write docs","state":"%s"}]' "$s" ;;
+  limits) echo '[{"name":"5 hours","used":42}]' ;;
+  start) read -r p; printf '{"title":"%s in %s"}' "$(printf %s "$p" | sed 's/"/\\"/g')" "$3" ;;
+  *) echo "no such command" >&2; exit 2 ;;
+esac
+"#
+
+/// The next news that `wanted` accepts, in a few words, or `""` after `within_ms`.
+priv fn next(news: std.sync.Channel<blast.extend.PluginNews>, start: str, within_ms: u64) -> str needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + within_ms * MS
+    while std.sys.Clock.now() < until {
+        let got: Vec<blast.extend.PluginNews> = []
+        match move news.recv_timeout(until - std.sys.Clock.now()) { .Ok(n) => got.push(move n), .Err(_) => return "" }
+        let said = brief(got)
+        if said.starts_with(start) { return said }
+    }
+    ""
+}
+
+/// What a plugin for T3 Code needs, through the real workers, with a stand-in for `t3` that is as slow.
+priv fn agents(helper: str, root: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    put(f, "agents", AGENTS, AGENTS_CODE)?
+    allow(f, "agents")?
+    // The program is found through the shell's own path, as `t3` is after an installer edits `.zprofile`.
+    std.sys.Fs.make_dir_all("$root/bin")?
+    save_script("$root/bin/t3", T3, 493)?
+    std.sys.write_text("$root/.zprofile", "export PATH=\"$root/bin:$$PATH\"\n")?
+    let grants = blast.extend.Grants.load(f, KEY)
+    let e = around()
+    let asks = std.sync.Channel.unbounded<blast.extend.PluginAsk>()
+    let news = std.sync.Channel.unbounded<blast.extend.PluginNews>()
+    let sink = news.sink()
+    let bad: u64 = 0
+    scope {
+        let worker = fork { blast.extend.serve_plugins(asks, sink, f, helper, grants, e) }
+        let _ = asks.send(.List)
+        let _ = asks.send(.Opened)
+        let t = std.sys.Clock.now()
+        bad += expect("rows come from the program", next(news, "rows", 9000), "rows 2")
+        bad += told("the first call waits for the shell and the program", true, "${(std.sys.Clock.now() - t) / MS} ms")
+        let context = blast.core.Context { folder: .Some("/work") }
+        let t2 = std.sys.Clock.now()
+        let _ = asks.send(.Run { run: 1, plugin: "agents", name: "start", input: blast.extend.Input { query: "Fix $(id) \"now\"" }, context })
+        // While that one waits for its program, another command answers.
+        let _ = asks.send(.Run { run: 2, plugin: "agents", name: "limits", input: blast.extend.Input {}, context: nowhere() })
+        let first = next(news, "", 5000)
+        let second = next(news, "", 5000)
+        bad += told("an agent is started in the front folder", first.contains("1 said Started Fix $(id) \"now\" in /work") || second.contains("1 said Started Fix $(id) \"now\" in /work"), "$first; $second")
+        bad += told("two commands wait side by side", std.sys.Clock.now() - t2 < 580 * MS, "${(std.sys.Clock.now() - t2) / MS} ms for two calls of 300 ms")
+        let _ = asks.send(.Run { run: 3, plugin: "agents", name: "ask", input: blast.extend.Input { item: .Some(.Selection { text: "this error" }) }, context: nowhere() })
+        bad += expect("an action gets the selected text", next(news, "3", 5000), "3 said Started this error in /")
+        let _ = asks.send(.Run { run: 4, plugin: "agents", name: "awake", input: blast.extend.Input {}, context: nowhere() })
+        bad += expect("the Mac stays awake", next(news, "on", 3000), "on Awake until agents finish true")
+        bad += told("the agents finish", (try std.sys.write_text("$root/bin/finished", "")).is_ok(), "")
+        bad += expect("until the agents finish", next(news, "off", 13_000), "off -")
+        std.sync.Channel.close(asks)
+        worker.join_ok()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move news)
+    bad
+}
+
+priv fn sorted_at(all: [u64], percent: u64) -> u64 { all[(all.len() - 1) * percent / 100] }
+
+/// Times one command, and gives 1 when its 99th percentile is over `limit_ms`.
+priv fn timed(name: str, move times: Vec<u64>, limit_ms: u64) -> u64 needs { std.sys.Stdio } {
+    times.sort()
+    let p99 = sorted_at(times, 99)
+    told(name, p99 < limit_ms * MS, "${times.len()} runs, median ${sorted_at(times, 50) / 1000} us, p99 ${p99 / 1000} us, slowest ${sorted_at(times, 100) / 1000} us, limit ${limit_ms * 1000}")
+}
+
+priv fn bench(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    put(f, "demo", DEMO, CODE)?
+    let bad: u64 = 0
+    let cold: Vec<u64> = []
+    for i in 1u64..201 {
+        let h = host(f, helper)
+        let t = std.sys.Clock.now()
+        let news = go(mut h, i, "demo", "plain")
+        cold.push(std.sys.Clock.now() - t)
+        h.close()
+        if brief(news) != "$i list 50 0" { return told("cold", false, brief(news)) }
+    }
+    bad += timed("a list of 50 rows, helper not running", move cold, 50)
+    let h = host(f, helper)
+    defer h.close()
+    let _ = go(mut h, 1, "demo", "plain")
+    for c in [("plain", "a list of 50 rows, helper running"), ("list", "the same, reading and saving storage")] {
+        let warm: Vec<u64> = []
+        for i in 2u64..2002 {
+            let t = std.sys.Clock.now()
+            let news = go(mut h, i, "demo", c.0)
+            warm.push(std.sys.Clock.now() - t)
+            let _ = h.save()
+            if brief(news) != "$i list 50 0" { return told(c.1, false, brief(news)) }
+        }
+        bad += timed(c.1, move warm, 5)
+    }
+    bad
+}
+
+priv fn save_script(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// A script and a plugin that come, change and go while the program runs.
+priv fn watch(root: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    let w = blast.extend.Watch.open(f.root)?
+    defer w.close()
+    let bad: u64 = 0
+    let path = "${f.scripts()}/hello.sh"
+    for step in 0..6 {
+        match step {
+            0 => save_script(path, "#!/bin/sh\n# @raycast.title Hello\necho hi\n", 493)?
+            1 => append(path, "# @raycast.packageName Mine\n")?
+            2 => std.sys.Fs.remove(path)?
+            3 => put(f, "demo", DEMO, CODE)?
+            4 => append("${f.plugins()}/demo/main.js", "// x\n")?
+            _ => blast.extend.save_private("${f.data()}/plugins/demo/storage.json", "{}")?
+        }
+        let t = std.sys.Clock.now()
+        let c = w.wait(if step == 5 { 1000 } else { 5000 })
+        let ms = (std.sys.Clock.now() - t) / MS
+        let (all, _) = blast.extend.list_scripts(f.scripts(), root)
+        let seen = if all.is_empty() { "none" } else { "${all[0].title} ${all[0].detail}" }
+        bad += match step {
+            0 => told("a new script is a command", c.scripts && seen == "Hello ", "$ms ms")
+            1 => told("a changed one is read again", c.scripts && seen == "Hello Mine", "$ms ms")
+            2 => told("a removed one is gone", c.scripts && seen == "none", "$ms ms")
+            3 => told("a new plugin is noticed", c.plugins == ["demo"], "$ms ms")
+            4 => told("a save in its folder too", c.plugins == ["demo"], "$ms ms")
+            _ => told("blast's own saves are not", c.none(), "$ms ms")
+        }
+    }
+    bad
+}
+
+/// All that a job writes.
+priv fn output(p: blast.extend.Program) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let j = blast.extend.start(p, around())?
+    let out = blast.extend.Transcript {}
+    loop { match j.next(10_000) { .Output(t) => out.add(t), _ => break } }
+    j.close()
+    out.plain()
+}
+
+/// Quicklinks, shell commands, their history and hooks, from files as the person writes them.
+priv fn rest(root: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = folders(root)?
+    let bad: u64 = 0
+    std.sys.write_text(f.links(), "[{ \"name\": \"Search\", \"keyword\": \"g\", \"target\": \"https://x.com/?q={query}\" }]")?
+    let (links, _) = blast.extend.read_links(f.links(), blast.extend.read_text(f.links(), 1_000_000) ?? "")
+    let hit = blast.extend.link_for(links, "g blood language") ?? (9, "")
+    let opens: str = if hit.0 == 0 && links[0].takes_text() { match links[0].open(hit.1, root) { .Address(a) => a, .Path(p) => p } } else { "" }
+    bad += expect("a quicklink opens a search", "${blast.extend.link_rows(links)[0].row.key} $opens", "link:Search https://x.com/?q=blood%20language")
+
+    std.sys.write_text(f.commands(), "[{ \"name\": \"Say\", \"keyword\": \"say\", \"command\": \"echo \\\"$$1\\\"\" }]")?
+    let (saved, _) = blast.extend.read_commands(f.commands(), blast.extend.read_text(f.commands(), 1_000_000) ?? "")
+    bad += expect("a saved command gets the typed text", "${blast.extend.saved_rows(saved)[0].row.key} ${output(saved[0].program("a; id", root, around()))?.trim()}", "script:saved/Say a; id")
+
+    let typed = blast.extend.typed_command("> echo hello") ?? ""
+    let history = blast.extend.History.load(f)
+    history.add(typed, f)?
+    bad += expect("a typed command runs", output(blast.extend.typed_program(typed, root, around()))?.trim(), "hello")
+    bad += expect("and is remembered", std.text.join(blast.extend.History.load(f).commands, ","), "echo hello")
+    history.clear(f)?
+    bad += told("until it is cleared", blast.extend.History.load(f).commands.is_empty(), "")
+
+    std.sys.Fs.make_dir_all("${f.hooks()}/theme.changed")?
+    save_script("${f.hooks()}/theme.changed/a.sh", "#!/bin/sh\necho \"$$1\"\nexit 3\n", 493)?
+    let events = std.sync.Channel.new<blast.extend.Happened>(blast.extend.HOOKS_WAITING)
+    let news = std.sync.Channel.unbounded<blast.extend.HookNews>()
+    let (tell, told_to) = (events.sink(), news.sink())
+    let e = around()
+    scope {
+        let worker = fork { blast.extend.serve_hooks(events, told_to, f, e) }
+        let _ = blast.extend.happened(tell, blast.extend.Happened { event: "theme.changed", args: ["Night"] })
+        let _ = blast.extend.happened(tell, blast.extend.Happened { event: "../scripts", args: [] })
+        let said: Vec<str> = []
+        for _ in 0..2 {
+            match move news.recv_timeout(9000 * MS) {
+                .Ok(.Failed { script, why, .. }) => said.push("$script failed: $why")
+                .Ok(.Refused { event }) => said.push("$event refused")
+                _ => said.push("?")
+            }
+        }
+        bad += expect("a hook that fails is reported, and a name that leaves the folder refused", std.text.join(said, "; "), "a.sh failed: Night; ../scripts refused")
+        std.sync.Channel.close(events)
+        worker.join_ok()
+    }
+    std.sync.Sink.release(move tell)
+    std.sync.Sink.release(move told_to)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move news)
+    bad
+}
+
+/// Lists the scripts in a folder and runs each with an example for every argument.
+priv fn scripts(folder: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let (all, faults) = blast.extend.list_scripts(folder, home)
+    for x in faults { let _ = try std.sys.Stdio.write_out("     ${x.text()}\n") }
+    let bad: u64 = 0
+    for s in all {
+        let values: Vec<str> = []
+        for a in s.arguments { values.push(if a.choices.len() > 0 { a.choices[0].1.clone() } else if a.hint.contains("Date") { "2026-12-25" } else if a.hint.contains("s, m, h") { "d" } else { "3" }) }
+        let .Ok(p) = try s.program(values) else { bad += told(s.title, false, "an argument is missing"); continue }
+        let j = blast.extend.start(p, around())?
+        let out = blast.extend.Transcript {}
+        let how: blast.extend.Ended = .Killed
+        loop { match j.next(20_000) { .Output(t) => out.add(t), .Quiet => break, .Over(h) => { how = h; break } } }
+        let says = s.says(out, j.errors(), how)
+        j.close()
+        let line = if says.len() > 90 { "${says[..says.floor_char_boundary(90)]}..." } else { says }
+        bad += told("${s.title} (${s.file}, ${s.arguments.len()} arguments)", how == .Well, line.replace("\n", " / "))
+    }
+    bad
+}

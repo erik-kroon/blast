@@ -1,0 +1,121 @@
+namespace blast.extend
+
+priv bundle Real = { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live }
+
+priv fn shell(script: str) -> Program { Program { path: "/bin/sh", args: ["-c", script.clone()], folder: "/" } }
+
+/// Everything a job writes, and how it ends.
+priv fn finish(mut j: Job) -> (str, Ended) {
+    let out = Transcript {}
+    loop {
+        match j.next(5000) {
+            .Output(text) => out.add(text)
+            .Quiet => return (out.plain(), .Killed)
+            .Over(how) => return (out.plain(), how)
+        }
+    }
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+test "arguments reach a program exactly as they are" {
+    provide { Real } {
+        let odd = ["$(touch /tmp/no)", "a b", "`id`", "\"; echo x", "*", ""]
+        let args: Vec<str> = ["-c", "for a in \"$$@\"; do printf '[%s]' \"$$a\"; done", "sh"]
+        for o in odd { args.push(o.clone()) }
+        let j = start(Program { path: "/bin/sh", args, folder: "/" }, Environment.read())?
+        assert finish(mut j) == ("[$(touch /tmp/no)][a b][`id`][\"; echo x][*][]", Ended.Well)
+        j.close()
+    }
+}
+
+test "output arrives while the job still runs" {
+    provide { Real } {
+        let j = start(shell("echo one; sleep 5; echo two"), Environment.read())?
+        let began = std.sys.Clock.now()
+        assert j.next(3000) == .Output("one\n")
+        assert std.sys.Clock.now() - began < 2_000_000_000
+        assert j.next(50) == .Quiet
+        j.stop()
+    }
+}
+
+test "a stop reaches everything the job started" {
+    provide { Real } {
+        // One child listens to the request to end. The other ignores it, and is forced.
+        let j = start(shell("sleep 60 & echo $$!; (trap '' TERM; sleep 60 & wait) & echo $$!; wait"), Environment.read())?
+        let seen = Transcript {}
+        while seen.text.lines().len() < 2 { if j.next(3000) is .Output(t) { seen.add(t) } else { break } }
+        let pids = seen.text.lines()
+        assert pids.len() == 2
+        let first = std.num.parse_u64(pids[0]) ?? 0
+        let second = std.num.parse_u64(pids[1]) ?? 0
+        assert alive(first) && alive(second)
+        j.stop(200)
+        for _ in 0..100 { if alive(first) || alive(second) { std.sys.Clock.sleep(std.time.millis(10)) } }
+        assert !alive(first)
+        assert !alive(second)
+    }
+}
+
+test "a job is over when its own process is, and what it left running goes on" {
+    provide { Real } {
+        let j = start(shell("sleep 30 & echo $$!"), Environment.read())?
+        let began = std.sys.Clock.now()
+        let (said, how) = finish(mut j)
+        assert how == .Well
+        // Noticed at once, and not when the wait runs out.
+        assert std.sys.Clock.now() - began < 1500 * MS
+        let left = std.num.parse_u64(said.trim()) ?? 0
+        j.close()
+        assert alive(left)
+        std.sys.Process.kill(left, 9)?
+    }
+}
+
+test "a failure keeps its code, and errors can be read apart" {
+    provide { Real } {
+        let p = shell("echo out; echo bad >&2; exit 3")
+        p.merged = false
+        let j = start(p, Environment.read())?
+        assert finish(mut j) == ("out\n", Ended.Code(3))
+        assert j.errors() == "bad\n"
+        j.close()
+        let gone = try start(Program { path: "/nowhere/x", folder: "/" }, Environment.read())
+        if move gone is .Ok(j) { j.stop(); assert false }
+    }
+}
+
+test "a character cut in two is put together again" {
+    provide { Real } {
+        let j = start(shell("printf '\\346\\227'; sleep 0.2; printf '\\245!'"), Environment.read())?
+        let (said, _) = finish(mut j)
+        assert said == "日!"
+        j.close()
+    }
+}
+
+test "terminal codes are left out" {
+    assert without_codes("\x1b[31;42mred\x1b[0m \x1b]0;title\x07plain\x1b]8;;http://x\x1b\\link") == "red plainlink"
+    assert without_codes("10%\r50%\r100%\ndone\r\n") == "100%\ndone\n"
+    assert last_line_of("a\n b \n\n") == "b"
+}
+
+test "a flood keeps only its newest part" {
+    let t = Transcript {}
+    let line = std.text.join(["x".repeat(1022), ""], "\n")
+    for _ in 0..3000 { t.add(line) }
+    t.add("last\n")
+    assert t.cut && t.text.len() <= TRANSCRIPT_BYTES
+    assert t.last_line() == "last"
+}
+
+test "Homebrew's folders are on the path" {
+    provide { Real } {
+        let j = start(shell("echo $$PATH $$EXTRA"), Environment.read())?
+        let (said, _) = finish(mut j)
+        assert said.contains("/opt/homebrew/bin") && said.contains("/usr/bin")
+        j.close()
+        assert Environment.read().with([("EXTRA", "1")]).contains("EXTRA=1")
+    }
+}

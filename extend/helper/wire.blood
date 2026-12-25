@@ -1,0 +1,67 @@
+/// What blast and `blast-plugins` say to each other, over the helper's standard input and output.
+///
+/// A message is its length in 4 bytes, lowest first, then that much JSON. blast asks, and the helper
+/// gives exactly one answer to each ask, so neither ever has to guess whose turn it is.
+namespace blast.plugins
+
+/// Goes up when an older helper could misread a message.
+pub const VERSION: u64 = 1
+/// The most one message may hold, either way.
+pub const MESSAGE_BYTES: u64 = 16_777_216
+
+/// One JavaScript file of a plugin's folder.
+@derive(Eq, std.Json) pub struct Module { pub path: str, pub text: str }
+
+/// What blast asks. blast makes up every `run` number and never uses one twice.
+@derive(Eq, std.Json)
+pub enum Ask {
+    Hello { version: u64 }
+    /// Starts a plugin, in place of any copy of it that runs already.
+    Load { plugin: str, modules: Vec<Module> }
+    /// Calls the function `name` that `main.js` exports.
+    Run { plugin: str, run: u64, name: str, input: std.json.Value, preferences: std.json.Value }
+    /// Answers a call: `value` is its result, or the text of what went wrong.
+    Settle { plugin: str, call: u64, ok: bool, value: std.json.Value }
+    /// Nobody waits for this run any more.
+    Drop { plugin: str, run: u64 }
+}
+
+@derive(Eq, std.Json)
+pub enum Answer {
+    Ready { version: u64 }
+    /// The functions `main.js` exports.
+    Loaded { names: Vec<str> }
+    /// What a plugin did until it had to wait or was finished.
+    Stepped { calls: Vec<Call>, done: Vec<Done>, logs: Vec<str> }
+    /// The plugin could not start, or was stopped. It has to be loaded again.
+    Broken { why: str }
+}
+
+/// A plugin asks blast for `service`. `id` is unique within the plugin.
+@derive(Eq, std.Json)
+pub struct Call { pub id: u64, pub run: u64, pub service: str, pub args: Vec<std.json.Value> }
+
+/// A run that finished: `value` is what the function returned, unless `error` says why there is none.
+@derive(Eq, std.Json)
+pub struct Done { pub run: u64, pub value: std.json.Value, pub error: Option<str> }
+
+@derive(Eq, Show) pub struct BadMessage { pub why: str }
+
+pub fn framed(body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+    out.push_u32_le(body.len().to_u32())
+    out.push_str(body)
+    out
+}
+
+/// The one message `inbox` holds, once all of it is there. An answer never comes before its ask, so
+/// anything after the message is a fault.
+pub fn unframed(inbox: [u8]) -> Option<str> fails { BadMessage } {
+    if inbox.len() < 4 { return .None }
+    let size: u64 = 0
+    for i in 0..4 { size |= inbox[i].to_u64() << (i * 8) }
+    if size > MESSAGE_BYTES { fail BadMessage { why: "a message of $size bytes is too long" } }
+    if inbox.len() < size + 4 { return .None }
+    if inbox.len() > size + 4 { fail BadMessage { why: "more than one message came at once" } }
+    .Some(std.bytes.to_str(inbox[4..]) catch { std.Malformed { .. } => fail BadMessage { why: "a message was not text" } })
+}

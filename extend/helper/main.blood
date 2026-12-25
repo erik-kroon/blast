@@ -1,3 +1,75 @@
+/// `blast-plugins`: answers blast's asks one at a time until its input closes. It ends when blast does,
+/// because blast's end of the pipe closes with it.
 namespace blast.plugins
 
-pub fn main() -> u8 { 0 }
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = Host.new(CALL_MS)
+    loop {
+        let read: Result<Option<str>, str> = try { Result.Ok(next_ask()?) } catch { BadMessage { why } => Result.Err(why), _ => ? }
+        let body = match read {
+            .Ok(.Some(body)) => body
+            .Ok(.None) => return 0
+            .Err(why) => return refuse(why)
+        }
+        let ask = std.json.decode<Ask>(body) catch { std.json.Bad { .. } => return refuse("an ask did not read") }
+        std.sys.Stdio.write_out(framed(host.answer(move ask)))?
+        host.renew()
+    }
+}
+
+/// blast and this program are built together, so a message that does not read is a fault in one of them.
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blast-plugins: $why")
+    2
+}
+
+/// The next message on standard input, or nothing once it has closed.
+priv fn next_ask() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, BadMessage } {
+    let inbox = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut inbox)? == 0 { return .None }
+        if unframed(inbox)? is .Some(body) { return .Some(body) }
+    }
+}
+
+/// Every plugin that has started.
+pub struct Host { priv running: Vec<Running>, priv call_ms: u64 }
+priv struct Running { plugin: str, box: Sandbox }
+
+pub fn Host.new(call_ms: u64) -> Host { Host { running: [], call_ms } }
+
+/// The answer to one ask, as JSON.
+pub fn Host.answer(mut h: Host, move ask: Ask) -> str needs { std.sys.Clock } {
+    match move ask {
+        .Hello { .. } => std.json.encode(Answer.Ready { version: VERSION })
+        .Load { plugin, modules } => {
+            h.stop(plugin)
+            let (box, names) = try { Sandbox.start(modules, h.call_ms)? } catch { Broken { why } => return std.json.encode(Answer.Broken { why }) }
+            h.running.push(Running { plugin, box: move box })
+            std.json.encode(Answer.Loaded { names })
+        }
+        .Run { plugin, run, name, input, preferences } => h.step(plugin, "run", "[$run,${std.json.encode(name)},${std.json.encode(input)},${std.json.encode(preferences)}]")
+        .Settle { plugin, call, ok, value } => h.step(plugin, "settle", "[$call,$ok,${std.json.encode(value)}]")
+        .Drop { plugin, run } => h.step(plugin, "drop", "[$run]")
+    }
+}
+
+/// A plugin that ran out of time or memory is let go, and blast loads it again when it is next used.
+priv fn Host.step(mut h: Host, plugin: str, name: str, args: str) -> str needs { std.sys.Clock } {
+    let .Some(i) = h.running.find_index({ r => r.plugin == plugin }) else { return std.json.encode(Answer.Broken { why: "the plugin is not running" }) }
+    try { "{\"Stepped\":${h.running[i].box.step(name, args)?}}" } catch {
+        Broken { why } => {
+            h.stop(plugin)
+            std.json.encode(Answer.Broken { why })
+        }
+    }
+}
+
+/// Replaces engines that have served enough. Nobody waits while this happens.
+pub fn Host.renew(mut h: Host) needs { std.sys.Clock } {
+    let gone: Vec<str> = []
+    for r in mut h.running { if (try r.box.renew()).is_err() { gone.push(r.plugin.clone()) } }
+    for g in gone { h.stop(g) }
+}
+
+priv fn Host.stop(mut h: Host, plugin: str) { h.running.retain { r => r.plugin != plugin } }

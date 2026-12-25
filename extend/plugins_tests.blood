@@ -1,0 +1,178 @@
+namespace blast.extend
+
+priv const MANIFEST: str = r#"{ "blast": 1, "name": "Demo", "commands": [{ "run": "go", "title": "Go" }], "permissions": ["paste", "background"] }"#
+priv const READY: str = "{\"Ready\":{\"version\":1}}"
+priv const LOADED: str = "{\"Loaded\":{\"names\":[\"go\"]}}"
+
+/// A stand-in for the helper: it keeps each ask in a file and gives the answers it was given, one after another.
+priv fn stand_in(root: str, answers: [str]) -> Folders needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = Folders { root: "$root/blast", home: root.clone() }
+    f.make()?
+    std.sys.Fs.make_dir_all("${f.plugins()}/demo")?
+    std.sys.write_text("${f.plugins()}/demo/plugin.json", MANIFEST)?
+    std.sys.write_text("${f.plugins()}/demo/main.js", "exports.go = 1;")?
+    let script = "cd '$root'\n"
+    for i in 0..answers.len() {
+        std.sys.Fs.write("$root/answer$i", std.bytes.Bytes.into_vec(blast.plugins.framed(answers[i])))?
+        script.push("/bin/dd bs=65536 count=1 of=ask$i 2>/dev/null; /bin/cat answer$i\n")
+    }
+    script.push("/bin/dd bs=65536 count=1 of=last 2>/dev/null\n")
+    std.sys.write_text("$root/helper.sh", script)?
+    f
+}
+
+priv fn started(f: Folders, move g: Grants) -> Host { Host.new(f, ["/bin/sh", "${f.home}/helper.sh"], move g) }
+
+priv fn go_once(mut h: Host) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    h.perform(.Run { run: 1, plugin: "demo", name: "go", input: Input {}, context: blast.core.Context {} })
+}
+
+priv fn failures(news: [PluginNews]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in news { if n is .Failed { why, .. } { out.push(why.clone()) } }
+    out
+}
+
+priv const NOT_ASKED: str = "the plugin program sent something blast did not ask for"
+
+test "a message about anything but the plugin's own runs ends the helper" {
+    provide { Real } {
+        for bad in [
+            "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":2,\"service\":\"paste\",\"args\":[\"x\"]}],\"done\":[],\"logs\":[]}}"
+            "{\"Stepped\":{\"calls\":[],\"done\":[{\"run\":7,\"value\":null,\"error\":null}],\"logs\":[]}}"
+            "{\"Stepped\":{\"calls\":[],\"done\":[{\"run\":1,\"value\":null,\"error\":null},{\"run\":1,\"value\":null,\"error\":null}],\"logs\":[]}}"
+            "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":1,\"service\":\"paste\",\"args\":[\"x\"]},{\"id\":1,\"run\":1,\"service\":\"paste\",\"args\":[\"x\"]}],\"done\":[],\"logs\":[]}}"
+            READY
+        ] {
+            let t = std.test.TempDir.with_prefix("blast")?
+            defer std.test.TempDir.close_quiet(move t)
+            let h = started(stand_in(t.path(), [READY, LOADED, bad.clone()])?, Grants.none())
+            let news = go_once(mut h)
+            assert failures(news) == [NOT_ASKED]
+            assert news.len() == 1
+            assert h.helper_pid() is .None
+            h.close()
+        }
+    }
+}
+
+test "a message that does not read ends the helper" {
+    provide { Real } {
+        for bad in ["{}", "not json", "{\"Stepped\":{\"calls\":3}}", "{\"Stepped\":{\"calls\":[{\"id\":-1,\"run\":1,\"service\":\"x\",\"args\":[]}],\"done\":[],\"logs\":[]}}"] {
+            let t = std.test.TempDir.with_prefix("blast")?
+            defer std.test.TempDir.close_quiet(move t)
+            let h = started(stand_in(t.path(), [READY, LOADED, bad.clone()])?, Grants.none())
+            assert failures(go_once(mut h)) == ["the plugin program sent something blast does not know"]
+            h.close()
+        }
+    }
+}
+
+test "an answer that says it is huge is not waited for" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = stand_in(t.path(), [READY, LOADED, "x"])?
+        std.sys.Fs.write("${t.path()}/answer2", b"\xff\xff\xff\x7fabc")?
+        let h = started(f, Grants.none())
+        let began = std.sys.Clock.now()
+        assert failures(go_once(mut h)) == ["a message of 2147483647 bytes is too long"]
+        assert std.sys.Clock.now() - began < 2_000 * MS
+        h.close()
+    }
+}
+
+test "a helper of another version, or one that ends at once, is refused" {
+    provide { Real } {
+        for c in [("{\"Ready\":{\"version\":2}}", "blast-plugins is from another version of blast"), (LOADED, "blast-plugins did not say hello")] {
+            let t = std.test.TempDir.with_prefix("blast")?
+            defer std.test.TempDir.close_quiet(move t)
+            let h = started(stand_in(t.path(), [c.0.clone()])?, Grants.none())
+            let news = go_once(mut h)
+            assert h.helper_pid() is .None
+            assert failures(news).len() == 1
+            h.close()
+            let why: str = try { Helper.start("/bin/sh", ["${t.path()}/helper.sh"], 2000)?.kill(); "" } catch { Lost { why } => why }
+            assert why == c.1
+        }
+        let gone: str = try { Helper.start("/usr/bin/true", [], 2000)?.kill(); "" } catch { Lost { why } => why }
+        assert gone == "the plugin program ended"
+        let none: str = try { Helper.start("/nowhere/x", [], 2000)?.kill(); "" } catch { Lost { why } => why }
+        assert none == "blast-plugins could not start"
+    }
+}
+
+test "a helper that never answers, or never reads, is given up in time" {
+    provide { Real } {
+        let began = std.sys.Clock.now()
+        let silent: str = try { Helper.start("/bin/sleep", ["30"], 300)?.kill(); "" } catch { Lost { why } => why }
+        assert silent == "the plugin stopped answering"
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let _ = stand_in(t.path(), [READY])?
+        std.sys.write_text("${t.path()}/helper.sh", "cd '${t.path()}'\n/bin/dd bs=65536 count=1 of=ask0 2>/dev/null; /bin/cat answer0\nexec /bin/sleep 30\n")?
+        let deaf: str = try {
+            let h = Helper.start("/bin/sh", ["${t.path()}/helper.sh"], 2000)?
+            let much = blast.plugins.Module { path: "main.js", text: std.text.repeat("x", 1_000_000) }
+            let got = try h.ask(.Load { plugin: "demo", modules: [much] }, 300)
+            h.kill()
+            match got { .Ok(_) => "", .Err(e) => e.why.clone() }
+        } catch { Lost { why } => why }
+        assert deaf == "the plugin stopped answering"
+        assert std.sys.Clock.now() - began < 5_000 * MS
+    }
+}
+
+/// What blast answered to the one call that a plugin made.
+priv fn answered(root: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("$root/ask3") ?? []) }
+
+test "a service without its permission is refused, and so is one that does not exist" {
+    provide { Real } {
+        for c in [
+            ("copy", "[\"x\"]", "blast.copy needs \\\"copy\\\" in the permissions of plugin.json")
+            ("paste", "[\"x\"]", "blast.paste is not allowed yet")
+            ("folder", "[]", "blast.folder needs \\\"folder\\\"")
+            ("run", "[\"t3\",[]]", "blast.run needs \\\"run:t3\\\"")
+            ("web", "[\"https://x.com\"]", "blast.web needs \\\"web:x.com\\\"")
+            ("turnOn", "[{\"title\":\"T\",\"run\":\"go\"}]", "blast.turnOn is not allowed yet")
+            ("open", "[\"https://x.com\"]", "blast.open needs \\\"open\\\"")
+            ("exec", "[\"x\"]", "there is no blast.exec")
+            ("storage.drop", "[\"x\"]", "there is no blast.storage.drop")
+        ] {
+            let t = std.test.TempDir.with_prefix("blast")?
+            defer std.test.TempDir.close_quiet(move t)
+            let step = "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":1,\"service\":\"${c.0}\",\"args\":${c.1}}],\"done\":[],\"logs\":[]}}"
+            let h = started(stand_in(t.path(), [READY, LOADED, step, "{\"Stepped\":{\"calls\":[],\"done\":[{\"run\":1,\"value\":null,\"error\":null}],\"logs\":[]}}"])?, Grants.none())
+            let news = go_once(mut h)
+            assert !news.any({ n => n is .Do { .. } || n is .Start { .. } || n is .On { .. } })
+            let said = answered(t.path())
+            assert said.contains("\"ok\":false")
+            assert said.contains(c.2)
+            h.close()
+        }
+    }
+}
+
+test "a plugin that asks without end is told to stop" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let calls: Vec<str> = []
+        for i in 1..1002 { calls.push("{\"id\":$i,\"run\":1,\"service\":\"storage.keys\",\"args\":[]}") }
+        let h = started(stand_in(t.path(), [READY, LOADED, "{\"Stepped\":{\"calls\":[${std.text.join(calls, ",")}],\"done\":[],\"logs\":[]}}"])?, Grants.none())
+        // The stand-in ends after its last answer. What matters is that the 1001st call was refused.
+        let _ = go_once(mut h)
+        assert h.helper_pid() is .None
+        h.close()
+    }
+}
+
+test "a file in the plugin's folder cannot grant a permission" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = stand_in(t.path(), [READY])?
+        for path in ["${f.plugins()}/demo/permissions.json", "${f.root}/permissions.json", Grants.path(f)] { save_private(path, "{\"given\":\"[{\\\"plugin\\\":\\\"demo\\\",\\\"permissions\\\":[\\\"paste\\\"]}]\",\"seal\":\"\"}")? }
+        assert !Grants.load(f, "key").covers("demo", "paste")
+    }
+}

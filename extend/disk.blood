@@ -1,0 +1,73 @@
+/// Files blast keeps for the person: read with a size limit, and written whole so that only they can read them.
+namespace blast.extend
+
+priv const PRIVATE_FILE: u32 = 384
+priv const PRIVATE_FOLDER: u32 = 448
+
+/// Where everything of the person's is. blast's settings give `root`.
+///
+/// `links.json`, `commands.json`, `scripts/`, `plugins/` and `hooks/` are the person's. `data/` is blast's own.
+@derive(Eq, Show)
+pub struct Folders { pub root: str, pub home: str }
+
+pub fn Folders.links(f: Folders) -> str { "${f.root}/links.json" }
+pub fn Folders.commands(f: Folders) -> str { "${f.root}/commands.json" }
+pub fn Folders.scripts(f: Folders) -> str { "${f.root}/scripts" }
+pub fn Folders.plugins(f: Folders) -> str { "${f.root}/plugins" }
+pub fn Folders.hooks(f: Folders) -> str { "${f.root}/hooks" }
+pub fn Folders.data(f: Folders) -> str { "${f.root}/data" }
+
+/// Makes the folders that are missing.
+pub fn Folders.make(f: Folders) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in [f.scripts(), f.plugins(), f.hooks()] { std.sys.Fs.make_dir_all(dir)? }
+    make_private(f.data())?
+}
+
+priv fn make_private(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    if (try std.path.parent(dir)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_FOLDER)?
+}
+
+/// `~` and `~/x` in the person's home folder.
+pub fn at_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { "$home${path[1..]}" } else { path.clone() }
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str { match (try path.rsplit_once("/")) { .Ok(p) => p.after.clone(), .Err(_) => path.clone() } }
+
+/// What `path` holds. `None` when it is missing, not text, or longer than `most`.
+pub fn read_text(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(b) = try read_start(path, most + 1) else { return .None }
+    if b.len() > most { .None } else { (try b.to_str()).ok() }
+}
+
+/// The first `most` bytes of `path`.
+pub fn read_start(path: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return out }
+    while out.len() < most { if std.sys.Fs.read_some_max(fd, mut out, most - out.len())? == 0 { break } }
+    out
+}
+
+/// Replaces `path` in one step, readable by the person alone.
+pub fn save_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) { make_private(dir)? }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce"
+    write_new(temp, text)?
+    errdefer remove_quiet(temp)
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
+}
+
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }

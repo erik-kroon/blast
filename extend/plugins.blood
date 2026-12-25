@@ -1,0 +1,714 @@
+/// Runs plugins: starts `blast-plugins` when one is first used, answers what they ask for, and ends the helper
+/// once nobody has used it for a while.
+///
+/// A plugin reaches nothing by itself. It names a service, and here blast checks that `plugin.json` lists the
+/// permission and that the person allowed it, and then does the work or has the app do it.
+namespace blast.extend
+
+/// What the app asks of the plugins.
+pub enum PluginAsk {
+    /// Reads every manifest. Send it once, before anything else.
+    List
+    /// blast has opened: rows that are older than their plugin wants are asked for again.
+    Opened
+    /// The person runs the function `name`. `run` is a number the app has not used before. `context` is where
+    /// they were when they opened blast: it goes no further than this run.
+    Run { run: u64, plugin: str, name: str, input: Input, context: blast.core.Context }
+    /// Nobody waits for this run any more.
+    Drop { run: u64 }
+    /// The person picked a row's action that only blast can do.
+    Act { plugin: str, act: Act }
+    /// The person turned off what the plugin had turned on.
+    TurnOff { plugin: str }
+    /// The app did what `PluginNews.Do` asked, or `why` it did not.
+    Did { ticket: u64, why: Option<str> }
+    /// A file in the plugin's folder changed.
+    Changed { plugin: str }
+    /// The person changed permissions in the settings window.
+    Allowed { grants: Grants }
+    /// `serve_plugins` sends this to itself.
+    Worked { ticket: u64, answer: Result<std.json.Value, str> }
+}
+
+/// What came of it.
+pub enum PluginNews {
+    Listed { plugins: Vec<Plugin>, faults: Vec<Fault> }
+    /// A run finished. `faults` are about rows that were left out.
+    Shown { run: u64, plugin: str, shown: Shown, faults: Vec<Fault> }
+    Failed { run: u64, plugin: str, why: str }
+    /// The plugin's rows for the main search, in place of the ones before.
+    Rows { plugin: str, rows: Vec<PluginRow>, faults: Vec<Fault> }
+    /// There are no new rows. The ones before stay.
+    RowsFailed { plugin: str, why: str }
+    /// The app has to do this, on its main thread, and answer with `Did`. Ticket 0 wants no answer.
+    Do { ticket: u64, plugin: str, act: Act }
+    /// The plugin works on in the background. Show `title` with a way to turn it off, and keep the Mac awake
+    /// while `awake` is set.
+    On { plugin: str, title: str, awake: bool }
+    /// It is over. `why` is set when the plugin did not end it itself.
+    Off { plugin: str, why: Option<str> }
+    /// Something was refused because the person has not allowed it. The settings window is the place for that.
+    NotAllowed { plugin: str, permission: str }
+    /// Something the person picked could not be done.
+    Refused { plugin: str, why: str }
+    /// A plugin was loaded from disk, after a change or for its first use.
+    Loaded { plugin: Plugin }
+    /// It has mistakes. `kept` says whether the last version that worked still runs.
+    Faulty { plugin: str, faults: Vec<Fault>, kept: bool }
+    Gone { plugin: str }
+    /// A line it wrote with `console.log`.
+    Said { plugin: str, line: str }
+    /// `serve_plugins` keeps this for itself.
+    Start { ticket: u64, work: Work }
+}
+
+/// How long the helper stays after its last use, unless a plugin has something turned on.
+pub const IDLE_MS: u64 = 60_000
+priv const CALLS_MOST: u64 = 1000
+priv const RUNS_MOST: u64 = 32
+priv const STORE_BYTES: u64 = 1_048_576
+/// The host's own runs count from here, far from the app's.
+priv const OWN_RUNS: u64 = 4_503_599_627_370_496
+
+pub struct Host {
+    priv folders: Folders
+    /// The helper's path, then its arguments.
+    priv program: Vec<str>
+    /// One, or none.
+    priv helper: Vec<Helper>
+    priv used: u64
+    priv known: Vec<Plugin>
+    priv kept: Vec<Kept>
+    priv runs: Vec<Run>
+    priv waiting: Vec<Waiting>
+    priv switches: Vec<Switch>
+    /// When each plugin was last asked for rows.
+    priv asked: Vec<(str, u64)>
+    /// The storage of plugins in use. `save` writes what changed.
+    priv stores: Vec<Stored>
+    priv grants: Grants
+    priv count: u64
+    priv news: Vec<PluginNews>
+}
+
+/// A plugin that has worked, and what it was then.
+priv struct Kept {
+    /// What the helper calls it: its id, or `?` and its id for a trial.
+    name: str
+    plugin: Plugin
+    modules: Vec<blast.plugins.Module>
+    functions: Vec<str>
+    /// Whether the helper has this version running.
+    up: bool
+}
+
+@derive(Copy, Eq) priv enum By { Person, Rows, Timer, Trial }
+
+priv struct Run {
+    run: u64
+    name: str
+    function: str
+    by: By
+    calls: u64 = 0
+    folder: Option<str> = .None
+    selection: Option<str> = .None
+    /// What a trial sees as its storage. None of it is saved.
+    store: Option<Store> = .None
+}
+
+priv struct Waiting { ticket: u64, name: str, call: u64, run: u64 }
+
+priv struct Stored { plugin: str, store: Store, changed: bool }
+
+/// What a plugin has turned on: `function` runs every `every_ms`.
+priv struct Switch { plugin: str, function: str, every_ms: u64, due: u64 }
+
+/// `program` is the path of `blast-plugins`, then any arguments.
+pub fn Host.new(folders: Folders, program: Vec<str>, move grants: Grants) -> Host {
+    Host { folders: folders.clone(), program: program.clone(), helper: [], used: 0, known: [], kept: [], runs: [], waiting: [], switches: [], asked: [], stores: [], grants: move grants, count: 0, news: [] }
+}
+
+/// Does one ask and says what came of it. It waits for the plugin's own code, so it belongs on a worker.
+pub fn Host.perform(mut h: Host, move ask: PluginAsk) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move ask {
+        .List => {
+            let (plugins, faults) = list_plugins(h.folders.plugins())
+            h.known = plugins.clone()
+            h.news.push(.Listed { plugins, faults })
+        }
+        .Opened => h.ask_for_rows()
+        .Run { run, plugin, name, input, context } => h.run_for_person(run, plugin, name, input, context)
+        .Drop { run } => h.drop_run(run)
+        .Act { plugin, act } => h.act(plugin, act)
+        .TurnOff { plugin } => h.turn_off(plugin, .None)
+        .Did { ticket, why } => h.settle(ticket, match why { .Some(w) => .Err(w), .None => .Ok(.Null) })
+        .Worked { ticket, answer } => h.settle(ticket, answer)
+        .Changed { plugin } => h.changed(plugin)
+        .Allowed { grants } => { h.grants = move grants; h.asked = [] }
+    }
+    h.told()
+}
+
+priv fn Host.told(mut h: Host) -> Vec<PluginNews> { std.mem.replace(mut h.news, []) }
+
+/// The tickets of work that somebody still waits for.
+pub fn Host.wanted(h: Host) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in h.waiting { out.push(w.ticket) }
+    out
+}
+
+pub fn Host.helper_pid(h: Host) -> Option<u32> { if h.helper.is_empty() { .None } else { .Some(h.helper[0].pid()) } }
+
+/// How long until `tick` has something to do. `None` when only another ask can bring that about.
+pub fn Host.tick_in_ms(h: Host) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due: Option<u64> = .None
+    for s in h.switches { due = .Some(std.num.min(due ?? s.due, s.due)) }
+    if h.switches.is_empty() && !h.helper.is_empty() { due = .Some(h.used + IDLE_MS * MS) }
+    let .Some(at) = due else { return .None }
+    .Some(if at > now { (at - now) / MS + 1 } else { 0 })
+}
+
+/// Runs the timers that are due, and ends a helper that nobody has used for `IDLE_MS`.
+pub fn Host.tick(mut h: Host) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due: Vec<(str, str)> = []
+    for s in mut h.switches {
+        if s.due > now { continue }
+        s.due = now + s.every_ms * MS
+        due.push((s.plugin.clone(), s.function.clone()))
+    }
+    for d in due {
+        // One that is still at it is left to finish.
+        if h.runs.any({ r => r.name == d.0 && r.by == .Timer }) { continue }
+        h.count += 1
+        h.run(Run { run: OWN_RUNS + h.count, name: d.0.clone(), function: d.1.clone(), by: .Timer }, d.0, Input {})
+    }
+    if h.switches.is_empty() && !h.helper.is_empty() && now >= h.used + IDLE_MS * MS {
+        h.let_go("it was left waiting for a minute", false)
+        h.news.append_move(h.save())
+        h.stores = []
+    }
+    h.told()
+}
+
+/// Writes the storage that plugins have changed. Call it after passing on the news, so that nobody waits for the disk.
+pub fn Host.save(mut h: Host) -> Vec<PluginNews> needs { std.sys.Fs } {
+    for s in mut h.stores {
+        if !s.changed { continue }
+        s.changed = false
+        if (try save_private(storage_path(h.folders, s.plugin), s.store.text())).is_err() { h.news.push(.Refused { plugin: s.plugin.clone(), why: "blast could not write what the plugin stored" }) }
+    }
+    h.told()
+}
+
+/// Saves, and ends the helper.
+pub fn Host.close(move h: Host) needs { std.sys.Fs, std.sys.Process } {
+    let _ = h.save()
+    let Host { helper, .. } = move h
+    for x in move helper { x.end() }
+}
+
+// ---- the helper
+
+/// Ends the helper. Every run fails with `why`, and the plugins are loaded again when they are next used.
+priv fn Host.let_go(mut h: Host, why: str, force: bool) needs { std.sys.Process } {
+    for x in move std.mem.replace(mut h.helper, []) { if force { x.kill() } else { x.end() } }
+    for k in mut h.kept { k.up = false }
+    h.waiting = []
+    for r in std.mem.replace(mut h.runs, []) { h.failed(r, why) }
+}
+
+priv fn plain_id(name: str) -> str { name.strip_prefix("?") ?? name }
+
+/// Tells whoever a run was for that it came to nothing.
+priv fn Host.failed(mut h: Host, r: Run, why: str) {
+    let plugin = plain_id(r.name)
+    match r.by {
+        .Person | .Trial => h.news.push(.Failed { run: r.run, plugin, why: why.clone() })
+        .Rows => h.news.push(.RowsFailed { plugin, why: why.clone() })
+        .Timer => h.turn_off(plugin, .Some(why.clone()))
+    }
+}
+
+priv fn Host.fail_runs(mut h: Host, name: str, why: str) {
+    h.waiting.retain { w => w.name != name }
+    let all = std.mem.replace(mut h.runs, [])
+    for r in move all { if r.name == name { h.failed(r, why) } else { h.runs.push(move r) } }
+}
+
+/// One ask and its answer. `None` means that the helper is gone, and that the runs have been told.
+priv fn Host.exchange(mut h: Host, ask: blast.plugins.Ask) -> Option<blast.plugins.Answer> needs { std.sys.Process, std.sys.Clock } {
+    let got: Result<blast.plugins.Answer, str> = try {
+        if h.helper.is_empty() { h.helper.push(Helper.start(h.program[0], h.program.slice(1, h.program.len()), ANSWER_MS)?) }
+        Result.Ok(h.helper[0].ask(ask, ANSWER_MS)?)
+    } catch { Lost { why } => Result.Err(why) }
+    h.used = std.sys.Clock.now()
+    match got {
+        .Ok(a) => .Some(a)
+        .Err(why) => { h.let_go(why, true); .None }
+    }
+}
+
+priv const UNASKED: str = "the plugin program sent something blast did not ask for"
+
+/// Sends `first`, and then every answer that blast can give at once, until the plugin waits or is done.
+priv fn Host.talk(mut h: Host, name: str, first: blast.plugins.Ask) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let asks: Vec<blast.plugins.Ask> = [first.clone()]
+    let at: u64 = 0
+    while at < asks.len() {
+        let ask = std.mem.replace(mut asks[at], .Drop { plugin: "", run: 0 })
+        at += 1
+        let .Some(answer) = h.exchange(ask) else { return }
+        match answer {
+            .Stepped { calls, done, logs } => {
+                if !h.is_sound(name, calls, done) { h.let_go(UNASKED, true); return }
+                for l in logs { h.news.push(.Said { plugin: plain_id(name), line: l.clone() }) }
+                for c in calls {
+                    if h.serve(name, c) is .Some(r) {
+                        let (ok, value): (bool, std.json.Value) = match r { .Ok(v) => (true, v), .Err(why) => (false, .Str(why)) }
+                        asks.push(.Settle { plugin: name.clone(), call: c.id, ok, value })
+                    }
+                }
+                for d in done { h.finished(name, d) }
+            }
+            .Broken { why } => {
+                for k in mut h.kept { if k.name == name { k.up = false } }
+                h.fail_runs(name, why)
+                return
+            }
+            _ => { h.let_go(UNASKED, true); return }
+        }
+    }
+}
+
+/// Whether every call and every result is about a run of this plugin that is still going.
+priv fn Host.is_sound(h: Host, name: str, calls: [blast.plugins.Call], done: [blast.plugins.Done]) -> bool {
+    for i in 0..calls.len() {
+        let c: view blast.plugins.Call = calls[i]
+        if !h.runs.any({ r => r.run == c.run && r.name == name }) || h.waiting.any({ w => w.name == name && w.call == c.id }) || calls[..i].any({ o => o.id == c.id }) { return false }
+    }
+    for i in 0..done.len() {
+        if !h.runs.any({ r => r.run == done[i].run && r.name == name }) || done[..i].any({ d => d.run == done[i].run }) { return false }
+    }
+    true
+}
+
+// ---- loading
+
+/// Loads the plugin from disk under `name`. A version with a mistake changes nothing but is reported.
+priv fn Host.load(mut h: Host, id: str, name: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let folder = "${h.folders.plugins()}/$id"
+    let Source { plugin, modules, faults } = read_plugin(folder)
+    let .Some(p) = plugin else { return faults }
+    if faults.len() > 0 { return faults }
+    let file = "$folder/main.js"
+    // Whatever comes of this, the helper no longer runs the version before it.
+    for k in mut h.kept { if k.name == name { k.up = false } }
+    h.fail_runs(name, "the plugin was changed while this ran")
+    match h.exchange(.Load { plugin: name.clone(), modules: modules.clone() }) {
+        .Some(.Loaded { names }) => {
+            let wrong = missing_functions(p, "$folder/plugin.json", read_text("$folder/plugin.json", MANIFEST_BYTES) ?? "", names)
+            if wrong.len() > 0 { return wrong }
+            h.kept.retain { k => k.name != name }
+            h.kept.push(Kept { name: name.clone(), plugin: p.clone(), modules: move modules, functions: names, up: true })
+            []
+        }
+        .Some(.Broken { why }) => [javascript_fault(folder, file, why)]
+        .Some(_) => { h.let_go(UNASKED, true); [fault(.BadJavaScript, file, 0, "the plugin program did not start the plugin", "Try again")] }
+        .None => [fault(.BadJavaScript, file, 0, "the plugin program ended while it loaded the plugin", "Look for work outside the exported functions that never ends")]
+    }
+}
+
+/// A fault for each function that the manifest names and main.js does not export.
+priv fn missing_functions(p: Plugin, file: str, manifest: str, names: [str]) -> Vec<Fault> {
+    let wanted: Vec<(str, str)> = []
+    for c in p.commands { wanted.push((c.run.clone(), "the command `${c.title}`")) }
+    for a in p.actions { wanted.push((a.run.clone(), "the action `${a.title}`")) }
+    if p.rows is .Some(r) { wanted.push((r.run.clone(), "`rows`")) }
+    let out: Vec<Fault> = []
+    for w in wanted {
+        if names.any({ n => n == w.0 }) { continue }
+        out.push(unknown(.NoFunction, file, line_at(manifest, manifest.find("\"${w.0}\"") ?? 0), "${w.1} runs `${w.0}`, which main.js does not export", w.0, names))
+    }
+    out
+}
+
+priv fn first_line(text: str) -> str { let all = text.lines(); if all.is_empty() { "" } else { all[0].clone() } }
+
+/// `main.js:3:7: message` with its file and line.
+priv fn javascript_fault(folder: str, file: str, why: str) -> Fault {
+    let first = first_line(why)
+    let parts = first.splitn(":", 4)
+    if parts.len() == 4 && parts[0].ends_with(".js") {
+        return fault(.BadJavaScript, "$folder/${parts[0]}", std.num.parse_u64(parts[1]) ?? 0, "the JavaScript does not start: ${parts[3].trim()}", "Correct this line")
+    }
+    if parts.len() == 3 && parts[0].ends_with(".js") { return fault(.BadJavaScript, "$folder/${parts[0]}", std.num.parse_u64(parts[1]) ?? 0, "the JavaScript does not start: ${parts[2].trim()}", "Correct this line") }
+    fault(.BadJavaScript, file, 0, "the JavaScript does not start: $first", "Correct it")
+}
+
+/// The place in `kept` of a plugin that runs in the helper, or why there is none.
+priv fn Host.ready(mut h: Host, id: str, name: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(i) = h.kept.find_index({ k => k.name == name }) else {
+        if !plain_name(id) { return .Err("there is no plugin called $id") }
+        let faults = h.load(id, name)
+        if faults.is_empty() { return .Ok(h.kept.len() - 1) }
+        let why = faults[0].text()
+        h.news.push(.Faulty { plugin: id.clone(), faults, kept: false })
+        return .Err(why)
+    }
+    if h.kept[i].up { return .Ok(i) }
+    // The helper was gone, or a newer version did not work: this one did.
+    match h.exchange(.Load { plugin: name.clone(), modules: h.kept[i].modules.clone() }) {
+        .Some(.Loaded { .. }) => { h.kept[i].up = true; .Ok(i) }
+        .Some(.Broken { why }) => .Err(why)
+        _ => .Err("the plugin program ended")
+    }
+}
+
+priv fn Host.changed(mut h: Host, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !plain_name(id) { return }
+    if !(std.sys.Fs.exists("${h.folders.plugins()}/$id") ?? false) {
+        h.fail_runs(id, "the plugin was removed")
+        h.turn_off(id, .Some("the plugin was removed"))
+        h.kept.retain { k => k.name != id }
+        h.known.retain { p => p.id != id }
+        let _ = h.save()
+        h.stores.retain { s => s.plugin != id }
+        h.news.push(.Gone { plugin: id.clone() })
+        return
+    }
+    let faults = h.load(id, id)
+    if faults.len() > 0 { h.news.push(.Faulty { plugin: id.clone(), faults, kept: h.kept.any({ k => k.name == id }) }); return }
+    let .Some(i) = h.kept.find_index({ k => k.name == id }) else { return }
+    let p = h.kept[i].plugin.clone()
+    let functions = h.kept[i].functions.clone()
+    if h.switches.any({ s => s.plugin == id && !functions.contains(s.function) }) { h.turn_off(id, .Some("the plugin no longer has what was turned on")) }
+    h.known.retain { k => k.id != id }
+    h.known.push(p.clone())
+    h.asked.retain { a => a.0 != id }
+    h.news.push(.Loaded { plugin: p })
+}
+
+// ---- runs
+
+priv fn Host.run_for_person(mut h: Host, run: u64, id: str, function: str, input: Input, context: blast.core.Context) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if run >= OWN_RUNS || h.runs.any({ r => r.run == run }) { h.news.push(.Failed { run, plugin: id.clone(), why: "this run is going already" }); return }
+    h.run(Run { run, name: id.clone(), function: function.clone(), by: .Person, folder: context.folder.clone(), selection: context.selection.clone() }, id, input)
+}
+
+priv fn Host.run(mut h: Host, move r: Run, id: str, input: Input) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if h.runs.len() >= RUNS_MOST { h.failed(r, "too many plugin commands are running"); return }
+    let i = match h.ready(id, r.name) { .Ok(i) => i, .Err(why) => { h.failed(r, why); return } }
+    let p = h.kept[i].plugin.clone()
+    if !h.kept[i].functions.contains(r.function) { h.failed(r, "main.js exports no function called ${r.function}"); return }
+    if input.item is .Some(item) {
+        // It gets the thing for its action alone, and only with that permission.
+        let kind = item.thing()
+        if !p.actions.any({ a => a.run == r.function && a.on == kind }) { h.failed(r, "`${r.function}` is no action for a ${kind.name()}"); return }
+        if h.forbids(p, kind.name(), "this action") is .Some(why) { h.failed(r, why); return }
+    }
+    let values = read_preferences(h.folders, p)
+    for w in p.preferences { if w.needed && values.any({ v => v.0 == w.id && v.1.is_empty() }) { h.failed(r, "fill in `${w.title}` in blast's settings first"); return } }
+    let ask: blast.plugins.Ask = .Run { plugin: r.name.clone(), run: r.run, name: r.function.clone(), input: input.json(r.by == .Trial), preferences: preferences_json(p, values) }
+    let name = r.name.clone()
+    h.runs.push(move r)
+    h.talk(name, ask)
+}
+
+priv fn Host.ask_for_rows(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for p in h.known.clone() {
+        let .Some(rows) = p.rows else { continue }
+        if h.asked.any({ a => a.0 == p.id && now < a.1 + rows.every_s * 1000 * MS }) || h.runs.any({ r => r.name == p.id && r.by == .Rows }) { continue }
+        h.asked.retain { a => a.0 != p.id }
+        h.asked.push((p.id.clone(), now))
+        h.count += 1
+        h.run(Run { run: OWN_RUNS + h.count, name: p.id.clone(), function: rows.run.clone(), by: .Rows }, p.id, Input {})
+    }
+}
+
+priv fn Host.drop_run(mut h: Host, run: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(i) = h.runs.find_index({ r => r.run == run && r.by == .Person }) else { return }
+    let name = h.runs[i].name.clone()
+    h.runs.retain { r => r.run != run }
+    h.waiting.retain { w => w.run != run }
+    if !h.helper.is_empty() { h.talk(name, .Drop { plugin: name.clone(), run }) }
+}
+
+priv fn Host.finished(mut h: Host, name: str, d: blast.plugins.Done) {
+    let (.Some(i), .Some(at)) = (h.kept.find_index({ k => k.name == name }), h.runs.find_index({ r => r.run == d.run })) else { return }
+    let r = h.runs[at].clone()
+    h.runs.retain { o => o.run != r.run }
+    if d.error is .Some(why) { h.failed(r, why); return }
+    if r.by == .Timer { return }
+    let k: view Kept = h.kept[i]
+    let code: str = match k.modules.find_index({ m => m.path == "main.js" }) { .Some(m) => k.modules[m].text.clone(), .None => "" }
+    let plugin = plain_id(name)
+    let file = "${h.folders.plugins()}/$plugin/main.js"
+    let line = line_of_function(code, r.function)
+    let json = std.json.encode(d.value)
+    let gives_rows = match k.plugin.rows { .Some(w) => w.run == r.function, .None => false }
+    if r.by == .Rows || (r.by == .Trial && gives_rows) {
+        let (rows, faults) = read_rows(file, line, json, k.functions)
+        h.news.push(.Rows { plugin, rows, faults })
+        return
+    }
+    let (shown, faults) = read_view(file, line, json, k.functions)
+    h.news.push(.Shown { run: r.run, plugin, shown, faults })
+}
+
+/// Answers a call that had to wait. One that nobody waits for any more is let go.
+priv fn Host.settle(mut h: Host, ticket: u64, result: Result<std.json.Value, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(i) = h.waiting.find_index({ w => w.ticket == ticket }) else { return }
+    let (name, call) = (h.waiting[i].name.clone(), h.waiting[i].call)
+    h.waiting.retain { w => w.ticket != ticket }
+    let (ok, value): (bool, std.json.Value) = match result { .Ok(v) => (true, v.clone()), .Err(why) => (false, .Str(why.clone())) }
+    h.talk(name, .Settle { plugin: name.clone(), call, ok, value })
+}
+
+// ---- services
+
+/// Why the plugin may not do something that needs `permission`, or nothing when it may.
+priv fn Host.forbids(mut h: Host, p: Plugin, permission: str, what: str) -> Option<str> {
+    if !p.permissions.contains(permission) { return .Some("$what needs \"$permission\" in the permissions of plugin.json") }
+    if h.grants.covers(p.id, permission) { return .None }
+    h.news.push(.NotAllowed { plugin: p.id.clone(), permission: permission.clone() })
+    .Some("$what is not allowed yet: allow \"$permission\" for ${p.name} in blast's settings")
+}
+
+priv fn text_arg(c: blast.plugins.Call, i: u64) -> Option<str> { if c.args.get_view(i) is .Some(.Str(s)) { .Some(s.clone()) } else { .None } }
+
+/// Does what a plugin asked for. `None` means that the answer comes later.
+priv fn Host.serve(mut h: Host, name: str, c: blast.plugins.Call) -> Option<Result<std.json.Value, str>> needs { std.sys.Fs, std.sys.Clock } {
+    let (.Some(k), .Some(r)) = (h.kept.find_index({ k => k.name == name }), h.runs.find_index({ r => r.run == c.run })) else { return .Some(.Err("the plugin is not running")) }
+    h.runs[r].calls += 1
+    if h.runs[r].calls > CALLS_MOST { return .Some(.Err("a command may call blast $CALLS_MOST times")) }
+    let p = h.kept[k].plugin.clone()
+    let by = h.runs[r].by
+    let what = "blast.${c.service}"
+    if c.service.starts_with("storage.") { return .Some(h.storage(r, p.id, c)) }
+    match c.service {
+        "web" => return h.web(name, p, by, c)
+        "run" => {
+            let .Some(program) = text_arg(c, 0) else { return .Some(.Err("blast.run needs the name of a program")) }
+            let request = match read_program(program, c.args.get_cloned(1), c.args.get_cloned(2), h.folders.home) { .Ok(q) => q, .Err(why) => return .Some(.Err(why)) }
+            if by == .Trial { return .Some(.Err("a trial runs no programs: when input.trial is true, use made-up data")) }
+            if h.forbids(p, "run:$program", what) is .Some(why) { return .Some(.Err(why)) }
+            h.news.push(.Start { ticket: h.wait_for(name, c), work: .Program(request) })
+            return .None
+        }
+        "folder" | "selection" => {
+            if h.forbids(p, c.service, what) is .Some(why) { return .Some(.Err(why)) }
+            let held = if c.service == "folder" { h.runs[r].folder.clone() } else { h.runs[r].selection.clone() }
+            return .Some(.Ok(match held { .Some(t) => .Str(t), .None => .Null }))
+        }
+        "turnOn" => return .Some(h.turn_on(k, by, c))
+        "turnOff" => { if by != .Trial { h.turn_off(p.id, .None) }; return .Some(.Ok(.Null)) }
+        _ => {}
+    }
+    let act: Option<Act> = match (c.service, text_arg(c, 0)) {
+        ("open", .Some(t)) => .Some(.Open(t))
+        ("copy", .Some(t)) => .Some(.Copy(t))
+        ("paste", .Some(t)) => .Some(.Paste(t))
+        ("open" | "copy" | "paste", .None) => return .Some(.Err("$what needs some text"))
+        _ => .None
+    }
+    let .Some(does) = act else { return .Some(.Err("there is no $what")) }
+    let permission = match does.needs() { .Ok(p) => p, .Err(why) => return .Some(.Err(why)) }
+    if by == .Trial { return .Some(.Err("a trial acts on nothing: $what was refused")) }
+    if by != .Person { return .Some(.Err("$what works only while the person runs a command")) }
+    if h.forbids(p, permission, what) is .Some(why) { return .Some(.Err(why)) }
+    h.news.push(.Do { ticket: h.wait_for(name, c), plugin: p.id.clone(), act: does })
+    .None
+}
+
+priv fn Host.wait_for(mut h: Host, name: str, c: blast.plugins.Call) -> u64 {
+    h.count += 1
+    h.waiting.push(Waiting { ticket: h.count, name: name.clone(), call: c.id, run: c.run })
+    h.count
+}
+
+priv fn Host.web(mut h: Host, name: str, p: Plugin, by: By, c: blast.plugins.Call) -> Option<Result<std.json.Value, str>> {
+    let .Some(address) = text_arg(c, 0) else { return .Some(.Err("blast.web needs an address")) }
+    let host = Address.read(address) catch { WebFault { why } => return .Some(.Err(why)) }
+    if h.forbids(p, "web:${host.host}", "blast.web") is .Some(why) { return .Some(.Err(why)) }
+    let hosts: Vec<str> = []
+    for w in p.permissions { if w.starts_with("web:") && h.grants.covers(p.id, w) { hosts.push(w.strip_prefix("web:") ?? "") } }
+    let options = match c.args.get_view(1) { .Some(o) => std.json.encode(o), .None => "{}" }
+    let request = read_request(address, options, hosts) catch { WebFault { why } => return .Some(.Err(why)) }
+    if by == .Trial && request.method != "GET" && request.method != "HEAD" { return .Some(.Err("a trial sends nothing: ${request.method} was refused")) }
+    h.news.push(.Start { ticket: h.wait_for(name, c), work: .Web(request) })
+    .None
+}
+
+/// `blast.turnOn({ title, run, every, awake })`. A plugin has one switch, and only a person's command turns it on.
+priv fn Host.turn_on(mut h: Host, k: u64, by: By, c: blast.plugins.Call) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let p = h.kept[k].plugin.clone()
+    let r = Reader.of_data("", 0, match c.args.get_view(0) { .Some(o) => std.json.encode(o), .None => "null" })
+    let .Some(n) = r.root() else { return .Err("blast.turnOn needs an object") }
+    let place = "the argument of blast.turnOn"
+    if !r.object(n, place, ["title", "run", "every", "awake"]) { return .Err(r.faults[0].what.clone()) }
+    let title = r.text(n, place, "title", true)
+    let function = r.text(n, place, "run", true)
+    let every_s = r.seconds(n, place, 60)
+    let awake = r.flag(n, place, "awake")
+    if r.faults.len() > 0 { return .Err("${r.faults[0].what}. ${r.faults[0].fix}") }
+    if !h.kept[k].functions.contains(function) { return .Err("main.js exports no function called $function") }
+    if by == .Trial { return .Err("a trial turns nothing on") }
+    if by != .Person { return .Err("blast.turnOn works only while the person runs a command") }
+    if h.forbids(p, "background", "blast.turnOn") is .Some(why) { return .Err(why) }
+    if awake { if h.forbids(p, "awake", "keeping the Mac awake") is .Some(why) { return .Err(why) } }
+    h.switches.retain { s => s.plugin != p.id }
+    h.switches.push(Switch { plugin: p.id.clone(), function, every_ms: every_s * 1000, due: std.sys.Clock.now() + every_s * 1000 * MS })
+    h.news.push(.On { plugin: p.id.clone(), title, awake })
+    .Ok(.Null)
+}
+
+priv fn Host.turn_off(mut h: Host, id: str, why: Option<str>) {
+    if !h.switches.any({ s => s.plugin == id }) { return }
+    h.switches.retain { s => s.plugin != id }
+    h.news.push(.Off { plugin: id.clone(), why: why.clone() })
+}
+
+/// What the person picked goes through the same check as what the plugin's own code asks for.
+priv fn Host.act(mut h: Host, id: str, act: Act) {
+    let .Some(i) = h.kept.find_index({ k => k.name == id }) else { h.news.push(.Refused { plugin: id.clone(), why: "the plugin is gone" }); return }
+    let p = h.kept[i].plugin.clone()
+    let no: Option<str> = match act.needs() { .Ok(permission) => h.forbids(p, permission, "this action"), .Err(why) => .Some(why) }
+    if no is .Some(why) { h.news.push(.Refused { plugin: id.clone(), why }) } else { h.news.push(.Do { ticket: 0, plugin: id.clone(), act: act.clone() }) }
+}
+
+/// Every plugin has storage of its own, and can reach no other.
+priv fn Host.storage(mut h: Host, r: u64, id: str, c: blast.plugins.Call) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let trial = h.runs[r].by == .Trial
+    if !trial && !h.stores.any({ s => s.plugin == id }) { h.stores.push(Stored { plugin: id.clone(), store: Store.load(storage_path(h.folders, id)), changed: false }) }
+    let at = h.stores.find_index({ s => s.plugin == id }) ?? 0
+    if c.service == "storage.keys" { return .Ok(if trial { h.trial_store(r).names() } else { h.stores[at].store.names() }) }
+    let .Some(key) = text_arg(c, 0) else { return .Err("blast.${c.service} needs a name") }
+    if key.is_empty() || key.len() > 200 { return .Err("a name in storage has 1 to 200 bytes") }
+    if c.service == "storage.get" { return .Ok(if trial { h.trial_store(r).get(key) } else { h.stores[at].store.get(key) }) }
+    let store = if trial { h.trial_store(r) } else { h.stores[at].store.clone() }
+    match c.service {
+        "storage.set" => store.set(key, c.args.get_cloned(1) ?? .Null)
+        "storage.remove" => store.remove(key)
+        _ => return .Err("there is no blast.${c.service}")
+    }
+    let size = store.text().len()
+    if size > STORE_BYTES { return .Err("a plugin can store 1 MB, and this would be $size bytes") }
+    if trial { h.runs[r].store = .Some(move store) } else { h.stores[at] = Stored { plugin: id.clone(), store: move store, changed: true } }
+    .Ok(.Null)
+}
+
+priv fn Host.trial_store(h: Host, r: u64) -> Store { h.runs[r].store.clone() ?? Store { keys: [], values: [] } }
+
+priv fn storage_path(f: Folders, id: str) -> str { "${f.data()}/plugins/$id/storage.json" }
+
+/// What one plugin has stored, by name.
+priv struct Store { keys: Vec<str>, values: Vec<std.json.Value> }
+
+priv fn Store.load(path: str) -> Store needs { std.sys.Fs } {
+    let out = Store { keys: [], values: [] }
+    if (std.json.Value.parse(read_text(path, STORE_BYTES * 2) ?? "{}") ?? .Null) is .Object { keys, values } { for i in 0..keys.len() { out.set(keys[i], values[i]) } }
+    out
+}
+priv fn Store.names(s: Store) -> std.json.Value {
+    let all = std.buf.new<std.json.Value>()
+    for k in s.keys { all.push(.Str(k.clone())) }
+    .List(all)
+}
+priv fn Store.get(s: Store, key: str) -> std.json.Value { match s.keys.find_index({ k => k == key }) { .Some(i) => s.values[i].clone(), .None => .Null } }
+priv fn Store.set(mut s: Store, key: str, value: std.json.Value) {
+    s.remove(key)
+    s.keys.push(key.clone())
+    s.values.push(value.clone())
+}
+priv fn Store.remove(mut s: Store, key: str) { if s.keys.find_index({ k => k == key }) is .Some(i) { let _ = s.keys.try_remove(i); let _ = s.values.try_remove(i) } }
+priv fn Store.text(s: Store) -> str {
+    let o = std.json.object()
+    for i in 0..s.keys.len() { o.push(s.keys[i], s.values[i]) }
+    std.json.encode(std.json.ObjectBuilder.finish(move o))
+}
+
+// ---- preferences
+
+priv fn preferences_path(f: Folders, id: str) -> str { "${f.data()}/plugins/$id/preferences.json" }
+
+/// Each preference's id and value. A check is `true` or `""`. Secrets are in here too: never print them.
+pub fn read_preferences(f: Folders, p: Plugin) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let set = Store.load(preferences_path(f, p.id))
+    let out: Vec<(str, str)> = []
+    for w in p.preferences { out.push((w.id.clone(), if set.get(w.id) is .Str(v) { v } else { w.initial.clone() })) }
+    out
+}
+
+pub fn set_preference(f: Folders, plugin: str, id: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = preferences_path(f, plugin)
+    let set = Store.load(path)
+    set.set(id, .Str(value.clone()))
+    save_private(path, set.text())?
+}
+
+priv fn preferences_json(p: Plugin, values: [(str, str)]) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..values.len() { o.push(values[i].0, if p.preferences[i].kind == .Check { .Bool(values[i].1 == "true") } else { .Str(values[i].1.clone()) }) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+// ---- for whoever writes a plugin
+
+/// Every mistake in the plugin that can be found without running a command. The version that runs is left alone.
+pub fn Host.check(mut h: Host, id: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let folder = "${h.folders.plugins()}/$id"
+    let Source { plugin, modules, faults } = read_plugin(folder)
+    if plugin is .Some(p) { for m in modules { faults.append_move(read_code("$folder/${m.path}", m.text, p)) } }
+    if faults.is_empty() || (plugin is .Some(_) && modules.any({ m => m.path == "main.js" })) {
+        for f in h.load(id, "?$id") { if !faults.contains(f) { faults.push(f.clone()) } }
+    }
+    let _ = h.told()
+    faults
+}
+
+/// What a command shows, for a picture or a check.
+pub struct Looked { pub shown: Option<Shown>, pub rows: Vec<PluginRow>, pub faults: Vec<Fault>, pub said: Vec<str> }
+
+/// Runs a function of the plugin as it is on disk now, without a window and without acting. Storage starts as it
+/// is and nothing is saved. Opening, copying, pasting, sending, running programs and turning things on are
+/// refused. Reading the web needs its permission, as always. Waits until the function is done.
+pub fn Host.look(mut h: Host, id: str, function: str, input: Input, e: Environment) -> Looked needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = Looked { shown: .None, rows: [], faults: h.load(id, "?$id"), said: [] }
+    let _ = h.told()
+    if out.faults.len() > 0 { return out }
+    h.count += 1
+    let file = "${h.folders.plugins()}/$id/main.js"
+    let _ = h.save()
+    h.run(Run { run: OWN_RUNS + h.count, name: "?$id", function: function.clone(), by: .Trial, store: .Some(Store.load(storage_path(h.folders, id))) }, id, input)
+    loop {
+        let work: Vec<(u64, Work)> = []
+        for n in move h.told() {
+            match move n {
+                .Shown { shown, faults, .. } => { out.shown = .Some(shown); out.faults = faults }
+                .Rows { rows, faults, .. } => { out.rows = rows; out.faults = faults }
+                .Failed { why, .. } => out.faults.push(run_fault_of(file, why))
+                .Said { line, .. } => out.said.push(line)
+                .Start { ticket, work: w } => work.push((ticket, w))
+                _ => {}
+            }
+        }
+        if work.is_empty() { break }
+        for w in work { h.settle(w.0, do_work(w.1, "", e)) }
+    }
+    out
+}
+
+/// An error a function threw, at the first place in the plugin that its trace names.
+priv fn run_fault_of(file: str, why: str) -> Fault {
+    let line: u64 = 0
+    let from = why.find("main.js:") ?? why.len()
+    if from < why.len() {
+        let end = from + 8
+        while end < why.len() && why.byte(end) >= '0' && why.byte(end) <= '9' { line = line * 10 + (why.byte(end) - '0').to_u64(); end += 1 }
+    }
+    fault(.BadJavaScript, file, line, "the function failed: ${first_line(why)}", "Correct it, or catch the error and return { done: \"what went wrong\" }")
+}

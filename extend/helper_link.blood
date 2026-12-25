@@ -1,0 +1,81 @@
+/// blast's end of the pipe to `blast-plugins`. Any message that is late, too long or not what was asked for
+/// ends the helper, and never blast.
+namespace blast.extend
+
+pub struct Helper { priv child: std.sys.IoChild }
+
+/// The helper is gone. `why` is for the person.
+pub struct Lost { pub why: str }
+
+/// A call into a plugin stops after `CALL_MS`, and one ask makes two. This is for a helper that hangs all the same.
+pub const ANSWER_MS: u64 = blast.plugins.CALL_MS * 2 + 2_000
+
+/// Starts the program at `path`, with none of blast's environment.
+pub fn Helper.start(path: str, args: Vec<str>, within_ms: u64) -> Helper needs { std.sys.Process, std.sys.Clock } fails { Lost } {
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    let child = try { std.sys.spawn_io(cmd, how)? } catch { std.sys.IoError { .. } => fail Lost { why: "blast-plugins could not start" } }
+    let h = Helper { child: move child }
+    let hello = try h.ask(.Hello { version: blast.plugins.VERSION }, within_ms)
+    let why = match hello {
+        .Ok(.Ready { version }) => {
+            if version == blast.plugins.VERSION { return h }
+            "blast-plugins is from another version of blast"
+        }
+        .Ok(_) => "blast-plugins did not say hello"
+        .Err(e) => e.why.clone()
+    }
+    h.child.abort()
+    fail Lost { why }
+}
+
+pub fn Helper.pid(h: Helper) -> u32 { h.child.pid() }
+
+/// Sends one ask and waits for its answer.
+pub fn Helper.ask(mut h: Helper, ask: blast.plugins.Ask, within_ms: u64) -> blast.plugins.Answer needs { std.sys.Clock } fails { Lost } {
+    let until = std.sys.Clock.now() + within_ms * MS
+    let body = std.json.encode(ask)
+    if body.len() > blast.plugins.MESSAGE_BYTES { fail Lost { why: "that is too much to give to a plugin at once" } }
+    h.write(blast.plugins.framed(body), until)?
+    let inbox = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Lost { why: "the plugin stopped answering" } }
+        match (try h.child.read_stdout_within(mut inbox, until - now)) {
+            .Ok(0) => fail Lost { why: "the plugin program ended" }
+            .Ok(_) => {}
+            .Err(e) => fail Lost { why: if e.kind is .TimedOut { "the plugin stopped answering" } else { "the plugin program ended" } }
+        }
+        let whole = try { blast.plugins.unframed(inbox)? } catch { blast.plugins.BadMessage { why } => fail Lost { why } }
+        if whole is .Some(text) { return std.json.decode<blast.plugins.Answer>(text) catch { std.json.Bad { .. } => fail Lost { why: "the plugin program sent something blast does not know" } } }
+    }
+}
+
+/// Writes without ever waiting for a helper that has stopped reading.
+priv fn Helper.write(mut h: Helper, bytes: [u8], until: u64) needs { std.sys.Clock } fails { Lost } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match (try h.child.write_some(bytes[at..])) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail Lost { why: "the plugin program ended" } }
+                if std.sys.Clock.now() >= until { fail Lost { why: "the plugin stopped answering" } }
+                std.sys.Clock.sleep(std.time.nanos(200_000))
+            }
+        }
+    }
+}
+
+/// Closes the helper's input, which ends it, and forces it if that takes long.
+pub fn Helper.end(move h: Helper) needs { std.sys.Process } {
+    h.child.close_stdin()
+    let _ = try h.child.wait_within(300 * MS)
+    h.child.abort()
+}
+
+/// Ends a helper that cannot be trusted to end by itself.
+pub fn Helper.kill(move h: Helper) needs { std.sys.Process } { h.child.abort() }

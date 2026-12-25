@@ -1,0 +1,90 @@
+/// Hooks: the scripts in `hooks/EVENT/` run after that event, one after another, on a worker.
+namespace blast.extend
+
+/// Something that happened, such as `theme.changed`. `args` are names, never contents: a hook can keep what it gets.
+@derive(Eq, Show) pub struct Happened { pub event: str, pub args: Vec<str> }
+
+@derive(Eq, Show)
+pub enum HookNews {
+    /// The event's name could lead out of the folder, so nothing ran.
+    Refused { event: str }
+    Ran { event: str, script: str }
+    Failed { event: str, script: str, why: str }
+    TimedOut { event: str, script: str, after_ms: u64 }
+}
+
+@derive(Eq, Show) pub struct BadEvent { pub event: str }
+
+pub const HOOK_MS: u64 = 10_000
+/// How many events may wait for a slow hook before new ones are let go.
+pub const HOOKS_WAITING: u64 = 64
+
+/// Whether `name` can only ever name something directly in a folder.
+pub fn plain_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.byte(0) == '.' { return false }
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+/// The executables for `event`, by name.
+pub fn hook_scripts(folder: str, event: str) -> Vec<str> needs { std.sys.Fs } fails { BadEvent } {
+    if !plain_name(event) { fail BadEvent { event: event.clone() } }
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$folder/$event") ?? [] {
+        if e.name.starts_with(".") { continue }
+        let path = "$folder/$event/${e.name}"
+        let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { continue }
+        if stat.kind is .File && stat.mode & 73 != 0 { out.push(path) }
+    }
+    out
+}
+
+/// Runs every hook of one event and tells what came of each. Waits for them, so it belongs on a worker.
+pub fn run_hooks(f: Folders, h: Happened, limit_ms: u64, e: Environment, tell: (move HookNews) -> ()) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found = try { hook_scripts(f.hooks(), h.event)? } catch { BadEvent { event } => { tell(.Refused { event }); return } }
+    for path in found { tell(run_hook(h, path, limit_ms, f.home, e)) }
+}
+
+priv fn run_hook(h: Happened, path: str, limit_ms: u64, home: str, e: Environment) -> HookNews needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let event = h.event.clone()
+    let script = file_name(path)
+    let (read, _) = read_script(path, home)
+    let direct = match read { .Some(s) => s.direct, .None => true }
+    let args: Vec<str> = if direct { [] } else { [path.clone()] }
+    for a in h.args { args.push(a.clone()) }
+    let p = Program { path: if direct { path.clone() } else { "/bin/sh" }, args, folder: home.clone(), env: [("BLAST_EVENT", h.event.clone())] }
+    let began = std.sys.Clock.now()
+    let job = try { start(p, e)? } catch { std.sys.IoError { .. } => return .Failed { event, script, why: "it could not start" } }
+    let out = Transcript {}
+    loop {
+        let spent = (std.sys.Clock.now() - began) / MS
+        if spent >= limit_ms {
+            job.stop()
+            return .TimedOut { event, script, after_ms: limit_ms }
+        }
+        match job.next(limit_ms - spent) {
+            .Output(text) => out.add(text)
+            .Quiet => {}
+            .Over(how) => {
+                job.close()
+                if how == .Well { return .Ran { event, script } }
+                let last = out.last_line()
+                return .Failed { event, script, why: if last.len() > 0 { last } else { "it failed without a word" } }
+            }
+        }
+    }
+}
+
+/// The worker for hooks. It ends when the last sink of `events` closes.
+pub fn serve_hooks(events: std.sync.Channel<Happened>, news: std.sync.Sink<HookNews>, f: Folders, e: Environment) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        let h = try { events.recv()? } catch { std.sync.ChannelClosed {} => return }
+        run_hooks(f, h, HOOK_MS, e, { move n => let _ = news.send(move n) })
+    }
+}
+
+/// Reports an event and returns at once. `false` when so many wait already that this one is let go.
+pub fn happened(events: std.sync.Sink<Happened>, move h: Happened) -> bool { events.try_send(move h).is_ok() }
