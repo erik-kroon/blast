@@ -11,6 +11,9 @@ pub struct Entry {
     pub words: str = ""
     /// What the person chose to type for it.
     pub alias: Option<str> = .None
+    /// What this is a small part of, such as the settings page a switch is on. It is shown beside the title,
+    /// and the part ranks below whole things.
+    pub within: str = ""
 }
 
 /// An entry and what each search needs of it.
@@ -60,10 +63,10 @@ pub fn Index.put(mut x: Index, kind: blast.core.Kind, move entries: Vec<Entry>, 
 pub fn Index.search(x: Index, query: Query, now: u64, limit: u64) -> Vec<blast.core.Hit> {
     let hits: Vec<blast.core.Hit> = []
     for shelf in x.shelves {
-        let (kind, more) = (place_of(shelf.kind), if shelf.kind is .Command { COMMAND } else { 0 })
+        let (kind, extra) = (place_of(shelf.kind), if shelf.kind is .Command { COMMAND } else { 0 })
         for at in 0..shelf.items.len() {
             let item = shelf.items[at]
-            let score = score_item(item, query, kind, more)
+            let score = score_item(item, query, kind, if item.entry.within.is_empty() { extra } else { extra + PART })
             if score != 0 { hits.push(blast.core.Hit { kind: shelf.kind, at: at.to_u32(), score: x.history.raise(query, item.entry.key, score, now) }) }
         }
     }
@@ -87,7 +90,7 @@ priv fn Index.item(x: Index, hit: blast.core.Hit) -> Option<view Item> {
 /// `hit` ready to draw, unless its kind was replaced by fewer entries since, or is not kept here.
 pub fn Index.row(x: Index, hit: blast.core.Hit) -> Option<blast.core.Row> {
     let .Some(item) = x.item(hit) else { return .None }
-    .Some(blast.core.Row { kind: hit.kind, key: item.entry.key.clone(), title: item.entry.title.clone() })
+    .Some(blast.core.Row { kind: hit.kind, key: item.entry.key.clone(), title: item.entry.title.clone(), detail: item.entry.within.clone() })
 }
 
 /// Rule 9. A kind that is not listed goes after those that are.
@@ -109,6 +112,9 @@ priv const OTHER_WORD: u8 = 2
 priv const OTHER_START: u8 = 3
 /// What any match of a command costs on top.
 priv const COMMAND: u8 = 1
+/// What any match of a part costs on top, and what its whole name costs.
+priv const PART: u8 = 4
+priv const WHOLE_PART: u8 = 2
 
 /// The rules for an entry, before what was learned about it. `more` is what its kind costs on top.
 priv fn score_item(item: Item, q: Query, kind: u8, more: u8) -> u32 {
@@ -118,7 +124,10 @@ priv fn score_item(item: Item, q: Query, kind: u8, more: u8) -> u32 {
     // A word of what was typed may be in the other words alone.
     let several = q.spaced != 0
     let title = if several || item.title_mask & q.mask == q.mask { find(item.entry.title, q) } else { Found {} }
-    if title.whole { return score_of(Rank { step: WHOLE, cost: 0, end: true, kind, len }) }
+    if title.whole {
+        if !item.entry.within.is_empty() { return score_of(Rank { cost: WHOLE_PART, end: true, kind, len }) }
+        return score_of(Rank { step: WHOLE, cost: 0, end: true, kind, len })
+    }
     if alias.starts_with(q.text) && !alias.is_empty() { return score_of(Rank { cost: more, end: title.cost == 0 && title.end, kind, len }) }
     let other = if several || item.words_mask & q.mask == q.mask { find(item.entry.words, q) } else { Found {} }
     let by_words = if several {

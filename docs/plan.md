@@ -147,13 +147,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U3 Search
 
-- [ ] Needs: U1
-- [ ] Edits: `find/`
-- [ ] Builds: matching, ranking, and learned history
-- [ ] Result: `find/cases.txt` lists what is typed and what must come first
-- [ ] Unit: every case passes, including `readme`, `schema`, initials such as `vsc`, accents, and an alias. Picking a result for `c` makes it first for `c`
-- [ ] Live: run the cases against the real app list and real file names. At least 95% of the expected results are first
-- [ ] Perf: search 161,426 names. Baseline 2.4 ms p99. Fails over 2 ms
+- [x] Needs: U1
+- [x] Edits: `find/`
+- [x] Builds: matching, ranking, and learned history
+- [x] Result: `find/cases.txt` lists what is typed and what must come first
+- [x] Unit: every case passes, including `readme`, `schema`, initials such as `vsc`, accents, and an alias. Picking a result for `c` makes it first for `c`
+- [x] Live: run the cases against the real app list and real file names. At least 95% of the expected results are first
+- [x] Perf: search 161,426 names. Baseline 2.4 ms p99. Fails over 2 ms
 
 ### U4 Calculator
 
@@ -271,6 +271,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [ ] Needs: U2, U3, U6, U20
 - [ ] Edits: `app/search.blood`, `app/menu.blood`, `app/context.blood`
+- [ ] Give `find` each settings place with the page it is `within`, and put tabs in as `.Private`
 - [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
 - [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
 - [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result. While a modifier is held, the picked row names the action that Return would do

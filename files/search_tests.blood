@@ -158,8 +158,10 @@ priv fn slow_rank(path: str, time: u32, q: blast.find.Query, here: str) -> u64 {
     let same: u64 = 0
     while same < mine.len() && same + 1 < parts.len() && mine[same] == parts[same] { same += 1 }
     let (up, down) = (mine.len() - same, parts.len() - 1 - same)
-    let near: u64 = if same == 0 || up > 3 { 0 } else { nearness((up << 5 | std.num.min(down, 31)).to_u8()) }
-    score * (WHOLE + near + lateness(time, NOW))
+    let known = same > 0 && up <= 3
+    let near: u64 = if known { nearness((up << 5 | std.num.min(down, 31)).to_u8()) } else { 0 }
+    let lifted = score > 0 && q.text.len() > 1 && (known && (up == 0 || down == 0) || NOW - time.to_u64() < WEEK)
+    (score + if lifted { blast.find.STEP.to_u64() } else { 0 }) * WHOLE + (if score > 0 { near + lateness(time, NOW) } else { 0 })
 }
 
 test "a search finds what looking at every file would" (seed: u64) {
@@ -206,5 +208,19 @@ test "a search finds what looking at every file would" (seed: u64) {
                 assert got == want
             }
         }
+    }
+}
+
+test "a near or recent file moves up one step, and no further" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("far/plan-notes.md", OLD), ("work/my-plan.md", OLD), ("work/explain.md", NOW.to_u32())])?
+        defer Index.close(move ix)
+        // The start of a name costs one step less than the start of a later word.
+        assert rows(mut ix, "plan", .None, 1) == ["far/plan-notes.md"]
+        // Being near makes up for that step, and then the shorter name goes first.
+        assert rows(mut ix, "plan", .Some("/r/work"), 1) == ["work/my-plan.md"]
+        // "explain" only has it in the middle, which being near and new together don't make up for.
+        assert rows(mut ix, "pla", .Some("/r/work"), 3)[2] == "work/explain.md"
+        assert rows(mut ix, "pla", .None, 1) == ["far/plan-notes.md"]
     }
 }
