@@ -1,0 +1,79 @@
+namespace blast
+
+priv fn three(background: u32, text: u32, color: u32) -> Three { Three { background: blast.mac.panel.rgb(background, 1.0), text: blast.mac.panel.rgb(text, 1.0), color: blast.mac.panel.rgb(color, 1.0) } }
+
+/// The theme that blast reads from the file of `t`, which it must not find anything to correct in.
+priv fn read_back(t: Three) -> blast.mac.panel.Theme {
+    let made = make_theme(t)
+    let r = read_theme("mine.toml", made.file())
+    assert r.faults.is_empty() && r.notes.is_empty()
+    let .Some(theme) = r.theme else { assert false; return blast.mac.panel.DARK }
+    assert theme.mode == made.mode
+    theme
+}
+
+test "from the three colors of blast's own look comes blast's own look" {
+    for (own, t) in [(blast.mac.panel.DARK, three(0x0f080a, 0xfff1ea, 0xdc1f3a)), (blast.mac.panel.LIGHT, three(0xfbf5f0, 0x230b0f, 0xc91631))] {
+        assert make_theme(t).said.is_empty()
+        let mine = read_back(t)
+        let (.Some(a), .Some(b), .Some(p), .Some(q)) = (own.burn, mine.burn, own.plate, mine.plate) else { assert false; return }
+        // A step of 0.02 is one that nobody sees unless the two colors touch.
+        for (x, y) in [(a.ink, b.ink), (p.top, q.top), (p.bottom, q.bottom), (own.chosen ?? own.accent, mine.chosen ?? mine.accent), (own.selection_foreground ?? own.foreground, mine.selection_foreground ?? mine.foreground), (own.dark_foreground, mine.dark_foreground)] { assert away(x, y) < 0.03 }
+        assert mine.red == own.red
+    }
+}
+
+test "any three colors give a theme that can be read" {
+    let odd: [u32; 9] = [0x000000, 0xffffff, 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x767676, 0x101010]
+    for a in odd { for b in odd { for c in odd { let _ = read_back(three(a, b, c)) } } }
+}
+
+test "so do three that nobody would pick, and their other side" (seed: u64) {
+    let n = seed
+    for _ in 0..150u64 {
+        let t = Three { background: chance(mut n), text: chance(mut n), color: chance(mut n) }
+        for x in [t, t.other()] {
+            let m = read_back(x)
+            let .Some(burn) = m.burn else { assert false; return }
+            // It can be seen which row is picked.
+            assert away(burn.ink, m.background) > 0.04
+            for w in [m.foreground, m.selection_foreground ?? m.dark_foreground, m.red] { for on in [burn.ink, burn.ash] { assert contrast(w, on) >= 4.5 } }
+        }
+    }
+}
+
+/// A color by chance.
+priv fn chance(mut n: u64) -> blast.mac.panel.Color {
+    n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    blast.mac.panel.rgb((n >> 40).to_u32() & 0xffffff, 1.0)
+}
+
+test "the other side of a dark theme is light, and has the same color" {
+    let night = three(0x0d1520, 0xe3eefb, 0x3f9bff)
+    assert make_theme(night).mode == .Dark && make_theme(night.other()).mode == .Light && make_theme(night.other().other()).mode == .Dark
+    assert make_theme(night.other()).said.is_empty()
+}
+
+test "what had to change is said" {
+    assert make_theme(three(0x808080, 0x8a8a8a, 0x777777)).said.len() == 3
+    assert make_theme(three(0x0d130f, 0xe8f2e6, 0x5fc27a)).said.is_empty()
+}
+
+test "a color is written as a file has it" { assert hex_of(blast.mac.panel.rgb(0x0a1bff, 1.0)) == "#0a1bff" }
+
+test "the command makes files, and replaces none" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("blast-theme")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let desk = desk_for(d.path(), .Some("${d.path()}/trial"))
+        let ask = ["moss", "0d130f", "#e8f2e6", "#5fc27a"]
+        let done = make_theme_file(["moss", "0d130f", "#e8f2e6", "#5fc27a", "--other"], desk)
+        assert done.error is .None && done.text.contains("dark = \"moss\"")
+        assert std.sys.Fs.read_text("${themes_folder(desk.root)}/moss.toml")? == make_theme(three(0x0d130f, 0xe8f2e6, 0x5fc27a)).file()
+        assert std.sys.Fs.exists("${themes_folder(desk.root)}/moss-light.toml")?
+        assert make_theme_file(ask, desk).error is .Some(e) && e.code == "exists"
+        assert make_theme_file(["moss2", "red", "#fff", "#000"], desk).error is .Some(f) && f.code == "bad-value"
+        assert make_theme_file(["../moss", "#000", "#fff", "#f00"], desk).error is .Some(g) && g.code == "bad-value"
+        assert make_theme_file(["moss"], desk).error is .Some(h) && h.code == "missing-argument"
+    }
+}
