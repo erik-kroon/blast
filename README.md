@@ -109,9 +109,9 @@ Measure it on your own Mac with `blast bench keys` and `blast bench show`. Both 
 
 ## Install
 
-blast is young, and there is no download yet. Building it takes less than a minute.
+blast is young, and there is no download yet. Building it takes about a minute, and longer on a busy Mac.
 
-You need macOS 15 or later and [Blood](https://blood-lang.org) 0.0.19.
+You need macOS 15 or later and [Blood](https://blood-lang.org). It takes Blood 0.0.23. If you have another version, run `blood toolchain install 0.0.23` first, and blast picks it by itself.
 
 ```sh
 git clone https://github.com/erik-kroon/blast.git
@@ -251,6 +251,7 @@ There will be no AI chat, no accounts, no cloud sync, no extension store, and no
 ## Work on blast
 
 ```sh
+blood pkg fetch                             # what it depends on, once
 blood check                                 # types
 blood test                                  # all tests
 blood build blast.main -o build/blast       # the program

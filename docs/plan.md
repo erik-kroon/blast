@@ -100,7 +100,7 @@ Each folder is one Blood package with one owner per wave.
 
 ### Rules for every unit
 
-- Blood 0.0.19 only. No C, Objective-C, or Swift files.
+- Blood 0.0.23 only, as `workspace.blood` pins it. No C, Objective-C, or Swift files.
 - Code may be adapted from Blood Type and Psychoscript, which are MIT. Name them in a comment beside the code.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
 - Files that blast removes go to the Trash. blast never deletes a user's file.
@@ -390,7 +390,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Needs: U27
 - [ ] Edits: `app/`, `mac/settings/`
 - [ ] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
-- [ ] Unit: any three colors give a theme in which every word can be read
+- [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
+- [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
 - [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
 
 ### U26 Your own way

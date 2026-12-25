@@ -5,12 +5,12 @@ A launcher for macOS, written in Blood. [`docs/plan.md`](docs/plan.md) has the g
 ## Work here
 
 - Read the Blood skill first: `~/.claude/skills/blood/SKILL.md`, then `references/language.md` and `references/traps.md` beside it. `blood guide ffi` covers calls into macOS.
-- The compiler is 0.0.19, and `package.lock` takes no other. A newer one may be installed beside it, so ask for it by name: `export PATH="$HOME/.blood/toolchains/v0.0.19:$PATH"`.
+- The compiler is 0.0.23, pinned in `workspace.blood`: `export PATH="$HOME/.blood/bin:$PATH"`. To move to another one, run `blood toolchain use VERSION` and `blood pkg update`, then read `share/migrations/UPGRADE.md` in that toolchain. A Mac that has never built blast needs `blood pkg fetch` once. In a sandbox that hides `/tmp`, set `BLOOD_CACHE_DIR`.
 - While you work, run `blood test PACKAGE_FOLDER`. At the end, run `blood check`, `blood lint`, `blood test`, and `blood build blast.main -o build/blast`.
 - Several agents share one temporary folder. Before anything else, run `export TMPDIR="$(mktemp -d)"` and work only in there. Never write to or remove a folder you did not make: one agent has already deleted another's.
 - Try the app only with `build/blast start --test FOLDER`. `blast start` alone takes the person's hotkeys.
 - A package that another one uses cannot have a `main` of its own. Put test programs in `app/probes.blood`.
-- An Objective-C call written directly in `main` crashes when it runs (Blood 0.0.19). Put it in another function.
+- An Objective-C call written directly in `main` crashes when it runs (seen on Blood 0.0.19). Put it in another function.
 - Tests sit beside the code as `*_tests.blood`. Test what a user of the code can observe.
 - Baseline on an Apple M6 with U4 and U12 merged: check and build take about 1 second each, and all tests take 6 seconds cold. If you double one of them, say why.
 
