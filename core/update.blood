@@ -27,6 +27,8 @@ pub struct State {
     /// The question has rows of its own by now. Later ones for it bring them up to date.
     pub answered: bool = false
     pub ways: Ways = Ways {}
+    /// What can be done to the rows also ends something that runs, such as the app whose files go to the Trash.
+    pub ends_work: bool = false
 }
 
 pub enum Event {
@@ -153,7 +155,7 @@ priv fn State.choose(mut s: State) -> Vec<Effect> {
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return [] }
     let (key, kind) = match s.rows.get_view(picked) { .Some(r) => (r.key.clone(), r.kind), .None => return [] }
     let verb = s.ways.verbs(kind)[menu ?? 0]
-    if asks_first(kind, verb, key) {
+    if asks_first(kind, verb, key, s.ways, s.ends_work) {
         s.phase = .Asking { screen, query, picked, verb, key }
         return []
     }
@@ -162,10 +164,18 @@ priv fn State.choose(mut s: State) -> Vec<Effect> {
 
 /// Whether the person must agree before `verb` is done to `key`. Only `update` decides this, so no screen
 /// can forget to. `.Uninstall` only shows what an app leaves behind, and what moves it from there asks.
-pub fn asks_first(kind: Kind, verb: Verb, key: str) -> bool {
-    if kind != .Command { return verb is .Trash | .TrashTicked | .Delete }
-    match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false }
+///
+/// A person can do without a question whose answer blast can take back. All others are always asked, whatever `ways`
+/// says, and so is every one that also ends something that runs.
+pub fn asks_first(kind: Kind, verb: Verb, key: str, ways: Ways, ends_work: bool) -> bool {
+    if kind == .Command { return match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false } }
+    if !(verb is .Trash | .TrashTicked | .Delete) { return false }
+    ends_work || !can_be_undone(kind, verb) || !ways.unasked.contains((kind, verb))
 }
+
+/// Whether blast itself puts back what `verb` did, with ⌘Z. A note or a snippet goes to the Trash too, but only Finder
+/// brings one back from there.
+pub fn can_be_undone(kind: Kind, verb: Verb) -> bool { kind == .File && verb == .Trash || kind == .Leftover && verb == .TrashTicked }
 
 priv fn State.agree(mut s: State) -> Vec<Effect> {
     let .Asking { screen, query, picked, verb, key } = s.phase.clone() else { return [] }

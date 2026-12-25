@@ -145,11 +145,11 @@ test "an app is picked by name first, and Escape goes back to it on the list" {
     assert b.on(.Search)
 }
 
-/// What moving a file of Pen's comes to when Pen does not quit, and whether the file is still there.
-priv fn try_to_move(folder: str) -> (Result<blast.mac.trash.Outcome, Trouble>, u64) needs { blast.mac.trash.Bin, blast.mac.base.Cf, std.sys.Clock } {
+/// What moving Pen and a file of its comes to while Pen runs and does not quit, and how often it was asked to.
+priv fn try_to_move(folder: str, quits: bool) -> (Result<blast.mac.trash.Outcome, Trouble>, u64) needs { blast.mac.trash.Bin, blast.mac.base.Cf, std.sys.Clock } {
     let calls = std.sync.Shared.new_mutex<Vec<blast.mac.apps.Call>>([])
     // `Noted` has two copies of Pen that never quit.
-    let said = provide { Noted(calls.share()) } { try quit_and_trash(pen(), ["$folder/note"], true, 50_000_000) }
+    let said = provide { Noted(calls.share()) } { try quit_and_trash(pen(), [pen().path, "$folder/note"], quits, 50_000_000) }
     let asked = std.sync.Shared.with_mutex(calls) { mut v => v.len() }
     std.sync.Shared.release_mutex(move calls)
     (said, asked)
@@ -160,8 +160,30 @@ test "while an app that has to quit stays open, nothing is moved" {
         let temp = std.r#test.TempDir.with_prefix("blast")?
         defer std.r#test.TempDir.close_quiet(move temp)
         std.sys.write_text("${temp.path()}/note", "x")?
-        let (said, asked) = try_to_move(temp.path())
+        let (said, asked) = try_to_move(temp.path(), true)
         assert said is .Err(why) && why.text.contains("still open, so nothing was moved")
         assert asked == 2 && std.sys.Fs.exists("${temp.path()}/note")?
+        // Opened after the person had looked, and they were not asked: it is not even told to quit.
+        let (late, told) = try_to_move(temp.path(), false)
+        assert late is .Err(why) && why.text.contains("opened meanwhile, so nothing was moved")
+        assert told == 0 && std.sys.Fs.exists("${temp.path()}/note")?
     }
+}
+
+test "an app goes without the question once the person wants that, unless it is open" {
+    for running in [false, true] {
+        let b = in_removal(running)
+        b.wear(settings_from("[ask]\nuninstall = false\n"))
+        b.jobs = []
+        let _ = b.hear(.Key(.Return))
+        assert b.view().ask is .Some(_) == running
+        let quits: Option<bool> = .None
+        for j in b.jobs { if j is .Do { act: .Uninstall { quits: q, .. }, .. } { quits = .Some(q) } }
+        assert quits == (if running { Option<bool>.None } else { .Some(false) })
+    }
+    // Files are another question.
+    let b = in_removal(false)
+    b.wear(settings_from("[ask]\nfiles = false\n"))
+    let _ = b.hear(.Key(.Return))
+    assert b.view().ask is .Some(_)
 }
