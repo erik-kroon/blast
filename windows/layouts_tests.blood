@@ -1,0 +1,119 @@
+/// Saved layouts as text and back, and what happens when something is missing.
+namespace blast.windows
+
+fn window(pid: i32, number: u32, app: str, title: str, frame: Rect) -> Window {
+    Window { id: WindowId { pid, number }, app: "com.example.$app", app_name: app.clone(), title: title.clone(), frame }
+}
+
+/// An editor on the left half, two browser windows, and a player in a corner by hand.
+fn desk() -> Vec<Window> {
+    [
+        window(1, 11, "Editor", "main.blood", once("left-half", main_display().usable, [main_display()], 0.0))
+        window(2, 21, "Browser", "Mail", once("maximize", left_display().usable, three(), 0.0))
+        window(2, 22, "Browser", "Docs", once("top-right", main_display().usable, three(), 0.0))
+        window(3, 31, "Player", "Song", rect(900.0, 660.0, 240.0, 168.0))
+    ]
+}
+
+fn frames(a: Arranged) -> Vec<(u32, Rect)> { [(m.window.number, m.to.frame) for m in a.moves] }
+
+test "a layout survives being saved as text, and puts every window back" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    let text = layouts_text([layout.clone()])?
+    let read = layouts_from(text)?
+    assert read == [layout.clone()]
+    // The windows have moved, and the list is in another order.
+    let moved: Vec<Window> = []
+    let now = desk()
+    for i in 0..now.len() { let w = now[now.len() - 1 - i].clone(); w.frame = rect(50.0, 60.0, 333.0, 222.0); moved.push(move w) }
+    let done = arrange(read[0], moved, three(), 0.0)
+    assert done.missing == []
+    let want = desk()
+    assert done.moves.len() == want.len()
+    for w in want { assert frames(done).contains((w.id.number, w.frame)) }
+}
+
+test "a layout names positions, so it follows a new gap and display size" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    assert layout.spots[0].at == .Position { id: "window.left-half" }
+    assert layout.spots[1].at == .Position { id: "window.maximize" }
+    let bigger = Display { frame: rect(0.0, 0.0, 2000.0, 1000.0), usable: rect(0.0, 0.0, 2000.0, 1000.0), ..main_display() }
+    assert frames(arrange(layout, desk(), [bigger, left_display()], 10.0)).contains((11u32, rect(10.0, 10.0, 985.0, 980.0)))
+}
+
+test "a layout keeps a title only where an app has several windows" {
+    assert [s.title.clone() for s in capture("Work", desk(), three(), 0.0).spots] == ["", "Mail", "Docs", ""]
+}
+
+test "titles that changed still fill every spot once" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    let now = desk()
+    now[1].title = "Calendar"
+    let got = frames(arrange(layout, now, three(), 0.0))
+    // Docs is found by its title, so Calendar takes the spot that Mail had.
+    assert got.contains((22u32, desk()[2].frame))
+    assert got.contains((21u32, desk()[1].frame))
+}
+
+test "an app that is missing is named, and the others still move" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    let done = arrange(layout, [desk()[0].clone(), desk()[1].clone()], three(), 0.0)
+    assert [m.window.number for m in done.moves] == [11u32, 21]
+    assert done.missing == [.App { name: "Browser" }, .App { name: "Player" }]
+    assert done.missing[1].says() == "Player has no window to place"
+}
+
+test "windows of a missing display take the same part of the main one, and it is named once" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    let now = desk()
+    // macOS moved it to the display that is left.
+    now[1].frame = upper_display().usable
+    let done = arrange(layout, now, [main_display(), upper_display()], 0.0)
+    assert frames(done).contains((21u32, main_display().usable))
+    assert done.missing == [.Display { name: "Studio" }]
+}
+
+test "a display that came back with another ID is known by its name" {
+    let layout = capture("Work", desk(), three(), 0.0)
+    let done = arrange(layout, desk(), [main_display(), Display { id: "other-port", ..left_display() }], 0.0)
+    assert done.missing == []
+    assert frames(done).contains((21u32, left_display().usable))
+}
+
+test "displays without an ID are told apart by name" {
+    let displays = [Display { id: "", ..main_display() }, Display { id: "", ..left_display() }]
+    let layout = capture("Work", desk(), displays, 0.0)
+    assert frames(arrange(layout, desk(), displays, 0.0)).contains((21u32, left_display().usable))
+}
+
+test "minimized and full-screen windows are left alone" {
+    let now = desk()
+    now[0].minimized = true
+    now[3].full_screen = true
+    assert capture("Work", now, three(), 0.0).spots.len() == 2
+    let done = arrange(capture("Work", desk(), three(), 0.0), now, three(), 0.0)
+    assert [m.window.number for m in done.moves] == [21u32, 22]
+    assert done.missing == [.App { name: "Editor" }, .App { name: "Player" }]
+}
+
+test "a window under the Dock or over an edge is saved as one that shows" {
+    let hidden = window(5, 51, "Low", "", rect(1100.0, 880.0, 300.0, 200.0))
+    let layout = capture("Low", [hidden.clone()], [main_display()], 0.0)
+    assert layouts_from(layouts_text([layout.clone()])?)? == [layout.clone()]
+    assert frames(arrange(layout, [hidden], [main_display()], 0.0)) == [(51u32, rect(900.0, 670.0, 300.0, 200.0))]
+}
+
+fn trouble(text: str) -> str { try { let _ = layouts_from(text)?; "" } catch { BadLayouts { why } => why } }
+
+test "text that is not a layout is refused with the reason" {
+    let good = layouts_text([capture("Work", desk(), three(), 0.0)])?
+    assert trouble(good) == ""
+    assert trouble("") == "this is not a list of layouts"
+    assert trouble(good[..good.len() / 2]) == "this is not a list of layouts"
+    assert trouble(good.replace("window.left-half", "window.sideways")) == "Work: the place for Editor is not one blast knows"
+    // A command, but not a place.
+    assert trouble(good.replace("window.left-half", "window.larger")) == "Work: the place for Editor is not one blast knows"
+    assert layouts_from("[]")? == []
+    // Written by hand, without the title.
+    assert trouble(good.replace("\"title\": \"\",", "")) == ""
+}

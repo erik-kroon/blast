@@ -1,0 +1,174 @@
+/// Saved layouts: which app's window goes where, on which display, as data and as text.
+///
+/// What happens when something is missing:
+/// - The app is not running, or has fewer windows than the layout: that spot is skipped and named in
+///   `Arranged.missing`. Nothing is opened, and the other spots still apply.
+/// - The display is not connected: a display with the same name takes its place, since macOS can give one
+///   display a new ID on another port. Otherwise the window takes the same part of the main display, and
+///   the display is named in `Arranged.missing`.
+/// - Minimized and full-screen windows are left as they are, and do not fill a spot.
+namespace blast.windows
+
+@derive(Eq, Show, std.Json)
+pub enum At {
+    /// A `window.*` command, so the window follows a change of gap or display size.
+    Position { id: str }
+    /// Shares of the display's usable part, from 0 to 1.
+    Part { share: Rect }
+}
+
+/// Where one window goes.
+@derive(Eq, Show, std.Json)
+pub struct Spot {
+    /// The app's bundle ID.
+    pub app: str
+    pub app_name: str
+    /// Only when the app has several windows in the layout, to tell them apart.
+    pub title: str = ""
+    pub display: str
+    pub display_name: str
+    pub at: At
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Layout { pub name: str, pub spots: Vec<Spot> }
+
+pub struct Move { pub window: WindowId, pub from: Rect, pub to: Placement, pub tiled: Option<Tiled> }
+
+@derive(Eq, Show)
+pub enum Missing {
+    /// No window of this app is free.
+    App { name: str }
+    /// Not connected. Its windows went to the main display.
+    Display { name: str }
+}
+
+pub struct Arranged { pub moves: Vec<Move>, pub missing: Vec<Missing> }
+
+/// The text is not a list of layouts. The layouts that were in use stay in use.
+@derive(Eq, Show)
+pub struct BadLayouts { pub why: str }
+
+/// The windows as they are now, as a layout.
+pub fn capture(name: str, windows: [Window], displays: [Display], gap: f64) -> Layout {
+    let spots: Vec<Spot> = []
+    for w in windows {
+        if !placeable(w) { continue }
+        let .Some(home) = home_of(w.frame, displays) else { continue }
+        let several = false
+        for other in windows { if placeable(other) && other.app == w.app && !(other.id == w.id) { several = true } }
+        spots.push(Spot {
+            app: w.app.clone()
+            app_name: w.app_name.clone()
+            title: if several { w.title.clone() } else { "" }
+            display: displays[home].id.clone()
+            display_name: displays[home].name.clone()
+            at: at_of(w.frame, displays[home], gap)
+        })
+    }
+    Layout { name: name.clone(), spots }
+}
+
+/// Which window goes where. A window with the spot's title is taken first, then the app's next one from
+/// front to back, since titles change with every page and document.
+pub fn arrange(layout: Layout, windows: [Window], displays: [Display], gap: f64) -> Arranged {
+    let out = Arranged { moves: [], missing: [] }
+    if displays.len() == 0 { return out }
+    let taken: Vec<bool> = [!placeable(w) for w in windows]
+    let picks: Vec<Option<u64>> = [.None for _ in layout.spots]
+    for by_title in [true, false] {
+        for s in 0..layout.spots.len() {
+            if picks[s] is .Some(_) { continue }
+            let spot = layout.spots.get_view(s)
+            let .Some(spot) = spot else { continue }
+            if by_title && spot.title == "" { continue }
+            for i in 0..windows.len() {
+                if taken[i] || windows[i].app != spot.app || (by_title && windows[i].title != spot.title) { continue }
+                picks[s] = .Some(i)
+                taken[i] = true
+                break
+            }
+        }
+    }
+    for s in 0..layout.spots.len() {
+        let .Some(spot) = layout.spots.get_view(s) else { continue }
+        let .Some(i) = picks[s] else { out.miss(.App { name: spot.app_name.clone() }); continue }
+        let on = match display_for(spot, displays) {
+            .Some(d) => d
+            .None => { out.miss(.Display { name: spot.display_name.clone() }); main_of(displays) }
+        }
+        let .Some((to, tiled)) = placed(spot.at, displays[on], gap) else { continue }
+        out.moves.push(Move { window: windows[i].id, from: windows[i].frame, to, tiled })
+    }
+    out
+}
+
+priv fn Arranged.miss(mut a: Arranged, move m: Missing) { if !a.missing.contains(m) { a.missing.push(m) } }
+
+pub fn Missing.says(m: Missing) -> str {
+    match m {
+        .App { name } => "$name has no window to place"
+        .Display { name } => "$name is not connected, so its windows are on the main display"
+    }
+}
+
+/// Layouts as JSON that a person can read and edit.
+pub fn layouts_text(layouts: Vec<Layout>) -> str fails { BadLayouts } {
+    try { std.json.format_pretty(std.json.encode(layouts))? } catch { std.json.Bad { .. } => fail BadLayouts { why: "a layout holds a number that cannot be written" } }
+}
+
+pub fn layouts_from(text: str) -> Vec<Layout> fails { BadLayouts } {
+    let layouts = try { std.json.decode<Vec<Layout>>(text)? } catch { std.json.Bad { .. } => fail BadLayouts { why: "this is not a list of layouts" } }
+    for l in layouts {
+        for s in l.spots {
+            let ok = match s.at {
+                .Position { id } => is_part(id)
+                .Part { share } => is_share(share.x, share.w) && is_share(share.y, share.h)
+            }
+            if !ok { fail BadLayouts { why: "${l.name}: the place for ${s.app_name} is not one blast knows" } }
+        }
+    }
+    layouts
+}
+
+/// Allows for the last digit of a share that was worked out from points.
+priv fn is_share(at: f64, size: f64) -> bool { at >= 0.0 && size > 0.0 && at + size <= 1.000001 }
+
+/// A window that a layout can move.
+priv fn placeable(w: Window) -> bool { !w.minimized && !w.full_screen }
+
+/// Whether a command names a part of the display, and not a change to where the window is.
+priv fn is_part(id: str) -> bool { position(id) is .Some(.Tile { .. } | .Half { .. }) }
+
+priv fn at_of(r: Rect, d: Display, gap: f64) -> At {
+    for p in positions() {
+        if (Tiled { how: p.how }).on(d, gap) is .Some(put) && put.frame.near(r) { return .Position { id: p.id.clone() } }
+    }
+    // A window may hang over an edge or under the Dock. It comes back whole.
+    let u = d.usable
+    let in_view = Rect { w: std.f64.min(r.w, u.w), h: std.f64.min(r.h, u.h), ..r }.moved_into(u)
+    .Part { share: Rect { x: (in_view.x - u.x) / u.w, y: (in_view.y - u.y) / u.h, w: in_view.w / u.w, h: in_view.h / u.h } }
+}
+
+priv fn placed(at: At, d: Display, gap: f64) -> Option<(Placement, Option<Tiled>)> {
+    match at {
+        .Position { id } => {
+            let .Some(how) = position(id) else { return .None }
+            let tiled = Tiled { how }
+            let .Some(to) = tiled.on(d, gap) else { return .None }
+            .Some((to, .Some(tiled)))
+        }
+        .Part { share } => {
+            let u = d.usable
+            let frame = Rect { x: u.x + share.x * u.w, y: u.y + share.y * u.h, w: share.w * u.w, h: share.h * u.h }.rounded()
+            .Some((Placement { frame, within: u }, .None))
+        }
+    }
+}
+
+priv fn display_for(spot: Spot, displays: [Display]) -> Option<u64> {
+    // macOS gives a virtual display no ID.
+    if spot.display != "" { for i in 0..displays.len() { if displays[i].id == spot.display { return .Some(i) } } }
+    for i in 0..displays.len() { if displays[i].name == spot.display_name { return .Some(i) } }
+    .None
+}

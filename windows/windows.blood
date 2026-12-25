@@ -1,4 +1,99 @@
+/// Rectangles, displays and windows as numbers.
+///
+/// Every rectangle is in points from the top left of the main display, down the page, as Accessibility
+/// measures. A display to the left of the main one or above it has negative coordinates. AppKit measures
+/// up from the bottom left: `flipped` is the only place that changes one into the other.
 namespace blast.windows
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U9"
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub struct Display {
+    /// macOS's lasting name for it, the same after a restart.
+    pub id: str
+    pub name: str
+    pub frame: Rect
+    /// Without the menu bar and the Dock.
+    pub usable: Rect
+}
+
+/// One window for as long as it is open. `number` is the window server's, or 0 when it gave none.
+@derive(Copy, Eq, Show)
+pub struct WindowId { pub pid: i32, pub number: u32 }
+
+@derive(Eq, Show)
+pub struct Window {
+    pub id: WindowId
+    /// The app's bundle ID, `com.apple.Safari`.
+    pub app: str
+    pub app_name: str
+    pub title: str
+    pub frame: Rect
+    pub minimized: bool = false
+    pub full_screen: bool = false
+}
+
+/// How far off a window may be and still count as in place. Apps round sizes to their own grid.
+pub const SLACK: f64 = 2.0
+
+/// `r` turned over between AppKit's coordinates and Accessibility's; the same step both ways.
+/// `main_height` is the height of the main display, never of the display that `r` is on.
+pub fn flipped(r: Rect, main_height: f64) -> Rect { Rect { y: main_height - (r.y + r.h), ..r } }
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+
+/// Whether every edge is within `SLACK` of `other`'s.
+pub fn Rect.near(r: Rect, other: Rect) -> bool {
+    close(r.x, other.x) && close(r.y, other.y) && close(r.right(), other.right()) && close(r.bottom(), other.bottom())
+}
+
+/// Whether `r` lies in `outer`, give or take half a point.
+pub fn Rect.inside(r: Rect, outer: Rect) -> bool {
+    r.x >= outer.x - 0.5 && r.y >= outer.y - 0.5 && r.right() <= outer.right() + 0.5 && r.bottom() <= outer.bottom() + 0.5
+}
+
+/// Moved to lie inside `outer`, never resized. One that is too big keeps its top left corner there.
+pub fn Rect.moved_into(r: Rect, outer: Rect) -> Rect {
+    Rect { x: held(r.x, r.w, outer.x, outer.right()), y: held(r.y, r.h, outer.y, outer.bottom()), ..r }
+}
+
+/// The display that shows most of `r`, or the main one when none shows any. `None` without displays.
+pub fn home_of(r: Rect, displays: [Display]) -> Option<u64> {
+    if displays.len() == 0 { return .None }
+    let (best, most): (u64, f64) = (main_of(displays), 0.0)
+    for i in 0..displays.len() {
+        let shown = overlap(r, displays[i].frame)
+        if shown > most { best = i; most = shown }
+    }
+    .Some(best)
+}
+
+/// The main display is the one every coordinate is measured from.
+fn main_of(displays: [Display]) -> u64 {
+    for i in 0..displays.len() { if displays[i].frame.x == 0.0 && displays[i].frame.y == 0.0 { return i } }
+    0
+}
+
+fn overlap(a: Rect, b: Rect) -> f64 {
+    let w = std.f64.min(a.right(), b.right()) - std.f64.max(a.x, b.x)
+    let h = std.f64.min(a.bottom(), b.bottom()) - std.f64.max(a.y, b.y)
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+fn close(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= SLACK }
+
+/// Where `size` points at `at` start once moved between `lo` and `hi`.
+fn held(at: f64, size: f64, lo: f64, hi: f64) -> f64 { std.f64.max(std.f64.min(at, hi - size), lo) }
+
+fn Rect.inset(r: Rect, by: f64) -> Rect { Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by } }
+
+/// Rounds the edges, not the size, so two windows that share an edge still share it.
+fn Rect.rounded(r: Rect) -> Rect {
+    let (x, y) = (whole(r.x), whole(r.y))
+    Rect { x, y, w: whole(r.right()) - x, h: whole(r.bottom()) - y }
+}
+
+/// Rounds a half up even below zero. Rounding away from zero would make a gap one point wider on a
+/// display to the left of the main one.
+fn whole(n: f64) -> f64 { std.f64.floor(n + 0.5) }

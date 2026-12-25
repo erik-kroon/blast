@@ -1,0 +1,120 @@
+/// What this package asks macOS for, as one service. `Access.Live` is the real thing; the tests stand in
+/// for it with apps that refuse, answer late, hang and vanish.
+///
+/// A question to another app waits for that app, so each one says how long it may take, and an app that
+/// hangs costs that long and no more. Call everything here on a worker except `displays`.
+namespace blast.mac.access
+
+/// An app, a window or a control of another app. It lasts until its pool closes.
+@derive(Copy, Eq) @repr(transparent)
+pub struct Element { priv raw: u64 }
+
+@derive(Copy)
+pub struct Pool { priv held: Option<blast.mac.base.Ref> }
+
+/// What an attribute holds.
+@derive(Eq)
+pub enum Value {
+    /// The app has no such attribute, or it is empty.
+    Nothing
+    Text(str)
+    Flag(bool)
+    Point { x: f64, y: f64 }
+    Size { w: f64, h: f64 }
+    /// Counted in UTF-16 units.
+    Range { from: u64, count: u64 }
+    One(Element)
+    Many(Vec<Element>)
+}
+
+@derive(Eq)
+pub struct App {
+    pub pid: i32
+    /// The bundle ID, `com.apple.Safari`.
+    pub id: str
+    pub name: str
+}
+
+/// One process, as far as finding a terminal's shell needs it.
+@derive(Eq)
+pub struct Process {
+    pub pid: i32
+    pub parent: i32
+    pub group: i32
+    /// The terminal device it is on, or `NO_TTY`.
+    pub tty: u32
+    /// The process group that has that terminal's keyboard.
+    pub front_group: i32
+    pub name: str
+}
+
+pub const NO_TTY: u32 = 0xffff_ffff
+
+/// Why a call did not do what it was asked.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// The person has not given blast the Accessibility permission.
+    NotAllowed
+    NoWindow
+    /// The window or its app closed meanwhile.
+    Gone
+    /// The app did not answer in time.
+    Silent
+    /// The app does not let this window do that.
+    Unwilling
+    FullScreen
+    OneDisplay
+    NoDisplay
+    NeverMoved
+    /// Not a `window.*` command.
+    Unknown
+}
+
+pub fn Refused.says(r: Refused) -> str {
+    match r {
+        .NotAllowed => "blast needs the Accessibility permission: System Settings, Privacy & Security, Accessibility"
+        .NoWindow => "There is no window in front"
+        .Gone => "That window is gone"
+        .Silent => "The app did not answer"
+        .Unwilling => "The app does not allow that for this window"
+        .FullScreen => "That window is in full screen"
+        .OneDisplay => "There is only one display"
+        .NoDisplay => "macOS lists no display"
+        .NeverMoved => "blast has not moved this window"
+        .Unknown => "blast has no such window command"
+    }
+}
+
+/// Every `wait` is in nanoseconds.
+pub shareable service Access {
+    /// Whether blast has the permission. Never asks for it.
+    fn allowed() -> bool
+    /// Has macOS show its own question about the permission. Only for when the person asks for it.
+    fn ask()
+    /// The app in front that is not blast. Needs no permission.
+    fn front() -> Option<App>
+    /// The running apps that show in the Dock, without blast.
+    fn apps() -> Vec<App>
+    /// Every display. AppKit keeps them on the main thread, so call this there and hand them on.
+    fn displays() -> Vec<blast.windows.Display>
+    /// Every element belongs to the pool that was open when it was read.
+    fn open() -> Pool
+    fn close(pool: Pool)
+    fn app(pid: i32) -> Option<Element>
+    /// The named attributes in the same order, in one question to the app.
+    fn read(e: Element, names: [str], wait: u64) -> Vec<Value> fails { Refused }
+    fn write(e: Element, name: str, value: Value, wait: u64) fails { Refused }
+    fn can_write(e: Element, name: str, wait: u64) -> bool fails { Refused }
+    fn act(e: Element, action: str, wait: u64) fails { Refused }
+    /// The window server's number for a window, or 0.
+    fn number(e: Element, wait: u64) -> u32
+    fn activate(pid: i32) -> bool
+    fn voice_over() -> bool
+    fn processes() -> Vec<Process>
+    /// The app macOS holds responsible for a process, which outlives the process's parents.
+    fn responsible(pid: i32) -> i32
+    /// The folder a process works in.
+    fn folder(pid: i32) -> Option<str>
+    /// When a program last read from this terminal, in nanoseconds since 1970: when it was last typed in.
+    fn typed(tty: u32) -> u64
+}

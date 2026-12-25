@@ -1,0 +1,102 @@
+/// Where the person was when they opened blast: the front app, the folder its front window is about, and the
+/// selected text. It is read once and handed to the caller. Nothing here saves it, logs it, or can print it.
+namespace blast.mac.access
+
+/// The most that reading it may take, all together.
+pub const CONTEXT_NS: u64 = 50_000_000
+/// The app's share for its window and document. The shell's folder needs no answer from the app, so an app
+/// that hangs leaves time for it.
+priv const DOCUMENT_NS: u64 = 30_000_000
+/// Kept back for the work after the last answer.
+priv const REST_NS: u64 = 5_000_000
+/// A longer selection is a document and not something to search for. In UTF-16 units.
+pub const MOST_SELECTED: u64 = 100_000
+
+pub struct Seen {
+    pub context: blast.core.Context
+    /// The front app, for doing something to it later.
+    pub pid: Option<i32>
+    /// Why the folder or the selection may be missing: `.NotAllowed`, or `.Silent` when time ran out.
+    pub trouble: Option<Refused>
+}
+
+/// What is known within `CONTEXT_NS`. Without the permission that is the app, and a terminal's folder.
+pub fn context() -> Seen needs { Access, std.sys.Clock, std.sys.Fs } {
+    let began = std.sys.Clock.now()
+    let out = Seen { context: blast.core.Context {}, pid: .None, trouble: .None }
+    let pool = Access.open()
+    defer Access.close(pool)
+    let .Some(app) = Access.front() else { return out }
+    out.context.app = app.name.clone()
+    out.pid = .Some(app.pid)
+    let focused: Option<Element> = .None
+    if Access.allowed() {
+        try {
+            let (document, control) = document_of(app.pid, Limit { until: began + DOCUMENT_NS, each: DOCUMENT_NS })?
+            focused = control
+            out.context.folder = folder_of(document)
+        } catch { why => out.trouble = .Some(why) }
+    } else { out.trouble = .Some(.NotAllowed) }
+    if out.context.folder is .None { out.context.folder = shell_folder(app.pid) }
+    if focused is .Some(control) {
+        // An app that already failed to answer is not asked again.
+        if out.trouble is .None {
+            let l = Limit { until: began + CONTEXT_NS - REST_NS, each: CONTEXT_NS }
+            try { out.context.selection = selected_in(control, l)? } catch { why => out.trouble = .Some(why) }
+        }
+    }
+    out
+}
+
+/// The front window's `AXDocument`, or nothing, and the control that has the keyboard.
+priv fn document_of(pid: i32, l: Limit) -> (str, Option<Element>) needs { Access, std.sys.Clock } fails { Refused } {
+    let app = app_element(pid)?
+    let v = Access.read(app, ["AXFocusedWindow", "AXMainWindow", "AXWindows", "AXFocusedUIElement"], l.wait()?)?
+    let control = element_in(v, 3)
+    let windows = candidates(v)
+    if windows.len() == 0 { return ("", control) }
+    (text_in(Access.read(windows[0], ["AXDocument"], l.wait()?)?, 0), control)
+}
+
+/// The selected text, never from a password field.
+fn selected_in(control: Element, l: Limit) -> Option<str> needs { Access, std.sys.Clock } fails { Refused } {
+    let v = Access.read(control, ["AXRole", "AXSubrole", "AXSelectedTextRange"], l.wait()?)?
+    if text_in(v, 0) == "AXSecureTextField" || text_in(v, 1) == "AXSecureTextField" { return .None }
+    if v.len() > 2 && v[2] is .Range { count, .. } { if count == 0 || count > MOST_SELECTED { return .None } }
+    let text = text_in(Access.read(control, ["AXSelectedText"], l.wait()?)?, 0)
+    // Web pages and some editors give no range, so the length is checked here too.
+    if text.trim_view().is_empty() || text.len() > MOST_SELECTED * 3 { .None } else { .Some(text) }
+}
+
+/// Folders that Finder shows as one file.
+priv const BUNDLES: [str; 4] = [".xcodeproj", ".xcworkspace", ".playground", ".rtfd"]
+
+/// The folder that a window's document is in, or that the document is. `AXDocument` is a file address in
+/// AppKit apps, and may be a plain path. `None` when it is a web page, or a path that is not on this Mac,
+/// such as a remote shell's.
+fn folder_of(document: str) -> Option<str> needs { std.sys.Fs } {
+    let path = path_of(document)
+    if !path.starts_with("/") { return .None }
+    while path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let whole = true
+    for b in BUNDLES { if path.ends_with(b) { whole = false } }
+    if whole && is_folder(path, document.ends_with("/")) { return .Some(path.clone()) }
+    let parent = std.path.parent(path) ?? "/"
+    if is_folder(parent, true) { .Some(parent) } else { .None }
+}
+
+/// `file://host/a%20b` as `/a b`.
+priv fn path_of(document: str) -> str {
+    if !document.starts_with("file://") { return document.clone() }
+    let rest: view str = document["file://".len()..]
+    let from = rest.find("/") ?? rest.len()
+    let .Ok(bytes) = (try std.enc.percent_decode_bytes(rest[from..])) else { return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// Asks the disk, but not a network or removable one, which can take seconds to answer: there `guess` holds.
+priv fn is_folder(path: str, guess: bool) -> bool needs { std.sys.Fs } {
+    if path.starts_with("/Volumes/") { return guess }
+    // The dot makes a link count as the folder it leads to.
+    try { std.sys.Fs.stat("$path/.")?.kind is std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}

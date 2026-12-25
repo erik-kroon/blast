@@ -1,0 +1,312 @@
+/// A stand-in for macOS and its apps. Every question takes its app's time on the test clock, and each app
+/// can misbehave the way real ones do.
+namespace blast.mac.access
+
+@derive(Copy) struct Extent { w: f64, h: f64 }
+
+struct FakeWindow {
+    number: u32
+    title: str = ""
+    subrole: str = "AXStandardWindow"
+    role: str = "AXWindow"
+    frame: blast.windows.Rect
+    minimized: bool = false
+    full_screen: bool = false
+    /// It is never smaller or larger than this.
+    least: Extent = Extent { w: 0.0, h: 0.0 }
+    most: Extent = Extent { w: 100_000.0, h: 100_000.0 }
+    /// It rounds its size down to this, as a terminal does to whole letters.
+    grid: f64 = 1.0
+    movable: bool = true
+    sizable: bool = true
+    /// It says it can move, and does not.
+    pinned: bool = false
+    /// It takes a size and says it did not.
+    denies: bool = false
+    /// It keeps its bottom edge as it is resized.
+    from_bottom: bool = false
+    has_full_screen: bool = true
+    /// Moves that were answered and have not happened yet: when, and the frame then.
+    due: Vec<(u64, blast.windows.Rect)> = []
+    document: str = ""
+}
+
+struct FakeApp {
+    app: App
+    windows: Vec<FakeWindow> = []
+    /// For each answer.
+    slow: u64 = 0
+    hung: bool = false
+    /// It hangs after this many answers.
+    answers: u64 = 1_000_000
+    /// It moves its windows this long after it answered.
+    late: u64 = 0
+    /// How many more questions it answers before its windows are gone.
+    lives: u64 = 1_000_000
+    /// It animates while `AXEnhancedUserInterface` is on, so a move only gets halfway.
+    enhanced: bool = false
+    refuses_front: bool = false
+    /// It says which window has the keyboard.
+    tells_focus: bool = true
+    /// The control with the keyboard.
+    role: str = "AXTextArea"
+    subrole: str = ""
+    selected: str = ""
+    gives_range: bool = true
+}
+
+struct World {
+    allowed: bool = true
+    /// `allowed` still says yes, and every question fails.
+    revoked: bool = false
+    asked: u64 = 0
+    front: i32 = 0
+    apps: Vec<FakeApp> = []
+    displays: Vec<blast.windows.Display> = []
+    voice_over: bool = false
+    processes: Vec<Process> = []
+    folders: Vec<(i32, str)> = []
+    typed: Vec<(u32, u64)> = []
+    held_by: Vec<(i32, i32)> = []
+    /// Every write and action, in order.
+    done: Vec<str> = []
+    questions: u64 = 0
+    pools: i64 = 0
+}
+
+/// Reaches into the stand-in from a test.
+shareable service Desk {
+    fn change(f: (mut World) -> ())
+    fn done() -> Vec<str>
+    fn questions() -> u64
+    fn asked() -> u64
+    fn pools() -> i64
+    fn frame(number: u32) -> blast.windows.Rect
+    fn window(number: u32) -> FakeWindow
+}
+
+const APP: u64 = 1_000_000
+const CONTROL: u64 = 999_999
+const BUTTONS: u64 = 500_000
+
+/// An app's element is its pid in millions; a window adds its number, and its green button half a million.
+fn element_for(pid: i32, part: u64) -> Element { Element { raw: pid.to_u64() * APP + part } }
+
+layer Access.Fake(move world: Shared<Mutex<World>>): Access, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn allowed() -> bool { Shared.with_mutex(world) { w => w.allowed } }
+    fn ask() { Shared.with_mutex(world) { w => w.asked += 1 } }
+    fn front() -> Option<App> { Shared.with_mutex(world) { w => w.front_app() } }
+    fn apps() -> Vec<App> { Shared.with_mutex(world) { w => [a.app.clone() for a in w.apps] } }
+    fn displays() -> Vec<blast.windows.Display> { Shared.with_mutex(world) { w => w.displays.clone() } }
+    fn open() -> Pool { Shared.with_mutex(world) { w => w.pools += 1 }; Pool { held: .None } }
+    fn close(_pool: Pool) { Shared.with_mutex(world) { w => w.pools -= 1 } }
+    fn app(pid: i32) -> Option<Element> { .Some(element_for(pid, 0)) }
+    fn read(e: Element, names: [str], wait: u64) -> Vec<Value> fails { Refused } {
+        charge(world, e, wait)?
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(world) { w => w.answer(e, names, now)? }
+    }
+    fn write(e: Element, name: str, value: Value, wait: u64) fails { Refused } {
+        charge(world, e, wait)?
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(world) { w => w.take(e, name, value, now)? }
+    }
+    fn can_write(e: Element, name: str, wait: u64) -> bool fails { Refused } {
+        charge(world, e, wait)?
+        Shared.with_mutex(world) { w => match w.window_at(e) { .Some((a, i)) => if name == "AXSize" { w.apps[a].windows[i].sizable } else { w.apps[a].windows[i].movable }, .None => false } }
+    }
+    fn act(e: Element, action: str, wait: u64) fails { Refused } {
+        charge(world, e, wait)?
+        Shared.with_mutex(world) { w => w.press(e, action)? }
+    }
+    fn number(e: Element, _wait: u64) -> u32 { (e.raw % APP).to_u32() }
+    fn activate(pid: i32) -> bool { Shared.with_mutex(world) { w => w.done.push("activate $pid"); w.front = pid }; true }
+    fn voice_over() -> bool { Shared.with_mutex(world) { w => w.voice_over } }
+    fn processes() -> Vec<Process> { Shared.with_mutex(world) { w => w.processes.clone() } }
+    fn responsible(pid: i32) -> i32 { Shared.with_mutex(world) { w => pair_of(w.held_by, pid) ?? pid } }
+    fn folder(pid: i32) -> Option<str> { Shared.with_mutex(world) { w => pair_of(w.folders, pid) } }
+    fn typed(tty: u32) -> u64 { Shared.with_mutex(world) { w => pair_of(w.typed, tty) ?? 0 } }
+    fn change(f: (mut World) -> ()) { Shared.with_mutex(world) { w => f(mut w) } }
+    fn done() -> Vec<str> { Shared.with_mutex(world) { w => w.done.clone() } }
+    fn questions() -> u64 { Shared.with_mutex(world) { w => w.questions } }
+    fn asked() -> u64 { Shared.with_mutex(world) { w => w.asked } }
+    fn pools() -> i64 { Shared.with_mutex(world) { w => w.pools } }
+    fn frame(number: u32) -> blast.windows.Rect { Shared.with_mutex(world) { w => w.find_number(number).frame } }
+    fn window(number: u32) -> FakeWindow { Shared.with_mutex(world) { w => w.find_number(number) } }
+}
+
+fn pair_of<K: Eq, V: std.Clone>(pairs: Vec<(K, V)>, key: K) -> Option<V> {
+    for p in pairs { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// Takes the app's time for one answer, or the caller's patience if that is shorter.
+fn charge(world: Shared<Mutex<World>>, e: Element, wait: u64) needs { std.sys.Clock.TestControl } fails { Refused } {
+    let (takes, gone, allowed) = Shared.with_mutex(world) { w => w.cost(e) }
+    if !allowed { fail .NotAllowed }
+    if takes > wait {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: wait.to_i64() })
+        fail .Silent
+    }
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: takes.to_i64() })
+    if gone { fail .Gone }
+}
+
+/// How long the app takes for its next answer, whether what was asked about is gone, and the permission.
+fn World.cost(mut w: World, e: Element) -> (u64, bool, bool) {
+    w.questions += 1
+    let pid = (e.raw / APP).to_i32()
+    let allowed = w.allowed && !w.revoked
+    for a in mut w.apps {
+        if a.app.pid != pid { continue }
+        if a.hung || a.answers == 0 { return (std.u64.MAX, false, allowed) }
+        a.answers -= 1
+        if a.lives == 0 { return (a.slow, true, allowed) }
+        a.lives -= 1
+        return (a.slow, false, allowed)
+    }
+    (0, true, allowed)
+}
+
+fn World.front_app(w: World) -> Option<App> {
+    for a in w.apps { if a.app.pid == w.front { return .Some(a.app.clone()) } }
+    .None
+}
+
+fn World.app_at(w: World, e: Element) -> Option<u64> {
+    for i in 0..w.apps.len() { if w.apps[i].app.pid.to_u64() == e.raw / APP { return .Some(i) } }
+    .None
+}
+
+fn World.window_at(w: World, e: Element) -> Option<(u64, u64)> {
+    let .Some(a) = w.app_at(e) else { return .None }
+    let part = e.raw % APP
+    for i in 0..w.apps[a].windows.len() { if w.apps[a].windows[i].number.to_u64() == part { return .Some((a, i)) } }
+    .None
+}
+
+fn World.find_number(w: World, number: u32) -> FakeWindow {
+    for a in w.apps { for x in a.windows { if x.number == number { return x.clone() } } }
+    FakeWindow { number: 0, frame: blast.windows.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+}
+
+fn FakeWindow.catch_up(mut x: FakeWindow, now: u64) {
+    for d in x.due { if d.0 <= now { x.frame = d.1 } }
+    x.due.retain { d => d.0 > now }
+}
+
+fn World.answer(mut w: World, e: Element, names: [str], now: u64) -> Vec<Value> fails { Refused } {
+    let .Some(a) = w.app_at(e) else { fail .Gone }
+    let pid = w.apps[a].app.pid
+    let out: Vec<Value> = []
+    if w.window_at(e) is .Some((_, i)) { w.apps[a].windows[i].catch_up(now) }
+    for name in names {
+        let v: Value = if e.raw % APP == 0 { w.apps[a].attribute(pid, name) } else if e.raw % APP == CONTROL { w.apps[a].control(name) } else if w.window_at(e) is .Some((_, i)) { w.apps[a].windows[i].attribute(pid, name) } else { fail .Gone }
+        out.push(move v)
+    }
+    out
+}
+
+fn FakeApp.attribute(a: FakeApp, pid: i32, name: str) -> Value {
+    match name {
+        "AXWindows" => .Many([element_for(pid, x.number.to_u64()) for x in a.windows])
+        "AXFocusedWindow" => if a.windows.len() > 0 && a.tells_focus { .One(element_for(pid, a.windows[0].number.to_u64())) } else { .Nothing }
+        "AXFocusedUIElement" => .One(element_for(pid, CONTROL))
+        "AXEnhancedUserInterface" => .Flag(a.enhanced)
+        _ => .Nothing
+    }
+}
+
+fn FakeApp.control(a: FakeApp, name: str) -> Value {
+    match name {
+        "AXRole" => .Text(a.role.clone())
+        "AXSubrole" => .Text(a.subrole.clone())
+        "AXSelectedTextRange" => if a.gives_range { .Range { from: 0, count: a.selected.len() } } else { .Nothing }
+        "AXSelectedText" => .Text(a.selected.clone())
+        _ => .Nothing
+    }
+}
+
+fn FakeWindow.attribute(x: FakeWindow, pid: i32, name: str) -> Value {
+    match name {
+        "AXRole" => .Text(x.role.clone())
+        "AXSubrole" => .Text(x.subrole.clone())
+        "AXTitle" => .Text(x.title.clone())
+        "AXPosition" => .Point { x: x.frame.x, y: x.frame.y }
+        "AXSize" => .Size { w: x.frame.w, h: x.frame.h }
+        "AXMinimized" => .Flag(x.minimized)
+        "AXFullScreen" => if x.has_full_screen { .Flag(x.full_screen) } else { .Nothing }
+        "AXFullScreenButton" => .One(element_for(pid, BUTTONS + x.number.to_u64()))
+        "AXDocument" => if x.document == "" { .Nothing } else { .Text(x.document.clone()) }
+        _ => .Nothing
+    }
+}
+
+fn World.take(mut w: World, e: Element, name: str, value: Value, now: u64) fails { Refused } {
+    let .Some(a) = w.app_at(e) else { fail .Gone }
+    if e.raw % APP == 0 {
+        if name == "AXEnhancedUserInterface" { w.apps[a].enhanced = value == .Flag(true); w.done.push("enhanced ${if w.apps[a].enhanced { "on" } else { "off" }}"); return }
+        if name == "AXFrontmost" && !w.apps[a].refuses_front { w.front = w.apps[a].app.pid; w.done.push("front ${w.front}"); return }
+        fail .Unwilling
+    }
+    let .Some((_, i)) = w.window_at(e) else { fail .Gone }
+    let displays = w.displays.clone()
+    let (late, half) = (w.apps[a].late, w.apps[a].enhanced)
+    w.apps[a].windows[i].catch_up(now)
+    let x = w.apps[a].windows[i].clone()
+    let from = if x.due.len() > 0 { x.due[x.due.len() - 1].1 } else { x.frame }
+    let to = from
+    match value {
+        .Flag(on) => {
+            if name == "AXMinimized" { x.minimized = on } else if name == "AXFullScreen" { if !x.has_full_screen { fail .Unwilling }; x.full_screen = on } else if name != "AXMain" { fail .Unwilling }
+            w.done.push("$name ${if on { "on" } else { "off" }}")
+            w.apps[a].windows[i] = move x
+            return
+        }
+        .Size { w: width, h: height } => {
+            w.done.push("size")
+            if !x.sizable { fail .Unwilling }
+            to = x.sized(from, width, height, displays)
+        }
+        .Point { x: left, y: top } => {
+            w.done.push("position")
+            if !x.movable { fail .Unwilling }
+            if !x.pinned { to = moved(from, left, top, displays) }
+        }
+        _ => fail .Unwilling
+    }
+    if half { to = blast.windows.Rect { x: (from.x + to.x) / 2.0, y: (from.y + to.y) / 2.0, w: (from.w + to.w) / 2.0, h: (from.h + to.h) / 2.0 } }
+    if late == 0 { x.frame = to } else { x.due.push((now + late, to)) }
+    let denies = x.denies && value is .Size { .. }
+    w.apps[a].windows[i] = move x
+    if denies { fail .Unwilling }
+}
+
+/// A size as the app takes it: never larger than the display the window is on, within its own limits, and
+/// on its grid.
+fn FakeWindow.sized(x: FakeWindow, from: blast.windows.Rect, w: f64, h: f64, displays: [blast.windows.Display]) -> blast.windows.Rect {
+    let room = displays[blast.windows.home_of(from, displays) ?? 0].frame
+    let width = fitted(w, std.f64.min(room.w, x.most.w), x.least.w, x.grid)
+    let height = fitted(h, std.f64.min(room.h, x.most.h), x.least.h, x.grid)
+    let y = if x.from_bottom { from.y + from.h - height } else { from.y }
+    blast.windows.Rect { x: from.x, y, w: width, h: height }
+}
+
+fn fitted(n: f64, most: f64, least: f64, grid: f64) -> f64 { std.f64.max(std.f64.floor(std.f64.min(n, most) / grid) * grid, least) }
+
+/// A position as the app takes it: it keeps the whole window on the display it goes to, if it fits there.
+fn moved(from: blast.windows.Rect, x: f64, y: f64, displays: [blast.windows.Display]) -> blast.windows.Rect {
+    let there = blast.windows.Rect { x, y, ..from }
+    let room = displays[blast.windows.home_of(blast.windows.Rect { x, y, w: 1.0, h: 1.0 }, displays) ?? 0].frame
+    there.moved_into(room)
+}
+
+fn World.press(mut w: World, e: Element, action: str) fails { Refused } {
+    let part = e.raw % APP
+    if action == "AXRaise" { w.done.push("raise $part"); return }
+    let .Some((a, i)) = w.window_at(Element { raw: e.raw - BUTTONS }) else { fail .Unwilling }
+    w.done.push("press green")
+    let x = w.apps[a].windows[i].clone()
+    x.full_screen = !x.full_screen
+    w.apps[a].windows[i] = move x
+}

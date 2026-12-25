@@ -1,0 +1,281 @@
+/// Every position on displays of different sizes and places, the cycle of halves, and restore.
+namespace blast.windows
+
+/// A main display of 1200 by 900 with a menu bar of 30 and a Dock of 30 below.
+fn main_display() -> Display { Display { id: "main", name: "Built-in", frame: rect(0.0, 0.0, 1200.0, 900.0), usable: rect(0.0, 30.0, 1200.0, 840.0) } }
+/// Left of the main one, larger, lower, with its Dock on the left, and of an uneven size.
+fn left_display() -> Display { Display { id: "left", name: "Studio", frame: rect(-2561.0, 113.0, 2561.0, 1441.0), usable: rect(-2496.0, 138.0, 2496.0, 1416.0) } }
+/// Above the main one, tall and narrow.
+fn upper_display() -> Display { Display { id: "upper", name: "Portrait", frame: rect(100.0, -1920.0, 1080.0, 1920.0), usable: rect(100.0, -1895.0, 1080.0, 1895.0) } }
+/// Centered above the main one's left edge, so its middle is at 0.
+fn straddling() -> Display { Display { id: "middle", name: "Middle", frame: rect(-540.0, -1920.0, 1080.0, 1920.0), usable: rect(-540.0, -1895.0, 1080.0, 1895.0) } }
+fn three() -> Vec<Display> { [main_display(), left_display(), upper_display()] }
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+const W: WindowId = WindowId { pid: 40, number: 7 }
+
+fn how_of(id: str) -> How { position("window.$id") ?? How.Restore }
+
+/// Does the command as the app would when every window takes the size it is given.
+fn press(id: str, now: Rect, displays: [Display], gap: f64, mut m: Memory) -> Rect {
+    match plan(how_of(id), W, now, displays, gap, m) {
+        .Put { to, tiled } => { m.keep(W, now, to.frame, tiled); to.frame }
+        .Back { to } => { m.forget(W); to.frame }
+        _ => now
+    }
+}
+
+fn once(id: str, now: Rect, displays: [Display], gap: f64) -> Rect {
+    let m = Memory.new()
+    press(id, now, displays, gap, mut m)
+}
+
+test "every window command has exactly one row, and every row a command" {
+    let rows = positions()
+    let count: u64 = 0
+    for c in blast.core.commands() {
+        if !c.id.starts_with("window.") { continue }
+        count += 1
+        let found: u64 = 0
+        for r in rows { if r.id == c.id { found += 1 } }
+        assert found == 1
+        assert c.does == .Place
+    }
+    assert count == rows.len()
+    assert count == 33
+}
+
+test "each part of one display" {
+    let start = rect(300.0, 200.0, 500.0, 400.0)
+    let want: Vec<(str, Rect)> = [
+        ("left-half", rect(0.0, 30.0, 600.0, 840.0)), ("right-half", rect(600.0, 30.0, 600.0, 840.0))
+        ("top-half", rect(0.0, 30.0, 1200.0, 420.0)), ("bottom-half", rect(0.0, 450.0, 1200.0, 420.0))
+        ("center-half", rect(300.0, 30.0, 600.0, 840.0))
+        ("top-left", rect(0.0, 30.0, 600.0, 420.0)), ("top-right", rect(600.0, 30.0, 600.0, 420.0))
+        ("bottom-left", rect(0.0, 450.0, 600.0, 420.0)), ("bottom-right", rect(600.0, 450.0, 600.0, 420.0))
+        ("left-third", rect(0.0, 30.0, 400.0, 840.0)), ("center-third", rect(400.0, 30.0, 400.0, 840.0)), ("right-third", rect(800.0, 30.0, 400.0, 840.0))
+        ("left-two-thirds", rect(0.0, 30.0, 800.0, 840.0)), ("center-two-thirds", rect(200.0, 30.0, 800.0, 840.0)), ("right-two-thirds", rect(400.0, 30.0, 800.0, 840.0))
+        ("first-fourth", rect(0.0, 30.0, 300.0, 840.0)), ("second-fourth", rect(300.0, 30.0, 300.0, 840.0))
+        ("third-fourth", rect(600.0, 30.0, 300.0, 840.0)), ("last-fourth", rect(900.0, 30.0, 300.0, 840.0))
+        ("left-three-fourths", rect(0.0, 30.0, 900.0, 840.0)), ("right-three-fourths", rect(300.0, 30.0, 900.0, 840.0))
+        ("maximize", rect(0.0, 30.0, 1200.0, 840.0)), ("almost-maximize", rect(60.0, 72.0, 1080.0, 756.0))
+        ("maximize-height", rect(300.0, 30.0, 500.0, 840.0)), ("maximize-width", rect(0.0, 200.0, 1200.0, 400.0))
+        ("center", rect(350.0, 250.0, 500.0, 400.0))
+        ("larger", rect(240.0, 158.0, 620.0, 484.0)), ("smaller", rect(360.0, 242.0, 380.0, 316.0))
+    ]
+    for (id, frame) in want { assert (id.clone(), once(id, start, [main_display()], 0.0)) == (id.clone(), frame) }
+    // The other five commands do not change the frame by themselves.
+    assert want.len() + 5 == positions().len()
+}
+
+test "every part stays inside its own display, whichever side of the main one that is" {
+    let displays = three()
+    for d in displays {
+        // Most of the window is on `d`, and some of it hangs over the edge.
+        let start = rect(d.frame.x - 40.0, d.frame.y + 300.0, 700.0, 500.0)
+        for gap in [0.0f64, 1.0, 8.0, 15.0] {
+            for p in positions() {
+                if p.how is .Display { .. } | .FullScreen | .Minimize | .Restore { continue }
+                let got = once(p.id[7..], start, displays, gap)
+                let area = d.usable.inset(gap)
+                // These two keep one axis as it was.
+                let inside = match p.how {
+                    .FillHeight => got.y >= area.y && got.bottom() <= area.bottom()
+                    .FillWidth => got.x >= area.x && got.right() <= area.right()
+                    _ => got.inside(area)
+                }
+                assert (p.id.clone(), gap, inside) == (p.id.clone(), gap, true)
+                assert got.w > 0.0 && got.h > 0.0
+            }
+        }
+    }
+}
+
+test "neighbours are exactly one gap apart, and so are the edges" {
+    let rows: Vec<Vec<str>> = [["left-half", "right-half"], ["left-third", "center-third", "right-third"], ["first-fourth", "second-fourth", "third-fourth", "last-fourth"], ["left-two-thirds", "right-third"], ["left-third", "right-two-thirds"], ["left-three-fourths", "last-fourth"], ["first-fourth", "right-three-fourths"], ["top-left", "top-right"], ["bottom-left", "bottom-right"]]
+    let columns: Vec<Vec<str>> = [["top-half", "bottom-half"], ["top-left", "bottom-left"], ["top-right", "bottom-right"]]
+    for d in [main_display(), left_display(), upper_display(), straddling()] {
+        let displays = [d.clone()]
+        for gap in [0.0f64, 1.0, 5.0, 10.0, 17.0] {
+            for names in rows {
+                let edge = d.usable.x
+                for name in names { let r = once(name, d.usable, displays, gap); assert r.x - edge == gap; edge = r.right() }
+                assert d.usable.right() - edge == gap
+            }
+            for names in columns {
+                let edge = d.usable.y
+                for name in names { let r = once(name, d.usable, displays, gap); assert r.y - edge == gap; edge = r.bottom() }
+                assert d.usable.bottom() - edge == gap
+            }
+        }
+    }
+}
+
+test "a gap that makes no sense is held to one that does" {
+    assert once("left-half", main_display().usable, [main_display()], -20.0) == rect(0.0, 30.0, 600.0, 840.0)
+    assert once("first-fourth", main_display().usable, [main_display()], 5000.0).w > 0.0
+}
+
+test "repeating a half goes to two thirds, one third, and back" {
+    let displays = [main_display()]
+    let cycles: Vec<(str, Vec<Rect>)> = [
+        ("left-half", [rect(0.0, 30.0, 600.0, 840.0), rect(0.0, 30.0, 800.0, 840.0), rect(0.0, 30.0, 400.0, 840.0)])
+        ("right-half", [rect(600.0, 30.0, 600.0, 840.0), rect(400.0, 30.0, 800.0, 840.0), rect(800.0, 30.0, 400.0, 840.0)])
+        ("top-half", [rect(0.0, 30.0, 1200.0, 420.0), rect(0.0, 30.0, 1200.0, 560.0), rect(0.0, 30.0, 1200.0, 280.0)])
+        ("bottom-half", [rect(0.0, 450.0, 1200.0, 420.0), rect(0.0, 310.0, 1200.0, 560.0), rect(0.0, 590.0, 1200.0, 280.0)])
+        ("center-half", [rect(300.0, 30.0, 600.0, 840.0), rect(200.0, 30.0, 800.0, 840.0), rect(400.0, 30.0, 400.0, 840.0)])
+    ]
+    for (id, frames) in cycles {
+        let m = Memory.new()
+        let now = rect(300.0, 200.0, 500.0, 400.0)
+        for i in 0..7u64 { now = press(id, now, displays, 0.0, mut m); assert (id.clone(), i, now) == (id.clone(), i, frames[i % 3]) }
+    }
+}
+
+test "a half starts over after another command or a move by hand" {
+    let displays = [main_display()]
+    let m = Memory.new()
+    let now = press("left-half", rect(300.0, 200.0, 500.0, 400.0), displays, 0.0, mut m)
+    now = press("left-half", now, displays, 0.0, mut m)
+    assert now.w == 800.0
+    assert press("right-half", now, displays, 0.0, mut m) == rect(600.0, 30.0, 600.0, 840.0)
+    // Dragged by the person.
+    assert press("right-half", rect(100.0, 100.0, 600.0, 500.0), displays, 0.0, mut m) == rect(600.0, 30.0, 600.0, 840.0)
+}
+
+test "a half moves on when the window already fills it" {
+    assert once("left-half", rect(1.0, 30.0, 599.0, 840.0), [main_display()], 0.0).w == 800.0
+}
+
+test "a half still cycles when the app refused its size" {
+    let displays = [main_display()]
+    let m = Memory.new()
+    let start = rect(300.0, 200.0, 900.0, 400.0)
+    let .Put { to, tiled } = plan(how_of("right-half"), W, start, displays, 0.0, m) else { assert false; return }
+    // It is never narrower than 700.
+    let landed = to.seat(700.0, 840.0)
+    m.keep(W, start, landed, tiled)
+    assert press("right-half", landed, displays, 0.0, mut m).w == 800.0
+}
+
+/// Where the window ends when its app insists on `w` by `h`.
+fn refused(id: str, w: f64, h: f64) -> Rect {
+    match plan(how_of(id), W, rect(300.0, 200.0, w, h), [main_display()], 0.0, Memory.new()) { .Put { to, .. } => to.seat(w, h), _ => rect(0.0, 0.0, 0.0, 0.0) }
+}
+
+test "a window that refuses a size keeps to its side" {
+    // Too big for the part: it reaches past the part, and never past the display.
+    assert refused("left-third", 700.0, 840.0) == rect(0.0, 30.0, 700.0, 840.0)
+    assert refused("right-third", 700.0, 840.0) == rect(500.0, 30.0, 700.0, 840.0)
+    assert refused("center-third", 700.0, 840.0) == rect(250.0, 30.0, 700.0, 840.0)
+    assert refused("third-fourth", 700.0, 840.0) == rect(400.0, 30.0, 700.0, 840.0)
+    assert refused("bottom-right", 700.0, 500.0) == rect(500.0, 370.0, 700.0, 500.0)
+    // Too small for it: it stays inside the part.
+    assert refused("right-half", 400.0, 300.0) == rect(800.0, 30.0, 400.0, 300.0)
+    assert refused("center-half", 400.0, 300.0) == rect(400.0, 30.0, 400.0, 300.0)
+    // Too big for the display: its title bar stays in reach.
+    assert refused("right-half", 1500.0, 1000.0) == rect(0.0, 30.0, 1500.0, 1000.0)
+}
+
+test "larger and smaller undo each other, keep to an edge, and stop" {
+    let displays = [main_display()]
+    let m = Memory.new()
+    let start = rect(300.0, 200.0, 500.0, 400.0)
+    assert press("smaller", press("larger", start, displays, 0.0, mut m), displays, 0.0, mut m) == start
+    let left = rect(0.0, 30.0, 600.0, 840.0)
+    assert press("larger", left, displays, 0.0, mut m) == rect(0.0, 30.0, 720.0, 840.0)
+    // Full height touches both ends, so the height comes in from both.
+    assert press("smaller", left, displays, 0.0, mut m) == rect(0.0, 72.0, 480.0, 756.0)
+    assert press("smaller", rect(600.0, 30.0, 600.0, 840.0), displays, 0.0, mut m).right() == 1200.0
+    let now = start
+    for _ in 0..20u64 { now = press("larger", now, displays, 0.0, mut m) }
+    assert now == main_display().usable
+    for _ in 0..20u64 { now = press("smaller", now, displays, 0.0, mut m) }
+    assert (now.w, now.h) == (300.0, 210.0)
+    // One that is smaller already does not grow.
+    assert press("smaller", rect(500.0, 400.0, 100.0, 80.0), displays, 0.0, mut m) == rect(500.0, 400.0, 100.0, 80.0)
+}
+
+test "center keeps the size, and shrinks only what does not fit" {
+    let displays = [main_display()]
+    assert once("center", rect(900.0, 700.0, 600.0, 400.0), displays, 0.0) == rect(300.0, 250.0, 600.0, 400.0)
+    assert once("center", rect(10.0, 10.0, 3000.0, 400.0), displays, 10.0) == rect(10.0, 250.0, 1180.0, 400.0)
+}
+
+test "displays go around from left to right" {
+    // Left (-2561), main (0), upper (100).
+    let displays = three()
+    let m = Memory.new()
+    let now = rect(300.0, 200.0, 500.0, 400.0)
+    let homes: Vec<u64> = []
+    for _ in 0..3u64 { now = press("next-display", now, displays, 0.0, mut m); homes.push(home_of(now, displays) ?? 9) }
+    assert homes == [2u64, 1, 0]
+    assert home_of(press("previous-display", now, displays, 0.0, mut m), displays) == .Some(1)
+}
+
+test "a window that fills a part fills the same part of the next display" {
+    let displays = three()
+    for gap in [0.0f64, 10.0] {
+        for id in ["left-half", "top-right", "center-third", "maximize", "almost-maximize"] {
+            let m = Memory.new()
+            let there = press("next-display", press(id, rect(300.0, 200.0, 500.0, 400.0), displays, gap, mut m), displays, gap, mut m)
+            assert (id.clone(), there) == (id.clone(), once(id, upper_display().usable, displays, gap))
+        }
+    }
+    // The second step of a half is carried too, and coming back is exact.
+    let m = Memory.new()
+    let two_thirds = press("left-half", press("left-half", rect(300.0, 200.0, 500.0, 400.0), displays, 0.0, mut m), displays, 0.0, mut m)
+    let there = press("next-display", two_thirds, displays, 0.0, mut m)
+    assert there == rect(100.0, -1895.0, 720.0, 1895.0)
+    assert press("previous-display", there, displays, 0.0, mut m) == two_thirds
+}
+
+test "a window that is no part keeps its size on the next display" {
+    let displays = three()
+    // In the bottom right corner of the main display.
+    assert once("previous-display", rect(700.0, 470.0, 500.0, 400.0), displays, 0.0) == rect(-500.0, 1154.0, 500.0, 400.0)
+    // Too wide for the narrow display.
+    assert once("next-display", rect(10.0, 30.0, 1150.0, 400.0), displays, 0.0) == rect(100.0, -1895.0, 1080.0, 400.0)
+    // Full height, placed by hand, stays full height.
+    assert once("next-display", rect(200.0, 30.0, 500.0, 840.0), displays, 0.0).h == 1895.0
+}
+
+test "with one display there is nowhere to go" {
+    for id in ["next-display", "previous-display"] { assert plan(how_of(id), W, rect(0.0, 30.0, 500.0, 400.0), [main_display()], 0.0, Memory.new()) == .Stay(.OneDisplay) }
+    assert plan(how_of("left-half"), W, rect(0.0, 30.0, 500.0, 400.0), [], 0.0, Memory.new()) == .Stay(.NoDisplay)
+}
+
+test "restore goes back to before the first move, however many followed" {
+    let displays = three()
+    let m = Memory.new()
+    // It hung over the bottom edge, and comes back exactly there.
+    let start = rect(301.5, 700.25, 500.0, 400.0)
+    let now = start
+    for id in ["left-half", "left-half", "next-display", "larger", "center", "maximize"] { now = press(id, now, displays, 8.0, mut m) }
+    assert press("restore", now, displays, 8.0, mut m) == start
+    // It is as blast found it again.
+    assert plan(.Restore, W, start, displays, 8.0, m) == .Stay(.NeverMoved)
+    let other = rect(10.0, 40.0, 300.0, 300.0)
+    assert press("restore", press("maximize", other, displays, 8.0, mut m), displays, 8.0, mut m) == other
+}
+
+test "restore brings a window into view when its display is gone" {
+    let m = Memory.new()
+    let now = press("next-display", rect(-2000.0, 300.0, 1400.0, 1000.0), three(), 0.0, mut m)
+    let back = press("restore", now, [main_display()], 0.0, mut m)
+    assert back.inside(main_display().usable)
+    assert back == rect(0.0, 30.0, 1200.0, 840.0)
+}
+
+test "each window has its own memory, and the oldest are dropped" {
+    let m = Memory.new()
+    let at = rect(1.0, 2.0, 300.0, 400.0)
+    for i in 0..MOST_MOVED + 1 { m.keep(WindowId { pid: 1, number: i.to_u32() + 1 }, at, at, .None) }
+    let displays = [main_display()]
+    assert plan(.Restore, WindowId { pid: 1, number: 1 }, at, displays, 0.0, m) == .Stay(.NeverMoved)
+    assert plan(.Restore, WindowId { pid: 1, number: 2 }, at, displays, 0.0, m) is .Back { .. }
+    assert plan(.Restore, WindowId { pid: 2, number: 2 }, at, displays, 0.0, m) == .Stay(.NeverMoved)
+    // A window without a number could be any window of its app.
+    m.keep(WindowId { pid: 9, number: 0 }, at, at, .None)
+    assert plan(.Restore, WindowId { pid: 9, number: 0 }, at, displays, 0.0, m) == .Stay(.NeverMoved)
+}
