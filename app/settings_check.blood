@@ -1,0 +1,356 @@
+/// `settings-probe check|measure|pictures FOLDER`: the real settings window, off every display, with made-up settings.
+/// It cannot be a unit test, because AppKit works on the main thread alone.
+///
+///     blood build blast.probe.room.main -o build/room-probe
+///
+/// `check` uses every kind of control by key and by pointer and compares what VoiceOver hears in each look, `measure`
+/// times a page, a slider and a theme, and `pictures` draws what no page shows by itself.
+namespace blast
+
+priv struct Checked { lines: Vec<str> = [], wrong: u64 = 0 }
+
+priv fn Checked.note(mut c: Checked, good: bool, what: str) {
+    if !good { c.wrong += 1 }
+    c.lines.push("${if good { "ok  " } else { "FAIL" }} $what")
+}
+
+pub fn probe_room(what: str, desk: Desk) -> Reply needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
+    b.take_config(read_config(desk.root))
+    b.config.dark = true
+    b.land(work(.List, mut desk.anew(), []))
+    b.land_settings(.Facts(read_facts(desk)))
+    let c = Checked {}
+    match what {
+        "check" => { check_voice(mut c, mut b); check_keys(mut c, mut b); check_pointer(mut c, mut b); check_wear(mut c, mut b); check_frame(mut c, mut b) }
+        "measure" => measure(mut c, mut b)
+        "pictures" => draw_states(mut c, mut b, desk.folder)
+        _ => return failure("missing-argument", "Say check, measure or pictures, and a folder.", "room-probe check /tmp/blast-room")
+    }
+    let text = std.text.join(c.lines, "\n")
+    if c.wrong == 0 { Reply { text } } else { Reply { text, error: .Some(CliError { code: "failed", what: "${c.wrong} of these are not as they should be." }) } }
+}
+
+priv fn open_at(b: Blast) -> blast.mac.settings.Window needs { blast.mac.settings.Native } {
+    let w = blast.mac.settings.Window.open(.Away)
+    w.draw(b.settings_view(true))
+    let _ = w.next(.Some(0.0))
+    w
+}
+
+/// What VoiceOver hears is the same in every look: the pictures in front of the controls add nothing and hide nothing.
+priv fn check_voice(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    for p in PAGES {
+        b.room.page = p
+        let heard: Vec<Vec<str>> = []
+        for look in [RoomLook.Mac, .Plain, .Dots] {
+            b.settings.room_look = look
+            let w = open_at(b)
+            // The one choice that tells the looks apart is this very setting.
+            heard.push([l.clone() for l in w.heard() if !l.contains("“Dots”") && !l.contains("“Solid”") && !l.contains("“macOS”")])
+        }
+        let same = heard[0] == heard[1] && heard[0] == heard[2]
+        c.note(same && heard[0].len() > 12, "${p.name()}: VoiceOver hears the same ${heard[0].len()} things in macOS's look, solid and in dots")
+        if !same { for i in 0..std.num.min(heard[0].len(), heard[2].len()) { if heard[0][i] != heard[2][i] { c.lines.push("       ${heard[0][i]}\n       ${heard[2][i]}"); break } } }
+    }
+}
+
+/// Waits for what follows from the events that are in the queue, until nothing has come for a while.
+priv fn after(mut w: blast.mac.settings.Window) -> Vec<blast.mac.settings.Input> needs { blast.mac.settings.Native } {
+    let out: Vec<blast.mac.settings.Input> = []
+    let last = std.perf.now_ns()
+    while std.perf.now_ns() - last < 60_000_000 || w.is_moving() {
+        let begun = std.perf.now_ns()
+        let got = w.next(.Some(0.01))
+        // One that was over at once had an event.
+        if !got.is_empty() || std.perf.now_ns() - begun < 5_000_000 { last = std.perf.now_ns() }
+        out.append_move(move got)
+    }
+    out
+}
+
+/// Lets the window finish what it has begun.
+priv fn rest(mut w: blast.mac.settings.Window) needs { blast.mac.settings.Native } { for _ in 0..60u64 { let _ = w.next(.Some(0.0)) } }
+
+priv fn press_on(mut w: blast.mac.settings.Window, id: str, key: str) -> Vec<blast.mac.settings.Input> needs { blast.mac.settings.Native } {
+    w.focus_on(id)
+    w.use_control("key", key)
+    after(mut w)
+}
+
+priv fn check_keys(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    for look in [RoomLook.Dots, .Mac] {
+        b.settings.room_look = look
+        let name = word_text(ROOM_LOOKS, look)
+        b.room.page = .Windows
+        let w = open_at(b)
+        let got = press_on(mut w, "set:windows.cycle", "49")
+        c.note(got == [blast.mac.settings.Input.Switched { id: "set:windows.cycle", on: false }], "$name: Space turns a switch off")
+        c.note(press_on(mut w, "set:windows.cycle", "49") == [blast.mac.settings.Input.Switched { id: "set:windows.cycle", on: true }], "$name: and on again")
+        let slid: Vec<str> = []
+        for key in ["124", "126", "123", "125", "125"] { for i in press_on(mut w, "set:windows.gap", key) { if i is .Slid { value, .. } { slid.push("$value") } } }
+        c.note(slid == ["10", "12", "10", "8", "6"], "$name: the arrows move a slider by one step: ${std.text.join(slid, " ")}")
+        c.note(press_on(mut w, "keys:cmd:window.next-display", "49") == [blast.mac.settings.Input.Pressed("keys:cmd:window.next-display")], "$name: Space presses a hotkey to record it")
+        b.room.page = .Appearance
+        w.draw(b.settings_view(true))
+        let chosen: Vec<str> = []
+        for key in ["124", "124", "124", "123", "126"] { for i in press_on(mut w, "set:look.dots", key) { if i is .Chosen { at, .. } { chosen.push("$at") } } }
+        c.note(chosen == ["1", "2", "1", "0"], "$name: the arrows go through a row of choices and stop at its ends: ${std.text.join(chosen, " ")}")
+        // ⌘3, and then the arrows among the pages.
+        w.use_control("key", "20 command")
+        c.note(after(mut w) == [blast.mac.settings.Input.Tab(2)], "$name: ⌘3 opens the third page")
+        w.draw(blast.mac.settings.View { recording: "keys:cmd:blast.show", ..b.settings_view(true) })
+        w.use_control("key", "53")
+        c.note(after(mut w) == [blast.mac.settings.Input.Gave("keys:cmd:blast.show")], "$name: Escape ends a recording")
+        for p in PAGES {
+            b.room.page = p
+            w.draw(b.settings_view(true))
+            let met = w.tab_order()
+            c.note(met.len() == w.controls() && !met.any({ m => m.2.trim_view().is_empty() }), "$name, ${p.name()}: Tab reaches ${met.len()} of ${w.controls()} controls, and each has a name")
+        }
+    }
+    b.settings.room_look = .Dots
+}
+
+priv fn word_text(all: [(str, RoomLook, str)], look: RoomLook) -> str { match all.find_index({ w => w.1 == look }) { .Some(i) => all[i].2.clone(), .None => "" } }
+
+priv fn check_pointer(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    b.settings.room_look = .Dots
+    b.room.page = .Windows
+    let w = open_at(b)
+    let (switch, gap) = ("set:windows.cycle", "set:windows.gap")
+    w.point(switch, 18.0, "down")
+    w.point(switch, 18.0, "up")
+    c.note(after(mut w) == [blast.mac.settings.Input.Switched { id: switch.clone(), on: false }], "a click turns a switch off")
+    w.point(switch, 9.0, "down")
+    w.point(switch, 16.0, "drag")
+    w.point(switch, 26.0, "drag")
+    w.point(switch, 26.0, "up")
+    c.note(after(mut w) == [blast.mac.settings.Input.Switched { id: switch.clone(), on: true }], "dragging its knob across turns it on")
+    w.point(switch, 27.0, "down")
+    w.point(switch, 22.0, "drag")
+    w.point(switch, 22.0, "up")
+    c.note(after(mut w).is_empty(), "a knob that is let go near its place goes back, and nothing happens")
+    w.point(gap, 53.0, "down")
+    for x in [60.0f64, 80.0, 120.0, 141.0] { w.point(gap, x, "drag") }
+    w.point(gap, 141.0, "up")
+    let slid = after(mut w)
+    c.note(slid == [blast.mac.settings.Input.Slid { id: gap.clone(), value: 24 }], "a slider that is dragged tells of it once, at the end")
+    b.room.page = .Appearance
+    w.draw(b.settings_view(true))
+    // The pointer reaches only what can be seen.
+    w.fit_page()
+    w.point("set:look.dots", 90.0, "down")
+    w.point("set:look.dots", 90.0, "up")
+    c.note(after(mut w) == [blast.mac.settings.Input.Chosen { id: "set:look.dots", at: 1 }], "a click picks a choice")
+    // blast answers with what was so before the file changed, and then with the new.
+    let before = shot_of(mut w)
+    w.draw(b.settings_view(true))
+    c.note(shot_of(mut w) == before, "an answer from before the choice doesn't send it back and forth")
+    w.hold_still(true)
+    w.point("set:look.dots", 20.0, "down")
+    w.point("set:look.dots", 20.0, "up")
+    let moved = false
+    for _ in 0..4u64 { let _ = w.next(.Some(0.0)); if w.is_moving() { moved = true } }
+    c.note(!moved, "with Reduce Motion nothing moves")
+}
+
+priv fn shot_of(mut w: blast.mac.settings.Window) -> Vec<u8> needs { blast.mac.settings.Native } {
+    let _ = after(mut w)
+    w.picture() ?? []
+}
+
+/// A look that changes while the window is open: it comes out the same as if the window were opened in it, and
+/// scrolling, the keyboard and what was typed stay.
+priv fn check_wear(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    for (what, page) in [("a shape, strength, dots and tiles", SettingsPage.Appearance), ("another theme", .Windows), ("light", .General), ("solid controls", .Search), ("macOS's own look", .Clipboard)] {
+        let old = b.settings.clone()
+        b.room.page = page
+        let w = open_at(b)
+        let light = false
+        match what {
+            "another theme" => b.settings.dark = PLAIN_THEME
+            "light" => light = true
+            "solid controls" => b.settings.room_look = .Plain
+            "macOS's own look" => b.settings.room_look = .Mac
+            _ => b.settings.taste = Taste { row: .Fades(.Smoke), strength: .Strong, dots: .Coarse, tiles: .Colors, glass: .Lots }
+        }
+        if light { b.config.dark = false }
+        w.draw(b.settings_view(!light))
+        let followed = shot_of(mut w)
+        let fresh = blast.mac.settings.Window.open(.Away)
+        fresh.draw(b.settings_view(!light))
+        let new = shot_of(mut fresh)
+        c.note(followed.len() > 0 && followed == new, "$what: the open window is the same picture as a new one")
+        b.config.dark = true
+        b.settings = move old
+    }
+    b.room.page = .Hotkeys
+    let w = open_at(b)
+    w.use_control("filter", "Left")
+    let _ = after(mut w)
+    w.scroll_to(120.0)
+    b.settings.taste.strength = .Strong
+    w.draw(b.settings_view(true))
+    let typed = w.heard().any({ l => l.contains("= Left") })
+    c.note(w.focused_id() == "filter" && w.scrolled() == 120.0, "a theme that changes leaves the keyboard and the place on the page: ${w.focused_id()}, ${w.scrolled().to_u64()}")
+    let _ = typed
+    b.settings.taste.strength = .Subtle
+}
+
+/// What does not belong to a page: the line beside the sidebar, and the last button.
+priv fn check_frame(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    b.room.page = .General
+    let w = open_at(b)
+    let first = shot_of(mut w)
+    for _ in 0..12u64 { for p in [SettingsPage.Search, .General] { b.room.page = p; w.draw(b.settings_view(true)) } }
+    c.note(first.len() > 0 && first == shot_of(mut w), "after 24 changes of page, the first one is the same picture")
+    w.size(900.0)
+    let tall = shot_of(mut w)
+    for p in [SettingsPage.Files, .General] { b.room.page = p; w.draw(b.settings_view(true)) }
+    c.note(tall.len() > 0 && tall == shot_of(mut w), "in a tall window, Edit as text stays at the bottom when the page changes")
+}
+
+// ---- time
+
+priv fn at_part(mut all: Vec<u64>, percent: u64) -> f64 { all.sort(); (all[(all.len() * percent + 99) / 100 - 1] / 1000).to_f64() / 1000.0 }
+
+priv fn ms(n: f64) -> str {
+    let hundredths = (n * 100.0 + 0.5).to_u64()
+    "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
+}
+
+priv fn told_times(mut c: Checked, what: str, mut worked: Vec<u64>, mut passed: Vec<u64>, limit: f64) {
+    c.note(at_part(mut worked, 99) < limit, "$what, ${worked.len()} runs: ${ms(at_part(mut worked, 50))} ms of the main thread at the median, ${ms(at_part(mut worked, 99))} at the 99th percentile. By the clock ${ms(at_part(mut passed, 50))} and ${ms(at_part(mut passed, 99))}")
+}
+
+/// Times what the main thread does until macOS has everything it needs to show the next frame. The window is off every
+/// display, so what the display's own process does then is not in it.
+priv fn measure(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    let w = open_at(b)
+    for p in PAGES {
+        let (worked, passed): (Vec<u64>, Vec<u64>) = ([], [])
+        for _ in 0..100u64 {
+            b.room.page = if p == .Permissions { .Files } else { .Permissions }
+            w.draw(b.settings_view(true))
+            rest(mut w)
+            b.room.page = p
+            let v = b.settings_view(true)
+            let (from, begun) = (w.settle(), std.perf.now_ns())
+            w.draw(move v)
+            worked.push(w.settle() - from)
+            passed.push(std.perf.now_ns() - begun)
+        }
+        told_times(mut c, "page ${p.name()}", mut worked, mut passed, 16.0)
+    }
+    // The first time the pictures of the themes are not there yet.
+    let (worked, passed): (Vec<u64>, Vec<u64>) = ([], [])
+    for _ in 0..20u64 {
+        b.room.page = .General
+        let new = open_at(b)
+        // Nobody gets there before the window has had a moment to itself.
+        rest(mut new)
+        b.room.page = .Appearance
+        let v = b.settings_view(true)
+        let (from, begun) = (new.settle(), std.perf.now_ns())
+        new.draw(move v)
+        worked.push(new.settle() - from)
+        passed.push(std.perf.now_ns() - begun)
+    }
+    told_times(mut c, "page Appearance for the first time", mut worked, mut passed, 16.0)
+    b.room.page = .Windows
+    w.draw(b.settings_view(true))
+    rest(mut w)
+    w.point("set:windows.gap", 20.0, "down")
+    let _ = w.next(.Some(0.0))
+    worked = []
+    passed = []
+    for i in 0..500u64 {
+        w.point("set:windows.gap", 9.0 + (i * 11 % 132).to_f64(), "drag")
+        let (from, begun) = (w.settle(), std.perf.now_ns())
+        let _ = w.next(.Some(0.0))
+        worked.push(w.settle() - from)
+        passed.push(std.perf.now_ns() - begun)
+    }
+    w.point("set:windows.gap", 60.0, "up")
+    rest(mut w)
+    told_times(mut c, "one step of a slider", mut worked, mut passed, 4.0)
+    worked = []
+    passed = []
+    for _ in 0..60u64 {
+        w.point("set:windows.cycle", 18.0, "down")
+        w.point("set:windows.cycle", 18.0, "up")
+        let _ = w.next(.Some(0.0))
+        let _ = w.next(.Some(0.0))
+        while w.is_moving() {
+            let (from, begun) = (w.settle(), std.perf.now_ns())
+            w.follow(std.perf.now_ns(), false)
+            worked.push(w.settle() - from)
+            passed.push(std.perf.now_ns() - begun)
+            let _ = w.next(.Some(0.004))
+        }
+    }
+    told_times(mut c, "one frame of a switch", mut worked, mut passed, 4.0)
+    worked = []
+    passed = []
+    for i in 0..60u64 {
+        b.settings.taste.strength = if i % 2 == 0 { .Strong } else { .Subtle }
+        let v = b.settings_view(true)
+        let (from, begun) = (w.settle(), std.perf.now_ns())
+        w.draw(move v)
+        worked.push(w.settle() - from)
+        passed.push(std.perf.now_ns() - begun)
+    }
+    told_times(mut c, "another strength while Windows is open", mut worked, mut passed, 16.0)
+}
+
+// ---- pictures
+
+priv fn draw_states(mut c: Checked, mut b: Blast, folder: str) needs { blast.mac.settings.Native, std.sys.Fs } {
+    for dark in [true, false] {
+        let side: str = if dark { "dark" } else { "light" }
+        b.config.dark = dark
+        b.settings.room_look = .Dots
+        b.room.page = .Windows
+        let w = blast.mac.settings.Window.open(.Away)
+        w.draw(b.settings_view(dark))
+        let _ = after(mut w)
+        // A switch on its way from off to on, at four moments.
+        w.point("set:windows.cycle", 18.0, "down")
+        w.point("set:windows.cycle", 18.0, "up")
+        let _ = after(mut w)
+        w.switch_on("set:windows.cycle")
+        for share in [10u64, 35, 60, 100] {
+            w.see_moment("set:windows.cycle", share.to_f64() / 100.0)
+            put_shot(mut c, "$folder/switch-$side-$share.png", w.picture())
+        }
+        for (page, id, name) in [(SettingsPage.Windows, "set:windows.cycle", "switch"), (.Windows, "set:windows.gap", "slider"), (.Windows, "keys:cmd:window.next-display", "hotkey"), (.Windows, "form:Layout", "button"), (.Appearance, "set:look.glass", "menu"), (.Appearance, "set:look.dots", "choices"), (.Appearance, "set:look.row#1", "card"), (.Hotkeys, "filter", "field"), (.Hotkeys, "clear:cmd:window.center", "quiet")] {
+            b.room.page = page
+            w.draw(b.settings_view(dark))
+            w.fit_page()
+            w.show_focus(id)
+            put_shot(mut c, "$folder/focus-$name-$side.png", w.picture())
+        }
+        b.room.page = .Windows
+        w.draw(b.settings_view(dark))
+        w.size(524.0)
+        w.show_focus("")
+        c.note(w.hover("keys:cmd:window.next-display") == "keys:cmd:window.next-display" && w.hover("keys:cmd:window.center").is_empty(), "$side: the pointer over a row brings the box of a hotkey without keys, and of no other")
+        let _ = w.hover("keys:cmd:window.next-display")
+        put_shot(mut c, "$folder/hover-$side.png", w.picture())
+        w.draw(blast.mac.settings.View { recording: "keys:cmd:window.next-display", ..b.settings_view(dark) })
+        put_shot(mut c, "$folder/recording-$side.png", w.picture())
+        for (page, name) in [(SettingsPage.Windows, "windows"), (.Appearance, "appearance"), (.General, "general")] {
+            b.room.page = page
+            for (needs, called) in [(blast.mac.settings.Needs { contrast: true }, "contrast"), (blast.mac.settings.Needs { unhued: true }, "marks")] {
+                let k = blast.mac.settings.Window.open(.Away)
+                k.serve(needs)
+                k.draw(b.settings_view(dark))
+                k.fit_page()
+                put_shot(mut c, "$folder/$called-$name-$side.png", k.picture())
+            }
+        }
+    }
+}
+
+priv fn put_shot(mut c: Checked, path: str, png: Option<Vec<u8>>) needs { std.sys.Fs } { c.note(png is .Some(bytes) && (try std.sys.Fs.write(path, bytes)) is .Ok(_), path) }

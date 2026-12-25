@@ -40,8 +40,10 @@ priv fn SettingsPage.tile(p: SettingsPage) -> (str, str, u32) {
     }
 }
 
-/// What the window shows now.
+/// What the window shows while the Mac is dark or not.
 pub fn Blast.settings_view(b: Blast, dark: bool) -> blast.mac.settings.View {
+    let mode: blast.mac.panel.Mode = if dark { .Dark } else { .Light }
+    let theme = b.settings.theme(b.config.themes, mode)
     let tabs: Vec<blast.mac.settings.Tab> = []
     for p in PAGES {
         let (lines, solid, color) = p.tile()
@@ -51,7 +53,7 @@ pub fn Blast.settings_view(b: Blast, dark: bool) -> blast.mac.settings.View {
     let page = b.room.page
     let (lead, groups): (str, Vec<blast.mac.settings.Group>) = match page {
         .General => ("", b.general_settings())
-        .Appearance => ("", b.appearance_settings(if dark { .Dark } else { .Light }))
+        .Appearance => ("", b.appearance_settings(mode))
         .Hotkeys => ("Any command, app, script or snippet can have one.", b.hotkeys_settings())
         .Search => ("", b.search_settings())
         .Files => ("Press Tab in search to look for files by name.", b.files_settings())
@@ -65,7 +67,7 @@ pub fn Blast.settings_view(b: Blast, dark: bool) -> blast.mac.settings.View {
     if b.room.say is .Some(s) && !s.under.is_empty() {
         for g in mut groups { for i in 0..g.rows.len() { if has_control(g.rows[i], s.under) { g.rows[i].say = .Some(s.says.clone()) } } }
     }
-    blast.mac.settings.View { dark, tabs: move tabs, at: PAGES.find_index({ p => p == page }) ?? 0, title: page.name(), lead, groups: move groups, recording: b.room.recording.clone() }
+    blast.mac.settings.View { dark: theme.mode == .Dark, theme: b.settings.room_look.of(theme), tabs: move tabs, at: PAGES.find_index({ p => p == page }) ?? 0, title: page.name(), lead, groups: move groups, recording: b.room.recording.clone() }
 }
 
 priv fn has_control(r: blast.mac.settings.Row, id: str) -> bool { r.controls.any({ c => c.id() == id }) }
@@ -99,7 +101,8 @@ pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, 
         "look.appearance" => [(.Text("mac"), "Match Mac"), (.Text("dark"), "Dark"), (.Text("light"), "Light")]
         "look.rows" => [(.Text("roomy"), "Roomy"), (.Text("compact"), "Compact")]
         "look.icon" => [(blast.toml.Value.Text(n.id()), n.title()) for n in blast.icon.NAMES]
-        "look.row" => [(.Text(w.0.clone()), w.2.clone()) for w in ROWS]
+        "look.row" => b.row_choices()
+        "look.settings" => [(.Text(w.0.clone()), w.2.clone()) for w in ROOM_LOOKS]
         "look.row_strength" => [(.Text(w.0.clone()), w.2.clone()) for w in STRENGTHS]
         "look.dots" => [(.Text(w.0.clone()), w.2.clone()) for w in DOTS]
         "look.tiles" => [(.Text(w.0.clone()), w.2.clone()) for w in TILES]
@@ -127,7 +130,7 @@ pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, 
         }
     }
     // The file can hold a value that the window does not offer.
-    let now = b.settings.get(table, name)
+    let now = b.chosen(table, name)
     if !out.any({ o => o.0 == now }) {
         let n = if now is .Whole(w) { "$w" } else { now.text() }
         out.push((now.clone(), match name { "keep_typed" => "$n seconds", "days" => "$n days", "megabytes" => "$n MB", _ => n }))
@@ -137,7 +140,7 @@ pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, 
 
 pub fn Blast.choice(b: Blast, table: str, name: str, title: str, detail: str, segments: bool) -> blast.mac.settings.Row {
     let all = b.choices(table, name)
-    let now = b.settings.get(table, name)
+    let now = b.chosen(table, name)
     let at = all.find_index({ o => o.0 == now }) ?? 0
     let options = [o.1.clone() for o in all]
     let id = "set:$table.$name"
@@ -200,6 +203,7 @@ priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     more.push(group("Processes and ports", [b.choice("processes", "first", "In the list", "", true)]))
     more.push(b.asks_group())
     b.with_more([
+        group("", [row_of("", "", [.About { icon: b.settings.icon.id(), name: "blast", says: "Version $VERSION" }])])
         group("", [
             b.keys_row(OPEN, "Open blast", "Click, then press the keys you want.", false)
             row_of("Open at login", detail, [.Switch { id: "login", on: login is .On | .NeedsPerson, says: "Open at login" }])
