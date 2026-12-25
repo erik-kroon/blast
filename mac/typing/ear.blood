@@ -1,0 +1,127 @@
+/// The half of the listener that macOS wants on the main thread: which layout is picked, and which app is in
+/// front. Both go to the worker down a line that never waits.
+namespace blast.mac.typing
+
+/// Give it back to `close`.
+@derive(Copy)
+pub struct Ear { priv read: i32, priv write: i32, priv box: blast.mac.base.Ref, priv observer: blast.mac.base.Ref }
+
+/// Why macOS did not give what it takes, in words for the person.
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+priv const NO_EAR: str = "macOS did not let blast begin to listen for keywords. Try again"
+
+/// Main thread. It reads no key and needs no permission.
+pub fn Ear.open() -> Ear needs { blast.mac.base.Cf, Mac, std.os.Libc } fails { Trouble } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(class) = front_class() else { fail Trouble { why: NO_EAR } }
+    let .Some(observer) = Mac.create(class, 8) else { fail Trouble { why: NO_EAR } }
+    let (read, write) = try { std.os.unix_pair()? } catch { std.os.Errno { .. } => { blast.mac.base.Cf.release(observer); fail Trouble { why: "blast has too many files open to listen for keywords" } } }
+    let box = blast.mac.base.Cf.calloc(CELLS, 8)
+    let ear = Ear { read: std.os.into_raw(move read), write: std.os.into_raw(move write), box, observer }
+    put(box, LINE_END, ear.write.to_u64())
+    put_ref(Mac.memory(observer), 0, .Some(box))
+    Mac.hear(Mac.center(Mac.workspace(Mac.workspace_class())), observer, Mac.selector(c"appCame:"), pooled("NSWorkspaceDidActivateApplicationNotification"), .None)
+    // `CFNotificationSuspensionBehaviorDeliverImmediately`.
+    Mac.hear_far(Mac.far_center(), box, Mac.layout_work(), pooled("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"), .None, 4)
+    send_front(ear.write)
+    send_layout(ear.write)
+    ear
+}
+
+/// Main thread, once `listen` has returned.
+pub fn Ear.close(e: Ear) needs { blast.mac.base.Cf, Mac, std.os.Libc } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    Mac.unhear(Mac.center(Mac.workspace(Mac.workspace_class())), e.observer)
+    Mac.unhear_far(Mac.far_center(), e.box)
+    blast.mac.base.Cf.release(e.observer)
+    // A layout that nobody took is memory that somebody has to free.
+    let bytes = [0u8; 16]
+    while Mac.receive(e.read, mut bytes[0..16], 0x80) == 16 { if long_at(bytes[0..16], 0) == LAYOUT { let _ = opened(long_at(bytes[0..16], 8)) } }
+    std.os.close_quiet(std.os.from_raw(e.write))
+    std.os.close_quiet(std.os.from_raw(e.read))
+    blast.mac.base.Cf.free(e.box)
+}
+
+priv fn front_class() -> Option<blast.mac.base.Ref> needs { Mac } {
+    if Mac.find_class(c"BlastTypingEar") is .Some(made) { return .Some(made) }
+    let .Some(class) = Mac.new_class(Mac.object_class(), c"BlastTypingEar", 0) else { return .None }
+    let _ = Mac.add_method(class, Mac.selector(c"appCame:"), Mac.front_work(), c"v@:@")
+    Mac.register(class)
+    .Some(class)
+}
+
+/// Sends one message. False when the line is full or closed: it does not wait.
+fn tell_line(end: i32, kind: u64, a: u64) -> bool needs { Mac } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(kind)
+    b.push_u64_le(a)
+    Mac.send(end, b.view_of(), 0x80) == 16
+}
+
+fn Ear.tell(e: Ear, kind: u64, a: u64) -> bool needs { Mac } { tell_line(e.write, kind, a) }
+
+fn send_front(end: i32) needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if Mac.frontmost(Mac.workspace(Mac.workspace_class())) is .Some(app) { let _ = tell_line(end, FRONT, Mac.pid(app).to_u64()) }
+}
+
+/// The layout in use, in memory whose address goes down the line: its length, whether it composes, its table.
+fn send_layout(end: i32) needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let l = current_layout()
+    let block = blast.mac.base.Cf.calloc(16 + l.table.len(), 1)
+    put(block, 0, l.table.len())
+    put(block, 1, if l.composes { 1 } else { 0 })
+    let _ = blast.mac.base.Cf.put(block.offset(16), l.table)
+    let address: u64 = 0
+    let holder = blast.mac.base.Cf.calloc(1, 8)
+    put_ref(holder, 0, .Some(block))
+    let _ = Mac.load(mut address, holder, 8)
+    blast.mac.base.Cf.free(holder)
+    if !tell_line(end, LAYOUT, address) { blast.mac.base.Cf.free(block) }
+}
+
+/// Takes the layout out of the memory that `send_layout` made, and frees it.
+fn opened(address: u64) -> Layout needs { blast.mac.base.Cf, Mac } {
+    let block: Option<blast.mac.base.Ref> = .None
+    let holder = blast.mac.base.Cf.calloc(1, 8)
+    put(holder, 0, address)
+    let _ = Mac.load_ref(mut block, holder, 8)
+    blast.mac.base.Cf.free(holder)
+    let .Some(b) = block else { return Layout {} }
+    let size = at(b, 0)
+    let table: Vec<u8> = Vec.filled(size, 0)
+    if size > 0 { let _ = blast.mac.base.Cf.get(mut table.items.slice_mut(0, size), b.offset(16), size) }
+    let composes = at(b, 1) != 0
+    blast.mac.base.Cf.free(b)
+    Layout { composes, table }
+}
+
+/// Main thread.
+fn current_layout() -> Layout needs { blast.mac.base.Cf, Mac } {
+    let (.Some(input), .Some(layout)) = (Mac.input_source(), Mac.layout_source()) else { return Layout {} }
+    let (picked, table) = (Mac.autorelease(input), Mac.autorelease(layout))
+    let kind = blast.mac.base.text_of(Mac.property(picked, pooled("TISPropertyInputSourceType"))) ?? ""
+    let mode = blast.mac.base.text_of(Mac.property(picked, pooled("TSMInputSourcePropertyInputMode"))) ?? ""
+    Layout { composes: composes(kind, mode), table: table_of(table) }
+}
+
+fn table_of(source: blast.mac.base.Ref) -> Vec<u8> needs { blast.mac.base.Cf, Mac } {
+    let .Some(data) = Mac.property(source, pooled("TISPropertyUnicodeKeyLayoutData")) else { return [] }
+    let .Some(bytes) = Mac.data_bytes(data) else { return [] }
+    let size = Mac.data_length(data)
+    let out: Vec<u8> = Vec.filled(size, 0)
+    if size > 0 { let _ = blast.mac.base.Cf.get(mut out.items.slice_mut(0, size), bytes, size) }
+    out
+}
+
+/// Whether what is typed can stand in the text unfinished. An input method's Latin mode types straight in.
+fn composes(kind: str, mode: str) -> bool {
+    kind != "TISTypeKeyboardLayout" && mode != "com.apple.inputmethod.Roman" && mode != "com.apple.inputmethod.SystemRoman"
+}

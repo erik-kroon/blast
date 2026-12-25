@@ -1,0 +1,234 @@
+/// `Bars.Live`: the calls into Accessibility, AppKit and the window server, and nothing else. What to do with
+/// the answers is decided in the other files, where the tests reach it. The Accessibility calls are adapted
+/// from Blood Type (MIT, see `THIRD-PARTY.md`).
+namespace blast.mac.menus
+
+@target(os: "macos")
+pub shareable extern service Mac {
+    fn trusted() -> u8 = "AXIsProcessTrusted"
+    fn application(pid: i32) -> Option<blast.mac.base.Ref> = "AXUIElementCreateApplication"
+    fn copy_values(e: Element, names: blast.mac.base.Ref, options: u32, mut out: Option<blast.mac.base.Ref>) -> i32 = "AXUIElementCopyMultipleAttributeValues"
+    fn set_value(e: Element, name: blast.mac.base.Ref, value: blast.mac.base.Ref) -> i32 = "AXUIElementSetAttributeValue"
+    fn perform(e: Element, action: blast.mac.base.Ref) -> i32 = "AXUIElementPerformAction"
+    fn set_timeout(e: Element, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    fn pair(value: blast.mac.base.Ref, kind: u32, mut out: blast.mac.base.Point) -> u8 = "AXValueGetValue"
+    fn type_of(o: blast.mac.base.Ref) -> u64 = "CFGetTypeID"
+    fn element_type() -> u64 = "AXUIElementGetTypeID"
+    fn value_type() -> u64 = "AXValueGetTypeID"
+    fn string_type() -> u64 = "CFStringGetTypeID"
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID"
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+    fn array_type() -> u64 = "CFArrayGetTypeID"
+    fn autorelease(o: blast.mac.base.Ref) -> blast.mac.base.Ref = "CFAutorelease"
+    @objc("self") fn as_element(o: blast.mac.base.Ref) -> Element
+    @objc("boolValue") fn truth(o: blast.mac.base.Ref) -> u8
+    @objc("longLongValue") fn whole(o: blast.mac.base.Ref) -> i64
+    @objc("count") fn count(list: blast.mac.base.Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
+    @objc("objectForKey:") fn value(dictionary: blast.mac.base.Ref, key: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("NSMutableArray") fn array_class() -> blast.mac.base.Ref
+    @objc("array") fn array(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("addObject:") fn add(list: blast.mac.base.Ref, o: blast.mac.base.Ref)
+    @objc_class("NSNumber") fn number_class() -> blast.mac.base.Ref
+    @objc("numberWithBool:") fn boolean(class: blast.mac.base.Ref, on: u8) -> blast.mac.base.Ref
+    @objc_class("NSWorkspace") fn workspace_class() -> blast.mac.base.Ref
+    @objc("sharedWorkspace") fn workspace(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("runningApplications") fn running(workspace: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("processIdentifier") fn pid(app: blast.mac.base.Ref) -> i32
+    @objc("localizedName") fn name(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("bundleIdentifier") fn bundle(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("activationPolicy") fn policy(app: blast.mac.base.Ref) -> i64
+    fn own_pid() -> i32 = "getpid"
+    @objc_class("NSScreen") fn screen_class() -> blast.mac.base.Ref
+    @objc("screens") fn screens(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("frame") fn frame(screen: blast.mac.base.Ref) -> blast.mac.base.Rect
+    @objc("auxiliaryTopLeftArea") fn left_of_notch(screen: blast.mac.base.Ref) -> blast.mac.base.Rect
+    @objc("auxiliaryTopRightArea") fn right_of_notch(screen: blast.mac.base.Ref) -> blast.mac.base.Rect
+    fn window_list(options: u32, from: u32) -> Option<blast.mac.base.Ref> = "CGWindowListCopyWindowInfo"
+    fn rect_in(dictionary: blast.mac.base.Ref, mut out: blast.mac.base.Rect) -> u8 = "CGRectMakeWithDictionaryRepresentation"
+}
+
+/// `kAXErrorInvalidUIElement`, `kAXErrorCannotComplete`, `kAXErrorAPIDisabled`.
+priv const INVALID: i32 = -25202
+priv const CANNOT_COMPLETE: i32 = -25204
+priv const DISABLED: i32 = -25211
+
+priv const ENTRY: [str; 6] = ["AXTitle", "AXEnabled", "AXMenuItemCmdChar", "AXMenuItemCmdGlyph", "AXMenuItemCmdModifiers", "AXChildren"]
+priv const BADGE: [str; 8] = ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier", "AXEnabled", "AXPosition", "AXSize", "AXChildren"]
+
+/// Everything here is about to be handed on, so it lives until the caller closes its pool.
+pub layer Bars.Live: Bars needs { blast.mac.base.Cf, Mac } {
+    fn allowed() -> bool { Mac.trusted() != 0 }
+    fn apps() -> Vec<App> { live_apps() }
+    fn screens() -> Vec<Screen> { live_screens() }
+    fn open() -> Pool { Pool { held: .Some(blast.mac.base.Cf.push()) } }
+    fn close(pool: Pool) { if pool.held is .Some(p) { blast.mac.base.Cf.pop(p) } }
+    fn menu_bar(pid: i32, wait: u64) -> Element fails { Trouble } {
+        match element_of(live_read(app_element(pid)?, ["AXMenuBar"], wait)?, 0) { .Some(bar) => bar, .None => fail .NoMenus }
+    }
+    fn icon_bar(pid: i32, wait: u64) -> Option<Element> fails { Trouble } { element_of(live_read(app_element(pid)?, ["AXExtrasMenuBar"], wait)?, 0) }
+    fn entry(e: Element, wait: u64) -> Entry fails { Trouble } {
+        let v = live_read(e, ENTRY, wait)?
+        Entry {
+            title: text_of(v, 0), enabled: flag_of(v, 1) ?? false
+            key: Key { char: text_of(v, 2), glyph: number_of(v, 3), modifiers: number_of(v, 4) }
+            inside: elements_of(v, 5)
+        }
+    }
+    fn badge(e: Element, wait: u64) -> Badge fails { Trouble } {
+        let v = live_read(e, BADGE, wait)?
+        Badge {
+            title: text_of(v, 0), about: text_of(v, 1), help: text_of(v, 2), ident: text_of(v, 3)
+            enabled: flag_of(v, 4) ?? true, frame: rect_of(v, 5), inside: elements_of(v, 7)
+        }
+    }
+    fn press(e: Element, wait: u64) fails { Trouble } { live_act(e, "AXPress", wait)? }
+    fn cancel(menu: Element, wait: u64) fails { Trouble } { live_act(menu, "AXCancel", wait)? }
+    fn come_forward(pid: i32, wait: u64) fails { Trouble } { live_come_forward(pid, wait)? }
+    fn windows() -> Vec<(u32, Rect)> { live_windows() }
+}
+
+priv fn check(code: i32) fails { Trouble } {
+    match code {
+        0 => {}
+        DISABLED => fail .NotAllowed
+        INVALID => fail .Gone
+        CANNOT_COMPLETE => fail .Silent
+        _ => fail .Unwilling
+    }
+}
+
+/// `text` as an `NSString` for the rest of this pool.
+priv fn pooled(text: str) -> blast.mac.base.Ref needs { blast.mac.base.Cf, Mac } fails { Trouble } {
+    match blast.mac.base.string(text) { .Some(s) => Mac.autorelease(s), .None => fail .Unwilling }
+}
+
+priv fn app_element(pid: i32) -> Element needs { Mac } fails { Trouble } {
+    match Mac.application(pid) { .Some(e) => Mac.as_element(Mac.autorelease(e)), .None => fail .Gone }
+}
+
+/// macOS keeps this for each element and passes it on to none, so it is set before every question. Setting
+/// it sends nothing to the app. Zero would mean the default of six seconds.
+priv fn patience(e: Element, wait: u64) needs { Mac } {
+    let _ = Mac.set_timeout(e, std.f32.max(wait.to_f32() / 1_000_000_000.0, 0.001))
+}
+
+/// The named attributes in the same order, as an array, in one question to the app. One that the app does not
+/// have comes back as an error value, which the functions below read as nothing.
+priv fn live_read(e: Element, names: [str], wait: u64) -> blast.mac.base.Ref needs { blast.mac.base.Cf, Mac } fails { Trouble } {
+    patience(e, wait)
+    let wanted = Mac.array(Mac.array_class())
+    for n in names { Mac.add(wanted, pooled(n)?) }
+    let out: Option<blast.mac.base.Ref> = .None
+    check(Mac.copy_values(e, wanted, 0, mut out))?
+    let .Some(got) = out else { fail .Unwilling }
+    let list = Mac.autorelease(got)
+    if Mac.count(list) != names.len() { fail .Unwilling }
+    list
+}
+
+priv fn text_of(v: blast.mac.base.Ref, i: u64) -> str needs { blast.mac.base.Cf, Mac } {
+    let o = Mac.at(v, i)
+    if Mac.type_of(o) == Mac.string_type() { blast.mac.base.text_of(.Some(o)) ?? "" } else { "" }
+}
+
+priv fn flag_of(v: blast.mac.base.Ref, i: u64) -> Option<bool> needs { Mac } {
+    let o = Mac.at(v, i)
+    if Mac.type_of(o) == Mac.boolean_type() { .Some(Mac.truth(o) != 0) } else { .None }
+}
+
+priv fn number_of(v: blast.mac.base.Ref, i: u64) -> i64 needs { Mac } {
+    let o = Mac.at(v, i)
+    if Mac.type_of(o) == Mac.number_type() { Mac.whole(o) } else { 0 }
+}
+
+priv fn element_of(v: blast.mac.base.Ref, i: u64) -> Option<Element> needs { Mac } {
+    let o = Mac.at(v, i)
+    if Mac.type_of(o) == Mac.element_type() { .Some(Mac.as_element(o)) } else { .None }
+}
+
+priv fn elements_of(v: blast.mac.base.Ref, i: u64) -> Vec<Element> needs { Mac } {
+    let list = Mac.at(v, i)
+    if Mac.type_of(list) != Mac.array_type() { return [] }
+    let out: Vec<Element> = []
+    for n in 0..Mac.count(list) { if element_of(list, n) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// A position at `i` and a size after it.
+priv fn rect_of(v: blast.mac.base.Ref, i: u64) -> Option<Rect> needs { Mac } {
+    let (at, size) = (blast.mac.base.Point { x: 0.0, y: 0.0 }, blast.mac.base.Point { x: 0.0, y: 0.0 })
+    let (first, second) = (Mac.at(v, i), Mac.at(v, i + 1))
+    if Mac.type_of(first) != Mac.value_type() || Mac.type_of(second) != Mac.value_type() { return .None }
+    // `kAXValueCGPointType` and `kAXValueCGSizeType`. An error value is neither.
+    if Mac.pair(first, 1, mut at) == 0 || Mac.pair(second, 2, mut size) == 0 { return .None }
+    .Some(Rect { x: at.x, y: at.y, w: size.x, h: size.y })
+}
+
+priv fn live_act(e: Element, action: str, wait: u64) needs { blast.mac.base.Cf, Mac } fails { Trouble } {
+    patience(e, wait)
+    check(Mac.perform(e, pooled(action)?))?
+}
+
+priv fn live_come_forward(pid: i32, wait: u64) needs { blast.mac.base.Cf, Mac } fails { Trouble } {
+    let app = app_element(pid)?
+    if flag_of(live_read(app, ["AXFrontmost"], wait)?, 0) == .Some(true) { return }
+    patience(app, wait)
+    check(Mac.set_value(app, pooled("AXFrontmost")?, Mac.boolean(Mac.number_class(), 1)))?
+}
+
+priv fn live_apps() -> Vec<App> needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let list = Mac.running(Mac.workspace(Mac.workspace_class()))
+    let own = Mac.own_pid()
+    let out: Vec<App> = []
+    for i in 0..Mac.count(list) {
+        let app = Mac.at(list, i)
+        // `NSApplicationActivationPolicyProhibited`: helpers that show nothing. A question to blast itself
+        // would run its own AppKit code on this thread, and AppKit belongs to the main one.
+        if Mac.policy(app) == 2 || Mac.pid(app) == own { continue }
+        out.push(App { pid: Mac.pid(app), id: blast.mac.base.text_of(Mac.bundle(app)) ?? "", name: blast.mac.base.text_of(Mac.name(app)) ?? "" })
+    }
+    out
+}
+
+priv fn live_screens() -> Vec<Screen> needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let list = Mac.screens(Mac.screen_class())
+    let out: Vec<Screen> = []
+    if Mac.count(list) == 0 { return out }
+    // The first is always the main one. AppKit counts from its bottom, and Accessibility from its top.
+    let height = Mac.frame(Mac.at(list, 0)).h
+    for i in 0..Mac.count(list) {
+        let s = Mac.at(list, i)
+        let f = Mac.frame(s)
+        let frame = Rect { x: f.x, y: height - f.y - f.h, w: f.w, h: f.h }
+        out.push(Screen { frame, notch: notch_between(frame, Mac.left_of_notch(s), Mac.right_of_notch(s)) })
+    }
+    out
+}
+
+/// macOS gives the two usable parts beside the camera, and empty ones on a display without it.
+priv fn notch_between(frame: Rect, left: blast.mac.base.Rect, right: blast.mac.base.Rect) -> Option<Rect> {
+    let from = left.x + left.w
+    if left.w <= 0.0 || right.w <= 0.0 || right.x <= from { return .None }
+    .Some(Rect { x: from, y: frame.y, w: right.x - from, h: left.h })
+}
+
+priv fn live_windows() -> Vec<(u32, Rect)> needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let out: Vec<(u32, Rect)> = []
+    // `kCGWindowListOptionOnScreenOnly`.
+    let (.Some(info), .Ok(number), .Ok(bounds)) = (Mac.window_list(1, 0), try pooled("kCGWindowNumber"), try pooled("kCGWindowBounds")) else { return out }
+    let list = Mac.autorelease(info)
+    for i in 0..Mac.count(list) {
+        let w = Mac.at(list, i)
+        let r = blast.mac.base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let (.Some(id), .Some(at)) = (Mac.value(w, number), Mac.value(w, bounds)) else { continue }
+        if Mac.rect_in(at, mut r) != 0 { out.push((Mac.whole(id).to_u32(), Rect { x: r.x, y: r.y, w: r.w, h: r.h })) }
+    }
+    out
+}

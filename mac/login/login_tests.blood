@@ -1,0 +1,117 @@
+namespace blast.mac.login
+
+/// macOS's side of it, as `SMAppService` documents it.
+struct Fake {
+    path: str = "/Applications/Blast.app"
+    status: Status = .NotFound
+    /// The person turned it off in System Settings, so only they can turn it on.
+    denied: bool = false
+    /// macOS refuses every change with this number, and the status becomes `after`, if that is given.
+    broken: i64 = 0
+    after: Option<Status> = .None
+    calls: Vec<str> = []
+}
+
+shareable service Desk {
+    fn change(f: (mut Fake) -> ())
+    fn calls() -> Vec<str>
+}
+
+layer Login.Fake(move fake: Shared<Mutex<Fake>>): Login, Desk {
+    fn bundle() -> str { Shared.with_mutex(fake) { f => f.path.clone() } }
+    fn status() -> Status { Shared.with_mutex(fake) { f => f.status } }
+    fn register() fails { Failed } {
+        Shared.with_mutex(fake) { f =>
+            f.calls.push("on")
+            if f.broken != 0 {
+                f.status = f.after ?? f.status
+                fail Failed { code: f.broken }
+            }
+            if f.status == .Enabled { fail Failed { code: 12 } }
+            f.status = if f.denied { .RequiresApproval } else { .Enabled }
+            if f.denied { fail Failed { code: 11 } }
+        }
+    }
+    fn unregister() fails { Failed } {
+        Shared.with_mutex(fake) { f =>
+            f.calls.push("off")
+            if f.broken != 0 {
+                f.status = f.after ?? f.status
+                fail Failed { code: f.broken }
+            }
+            if f.status == .NotRegistered || f.status == .NotFound { fail Failed { code: 6 } }
+            f.status = .NotRegistered
+        }
+    }
+    fn show_settings() { Shared.with_mutex(fake) { f => f.calls.push("settings") } }
+    fn change(f: (mut Fake) -> ()) { Shared.with_mutex(fake) { w => f(mut w) } }
+    fn calls() -> Vec<str> { Shared.with_mutex(fake) { f => f.calls.clone() } }
+}
+
+test "it is turned on and off, and off is how a new app starts" {
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake {})) } {
+        assert state() == .Off
+        assert set(true)? == .On && state() == .On
+        assert set(false)? == .Off && state() == .Off
+        assert set(true)? == .On
+        assert Desk.calls() == ["on", "off", "on"]
+    }
+}
+
+test "looking never changes anything, and what is so already is left alone" {
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake {})) } {
+        for status in [Status.NotRegistered, .Enabled, .RequiresApproval, .NotFound, .Other(9)] {
+            Desk.change { f => f.status = status }
+            let _ = state()
+        }
+        Desk.change { f => f.status = .Enabled }
+        assert set(true)? == .On
+        Desk.change { f => f.status = .NotRegistered }
+        assert set(false)? == .Off
+        assert Desk.calls().is_empty()
+    }
+}
+
+test "when macOS needs the person, it says so and where" {
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake { denied: true })) } {
+        assert set(true)? == .NeedsPerson && state() == .NeedsPerson
+        assert State.NeedsPerson.says().contains("System Settings, General, Login Items")
+        open_settings()
+        assert Desk.calls() == ["on", "settings"]
+        // They allowed it there.
+        Desk.change { f => f.status = .Enabled }
+        assert state() == .On
+        // Waiting for them can be called off.
+        Desk.change { f => f.status = .RequiresApproval }
+        assert set(false)? == .Off
+    }
+}
+
+test "outside an app bundle macOS is not even asked" {
+    for path in ["/Users/someone/blast/build", "/usr/local/bin", "", "/Applications/Blast.app/Contents/MacOS"] {
+        provide { Login.Fake(Shared.new_mutex<Fake>(Fake { path: path.clone(), status: .Enabled })) } {
+            assert state() == .NeedsApp && set(true)? == .NeedsApp && set(false)? == .NeedsApp
+            assert Desk.calls().is_empty()
+        }
+    }
+    assert State.NeedsApp.says().contains("Blast.app")
+}
+
+test "a refusal says what to do" {
+    for (code, words) in [(3i64, "not signed"), (4, "Login Items"), (6, "Applications folder"), (7, "Try again later"), (2, "error 2"), (99, "error 99")] {
+        provide { Login.Fake(Shared.new_mutex<Fake>(Fake { broken: code })) } {
+            let got = try set(true)
+            assert got.err() is .Some(r) && r.why.contains(words) && r.why.contains("did not add")
+            assert state() == .Off
+        }
+    }
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake { broken: 2, status: .Enabled })) } {
+        assert (try set(false)).err() is .Some(r) && r.why.contains("did not remove")
+        assert state() == .On
+    }
+}
+
+test "an error does not matter when it is as asked all the same" {
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake { broken: 12, after: .Some(.Enabled) })) } { assert set(true)? == .On }
+    provide { Login.Fake(Shared.new_mutex<Fake>(Fake { broken: 6, status: .Enabled, after: .Some(.NotFound) })) } { assert set(false)? == .Off }
+}

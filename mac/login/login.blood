@@ -1,4 +1,95 @@
+/// Opening blast at login. macOS lists it under System Settings, General, Login Items, where the person can
+/// turn it off, and then only they can turn it on again.
+///
+/// Call `set` on a worker: macOS may take a moment. How the states and the errors are read is adapted from
+/// Blood Type (MIT, see `THIRD-PARTY.md`).
 namespace blast.mac.login
 
-/// The unit of docs/plan.md that uses this package.
-pub const UNIT: str = "U16"
+@derive(Copy, Eq, Show)
+pub enum State {
+    On
+    Off
+    /// blast asked for it, and the person has to allow it in System Settings. `open_settings` goes there.
+    NeedsPerson
+    /// This program is not inside `Blast.app`, and macOS opens only apps at login.
+    NeedsApp
+}
+
+pub fn State.says(s: State) -> str {
+    match s {
+        .On => "blast opens at login"
+        .Off => "blast does not open at login"
+        .NeedsPerson => "macOS needs you to allow it: System Settings, General, Login Items, then turn on blast"
+        .NeedsApp => "Only Blast.app can open at login. This is the program on its own, outside the app"
+    }
+}
+
+/// Why macOS did not change it, in words for the person.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// What macOS says about this app's login item.
+@derive(Copy, Eq)
+pub enum Status { NotRegistered, Enabled, RequiresApproval, NotFound, Other(i64) }
+
+pub shareable service Login {
+    /// The path of the app this program belongs to, or the program's folder when it belongs to none.
+    fn bundle() -> str
+    fn status() -> Status
+    /// macOS's error number, when it refuses.
+    fn register() fails { Failed }
+    fn unregister() fails { Failed }
+    fn show_settings()
+}
+
+@derive(Copy, Eq)
+pub struct Failed { pub code: i64 }
+
+/// `SMErrors.h`.
+priv const BAD_SIGNATURE: i64 = 3
+priv const NOT_AUTHORIZED: i64 = 4
+priv const NOT_THERE: i64 = 6
+priv const UNAVAILABLE: i64 = 7
+priv const DENIED: i64 = 11
+priv const ALREADY: i64 = 12
+
+/// Whether blast opens at login. It changes nothing and asks nobody.
+pub fn state() -> State needs { Login } {
+    if !in_app() { return .NeedsApp }
+    match Login.status() {
+        .Enabled => .On
+        .RequiresApproval => .NeedsPerson
+        // macOS has no record of an app before it is first turned on, and says that it is not found.
+        .NotRegistered | .NotFound | .Other(_) => .Off
+    }
+}
+
+/// Turns it on or off, and answers how it is now. After `true` that can be `NeedsPerson`.
+pub fn set(on: bool) -> State needs { Login } fails { Refused } {
+    if !in_app() { return .NeedsApp }
+    let was = state()
+    if on && was == .On || !on && was == .Off { return was }
+    let failed = if on { (try Login.register()).err() } else { (try Login.unregister()).err() }
+    // macOS answers for itself. It refuses an app that the person turned off, and that app waits for them.
+    let now = state()
+    if on && now != .Off || !on && now == .Off { return now }
+    fail Refused { why: reason(on, failed) }
+}
+
+/// Opens System Settings at the login items, for when the person asks for it.
+pub fn open_settings() needs { Login } { Login.show_settings() }
+
+priv fn in_app() -> bool needs { Login } { Login.bundle().ends_with(".app") }
+
+priv fn reason(on: bool, failed: Option<Failed>) -> str {
+    let what = if on { "macOS did not add blast to the login items" } else { "macOS did not remove blast from the login items" }
+    let .Some(f) = failed else { return "$what, and gave no reason" }
+    match f.code {
+        BAD_SIGNATURE => "$what: Blast.app is not signed, or it was changed after signing. Install it again"
+        NOT_AUTHORIZED | DENIED => "$what: it is not allowed. Look in System Settings, General, Login Items"
+        NOT_THERE => "$what: it does not find Blast.app. Move it to the Applications folder and open it from there"
+        UNAVAILABLE => "$what: its login service did not answer. Try again later"
+        ALREADY => "$what: it says that blast is there already. Turn blast off and on in System Settings, General, Login Items"
+        code => "$what (error $code)"
+    }
+}

@@ -1,0 +1,375 @@
+/// A stand-in for macOS, a keyboard, the person at it, and two apps with a text field each. Keys, blast's own
+/// events and the gate share one stream, as they do in macOS, and time passes on the test clock.
+namespace blast.mac.typing
+
+/// What the person does.
+@derive(Copy, Eq, Show)
+enum Do {
+    Letter(std.text.Char)
+    /// The key for ´, which waits for a letter.
+    Accent
+    Delete
+    Left
+    Return
+    Tab
+    Escape
+    /// ⌘ and a key that does nothing here.
+    Shortcut
+    /// The last letter again, because its key is held.
+    Held(std.text.Char)
+    /// A click into the same field, before its first letter.
+    Click
+    /// Another app comes to the front, as with ⌘Tab.
+    App(i32)
+    /// The app moves the keyboard to another of its controls by itself, and may say so.
+    Control { says: bool }
+    /// The person picks an input method, or their keyboard layout again.
+    Composes(bool)
+    /// macOS drops what it had for the listener.
+    Drop
+}
+
+struct FakeApp {
+    pid: i32
+    text: str = ""
+    /// In characters.
+    caret: u64 = 0
+    /// Which of its controls has the keyboard, and what the ones before it hold. Each has its own text.
+    control: u64 = 1
+    others: str = ""
+    accent: bool = false
+    password: bool = false
+    /// Its password fields turn on secure input, as those of macOS do.
+    careful: bool = true
+    /// It takes this long to say which control has the keyboard.
+    slow: u64 = 0
+    /// How many of its keys blast has read, and how often it was asked.
+    read: u64 = 0
+    asked: u64 = 0
+}
+
+struct FakeMac {
+    allowed: bool = true
+    started: bool = false
+    prompts: u64 = 0
+    apps: Vec<FakeApp> = []
+    front: i32 = 1
+    clipboard: str = ""
+    composes: bool = false
+    /// What the person does, and when.
+    plan: Vec<(u64, Do)> = []
+    /// What they do just before blast's call with this number, counted from the first keyword it told.
+    meanwhile: Vec<(u64, Do)> = []
+    calls: Option<u64> = .None
+    /// What of `meanwhile` they came to do before blast was through.
+    did: Vec<Do> = []
+    /// They press a letter every time that blast is about to type.
+    restless: bool = false
+    /// Answers of the snippet's owner that are due.
+    answers: Vec<(u64, u64)> = []
+    with: Option<With> = .None
+    back: u64 = 0
+    /// What the listener has not been given yet.
+    heard: Vec<Note> = []
+    look: i32 = 0
+    seen: (i32, u64)
+    gate: Option<Gate> = .None
+    gates: u64 = 0
+    /// Questions to an app while the person's keys had to wait for the answer.
+    asked_behind_gate: u64 = 0
+    told: Vec<str> = []
+}
+
+shareable service Desk {
+    fn change(f: (mut FakeMac) -> ())
+    /// Lends the channel that the stand-in puts its answers into.
+    fn with_jobs(f: (std.sync.Channel<Job>) -> ())
+}
+
+/// A key's code for a letter. The real codes below 1000 keep their meaning.
+const LETTERS: u32 = 1000
+const ACCENT: u16 = 900
+/// Where this keyboard has its V.
+const ITS_V: u16 = 47
+
+fn FakeMac.at(m: FakeMac, pid: i32) -> u64 { m.apps.find_index({ a => a.pid == pid }) ?? 0 }
+
+fn FakeApp.put(mut a: FakeApp, text: str) {
+    let (before, after) = a.halves()
+    a.text = "$before$text$after"
+    a.caret += count_of(text)
+}
+fn FakeApp.halves(a: FakeApp) -> (str, str) {
+    let (before, after, i): (str, str, u64) = ("", "", 0)
+    for c in a.text.chars() {
+        if i < a.caret { std.text.push_scalar(mut before, c) } else { std.text.push_scalar(mut after, c) }
+        i += 1
+    }
+    (before, after)
+}
+fn count_of(text: str) -> u64 { let n: u64 = 0; for _ in text.chars() { n += 1 }; n }
+
+/// Everything in all of its controls.
+fn FakeApp.all(a: FakeApp) -> str { "${a.others}${a.text}" }
+
+/// What the app does with it.
+fn FakeApp.take(mut a: FakeApp, act: Do) {
+    match act {
+        .Letter(c) | .Held(c) => {
+            let text = ""
+            if a.accent { if c == 'e' { text = "é" } else { text = "´"; std.text.push_scalar(mut text, c) } } else { std.text.push_scalar(mut text, c) }
+            a.accent = false
+            a.put(text)
+        }
+        .Accent => a.accent = true
+        .Delete => if a.accent { a.accent = false } else if a.caret > 0 {
+            let (before, after) = a.halves()
+            a.text = "${before[..std.text.prev_grapheme(before, before.len())]}$after"
+            a.caret -= 1
+        }
+        .Left => a.caret -= std.num.min(a.caret, 1)
+        .Return => a.put("\n")
+        .Click => a.caret = 0
+        .Tab | .Control { .. } => {
+            a.control += 1
+            a.others.push("${a.text}|")
+            a.text = ""
+            a.caret = 0
+        }
+        .Escape | .Shortcut | .App(_) | .Composes(_) | .Drop => {}
+    }
+}
+
+/// The key that the person presses for it, if it is one.
+fn stroke_of(act: Do, pid: i32) -> Option<Stroke> {
+    match act {
+        .Letter(c) => .Some(Stroke { code: (LETTERS + c).to_u16(), pid })
+        .Held(c) => .Some(Stroke { code: (LETTERS + c).to_u16(), again: true, pid })
+        .Accent => .Some(Stroke { code: ACCENT, pid })
+        .Delete => .Some(Stroke { code: DELETE, pid })
+        .Left => .Some(Stroke { code: LEFT, pid })
+        .Return => .Some(Stroke { code: RETURN, pid })
+        .Tab => .Some(Stroke { code: TAB, pid })
+        .Escape => .Some(Stroke { code: ESCAPE, pid })
+        .Shortcut => .Some(Stroke { code: 11, flags: COMMAND, pid })
+        .Click | .App(_) | .Control { .. } | .Composes(_) | .Drop => .None
+    }
+}
+
+/// The person does it: through the gate, past the listener, and into the app in front.
+fn FakeMac.act(mut m: FakeMac, act: Do) {
+    let a = m.at(m.front)
+    let stroke = stroke_of(act, m.front)
+    if (stroke is .Some(_) || act is .Click) && m.gate is .Some(g) { let g = g; let _ = g.step(.Person, m.front); m.gate = .Some(g) }
+    if stroke is .Some(k) {
+        let secret = m.apps[a].password && m.apps[a].careful
+        if secret { m.heard.push(.Secret) } else if m.look != m.front { m.heard.push(.Unseen(m.front)) } else { m.apps[a].read += 1; m.heard.push(.Key(k)) }
+    }
+    m.apps[a].take(act)
+    match act {
+        .Click => m.heard.push(.Click)
+        .App(pid) => { m.front = pid; m.heard.push(.Front(pid)) }
+        .Tab => m.heard.push(.Moved)
+        .Control { says } => if says { m.heard.push(.Moved) }
+        .Composes(on) => { m.composes = on; m.heard.push(.Layout(Layout { composes: on })) }
+        .Drop => { m.heard.clear(); m.heard.push(.Lost) }
+        _ => {}
+    }
+}
+
+/// One of blast's own keys arrives in the app it was handed to.
+fn FakeMac.press(mut m: FakeMac, pid: i32, p: Press) {
+    let a = m.at(pid)
+    match p {
+        .Text(t) => m.apps[a].put(t)
+        .Key { code: DELETE, flags: 0 } => m.apps[a].take(.Delete)
+        .Key { code: LEFT, flags: 0 } => m.apps[a].take(.Left)
+        .Key { code: ITS_V, flags: COMMAND } => { let text = m.clipboard.clone(); m.apps[a].put(text) }
+        .Key { .. } => m.apps[a].put("?")
+    }
+}
+
+/// Before each call of blast, in case the person does something right then.
+fn FakeMac.moment(mut m: FakeMac) {
+    let .Some(n) = m.calls else { return }
+    for x in m.meanwhile.clone() { if x.0 == n { m.did.push(x.1); m.act(x.1) } }
+    m.calls = .Some(n + 1)
+}
+
+fn fresh() -> Shared<Mutex<FakeMac>> { Shared.new_mutex<FakeMac>(FakeMac { seen: (0, 0) }) }
+
+layer Keyboard.Fake(move mac: Shared<Mutex<FakeMac>>, jobs: std.sync.Channel<Job>): Permit, Keyboard, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn allowed() -> bool { Shared.with_mutex(mac) { m => m.allowed } }
+    fn ask() { Shared.with_mutex(mac) { m => m.prompts += 1 } }
+    fn secure() -> bool { Shared.with_mutex(mac) { m => m.apps[m.at(m.front)].password && m.apps[m.at(m.front)].careful } }
+    fn start() -> bool { Shared.with_mutex(mac) { m => m.started = true; m.heard.push(.Front(m.front)); m.heard.push(.Layout(Layout { composes: m.composes })) }; true }
+    fn stop() { Shared.with_mutex(mac) { m => m.started = false } }
+    fn wake() { Shared.with_mutex(mac) { m => m.heard.push(.Woken) } }
+    fn next(until: Option<u64>) -> Note {
+        loop {
+            let now = std.sys.Clock.now()
+            let due = Shared.with_mutex(mac) { m => m.moment(); m.due(now) }
+            match move due {
+                .Now(note) => return move note
+                .Answer(job) => { let _ = jobs.try_send(move job); return .Woken }
+                .Later(at) => {
+                    if until is .Some(t) && t <= at { std.sys.Clock.TestControl.advance(std.time.Duration { ns: (std.num.max(t, now) - now).to_i64() }); return .Quiet }
+                    std.sys.Clock.TestControl.advance(std.time.Duration { ns: (at - now).to_i64() })
+                }
+                .Over => {
+                    if until is .Some(t) { std.sys.Clock.TestControl.advance(std.time.Duration { ns: (std.num.max(t, now) - now).to_i64() }); return .Quiet }
+                    // Nothing will ever happen again, so the test ends here.
+                    Shared.with_mutex(mac) { m => m.allowed = false }
+                    return .Lost
+                }
+            }
+        }
+    }
+    fn look(pid: i32) { Shared.with_mutex(mac) { m => m.moment(); m.look = pid } }
+    fn focus(pid: i32, wait: u64) -> Focus {
+        let (slow, closed) = Shared.with_mutex(mac) { m =>
+            m.moment()
+            if m.gate is .Some(_) { m.asked_behind_gate += 1 }
+            let a = m.at(pid)
+            m.apps[a].asked += 1
+            m.seen = (pid, m.apps[a].control)
+            (m.apps[a].slow, m.apps[a].password)
+        }
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: std.num.min(slow, wait).to_i64() })
+        if slow > wait { .Silent } else if closed { .Closed } else { .Open }
+    }
+    fn same(pid: i32, wait: u64) -> bool {
+        let (slow, same) = Shared.with_mutex(mac) { m => m.moment(); if m.gate is .Some(_) { m.asked_behind_gate += 1 }; let a = m.at(pid); (m.apps[a].slow, m.front == pid && m.seen == (pid, m.apps[a].control) && !m.apps[a].password) }
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: std.num.min(slow, wait).to_i64() })
+        same && slow <= wait
+    }
+    fn letters(_layout: Layout, key: Stroke, dead: u32) -> (str, u32) {
+        if key.code == ITS_V && key.flags == COMMAND { return ("v", 0) }
+        if key.code == ACCENT { return ("", 1) }
+        if key.code.to_u32() < LETTERS { return (if key.code == LEFT { "\u{1c}" } else { "" }, 0) }
+        let a = FakeApp { pid: 0, accent: dead == 1 }
+        a.take(.Letter(std.text.Char(key.code.to_u32() - LETTERS)))
+        (a.text.clone(), 0)
+    }
+    fn fence(n: u64) -> bool {
+        Shared.with_mutex(mac) { m =>
+            m.moment()
+            let g = m.gate ?? Gate {}
+            if m.gate is .None { m.gates += 1 }
+            let _ = g.step(.Fence(n), m.front)
+            m.gate = .Some(g)
+            m.heard.push(.Fence { n, pid: m.front })
+        }
+        true
+    }
+    fn go(n: u64, pid: i32, presses: [Press]) -> bool {
+        Shared.with_mutex(mac) { m =>
+            m.moment()
+            let g = m.gate ?? Gate {}
+            g.planned = n
+            g.to = pid
+            m.gate = .Some(g)
+            // The word to go is on its way, and the person can still be faster.
+            m.moment()
+            if m.restless { m.act(.Letter(chr("x"))) }
+            let g = m.gate ?? Gate {}
+            let act = g.step(.Go(n), m.front)
+            m.gate = .Some(g)
+            if act == .Type {
+                for p in presses { m.press(pid, p) }
+                m.heard.push(.Went(n))
+            } else { m.heard.push(.Crossed(n)) }
+        }
+        true
+    }
+    fn lower() { Shared.with_mutex(mac) { m => m.moment(); m.gate = .None } }
+    fn change(f: (mut FakeMac) -> ()) { Shared.with_mutex(mac) { m => f(mut m) } }
+    fn with_jobs(f: (std.sync.Channel<Job>) -> ()) { f(jobs) }
+}
+
+enum Due {
+    Now(Note)
+    Answer(Job)
+    Later(u64)
+    Over
+}
+
+/// What the listener gets next.
+fn FakeMac.due(mut m: FakeMac, now: u64) -> Due {
+    if m.heard.len() > 0 {
+        m.heard.reverse()
+        let first = try { m.heard.pop()? } catch { std.NotFound { .. } => Note.Quiet }
+        m.heard.reverse()
+        return .Now(move first)
+    }
+    let at: Option<u64> = if m.plan.len() > 0 { .Some(m.plan[0].0) } else { .None }
+    if m.answers.len() > 0 && m.answers[0].0 <= (at ?? std.u64.MAX) {
+        let (when, id) = m.answers[0]
+        if when > now { return .Later(when) }
+        m.answers = []
+        return .Answer(.Replace { id, with: m.with.clone() ?? .Text(""), back: m.back })
+    }
+    let .Some(when) = at else { return .Over }
+    if when > now { return .Later(when) }
+    let act = m.plan[0].1
+    m.plan = m.plan.slice(1, m.plan.len())
+    m.act(act)
+    m.due(now)
+}
+
+const MS: u64 = 1_000_000
+
+/// Every character of `text` as a key, `gap` apart. The first comes after half a second. Some stand for
+/// something else that the person does: `<` for Delete, `^` Escape, a backquote the key for an accent, `{` the
+/// left arrow, `*` a shortcut, `@` a click, `1` and `2` going to that app, `}` another control, `~` one that
+/// the app says nothing about, and `%` six seconds of nothing.
+fn typed(text: str, gap: u64) -> Vec<(u64, Do)> {
+    let (out, at): (Vec<(u64, Do)>, u64) = ([], 500 * MS)
+    for c in text.chars() {
+        let act: Do = match c { '<' => .Delete, '\n' => .Return, '\t' => .Tab, '^' => .Escape, '`' => .Accent, '{' => .Left, '*' => .Shortcut, '@' => .Click, '1' => .App(1), '2' => .App(2), '}' => .Control { says: true }, '~' => .Control { says: false }, '%' => { at += 6_000 * MS; continue }, _ => .Letter(c) }
+        out.push((at, act))
+        at += gap
+    }
+    out
+}
+
+fn two_apps() -> Vec<FakeApp> { [FakeApp { pid: 1 }, FakeApp { pid: 2 }] }
+
+/// Runs `mac` until nothing happens any more, with an owner of the snippets that takes `think` for its text.
+fn run(mac: FakeMac, keywords: Vec<str>, think: u64) -> FakeMac needs { Permit, Keyboard, Desk, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let ended = false
+    Desk.change { m => m = mac.clone(); for x in mut m.plan { x.0 += start } }
+    Desk.with_jobs { jobs =>
+        let _ = jobs.try_send(.Words(keywords.clone()))
+        ended = try {
+            listen(jobs) { move h =>
+                let now = std.sys.Clock.now()
+                Desk.change { m => m.hears(h, now + think) }
+            }?
+            false
+        } catch { NotAllowed {} => true }
+    }
+    let out = FakeMac { seen: (0, 0) }
+    Desk.change { m => out = m.clone() }
+    // Whatever happened, nothing is left in the way of the keyboard.
+    assert ended && out.gate is .None && !out.started && out.asked_behind_gate == 0
+    out
+}
+
+/// The owner of the snippets.
+fn FakeMac.hears(mut m: FakeMac, h: Heard, ready: u64) {
+    match h {
+        .Typed { id, keyword } => {
+            m.told.push("typed $keyword")
+            if m.calls is .None { m.calls = .Some(0) }
+            if m.with is .Some(_) { m.answers.push((ready, id)) }
+        }
+        .Replaced { .. } => m.told.push("replaced")
+        .Left { why, .. } => m.told.push("left ${std.text.show(why)}")
+    }
+}
+
+fn mac(text: str) -> FakeMac { FakeMac { apps: two_apps(), plan: typed(text, 100 * MS), with: .Some(.Text("Kind regards")), seen: (0, 0) } }
+
+fn chr(text: str) -> std.text.Char { std.text.Char(text.byte(0).to_u32()) }

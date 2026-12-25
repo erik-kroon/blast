@@ -1,0 +1,219 @@
+/// A stand-in for macOS and its apps. Every question takes its app's time on the test clock, and each app can
+/// misbehave the way real ones do.
+namespace blast.mac.menus
+
+/// An item. With `inside` it opens a menu. An empty title is a separator.
+struct FakeItem {
+    title: str
+    key: Key = Key {}
+    enabled: bool = true
+    inside: Vec<FakeItem> = []
+}
+
+struct FakeIcon {
+    badge: Badge
+    /// What pressing it does: a window it opens, if any, and whether its app is busy until that closes.
+    opens: Option<Rect> = .None
+    busy: bool = false
+    has_menu: bool = false
+}
+
+struct FakeApp {
+    app: App
+    /// Without the Apple menu, which every app gets.
+    menus: Vec<FakeItem> = []
+    icons: Vec<FakeIcon> = []
+    has_menu_bar: bool = true
+    /// For each answer.
+    slow: u64 = 0
+    /// It hangs after this many answers.
+    answers: u64 = 1_000_000
+    /// This one item takes that long whenever it is asked about.
+    sticky: str = ""
+    sticky_ns: u64 = 0
+    /// After this many answers its menus become `later`.
+    changes: Option<u64> = .None
+    later: Vec<FakeItem> = []
+    /// Its menus become `later` when it comes to the front.
+    changes_in_front: bool = false
+    refuses_front: bool = false
+    refuses_press: bool = false
+    /// It shows a dialog, and answers the press only when that closes.
+    dialog: bool = false
+}
+
+/// One element of an app: a bar, a menu, or an item. `parts` are its elements' numbers.
+struct Node { title: str = "", key: Key = Key {}, enabled: bool = true, parts: Vec<u64> = [], icon: Option<u64> = .None, path: str = "" }
+
+struct World {
+    allowed: bool = true
+    apps: Vec<FakeApp> = []
+    /// Each app's elements. An element keeps its number when the menus change, as real ones do.
+    nodes: Vec<Vec<Node>> = []
+    front: i32 = 0
+    windows: Vec<(u32, Rect)> = []
+    /// Every press, cancel and activation, in order.
+    done: Vec<str> = []
+    questions: u64 = 0
+    pools: i64 = 0
+}
+
+/// Reaches into the stand-in from a test.
+shareable service Desk {
+    fn change(f: (mut World) -> ())
+    fn done() -> Vec<str>
+    fn questions() -> u64
+    fn pools() -> i64
+}
+
+const APP: u64 = 1_000_000
+
+layer Bars.Fake(move world: Shared<Mutex<World>>): Bars, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn allowed() -> bool { Shared.with_mutex(world) { w => w.allowed } }
+    fn apps() -> Vec<App> { Shared.with_mutex(world) { w => [a.app.clone() for a in w.apps] } }
+    fn screens() -> Vec<Screen> { [LAPTOP] }
+    fn open() -> Pool { Shared.with_mutex(world) { w => w.pools += 1 }; Pool { held: .None } }
+    fn close(_pool: Pool) { Shared.with_mutex(world) { w => w.pools -= 1 } }
+    fn menu_bar(pid: i32, wait: u64) -> Element fails { Trouble } {
+        charge(world, Element { raw: pid.to_u64() * APP }, wait)?
+        Shared.with_mutex(world) { w => if !w.apps[w.app_at(pid)?].has_menu_bar { fail .NoMenus } }
+        Element { raw: pid.to_u64() * APP }
+    }
+    fn icon_bar(pid: i32, wait: u64) -> Option<Element> fails { Trouble } {
+        charge(world, Element { raw: pid.to_u64() * APP }, wait)?
+        Shared.with_mutex(world) { w => if w.apps[w.app_at(pid)?].icons.is_empty() { .None } else { .Some(Element { raw: pid.to_u64() * APP + 1 }) } }
+    }
+    fn entry(e: Element, wait: u64) -> Entry fails { Trouble } {
+        charge(world, e, wait)?
+        Shared.with_mutex(world) { w =>
+            let n = w.node(e)?
+            Entry { title: n.title.clone(), enabled: n.enabled, key: n.key.clone(), inside: [Element { raw: e.raw / APP * APP + p } for p in n.parts] }
+        }
+    }
+    fn badge(e: Element, wait: u64) -> Badge fails { Trouble } {
+        charge(world, e, wait)?
+        Shared.with_mutex(world) { w =>
+            let at = w.node(e)?.icon ?? 0
+            let i = w.apps[w.app_at((e.raw / APP).to_i32())?].icons[at].clone()
+            Badge { inside: if i.has_menu { [e] } else { [] }, ..i.badge }
+        }
+    }
+    fn press(e: Element, wait: u64) fails { Trouble } {
+        charge(world, e, wait)?
+        let busy = Shared.with_mutex(world) { w => w.pressed(e)? }
+        if busy {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: wait.to_i64() })
+            fail .Silent
+        }
+    }
+    fn cancel(menu: Element, wait: u64) fails { Trouble } {
+        charge(world, menu, wait)?
+        Shared.with_mutex(world) { w => w.done.push("cancel") }
+    }
+    fn come_forward(pid: i32, wait: u64) fails { Trouble } {
+        charge(world, Element { raw: pid.to_u64() * APP }, wait)?
+        Shared.with_mutex(world) { w =>
+            if w.front == pid { return }
+            let a = w.app_at(pid)?
+            if w.apps[a].refuses_front { fail .Unwilling }
+            w.front = pid
+            w.done.push("front $pid")
+            if w.apps[a].changes_in_front { w.become_later(a) }
+        }
+    }
+    fn windows() -> Vec<(u32, Rect)> { Shared.with_mutex(world) { w => w.windows.clone() } }
+    fn change(f: (mut World) -> ()) { Shared.with_mutex(world) { w => f(mut w) } }
+    fn done() -> Vec<str> { Shared.with_mutex(world) { w => w.done.clone() } }
+    fn questions() -> u64 { Shared.with_mutex(world) { w => w.questions } }
+    fn pools() -> i64 { Shared.with_mutex(world) { w => w.pools } }
+}
+
+/// Takes the app's time for one answer, or the caller's patience if that is shorter.
+fn charge(world: Shared<Mutex<World>>, e: Element, wait: u64) needs { std.sys.Clock.TestControl } fails { Trouble } {
+    let takes = Shared.with_mutex(world) { w => w.cost(e)? }
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: std.num.min(takes, wait).to_i64() })
+    if takes > wait { fail .Silent }
+}
+
+fn World.cost(mut w: World, e: Element) -> u64 fails { Trouble } {
+    w.questions += 1
+    if !w.allowed { fail .NotAllowed }
+    let a = w.app_at((e.raw / APP).to_i32())?
+    if w.apps[a].answers == 0 { return std.u64.MAX }
+    w.apps[a].answers -= 1
+    if w.apps[a].changes is .Some(n) {
+        w.apps[a].changes = if n == 0 { .None } else { .Some(n - 1) }
+        if n == 0 { w.become_later(a) }
+    }
+    let sticky = w.apps[a].sticky.clone()
+    if !sticky.is_empty() && e.raw % APP < w.nodes[a].len() && w.nodes[a][e.raw % APP].title == sticky { w.apps[a].sticky_ns } else { w.apps[a].slow }
+}
+
+fn World.become_later(mut w: World, a: u64) {
+    w.apps[a].menus = w.apps[a].later.clone()
+    w.nodes[a] = nodes_of(w.apps[a])
+}
+
+fn World.app_at(w: World, pid: i32) -> u64 fails { Trouble } {
+    w.apps.find_index({ a => a.app.pid == pid }) ?? fail .Gone
+}
+
+fn World.node(w: World, e: Element) -> Node fails { Trouble } {
+    let all = w.nodes[w.app_at((e.raw / APP).to_i32())?].view_of()
+    if e.raw % APP >= all.len() { fail .Gone }
+    all[e.raw % APP].clone()
+}
+
+/// Whether the app is busy with it, and so says nothing.
+fn World.pressed(mut w: World, e: Element) -> bool fails { Trouble } {
+    let a = w.app_at((e.raw / APP).to_i32())?
+    if w.apps[a].refuses_press { fail .Unwilling }
+    let n = w.node(e)?
+    let .Some(at) = n.icon else { w.done.push("press ${n.path}"); return w.apps[a].dialog }
+    let i = w.apps[a].icons[at].clone()
+    w.done.push("open ${i.badge.title}")
+    if i.opens is .Some(r) { w.windows.push((900 + at.to_u32(), r)) }
+    i.busy
+}
+
+/// Element 0 is the menu bar and 1 the icon bar.
+fn nodes_of(a: FakeApp) -> Vec<Node> {
+    let out: Vec<Node> = [Node {}, Node {}]
+    let tops: Vec<FakeItem> = [FakeItem { title: "Apple", inside: [FakeItem { title: "Log Out…" }] }]
+    tops.append_cloned(a.menus)
+    let parts = put_items(tops, "", mut out)
+    out[0].parts = parts
+    for i in 0..a.icons.len() {
+        out[1].parts.push(out.len())
+        out.push(Node { icon: .Some(i) })
+    }
+    out
+}
+
+fn put_items(items: Vec<FakeItem>, above: str, mut out: Vec<Node>) -> Vec<u64> {
+    let made: Vec<u64> = []
+    for i in items {
+        let at = out.len()
+        let path = if above.is_empty() { i.title.clone() } else { "$above/${i.title}" }
+        out.push(Node { title: i.title.clone(), key: i.key.clone(), enabled: i.enabled, path: path.clone() })
+        made.push(at)
+        if i.inside.is_empty() { continue }
+        let menu = out.len()
+        out.push(Node {})
+        out[at].parts = [menu]
+        let parts = put_items(i.inside, path, mut out)
+        out[menu].parts = parts
+    }
+    made
+}
+
+const LAPTOP: Screen = Screen { frame: Rect { x: 0.0, y: 0.0, w: 1500.0, h: 980.0 }, notch: .Some(Rect { x: 660.0, y: 0.0, w: 180.0, h: 32.0 }) }
+
+fn world(move apps: Vec<FakeApp>) -> Shared<Mutex<World>> {
+    let nodes = [nodes_of(a) for a in apps]
+    Shared.new_mutex<World>(World { front: 1, apps, nodes })
+}
+
+fn leaf(title: str) -> FakeItem { FakeItem { title: title.clone() } }
+fn with_key(title: str, char: str, modifiers: i64) -> FakeItem { FakeItem { title: title.clone(), key: Key { char: char.clone(), modifiers } } }
+fn holding(title: str, inside: Vec<FakeItem>) -> FakeItem { FakeItem { title: title.clone(), inside: inside.clone() } }

@@ -1,0 +1,264 @@
+/// Reading menus and pressing items, in apps that misbehave.
+namespace blast.mac.menus
+
+fn file_menu() -> FakeItem {
+    holding("File", [
+        with_key("New", "N", 0), leaf(""), holding("Export", [leaf("PDF…"), with_key("PNG…", "E", 3)])
+        FakeItem { title: "Revert", enabled: false }, FakeItem { title: "Open Recent", enabled: false, inside: [leaf("notes.txt")] }
+    ])
+}
+fn editor() -> FakeApp { FakeApp { app: App { pid: 1, id: "com.example.editor", name: "Editor" }, menus: [holding("Editor", [with_key("Quit Editor", "Q", 0)]), file_menu(), holding("Window", [leaf("Untitled"), leaf("Untitled")])] } }
+
+fn paths(items: Vec<Item>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { out.push(std.text.join(i.path, "/")) }
+    out
+}
+fn named(m: Menus, path: str) -> Item {
+    for list in [m.items.clone(), m.disabled.clone()] { for i in list { if std.text.join(i.path, "/") == path { return i.clone() } } }
+    Item { path: ["no such item"] }
+}
+fn ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+test "every item is listed with its path and hotkey, in the order of the menu bar" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let m = menus(1)?
+        assert paths(m.items) == ["Editor/Quit Editor", "File/New", "File/Export/PDF…", "File/Export/PNG…", "Window/Untitled", "Window/Untitled"]
+        assert [i.hotkey.clone() for i in m.items] == ["⌘Q", "⌘N", "", "⌥⇧⌘E", "", ""]
+        // Neither an item nor a whole menu that is disabled can be pressed.
+        assert paths(m.disabled) == ["File/Revert", "File/Open Recent"]
+        assert m.whole
+        assert Desk.pools() == 0 && Desk.done().is_empty()
+    }
+}
+
+test "an item is pressed, and nothing else" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let m = menus(1)?
+        assert press(1, named(m, "File/Export/PNG…"))? == .Done
+        assert Desk.done() == ["press File/Export/PNG…"]
+        assert Desk.pools() == 0
+    }
+}
+
+test "an app behind others comes to the front before the press" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let m = menus(1)?
+        Desk.change { w => w.front = 2 }
+        assert press(1, named(m, "File/New"))? == .Done
+        assert Desk.done() == ["front 1", "press File/New"]
+        // One that will not is pressed all the same.
+        Desk.change { w => w.front = 2; w.done = []; w.apps[0].refuses_front = true }
+        assert press(1, named(m, "File/New"))? == .Done
+        assert Desk.done() == ["press File/New"]
+    }
+}
+
+/// What a press of `path` comes to when the menus become `later` after it was listed.
+fn pressed_after(path: str, which: u64, later: Vec<FakeItem>) -> (Option<Trouble>, Vec<str>) needs { Bars, Desk, std.sys.Clock } fails { Trouble } {
+    Desk.change { w => w.apps[0].menus = editor().menus; w.nodes[0] = nodes_of(w.apps[0]); w.done = [] }
+    let m = menus(1)?
+    let item = named(m, path)
+    if which > 0 { for i in m.items { if i.path == item.path && i.twin == which { item = i.clone() } } }
+    Desk.change { w => w.apps[0].later = later.clone(); w.become_later(0) }
+    ((try press(1, item)).err(), Desk.done())
+}
+
+test "an item that has gone or changed is reported, and nothing is pressed" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let quiet: Vec<str> = []
+        // The whole menu, the item, its name, its hotkey, its place in another menu.
+        assert pressed_after("File/New", 0, [holding("Edit", [leaf("Undo")])])? == (.Some(.Gone), quiet.clone())
+        assert pressed_after("File/New", 0, [holding("File", [leaf("Close")])])? == (.Some(.Gone), quiet.clone())
+        assert pressed_after("File/New", 0, [holding("File", [with_key("New Window", "N", 0)])])? == (.Some(.Gone), quiet.clone())
+        assert pressed_after("File/New", 0, [holding("File", [with_key("New", "D", 0)])])? == (.Some(.Gone), quiet.clone())
+        assert pressed_after("File/New", 0, [holding("Edit", [with_key("New", "N", 0)])])? == (.Some(.Gone), quiet.clone())
+        // It opens a menu now, or is off.
+        assert pressed_after("File/New", 0, [holding("File", [holding("New", [leaf("Tab")])])])? == (.Some(.Gone), quiet.clone())
+        assert pressed_after("File/New", 0, [holding("File", [FakeItem { enabled: false, ..with_key("New", "N", 0) }])])? == (.Some(.Disabled), quiet.clone())
+        // Only its place in the same menu changed, so it is still that item.
+        assert pressed_after("File/New", 0, [holding("File", [leaf("Welcome"), with_key("New", "N", 0)])])? == (.None, ["press File/New"])
+    }
+}
+
+test "of two items with one name the right one is pressed, or none" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let m = menus(1)?
+        let second: Vec<Item> = []
+        for i in m.items { if i.twin == 1 { second.push(i.clone()) } }
+        assert second.len() == 1
+        Desk.change { w => let at = w.nodes[0].find_index({ n => n.path == "Window/Untitled" }) ?? 0; w.nodes[0][at + 1].path = "the second" }
+        assert press(1, second[0])? == .Done
+        assert Desk.done() == ["press the second"]
+        // One of them closed. Which one is left cannot be told.
+        assert pressed_after("Window/Untitled", 1, [holding("Window", [leaf("Untitled")])])? == (.Some(.Gone), [])
+    }
+}
+
+test "an item that changes as its app comes to the front is not pressed" {
+    let app = FakeApp { menus: [holding("View", [leaf("Show Sidebar")])], later: [holding("View", [leaf("Hide Sidebar")])], changes_in_front: true, ..editor() }
+    provide { std.sys.Clock.Test, Bars.Fake(world([app])) } {
+        let m = menus(1)?
+        Desk.change { w => w.front = 2 }
+        assert (try press(1, m.items[0])).err() == .Some(.Gone)
+        assert Desk.done() == ["front 1"]
+    }
+}
+
+test "menus that change at any moment of a press never make it press another item" {
+    let app = FakeApp { menus: [holding("File", [leaf("Keep"), leaf("Other")])], later: [holding("File", [leaf("Delete All"), leaf("Other")])], ..editor() }
+    let pressed_late: u64 = 0
+    for after in 0..12u64 {
+        provide { std.sys.Clock.Test, Bars.Fake(world([app.clone()])) } {
+            let m = menus(1)?
+            Desk.change { w => w.apps[0].changes = .Some(after) }
+            let got = try press(1, m.items[0])
+            let done = Desk.done()
+            // A press can only be answered for what the item was when it was last looked at.
+            if got == .Ok(.Done) { assert done.len() == 1; if done[0] != "press File/Keep" { pressed_late += 1 } } else { assert done.is_empty() }
+        }
+    }
+    // The app itself changes the item between the last look and the press: one moment of the twelve.
+    assert pressed_late == 1
+}
+
+test "a dialog that a press opens is no failure, and is not waited for" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { dialog: true, ..editor() }])) } {
+        let m = menus(1)?
+        let from = std.sys.Clock.now()
+        assert press(1, named(m, "File/Export/PDF…"))? == .Busy
+        assert ms(from) <= 500
+        assert Desk.done() == ["press File/Export/PDF…"]
+        Desk.change { w => w.apps[0].refuses_press = true }
+        assert (try press(1, named(m, "File/New"))).err() == .Some(.Unwilling)
+    }
+}
+
+/// 4,000 items: 20 menus of 100, and 20 more inside the first of them.
+fn huge() -> FakeApp {
+    let tops: Vec<FakeItem> = []
+    for t in 0..20u64 {
+        let items: Vec<FakeItem> = [with_key("Item $t.$i", "K", 0) for i in 0..100u64]
+        if t == 0 { for s in 0..20u64 { items.push(holding("More $s", [leaf("Deep $s.$i") for i in 0..100u64])) } }
+        tops.push(holding("Menu $t", items))
+    }
+    FakeApp { menus: tops, ..editor() }
+}
+
+test "4,000 items are all listed, and any of them can be pressed" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { slow: 50_000, ..huge() }])) } {
+        let from = std.sys.Clock.now()
+        let m = menus(1)?
+        assert m.items.len() == 4_000 && m.whole
+        assert ms(from) < 250
+        assert m.items[100].path == ["Menu 0", "More 0", "Deep 0.0"]
+        let before = Desk.questions()
+        assert press(1, m.items[2_099])? == .Done
+        assert Desk.done() == ["press Menu 0/More 19/Deep 19.99"]
+        // The press asks only about the menus on its way: 20 tops, 120 items, 100 items, and a few more.
+        assert Desk.questions() - before < 260
+    }
+}
+
+test "a slow app gives what the time allows, and the top of every menu comes first" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { slow: 900_000, ..huge() }])) } {
+        let from = std.sys.Clock.now()
+        let m = menus(1)?
+        assert ms(from) <= 2_001
+        assert !m.whole && m.items.len() > 2_000 && m.items.len() < 4_000
+        let last = m.items[m.items.len() - 1].clone()
+        assert last.path == ["Menu 19", "Item 19.99"]
+        assert Desk.pools() == 0
+    }
+}
+
+test "an app that hangs costs two waits, and what it said before is kept" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { answers: 0, ..editor() }])) } {
+        let from = std.sys.Clock.now()
+        assert (try menus(1)).err() == .Some(.Silent)
+        assert ms(from) == 250
+    }
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { answers: 9, ..editor() }])) } {
+        let from = std.sys.Clock.now()
+        let m = menus(1)?
+        assert !m.whole && ms(from) == 500
+        assert paths(m.items) == ["Editor/Quit Editor", "File/New"]
+        assert Desk.pools() == 0
+    }
+}
+
+test "one menu that is slow to fill does not cost the others" {
+    let app = FakeApp { sticky: "File", sticky_ns: 400_000_000, ..editor() }
+    provide { std.sys.Clock.Test, Bars.Fake(world([app])) } {
+        let m = menus(1)?
+        assert !m.whole
+        assert paths(m.items) == ["Editor/Quit Editor", "Window/Untitled", "Window/Untitled"]
+        // What did not answer could have been a second item with this name, so a press leaves it.
+        assert (try press(1, m.items[0])).err() == .Some(.Silent)
+        assert Desk.done().is_empty()
+    }
+}
+
+test "menus inside menus stop at a depth, and at a count" {
+    let deep = leaf("Bottom")
+    for n in 0..12u64 { deep = holding("Level $n", [deep.clone(), leaf("Beside $n")]) }
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { menus: [deep], ..editor() }])) } {
+        let m = menus(1)?
+        assert !m.whole && m.items.len() == DEEPEST
+        for i in m.items { assert i.path.len() <= DEEPEST + 1 }
+    }
+    let many: Vec<FakeItem> = [leaf("Page $i") for i in 0..6_000u64]
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { menus: [holding("History", many), holding("Help", [leaf("About")])], ..editor() }])) } {
+        let m = menus(1)?
+        assert !m.whole && m.items.len() == ITEMS_MOST
+    }
+}
+
+test "without the permission nothing is asked of any app" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([editor()])) } {
+        let m = menus(1)?
+        Desk.change { w => w.allowed = false; w.questions = 0 }
+        assert (try menus(1)).err() == .Some(.NotAllowed)
+        assert (try press(1, m.items[0])).err() == .Some(.NotAllowed)
+        assert (try icons([LAPTOP])).err() == .Some(.NotAllowed)
+        assert Desk.questions() == 0
+    }
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { has_menu_bar: false, ..editor() }])) } {
+        assert (try menus(1)).err() == .Some(.NoMenus)
+        assert (try menus(7)).err() == .Some(.Gone)
+    }
+}
+
+test "a title is one line of bounded length" {
+    let long = ""
+    for _ in 0..90u64 { long.push("förälder\n") }
+    provide { std.sys.Clock.Test, Bars.Fake(world([FakeApp { menus: [holding("History", [leaf(long), leaf("  Two\u{2028}lines ")])], ..editor() }])) } {
+        let m = menus(1)?
+        assert m.items[0].path[1].starts_with("förälder förälder ") && std.text.grapheme_count(m.items[0].path[1]) == 200
+        assert m.items[1].path[1] == "Two lines"
+        assert press(1, m.items[0])? == .Done
+    }
+}
+
+test "a row shows where an item is, and its key finds that item again" {
+    let app = FakeApp { menus: [holding("File", [holding("Export", [with_key("50% / PDF", "E", 1)]), leaf("50%25")]), holding("Window", [leaf("Untitled"), leaf("Untitled")])], ..editor() }
+    provide { std.sys.Clock.Test, Bars.Fake(world([app])) } {
+        let m = menus(1)?
+        let row = m.items[0].row("com.example.editor")
+        assert row.title == "50% / PDF" && row.detail == "File › Export" && row.side == "⇧⌘E"
+        assert row.key == "menu:com.example.editor/File/Export/50%25 %2F PDF"
+        for i in 0..m.items.len() { assert m.find("com.example.editor", m.items[i].key("com.example.editor")) == .Some(i) }
+        assert m.find("com.example.other", row.key) == .None
+    }
+}
+
+test "hotkeys look as macOS draws them" {
+    for (char, glyph, modifiers, want) in [
+        ("S", 0i64, 0i64, "⌘S"), ("S", 0, 3, "⌥⇧⌘S"), ("F", 0, 12, "⌃F"), ("Å", 0, 0, "⌘Å"), ("", 0, 0, "")
+        // The same character with two glyphs, as AppKit gives them for the two delete keys.
+        ("\u{8}", 0x17, 0, "⌘⌫"), ("\u{7f}", 0x0a, 0, "⌘⌦"), ("\u{f700}", 0x68, 0, "⌘↑"), ("\u{f708}", 0x73, 8, "F5"), ("\u{f714}", 0x90, 8, "F17")
+        (" ", 0x09, 12, "⌃␣"), ("\r", 0x0b, 0, "⌘↩"), ("\u{3}", 0x04, 0, "⌘⌤"), ("\u{1b}", 0x1b, 0, "⌘⎋")
+        // A key without a sign, and one held with 🌐, which has no number in Apple's list.
+        ("\u{f746}", 0, 0, ""), ("F", 0, 24, "")
+    ] { assert hotkey(Key { char: char.clone(), glyph, modifiers }) == want }
+}

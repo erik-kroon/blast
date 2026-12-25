@@ -1,0 +1,131 @@
+/// The icons at the right of the menu bar, from every running app, and opening one.
+///
+/// On macOS 27 one program draws the whole menu bar, but each app still lists its own icons. blast reads
+/// those lists. It moves no icon and hides none.
+///
+/// Call everything here on a worker, with the `screens` that the main thread read.
+namespace blast.mac.menus
+
+/// For all apps, and for one answer: an app that hangs should not hold up the others for long.
+priv const ICONS_NS: u64 = 1_500_000_000
+priv const ICON_ANSWER_NS: u64 = 100_000_000
+priv const OPEN_NS: u64 = 1_000_000_000
+/// How long something may take to show after a press, and how often to look.
+priv const APPEAR_NS: u64 = 500_000_000
+priv const LOOK_NS: i64 = 20_000_000
+
+@derive(Eq)
+pub struct Icon {
+    pub app: App
+    /// What the icon calls itself, such as `Wi-Fi, connected`. Many change it all the time. Empty when it has
+    /// no name, and then the app's has to do.
+    pub name: str
+    /// False when macOS has no room for it, for example behind the camera. `open_icon` still tries.
+    pub shown: bool
+    priv ident: str
+    /// Which of the app's icons with this `ident` it is, and how many there were.
+    priv twin: u64
+    priv twins: u64
+}
+
+pub struct Icons {
+    pub all: Vec<Icon>
+    /// Apps that did not answer before the time was up, by name. Their icons are not in the list.
+    pub silent: Vec<str>
+}
+
+pub fn icons(screens: [Screen]) -> Icons needs { Bars, std.sys.Clock } fails { Trouble } {
+    need_permission()?
+    let pool = Bars.open()
+    defer Bars.close(pool)
+    let l = limit(ICONS_NS, ICON_ANSWER_NS)
+    let out = Icons { all: [], silent: [] }
+    for app in Bars.apps() {
+        match move (try badges(app.pid, l)) {
+            .Ok(found) => for i in 0..found.len() {
+                let b = found[i].1.clone()
+                let (twin, twins) = (count_of(found[..i], b.ident), count_of(found, b.ident))
+                out.all.push(Icon { app: app.clone(), name: b.name(), shown: in_sight(b.frame, screens), ident: b.ident, twin, twins })
+            }
+            .Err(.NotAllowed) => { fail .NotAllowed }
+            .Err(.Silent) => out.silent.push(app.name.clone())
+            // It has no such list, or it quit meanwhile.
+            .Err(_) => {}
+        }
+    }
+    out
+}
+
+/// Opens an icon, as a click on it would. One that is off screen counts as open only when something appears.
+/// When nothing does, blast closes the menu that nobody can see, and says why.
+pub fn open_icon(icon: Icon, screens: [Screen]) needs { Bars, std.sys.Clock } fails { Trouble } {
+    need_permission()?
+    // macOS gives the number of a process that ended to a new one.
+    if !Bars.apps().any({ a => a.pid == icon.app.pid && a.id == icon.app.id }) { fail .Gone }
+    let pool = Bars.open()
+    defer Bars.close(pool)
+    let l = limit(OPEN_NS, ANSWER_NS)
+    let same: Vec<(Element, Badge)> = []
+    for f in badges(icon.app.pid, l)? { if f.1.ident == icon.ident { same.push(f.clone()) } }
+    if same.len() != icon.twins { fail .Gone }
+    let (at, badge) = same[icon.twin].clone()
+    if !badge.enabled { fail .Disabled }
+    if in_sight(badge.frame, screens) {
+        // An app is busy for as long as its menu is open.
+        let _ = pressed(at)?
+        return
+    }
+    let before = [w.0 for w in Bars.windows()]
+    let _ = pressed(at)?
+    if appeared(before, screens) { return }
+    if (try Bars.badge(at, ANSWER_NS)) is .Ok(b) && !b.inside.is_empty() { let _ = (try Bars.cancel(b.inside[0], ANSWER_NS)).is_ok() }
+    fail .OffScreen
+}
+
+priv fn badges(pid: i32, l: Limit) -> Vec<(Element, Badge)> needs { Bars, std.sys.Clock } fails { Trouble } {
+    let .Some(bar) = Bars.icon_bar(pid, l.wait()?)? else { return [] }
+    let out: Vec<(Element, Badge)> = []
+    for e in Bars.entry(bar, l.wait()?)?.inside {
+        // An app can take one of its icons away meanwhile, and the others are still there.
+        let badge = try { Bars.badge(e, l.wait()?)? } catch { Trouble.Gone => continue, _ => ? }
+        out.push((e, badge))
+    }
+    out
+}
+
+priv fn count_of(found: [(Element, Badge)], ident: str) -> u64 {
+    let n: u64 = 0
+    for f in found { if f.1.ident == ident { n += 1 } }
+    n
+}
+
+priv fn Badge.name(b: Badge) -> str {
+    let (title, about) = (tidy(b.title), tidy(b.about))
+    if !title.is_empty() { title } else if !about.is_empty() { about } else { tidy(b.help) }
+}
+
+/// Whether the middle of an icon is on a display and beside the camera. An app that gives no place is taken
+/// to have its icon in sight.
+priv fn in_sight(frame: Option<Rect>, screens: [Screen]) -> bool {
+    let .Some(f) = frame else { return true }
+    if f.w <= 0.0 || f.h <= 0.0 { return false }
+    let (x, y) = (f.x + f.w / 2.0, f.y + f.h / 2.0)
+    for s in screens { if s.frame.holds(x, y) { return if s.notch is .Some(n) { !n.holds(x, y) } else { true } } }
+    false
+}
+
+priv fn Rect.holds(r: Rect, x: f64, y: f64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// Waits for a window that was not there `before` and that a person can see.
+priv fn appeared(before: Vec<u32>, screens: [Screen]) -> bool needs { Bars, std.sys.Clock } {
+    let until = std.sys.Clock.now() + APPEAR_NS
+    while true {
+        for w in Bars.windows() {
+            // A window of a few points holds nothing to choose from.
+            if w.1.w >= 20.0 && w.1.h >= 20.0 && !before.contains(w.0) && in_sight(.Some(w.1), screens) { return true }
+        }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS })
+    }
+    false
+}

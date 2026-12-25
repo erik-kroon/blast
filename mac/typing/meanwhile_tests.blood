@@ -1,0 +1,87 @@
+/// A person who does something at the worst moment of a replacement, for every such moment: before each call that
+/// blast makes to macOS, and while the word to go is on its way.
+namespace blast.mac.typing
+
+fn acts() -> Vec<Do> { [.Letter(chr("x")), .Letter(chr(";")), .Delete, .Left, .Return, .Click, .App(2), .Tab, .Accent, .Shortcut] }
+
+/// What the apps hold when the person does `acts` to a text that has the snippet in it, or still the keyword.
+fn world_after(start: str, acts: Vec<Do>) -> (str, str) {
+    let m = mac("")
+    m.apps[0].put(start)
+    for a in acts { m.act(a) }
+    (m.apps[0].all(), m.apps[1].all())
+}
+
+@derive(Copy) struct Outcome { replaced: bool, right: bool }
+
+/// One replacement during which the person does `acts` at the moments `at`. It is right when the result is what
+/// their keys make of a text that was replaced whole, or not at all, and blast says which.
+fn meanwhile(at: Vec<u64>, acts: Vec<Do>) -> Outcome needs { Permit, Keyboard, Desk, std.sys.Clock } {
+    let m = mac("Hi ;sig")
+    for i in 0..at.len() { m.meanwhile.push((at[i], acts[i])) }
+    let m = run(m, [";sig", "longest"], 0)
+    let replaced = m.told.contains("replaced")
+    let want = world_after(if replaced { "Hi Kind regards" } else { "Hi ;sig" }, m.did)
+    Outcome { replaced, right: (m.apps[0].all(), m.apps[1].all()) == want }
+}
+
+/// The same, where only a right result will do. It names the case that went wrong.
+fn check_meanwhile(at: Vec<u64>, acts: Vec<Do>) -> bool needs { Permit, Keyboard, Desk, std.sys.Clock } {
+    let o = meanwhile(at, acts)
+    if !o.right { let _ = dbg("wrong: $acts at $at") }
+    assert o.right
+    o.replaced
+}
+
+test "whatever the person does at whatever moment, the text is replaced whole or not at all" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let (runs, replaced): (u64, u64) = (0, 0)
+        for act in acts() { for at in 0..30u64 { runs += 1; if check_meanwhile([at], [act]) { replaced += 1 } } }
+        // Both ends are reached, so the check has something to tell apart.
+        assert replaced > runs / 2 && replaced < runs
+    }
+}
+
+test "a control that the app changes by itself is noticed until the fence is on its way" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        for says in [true, false] {
+            let wrong: Vec<u64> = []
+            for at in 0..30u64 { if !meanwhile([at], [.Control { says }]).right { wrong.push(at) } }
+            // Asking the app takes longer than blast may hold a key, so nothing guards the last calls before
+            // blast types: well under a millisecond, and only when no key or button was pressed either.
+            assert std.text.join(["$n" for n in wrong], " ") == (if says { "3 4 5" } else { "2 3 4 5" })
+        }
+    }
+}
+
+test "a letter typed at any moment never stops the replacement" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        for at in 0..30u64 { assert check_meanwhile([at], [.Letter(chr("x"))]) }
+    }
+}
+
+test "the same with two things at any two moments" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        for first in [Do.Letter(chr("x")), .Delete, .Left] { for second in [Do.Letter(chr("y")), .Delete, .Click] {
+            for a in 0..16u64 { for b in a..16 { let _ = check_meanwhile([a, b], [first, second]) } }
+        } }
+    }
+}
+
+test "a person who types into every single try keeps their text" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = run(FakeMac { restless: true, ..mac(";sig") }, [";sig", "a-keyword-with-room"], 0)
+        assert m.told == ["typed ;sig", "left Why.Moved"]
+        assert m.apps[0].text == ";sigxxxxxxxxxx" && m.gates == 1
+    }
+}

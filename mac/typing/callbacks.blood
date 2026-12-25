@@ -1,0 +1,173 @@
+/// What macOS calls back. A callback cannot see the listener's state, so it has a box of numbers in C memory,
+/// and leaves notes there that `next` picks up as soon as macOS returns to it. All but the last two run on the
+/// listener's own thread, so nothing in the box is shared except the end of the line to it.
+namespace blast.mac.typing
+
+/// The cells of the box, eight bytes each.
+/// The app whose keys may be read, and the app in front.
+const LOOK: u64 = 0
+const IN_FRONT: u64 = 1
+/// The gate: see `Gate`.
+const FENCED: u64 = 2
+const SINCE: u64 = 3
+const PLANNED: u64 = 4
+const TO: u64 = 5
+const PLAN: u64 = 6
+const PLAN_COUNT: u64 = 7
+const TAP: u64 = 8
+const TAP_SOURCE: u64 = 9
+const GATE: u64 = 10
+const GATE_SOURCE: u64 = 11
+const WATCH: u64 = 12
+const WATCH_SOURCE: u64 = 13
+/// The control that had the keyboard at the last look, and who tells when another one gets it.
+const FIELD: u64 = 14
+const OBSERVER: u64 = 15
+const OBSERVED: u64 = 16
+/// The end of the line that other threads write to. Set once, before there are any.
+const LINE_END: u64 = 17
+const IMPORTANCE: u64 = 18
+const KEYS_FROM: u64 = 19
+/// How many notes were left and taken, and whether one found no room.
+const LEFT_COUNT: u64 = 20
+const TAKEN: u64 = 21
+const MISSED: u64 = 22
+const NOTES: u64 = 23
+/// `next` takes each note before macOS leaves many more.
+const ROOM: u64 = 64
+const CELLS: u64 = 23 + 64 * 4
+
+/// What a note is about.
+const LOST: u64 = 0
+const KEY: u64 = 1
+const UNSEEN: u64 = 2
+const SECRET: u64 = 3
+const CLICK: u64 = 4
+const MOVED: u64 = 5
+const FENCE_CAME: u64 = 6
+const WENT: u64 = 7
+const CROSSED: u64 = 8
+/// Something came down the line: these three.
+const LINE: u64 = 9
+const WAKE: u64 = 10
+const FRONT: u64 = 11
+const LAYOUT: u64 = 12
+
+@derive(Copy, Eq)
+struct Message { kind: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+fn at(b: blast.mac.base.Ref, cell: u64) -> u64 needs { Mac } { let n: u64 = 0; let _ = Mac.load(mut n, b.offset(cell * 8), 8); n }
+fn put(b: blast.mac.base.Ref, cell: u64, n: u64) needs { Mac } { let own = n; let _ = Mac.store(b.offset(cell * 8), mut own, 8) }
+fn ref_at(b: blast.mac.base.Ref, cell: u64) -> Option<blast.mac.base.Ref> needs { Mac } { let o: Option<blast.mac.base.Ref> = .None; let _ = Mac.load_ref(mut o, b.offset(cell * 8), 8); o }
+fn put_ref(b: blast.mac.base.Ref, cell: u64, o: Option<blast.mac.base.Ref>) needs { Mac } { let own = o; let _ = Mac.store_ref(b.offset(cell * 8), mut own, 8) }
+
+fn leave(b: blast.mac.base.Ref, m: Message) needs { Mac } {
+    let n = at(b, LEFT_COUNT)
+    if n - at(b, TAKEN) == ROOM { put(b, MISSED, 1); return }
+    let cell = NOTES + n % ROOM * 4
+    put(b, cell, m.kind)
+    put(b, cell + 1, m.a)
+    put(b, cell + 2, m.b)
+    put(b, cell + 3, m.c)
+    put(b, LEFT_COUNT, n + 1)
+}
+
+/// The oldest note. Nothing of a key stays behind in the box.
+fn take(b: blast.mac.base.Ref) -> Option<Message> needs { Mac } {
+    let n = at(b, TAKEN)
+    if n == at(b, LEFT_COUNT) {
+        if at(b, MISSED) == 0 { return .None }
+        put(b, MISSED, 0)
+        return .Some(Message { kind: LOST })
+    }
+    let cell = NOTES + n % ROOM * 4
+    let m = Message { kind: at(b, cell), a: at(b, cell + 1), b: at(b, cell + 2), c: at(b, cell + 3) }
+    for i in 0..4u64 { put(b, cell + i, 0) }
+    put(b, TAKEN, n + 1)
+    .Some(m)
+}
+
+/// The app that macOS sends an event to.
+priv fn target(event: blast.mac.base.Ref, b: blast.mac.base.Ref) -> i32 needs { Mac } {
+    let pid = Mac.field(event, TARGET)
+    if pid != 0 { pid.to_i32() } else { at(b, IN_FRONT).to_i32() }
+}
+
+@c_fn("blast_typing_heard")
+pub fn on_heard(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> {
+    if box is .Some(b) { provide { Mac } { heard(kind, event, b) } }
+    event
+}
+
+/// The listener. macOS has sent the event on already, so nothing here can hold it up. Which key it was is read
+/// last, and only for the one app that `look` allows.
+fn heard(kind: u32, event: Option<blast.mac.base.Ref>, b: blast.mac.base.Ref) needs { Mac } {
+    if kind == OFF_BY_TIMEOUT || kind == OFF_BY_INPUT {
+        if ref_at(b, TAP) is .Some(tap) { Mac.enable(tap, 1) }
+        leave(b, Message { kind: LOST })
+        return
+    }
+    let .Some(e) = event else { return }
+    match sign_of(Mac.field(e, USER_DATA)) {
+        .Fence(n) => { leave(b, Message { kind: FENCE_CAME, a: n, b: target(e, b).to_u64() }); return }
+        .Go(_) | .Own => return
+        .Person => {}
+    }
+    if kind == KEY_UP { return }
+    if kind != KEY_DOWN { leave(b, Message { kind: CLICK }); return }
+    if Mac.secure_input() != 0 { leave(b, Message { kind: SECRET }); return }
+    let pid = target(e, b)
+    if pid == 0 || pid.to_u64() != at(b, LOOK) { leave(b, Message { kind: UNSEEN, a: pid.to_u64() }); return }
+    let a = Mac.field(e, CODE).to_u64() & 0xffff | (if Mac.field(e, AGAIN) != 0 { 1u64 << 16 } else { 0 }) | Mac.field(e, KEYBOARD).to_u64() << 32
+    leave(b, Message { kind: KEY, a, b: Mac.flags(e), c: pid.to_u64() })
+}
+
+@c_fn("blast_typing_gate")
+pub fn on_gate(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> {
+    let (.Some(e), .Some(b)) = (event, box) else { return event }
+    let passes = true
+    provide { Mac } { passes = lets_through(kind, e, b) }
+    if passes { event } else { .None }
+}
+
+/// The gate. macOS waits for its answer to each event, so it only counts, and hands over what is ready.
+fn lets_through(kind: u32, e: blast.mac.base.Ref, b: blast.mac.base.Ref) -> bool needs { Mac } {
+    // macOS has taken the gate away for being slow. The replacement ends when its time is up.
+    if kind == OFF_BY_TIMEOUT || kind == OFF_BY_INPUT { return true }
+    let sign = sign_of(Mac.field(e, USER_DATA))
+    if sign == .Person && kind == KEY_UP { return true }
+    let g = Gate { fenced: at(b, FENCED), since: at(b, SINCE), planned: at(b, PLANNED), to: at(b, TO).to_i32() }
+    let act = g.step(sign, target(e, b))
+    put(b, FENCED, g.fenced)
+    put(b, SINCE, g.since)
+    put(b, PLANNED, g.planned)
+    if act == .Pass { return true }
+    let .Go(n) = sign else { return true }
+    if act == .Type && ref_at(b, PLAN) is .Some(list) {
+        for i in 0..at(b, PLAN_COUNT) { if ref_at(list, i) is .Some(own) { Mac.post_to(g.to, own) } }
+        leave(b, Message { kind: WENT, a: n })
+    } else { leave(b, Message { kind: CROSSED, a: n }) }
+    false
+}
+
+@c_fn("blast_typing_moved")
+pub fn on_moved(_observer: Option<blast.mac.base.Ref>, _control: Option<blast.mac.base.Ref>, _what: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) {
+    if box is .Some(b) { provide { Mac } { leave(b, Message { kind: MOVED }) } }
+}
+
+@c_fn("blast_typing_line")
+pub fn on_line(_watch: Option<blast.mac.base.Ref>, _what: u64, box: Option<blast.mac.base.Ref>) {
+    if box is .Some(b) { provide { Mac } { leave(b, Message { kind: LINE }) } }
+}
+
+/// Main thread: the person picked another keyboard layout or input method.
+@c_fn("blast_typing_layout")
+pub fn on_layout(_center: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>, _name: Option<blast.mac.base.Ref>, _of: Option<blast.mac.base.Ref>, _info: Option<blast.mac.base.Ref>) {
+    if box is .Some(b) { provide { blast.mac.base.Cf, Mac } { send_layout(at(b, LINE_END).to_i32()) } }
+}
+
+/// Main thread: another app came to the front. The observer's own memory holds the box.
+@c_fn("blast_typing_front")
+pub fn on_front(me: Option<blast.mac.base.Ref>, _selector: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
+    if me is .Some(ear) { provide { blast.mac.base.Cf, Mac } { if ref_at(Mac.memory(ear), 0) is .Some(b) { send_front(at(b, LINE_END).to_i32()) } } }
+}
