@@ -1,0 +1,122 @@
+/// How warm the Mac is and how fast its fans turn, from the chip that looks after both. Any program may ask it.
+///
+/// How it is asked, and which of its sensors are the processor's and which the graphics', is adapted from macmon (MIT,
+/// github.com/vladkens/macmon). Apple names none of this, so a Mac whose sensors are called otherwise says nothing here, and
+/// blast then shows no heat at all. It never works one out from something else.
+namespace blast.procs
+
+/// `SMCKeyData`: a question and its answer have the same shape. The key, then the size and the kind of its value, how it went,
+/// what is asked, the place in the list of all keys, and the value.
+priv const ASKED: u64 = 80
+priv const SIZE_AT: u64 = 28
+priv const KIND_AT: u64 = 32
+priv const WENT_AT: u64 = 40
+priv const WHAT_AT: u64 = 42
+priv const PLACE_AT: u64 = 44
+priv const VALUE_AT: u64 = 48
+
+/// What can be asked: a value, the name of the key at a place, and what kind of value a key has.
+priv const VALUE: u8 = 5
+priv const NAME: u8 = 8
+priv const KIND: u8 = 9
+
+/// `flt ` and `#KEY`, as the chip spells names: the first letter in the highest byte.
+priv const FLOAT: u32 = 0x666c7420
+priv const COUNT: u32 = 0x234b4559
+
+priv struct Sensors {
+    /// The line to the chip. Nothing until it was looked for, and 0 when there is none.
+    line: Option<u32> = .None
+    processor: Vec<u32> = []
+    graphics: Vec<u32> = []
+    fans: Vec<u32> = []
+}
+
+/// The fans' speeds are called `F0Ac`, `F1Ac`. Sensors of the processor begin with `Tp`, `Te` or `Ts`, but for those that end
+/// in `P`, which do not follow its load, and sensors of the graphics with `Tg`.
+@derive(Copy)
+priv enum Sense { Processor, Graphics, Fan, Other }
+
+priv fn sense_of(key: u32) -> Sense {
+    let (a, b, c, d) = ((key >> 24).to_u8(), (key >> 16 & 255).to_u8(), (key >> 8 & 255).to_u8(), (key & 255).to_u8())
+    if a == 'F' && b >= '0' && b <= '9' && c == 'A' && d == 'c' { return .Fan }
+    if a != 'T' { return .Other }
+    match b { 'p' | 'e' => .Processor, 's' => if d == 'P' { .Other } else { .Processor }, 'g' => .Graphics, _ => .Other }
+}
+
+/// Finds the chip and the names of its sensors. There are some 3,000 keys, so this happens once.
+priv fn Sensors.find(mut s: Sensors) needs { Registry } {
+    if s.line is .Some(_) { return }
+    let line: u32 = 0
+    each_thing(c"AppleSMC") { thing =>
+        let called: [u8; 128] = [0; 128]
+        let _ = Registry.name(thing, mut called)
+        if line == 0 && text_in(called) == "AppleSMCKeysEndpoint" && Registry.open(thing, Registry.task(), 0, mut line) != 0 { line = 0 }
+    }
+    s.line = .Some(line)
+    if line == 0 { return }
+    let .Some(n) = value_of(line, COUNT, 4, 0) else { return }
+    // This one has its highest byte first.
+    let all = std.bytes.load_u32_be(n, VALUE_AT)
+    for place in 0..std.num.min(all, 20_000) {
+        let question: [u8; 80] = [0; 80]
+        std.bytes.store_u32_le_slice(mut question, PLACE_AT, place)
+        let .Some(named) = told(line, NAME, question) else { continue }
+        let key = std.bytes.load_u32_le(named, 0)
+        let sense = sense_of(key)
+        if sense is .Other { continue }
+        let about: [u8; 80] = [0; 80]
+        std.bytes.store_u32_le_slice(mut about, 0, key)
+        let .Some(kind) = told(line, KIND, about) else { continue }
+        if std.bytes.load_u32_le(kind, KIND_AT) != FLOAT || std.bytes.load_u32_le(kind, SIZE_AT) != 4 { continue }
+        match sense { .Processor => s.processor.push(key), .Graphics => s.graphics.push(key), .Fan => s.fans.push(key), .Other => {} }
+    }
+}
+
+priv fn told(line: u32, what: u8, question: [u8; 80]) -> Option<[u8; 80]> needs { Registry } {
+    let (full, answer): ([u8; 80], [u8; 80]) = (question, [0; 80])
+    full[WHAT_AT] = what
+    let room = ASKED
+    if Registry.ask(line, 2, full, ASKED, mut answer, mut room) != 0 || answer[WENT_AT] != 0 { .None } else { .Some(answer) }
+}
+
+priv fn value_of(line: u32, key: u32, size: u32, kind: u32) -> Option<[u8; 80]> needs { Registry } {
+    let question: [u8; 80] = [0; 80]
+    std.bytes.store_u32_le_slice(mut question, 0, key)
+    std.bytes.store_u32_le_slice(mut question, SIZE_AT, size)
+    std.bytes.store_u32_le_slice(mut question, KIND_AT, kind)
+    told(line, VALUE, question)
+}
+
+priv fn Sensors.number(s: Sensors, key: u32) -> Option<f64> needs { Registry } {
+    let .Some(line) = s.line else { return .None }
+    match value_of(line, key, 4, FLOAT) { .Some(a) => .Some(std.f32.from_bits(std.bytes.load_u32_le(a, VALUE_AT)).to_f64()), .None => .None }
+}
+
+/// The mean of what `keys` say in degrees. A sensor that is off says 0, and none is ever as warm as 150.
+///
+/// Each takes a tenth of a millisecond to answer, and there are dozens. When somebody `waits`, that comes first: then there is
+/// no answer at all, and the inner nothing is for a Mac that has none to give.
+priv fn mean_heat(s: Sensors, keys: [u32], waits: () -> bool) -> Option<Option<f64>> needs { Registry } {
+    let (sum, n): (f64, u64) = (0.0, 0)
+    for key in keys {
+        if waits() { return .None }
+        if s.number(key) is .Some(t) && t > 0.0 && t < 150.0 { sum += t; n += 1 }
+    }
+    .Some(if n == 0 { .None } else { .Some(sum / n.to_f64()) })
+}
+
+priv fn processor_heat(mut s: Sensors, waits: () -> bool) -> Option<Option<f64>> needs { Registry } {
+    if waits() { return .None }
+    s.find()
+    mean_heat(s, s.processor, waits)
+}
+
+/// The graphics' heat, and the turns a minute of each fan, unless somebody waits.
+priv fn other_heat(mut s: Sensors, waits: () -> bool) -> Option<(Option<f64>, Vec<u32>)> needs { Registry } {
+    if waits() { return .None }
+    s.find()
+    let fans: Vec<u32> = []
+    for key in s.fans { if s.number(key) is .Some(n) && n >= 0.0 && n < 100_000.0 { fans.push(n.round().to_u32()) } }
+    match mean_heat(s, s.graphics, waits) { .Some(warm) => .Some((warm, fans)), .None => .None }
+}

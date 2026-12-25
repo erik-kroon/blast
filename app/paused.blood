@@ -1,0 +1,102 @@
+/// What blast has paused. A program that stands still and was forgotten looks broken, so blast says so at the top of its list
+/// each time it opens, until the person has it go on or it has ended. The list is in a file of blast's own, as blast itself can
+/// end or be replaced meanwhile.
+namespace blast
+
+@derive(Eq)
+pub struct Paused {
+    /// The one that was picked, then its helpers.
+    pub targets: Vec<blast.procs.Target>
+    pub name: str
+    /// Whose icon the row has.
+    pub icon: str
+}
+
+/// The action that pauses a process, or has it go on. `blast.core` has no name for it, so it goes by a number that no plugin's
+/// action has: a row has a handful of those.
+pub const PAUSE: blast.core.Verb = .Act(PAUSE_AT)
+pub const PAUSE_AT: u64 = 1000
+
+priv fn paused_path(folder: str) -> str { std.path.join(folder, "paused.txt") }
+
+/// A line for each: the processes, the icon, and the name last, as it can hold anything but a line's end.
+priv fn paused_text(all: [Paused]) -> str {
+    let out = ""
+    for p in all { out.push("${std.text.join([t.id() for t in p.targets], ",")}\t${on_one_line(p.icon)}\t${on_one_line(p.name)}\n") }
+    out
+}
+
+priv fn paused_in(text: str) -> Vec<Paused> {
+    let out: Vec<Paused> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 { continue }
+        let targets: Vec<blast.procs.Target> = []
+        for id in parts[0].split(",") { if blast.procs.Target.parse(id) is .Some(t) { targets.push(t) } }
+        if !targets.is_empty() { out.push(Paused { targets, icon: parts[1].clone(), name: parts[2].clone() }) }
+    }
+    out
+}
+
+/// Those that still stand still. One that ended, or that somebody else had go on, is taken off the list.
+pub fn still_paused(folder: str) -> Vec<Paused> needs { blast.procs.Kernel, std.sys.Fs } {
+    let path = paused_path(folder)
+    let all = paused_in(std.sys.Fs.read_text(path) ?? "")
+    if all.is_empty() { return [] }
+    let left = [p.clone() for p in all if blast.procs.is_paused(p.targets[0]) == .Some(true)]
+    if left.len() != all.len() { let _ = keep_paused(folder, left) }
+    left
+}
+
+priv fn keep_paused(folder: str, all: [Paused]) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic(paused_path(folder), paused_text(all))) is .Ok(_) }
+
+/// Pauses `what`, or has it go on, and notes that.
+pub fn pause_or_go_on(folder: str, what: Paused, on: bool) -> str needs { blast.procs.Kernel, std.sys.Fs } fails { Trouble } {
+    let others = [p.clone() for p in still_paused(folder) if p.targets[0] != what.targets[0]]
+    if on {
+        // Noted first: if blast ended in between, it would know of one too many and drop it, and never of one too few.
+        others.push(what.clone())
+        if !keep_paused(folder, others) { fail Trouble { text: "${what.name} wasn’t paused, because blast can’t write down that it is." } }
+    }
+    try { if on { blast.procs.pause(what.targets)? } else { blast.procs.go_on(what.targets)? } } catch {
+        why => {
+            let _ = still_paused(folder)
+            fail Trouble { text: "${what.name} ${if on { "wasn’t paused" } else { "still stands still" }}. ${why.why()}" }
+        }
+    }
+    if !on { let _ = keep_paused(folder, others) }
+    if on { "${what.name} is paused. blast reminds you when it opens" } else { "${what.name} goes on" }
+}
+
+// ---- in blast's list
+
+pub fn Blast.land_paused(mut b: Blast, move all: Vec<Paused>) {
+    if all == b.paused { return }
+    b.paused = move all
+    if b.on(.Search) { b.answer_again() }
+}
+
+/// The rows at the top of the list when blast opens. Return has one go on.
+pub fn Blast.paused_lines(b: Blast) -> Vec<Line> {
+    [Line { row: blast.core.Row { kind: .Process, key: blast.core.key_of(.Process, p.targets[0].id()), title: p.name.clone(), detail: "Paused by you", side: "" }, art: .Of(p.icon.clone()), learned: false, first: .Some(PAUSE) } for p in b.paused]
+}
+
+/// Whether the process with `key` stands still, as far as is known.
+priv fn Blast.is_paused(b: Blast, key: str) -> bool {
+    let .Some(t) = blast.procs.Target.parse(id_of(key)) else { return false }
+    if b.procs.list is .Some(l) && l.place(t) is .Some(at) { return l.all[at.to_u64()].paused }
+    b.paused.any({ p => p.targets[0] == t })
+}
+
+pub fn Blast.pause_word(b: Blast, key: str) -> str { if b.is_paused(key) { "Go On" } else { "Pause" } }
+
+/// Pauses what `line` stands for, with its helpers, or has all of it go on.
+pub fn Blast.pause_line(mut b: Blast, line: Line) {
+    let .Some(t) = blast.procs.Target.parse(id_of(line.row.key)) else { return }
+    let on = !b.is_paused(line.row.key)
+    let what = Paused { targets: [t], name: line.row.title.clone(), icon: match line.art { .Of(path) => path.clone(), _ => PROGRAM_ICON } }
+    if b.paused.find({ p => p.targets[0] == t }) is .Some(known) { what = known } else if b.procs.list is .Some(l) && l.place(t) is .Some(at) { what.targets = l.targets(at) }
+    b.start_here(.Pause { what, on }, PAUSE, line)
+    // How it stands now, once that is done: the same worker does both, in this order.
+    b.jobs.push(.Paused)
+}

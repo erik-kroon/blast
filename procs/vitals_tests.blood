@@ -1,0 +1,109 @@
+namespace blast.procs
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn counted(seconds: u64, busy: u64, ticks: u64, read: u64, down: u64) -> Counters { Counters { at: seconds * SECOND, busy, ticks, read, written: read / 2, down, up: down / 4 } }
+
+test "a reading is what came between two looks, by the second" {
+    let r = counted(15, 300, 2_000, 50_000, 8_000).since(counted(10, 100, 1_000, 0, 4_000))
+    assert r == .Some(Rates { cpu: .Some(20.0), read: 10_000.0, written: 5_000.0, down: 800.0, up: 200.0 })
+}
+
+test "two looks at once, or with a night between them, say nothing of now" {
+    let first = counted(100, 10, 100, 0, 0)
+    assert first.since(first) is .None
+    assert (Counters { at: first.at + CLOSE_NS - 1, ..first }).since(first) is .None
+    assert counted(100 + 8 * 3600, 999, 9_999, 0, 0).since(first) is .None
+    // Older than the one before cannot be, and is no reason to stop.
+    assert counted(90, 0, 0, 0, 0).since(first) is .None
+}
+
+test "a disk that is pulled out is no traffic, and macOS repeating itself is no idle Mac" {
+    let r = counted(20, 100, 1_000, 10, 10).since(counted(15, 100, 1_000, 5_000, 10))
+    assert r is .Some(r) && r.read == 0.0 && r.cpu is .None && r.down == 0.0
+}
+
+priv fn at_cpu(percent: f64) -> Reading { Reading { rates: .Some(Rates { cpu: .Some(percent), down: percent * 1000.0 }), memory: 8 << 30, installed: 32 << 30 } }
+
+/// A ring with a reading every five seconds up to `now` seconds, whose processor counts them.
+priv fn filled(n: u64, now: u64) -> Ring {
+    let r = Ring {}
+    for i in 0..n { r.keep((now - (n - 1 - i) * 5) * SECOND, at_cpu(i.to_f64())) }
+    r
+}
+
+test "the ring keeps ten minutes and no more" {
+    let r = filled(500, 10_000)
+    assert r.len() == BEATS
+    let past = r.past(.Cpu, 10_000 * SECOND)
+    assert past.len() == BEATS && past[0] == .Some(380.0) && past[119] == .Some(499.0)
+    assert past.all({ p => p is .Some(_) })
+    assert r.reach(10_000 * SECOND) == 595 * SECOND
+}
+
+test "before blast looked there is nothing, and what the Mac does not say is nothing either" {
+    let past = filled(12, 1_000).past(.Cpu, 1_000 * SECOND)
+    assert past[107] is .None && past[108] == .Some(0.0) && past[119] == .Some(11.0)
+    assert filled(12, 1_000).past(.Heat, 1_000 * SECOND).all({ p => p is .None })
+    assert (Ring {}).past(.Cpu, 1_000 * SECOND).all({ p => p is .None })
+    // The Mac has just started, and ten minutes ago there was no time at all.
+    assert filled(3, 12).past(.Cpu, 12 * SECOND).filter({ p => p is .Some(_) }).len() == 3
+}
+
+test "a night is a gap, and a look that macOS moved is none" {
+    let r = Ring {}
+    for i in 0..20u64 { r.keep((1_000 + i * 5) * SECOND + (i % 3) * 700_000_000, at_cpu(1.0)) }
+    let end = (1_000 + 19 * 5) * SECOND + 700_000_000
+    assert r.past(.Cpu, end).filter({ p => p is .Some(_) }).len() == 20
+    for i in 0..4u64 { r.keep(end + (200 + i * 5) * SECOND, at_cpu(2.0)) }
+    let past = r.past(.Cpu, end + 215 * SECOND)
+    assert past[119] == .Some(2.0) && past[116] == .Some(2.0) && past[110] is .None && past[80] is .None && past[75] == .Some(1.0)
+}
+
+test "each reading is told from the others" {
+    let r = Reading { rates: .Some(Rates { cpu: .Some(7.0), read: 1.0, written: 2.0, down: 10.0, up: 20.0 }), memory: 5, installed: 9, battery: .Some(Battery { percent: 81, plugged: false, charging: false }), heat: .Some(58.5) }
+    assert [r.of(v) ?? -1.0 for v in VITALS] == [7.0, 5.0, 3.0, 20.0, 81.0, 58.5]
+    assert (Reading {}).of(.Cpu) is .None && (Reading {}).of(.Memory) is .None && (Reading {}).of(.Battery) is .None && (Reading {}).of(.Heat) is .None
+}
+
+test "a sensor is known by its name, and one that nobody knows is left out" {
+    let says: fn(u32) -> u64 = { name => match sense_of(name) { .Processor => 1, .Graphics => 2, .Fan => 3, .Other => 0 } }
+    // Tp0j, Te07, Ts0a, Ts0P, Tg05, F0Ac, F0Mx, TB0T
+    assert [says(k) for k in [0x5470306au32, 0x54653037, 0x54733061, 0x54733050, 0x54673035, 0x46304163, 0x46304d78, 0x54423054]] == [1, 1, 1, 0, 2, 3, 0, 0]
+}
+
+// The real thing.
+
+test "this Mac says how it is, and nothing is kept while the display sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let v = Vitals.new()
+        assert v.next() == 0
+        let awake = v.beat({ => false })
+        assert v.ring.len() == 0 && v.next() > BEAT_NS / 2
+        // Nothing to compare with yet, and memory is known all the same.
+        if awake { assert v.look({ => false }).rates is .None && v.look({ => false }).memory > 0 }
+        wait_ms(300)
+        if awake {
+            let _ = v.beat({ => false })
+            assert v.ring.len() == 1
+            // Asked again at once it says what it did, and a moment later something new.
+            let (at_once, before) = (v.look({ => false }), v.latest())
+            assert at_once.rates is .Some(_) && before is .Some(b) && b.rates == at_once.rates
+            wait_ms(300)
+            let r = v.look({ => false })
+            assert r.rates is .Some(t) && (t.cpu ?? 0.0) <= 100.0 && r.memory > 0 && r.memory < r.installed && r.rates != at_once.rates
+        }
+    }
+}
+
+test "whoever waits for something else is not kept waiting by the sensors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let v = Vitals.new()
+        // Nobody even looks for them, and all the rest is there.
+        assert v.look({ => true }).memory > 0 && v.behind({ => true }).fans is .None && v.sensors.line is .None
+        let asked: u64 = 0
+        assert mean_heat(Sensors { line: .Some(0) }, [1, 2, 3], { => asked += 1; asked > 2 }) is .None && asked == 3
+        // A Mac without sensors has an answer, and it is that there is none.
+        assert mean_heat(Sensors { line: .Some(0) }, [], { => false }) == .Some(.None)
+    }
+}

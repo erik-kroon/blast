@@ -139,7 +139,7 @@ priv fn Blast.shows_rows(b: Blast, screen: blast.core.Screen, query: str) -> boo
 
 /// One tool screen, or what blast holds once all of them were used.
 @derive(Copy, Eq)
-pub enum Tool { One(blast.core.Screen), Memory, Notes }
+pub enum Tool { One(blast.core.Screen), Memory, Notes, ThisMac }
 
 pub fn bench_tool(mut r: Running, lanes: Lanes, what: Tool) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
     load_all(mut r, lanes)
@@ -147,6 +147,7 @@ pub fn bench_tool(mut r: Running, lanes: Lanes, what: Tool) -> bool needs { blas
         .One(screen) => bench_open(mut r, lanes, screen) && (screen == .Uninstall || bench_typing(mut r, lanes, screen))
         .Memory => bench_memory(mut r, lanes)
         .Notes => bench_notes(mut r, lanes)
+        .ThisMac => bench_this_mac(mut r, lanes)
     }
 }
 
@@ -167,23 +168,24 @@ priv fn put_away(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, b
 
 /// From the key to the frame with the screen's first rows. The first time is not counted, as whatever is read
 /// then stays.
-priv fn bench_open(mut r: Running, lanes: Lanes, screen: blast.core.Screen) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Stdio } {
-    let (took, good, typed): (Vec<u64>, bool, str) = ([], true, if screen == .Files { "readme" } else { "" })
+priv fn bench_open(mut r: Running, lanes: Lanes, screen: blast.core.Screen) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    let (took, ran, good, typed): (Vec<u64>, Vec<u64>, bool, str) = ([], [], true, if screen == .Files { "readme" } else { "" })
     for i in 0..61u64 {
         let _ = r.panel.replay(.Hotkey(1))
         let _ = until(mut r, lanes, { b => b.is_open() })
         r.blast.apply(.Typed { text: typed.clone() })
         r.redraw()
-        idle(mut r, lanes, 0.03)
-        let from = std.perf.now_ns()
+        // How busy a process is takes two readings, and the first one is from when blast opened.
+        idle(mut r, lanes, if screen == .Processes { 0.3 } else { 0.03 })
+        let (from, cpu) = (std.perf.now_ns(), ran_ns())
         go_to(mut r, lanes, screen)
         if !until(mut r, lanes, { b => b.shows_rows(screen, typed) }) { good = false }
-        if i > 0 { took.push(std.perf.now_ns() - from) }
+        if i > 0 { took.push(std.perf.now_ns() - from); ran.push(ran_ns() - cpu) }
         idle(mut r, lanes, 0.03)
         put_away(mut r, lanes)
         idle(mut r, lanes, 0.01)
     }
-    say("opens with its first rows: ${figures(mut took)}")
+    say("opens with its first rows: ${figures(mut took)}\n  of that, the main thread ran: ${figures(mut ran)}")
     good
 }
 

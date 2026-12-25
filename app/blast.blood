@@ -137,6 +137,9 @@ pub struct Blast {
     pub files: Files
     pub clips: Clips
     pub procs: Procs
+    pub mac: ThisMac = ThisMac {}
+    /// What blast has paused, as far as it knows.
+    pub paused: Vec<Paused> = []
     pub removal: Removal
     pub space: Space
 }
@@ -171,7 +174,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
     b.list_commands()
     b.list_settings()
     b.page = b.fill(.Search, "")
-    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), b.note_names(), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
+    b.jobs = [.Procs(.Keep(b.settings.keeping())), .Paused, .ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), b.note_names(), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
     b
 }
 
@@ -246,7 +249,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         b.apply(.Move { by, round: !b.held_down })
         return true
     }
-    if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf()) { return true }
+    if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf() || b.leave_this_mac()) { return true }
     if b.must_wait(input) { b.later.push(input.clone()); return true }
     if b.hear_way(input) { return true }
     if b.take_key(input) { return true }
@@ -272,6 +275,7 @@ priv fn Blast.hear_hotkey(mut b: Blast, id: u32) {
         b.apply(.Hotkey)
         return
     }
+    if key == blast.core.key_of(.Command, THIS_MAC) && b.is_open() && b.mac.open { b.apply(.Hotkey); return }
     let line = b.line_for(key)
     b.press(line, b.usual(line))
 }
@@ -326,12 +330,13 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             .Hide => b.closed()
             .Load { screen, query, turn } => {
                 b.leave_form()
-                if screen != .Search { b.drop_layers(); b.shelf = .None }
+                if screen != .Search { b.drop_layers(); b.shelf = .None; b.go_on_from_this_mac() }
                 b.visit(screen)
+                if screen == .Search { b.come_back_to_this_mac(query) }
                 b.end_question()
                 let page = b.fill(screen, query)
                 // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
-                if b.awaits is .None || screen != .Search { b.page = move page }
+                if b.awaits is .None || screen != .Search || b.mac.open { b.page = move page }
                 // The rows of a tool whose worker is still looking come with `answered`.
                 if b.awaits is .None { b.show_rows(turn) }
             }
@@ -393,6 +398,8 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(b.note_names())
     b.jobs.push(.Inbox(.Read { opening }))
     b.open_extras()
+    b.jobs.push(.Procs(.Awake(true)))
+    b.jobs.push(.Paused)
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
     if !b.news.is_empty() {
@@ -415,6 +422,8 @@ priv fn Blast.closed(mut b: Blast) {
     b.close_forms()
     b.close_extras()
     b.noted.leave()
+    b.close_this_mac()
+    b.jobs.push(.Procs(.Awake(false)))
     b.drop_inbox()
     b.procs = Procs.new()
     b.words = Words {}
@@ -563,6 +572,9 @@ priv fn Blast.take_in(mut b: Blast, move done: Done) {
         .Files(what) => b.land_files(move what)
         .Clips(what) => b.land_clips(move what)
         .Procs(what) => b.land_procs(move what)
+        .Free(space) => b.land_free(space)
+        .Holders { path, turn, pids } => b.land_holders(path, turn, pids)
+        .Paused(all) => b.land_paused(move all)
         .Remove(what) => b.land_removal(move what)
         .Space(what) => b.land_space(move what)
     }
@@ -611,6 +623,7 @@ pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
     b.commands.append_move(shelf_commands())
     b.commands.append_move(page_commands())
+    b.commands.append_move(vitals_commands())
     if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }

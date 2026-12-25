@@ -1,0 +1,359 @@
+/// How this Mac is doing: its readings now, and those of the last ten minutes.
+///
+/// macOS counts from the start on: ticks of the cores, bytes to and from the disks and the network. A reading is what came
+/// between two looks at those counters, so `Counters.since` is all the arithmetic there is, and it needs no Mac.
+///
+/// What the counters are and how macOS wants to be asked is adapted from tracer by lassejlv (github.com/lassejlv/tracer), with
+/// permission, and from macmon (MIT, github.com/vladkens/macmon): disk images and the links of virtual machines are left out,
+/// because the disk and the link under them count the same bytes again.
+namespace blast.procs
+
+@derive(Copy, Eq, Show)
+pub enum Vital { Cpu, Memory, Disk, Network, Battery, Heat }
+
+pub const VITALS: [Vital; 6] = [.Cpu, .Memory, .Disk, .Network, .Battery, .Heat]
+
+/// What macOS has counted by one moment.
+@derive(Copy, Eq)
+pub struct Counters {
+    /// Nanoseconds since the Mac started, those asleep too.
+    pub at: u64 = 0
+    /// Ticks of all cores together, busy and altogether.
+    pub busy: u64 = 0
+    pub ticks: u64 = 0
+    /// Bytes from and to the disks.
+    pub read: u64 = 0
+    pub written: u64 = 0
+    /// Bytes from and to the network, or nothing where macOS does not say.
+    pub down: u64 = 0
+    pub up: u64 = 0
+}
+
+/// Bytes a second, and percent of all cores.
+@derive(Copy, Eq)
+pub struct Rates {
+    pub cpu: Option<f64> = .None
+    pub read: f64 = 0.0
+    pub written: f64 = 0.0
+    pub down: f64 = 0.0
+    pub up: f64 = 0.0
+}
+
+/// Two looks that are further apart say nothing of now: the Mac slept in between, or blast did not look.
+priv const STALE_NS: u64 = 20_000_000_000
+/// Two that are closer are too few ticks to tell anything by.
+priv const CLOSE_NS: u64 = 200_000_000
+
+/// What went on between `from` and `to`, or nothing when they are too close or too far apart for that.
+pub fn Counters.since(to: Counters, from: Counters) -> Option<Rates> {
+    if to.at < from.at + CLOSE_NS || to.at > from.at + STALE_NS { return .None }
+    let seconds = (to.at - from.at).to_f64() / 1e9
+    let ticks = gained(to.ticks, from.ticks)
+    .Some(Rates {
+        // All programs share a limit on this question. Past it macOS repeats itself, and then nobody knows.
+        cpu: if ticks == 0 { .None } else { .Some(percent(std.num.min(gained(to.busy, from.busy), ticks), ticks)) }
+        read: gained(to.read, from.read).to_f64() / seconds, written: gained(to.written, from.written).to_f64() / seconds
+        down: gained(to.down, from.down).to_f64() / seconds, up: gained(to.up, from.up).to_f64() / seconds
+    })
+}
+
+/// A disk that was pulled out takes its count along, and the sum goes down. That is no traffic.
+priv fn gained(now: u64, before: u64) -> u64 { now - std.num.min(now, before) }
+
+/// How the Mac is at one moment.
+@derive(Copy, Eq)
+pub struct Reading {
+    /// Nothing until there were two looks.
+    pub rates: Option<Rates> = .None
+    /// Bytes in use, as Activity Monitor counts them.
+    pub memory: u64 = 0
+    pub installed: u64 = 0
+    /// `None` on a Mac without one.
+    pub battery: Option<Battery> = .None
+    /// The processor in degrees Celsius: all of its sensors together. `None` where the Mac does not say.
+    pub heat: Option<f64> = .None
+}
+
+/// `v` as one number, or nothing when it is not known: percent for the processor and the battery, bytes for memory, bytes a
+/// second for the disk, for the network in the direction that has more, and degrees for the heat.
+pub fn Reading.of(r: Reading, v: Vital) -> Option<f64> {
+    match v {
+        .Cpu => match r.rates { .Some(t) => t.cpu, .None => .None }
+        .Memory => if r.memory == 0 { .None } else { .Some(r.memory.to_f64()) }
+        .Disk => match r.rates { .Some(t) => .Some(t.read + t.written), .None => .None }
+        .Network => match r.rates { .Some(t) => .Some(std.f64.max(t.down, t.up)), .None => .None }
+        .Battery => match r.battery { .Some(b) => .Some(b.percent.to_f64()), .None => .None }
+        .Heat => r.heat
+    }
+}
+
+// ---- the last ten minutes
+
+/// How often a reading is kept, and how many: ten minutes of them. They live in memory alone.
+pub const BEAT_NS: u64 = 5_000_000_000
+pub const BEATS: u64 = 120
+
+/// One kept reading, in the order of `VITALS`. What is not known is no number.
+@derive(Copy)
+priv struct Beat { at: u64, of: [f32; 6] }
+
+/// The readings of the last ten minutes. It never grows past `BEATS`, which is 4 KB.
+pub struct Ring { priv all: Vec<Beat> = [], priv next: u64 = 0 }
+
+pub fn Ring.new() -> Ring { Ring {} }
+
+pub fn Ring.len(r: Ring) -> u64 { r.all.len() }
+
+pub fn Ring.keep(mut r: Ring, at: u64, now: Reading) {
+    let b = Beat { at, of: [0.0f32; 6] }
+    for i in 0..VITALS.len() { b.of[i] = match now.of(VITALS[i]) { .Some(n) => n.to_f32(), .None => std.f32.NAN } }
+    if r.all.len() < BEATS { r.all.push(b) } else { r.all[r.next] = b }
+    r.next = (r.next + 1) % BEATS
+}
+
+/// How far back the oldest one is at `now`, in nanoseconds.
+pub fn Ring.reach(r: Ring, now: u64) -> u64 {
+    let first = now
+    for b in r.all { first = std.num.min(first, b.at) }
+    std.num.min(now - first, BEAT_NS * BEATS)
+}
+
+/// `v` over the ten minutes before `now`, oldest first, one for each `BEAT_NS`. Where nobody looked, because the Mac slept, its
+/// display did, or blast was not there yet, there is nothing.
+///
+/// macOS may move a look by a little, so each place takes the last one before it, if that is not long ago.
+pub fn Ring.past(r: Ring, v: Vital, now: u64) -> Vec<Option<f64>> {
+    let which = VITALS.find_index({ w => w == v }) ?? 0
+    let out: Vec<Option<f64>> = Vec.with_capacity(BEATS)
+    let (n, at) = (r.all.len(), 0u64)
+    for i in 0..BEATS {
+        let back = (BEATS - 1 - i) * BEAT_NS
+        let to = now - std.num.min(now, back)
+        // The oldest is where the next one goes, once the ring is full.
+        while at + 1 < n && r.nth(at + 1).at <= to { at += 1 }
+        let known = n > 0 && now >= back && r.nth(at).at <= to && to - r.nth(at).at < BEAT_NS * 5 / 2
+        let value: f32 = if known { r.nth(at).of[which] } else { std.f32.NAN }
+        out.push(if value.is_nan() { .None } else { .Some(value.to_f64()) })
+    }
+    out
+}
+
+/// The `i`th, from the oldest.
+priv fn Ring.nth(r: Ring, i: u64) -> Beat { if r.all.len() < BEATS { r.all[i] } else { r.all[(r.next + i) % BEATS] } }
+
+// ---- asking
+
+/// Holds what one look needs from the one before, and the ring. It starts no thread and no timer: the gauge calls it.
+pub struct Vitals {
+    pub ring: Ring = Ring {}
+    /// The counters at the last kept reading, and at the last look of any kind.
+    priv kept: Option<Counters> = .None
+    priv seen: Option<Counters> = .None
+    /// The last reading, and when it was. The sensors are slow to answer, so the heat is as old as the last kept reading.
+    priv last: Option<Reading> = .None
+    priv last_at: u64 = 0
+    priv heat_at: u64 = 0
+    /// When the display was last found asleep.
+    priv dark: bool = false
+    priv host: u32 = 0
+    priv sensors: Sensors = Sensors {}
+    priv disks: Disks = Disks {}
+    /// Busy ticks and all ticks of each core, when somebody last looked at them.
+    priv cores: Vec<(u64, u64)> = []
+}
+
+pub fn Vitals.new() -> Vitals { Vitals {} }
+
+/// While the display sleeps nobody can see a graph, and one glance at it now and then is all.
+priv const DARK_NS: u64 = 30_000_000_000
+
+/// Nanoseconds until the next reading is to be kept.
+pub fn Vitals.next(v: Vitals) -> u64 needs { Kernel } {
+    let every = if v.dark { DARK_NS } else { BEAT_NS }
+    match v.kept { .Some(k) => { let due = k.at + every; due - std.num.min(Kernel.since_start(CLOCK), due) }, .None => 0 }
+}
+
+/// Keeps a reading. False while the display sleeps: then nothing is read. As soon as somebody `waits` for something else, the
+/// sensors are left alone, and the heat is the last one known.
+pub fn Vitals.beat(mut v: Vitals, waits: () -> bool) -> bool needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+    v.dark = Kernel.is_dark(Kernel.display()) == 1
+    if v.dark {
+        // Only the time, so that what comes after the night is not taken for one long reading.
+        v.kept = .Some(Counters { at: Kernel.since_start(CLOCK) })
+        return false
+    }
+    let now = v.count()
+    let rates: Option<Rates> = match v.kept { .Some(k) if k.ticks > 0 => now.since(k), _ => .None }
+    v.kept = .Some(now)
+    v.seen = .Some(now)
+    let reading = v.reading(now.at, rates, waits)
+    // The first look has nothing to compare with.
+    if rates is .Some(_) { v.ring.keep(now.at, reading) }
+    true
+}
+
+/// `v` as it was at the last look, if that was not long ago.
+pub fn Vitals.latest(v: Vitals) -> Option<Reading> needs { Kernel } { if Kernel.since_start(CLOCK) < v.last_at + BEAT_NS * 2 { v.last } else { .None } }
+
+/// How the Mac is now. Its rates are those since the last look, or the last ones known when that was only a moment ago. Without
+/// either, a second look a little later has them.
+pub fn Vitals.look(mut v: Vitals, waits: () -> bool) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+    let now = v.count()
+    let from: Option<Counters> = match v.seen { .Some(s) if s.ticks > 0 && now.at <= s.at + STALE_NS => .Some(s), _ => .None }
+    let rates: Option<Rates> = match from { .Some(s) => now.since(s), .None => .None }
+    // One that comes too soon leaves the last look where it is, or two in a hurry would never come to a reading.
+    if from is .None || rates is .Some(_) { v.seen = .Some(now) }
+    if rates is .None && v.latest() is .Some(l) { rates = l.rates }
+    v.reading(now.at, rates, waits)
+}
+
+/// Lets go of the ten minutes.
+pub fn Vitals.forget(mut v: Vitals) { v.ring = Ring {} }
+
+pub fn Vitals.now(v: Vitals) -> u64 needs { Kernel } { Kernel.since_start(CLOCK) }
+
+/// `CLOCK_MONOTONIC_RAW`, which goes on while the Mac sleeps.
+priv const CLOCK: u32 = 4
+
+priv fn Vitals.reading(mut v: Vitals, at: u64, rates: Option<Rates>, waits: () -> bool) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+    let warm: Option<f64> = match v.last { .Some(l) => l.heat, .None => .None }
+    // Once for each reading that is kept is often enough, whoever looks in between.
+    if (v.heat_at == 0 || at >= v.heat_at + BEAT_NS * 9 / 10) && processor_heat(mut v.sensors, waits) is .Some(now) { warm = now; v.heat_at = at }
+    let r = Reading { rates, memory: memory_in_use(host_of_mac(mut v)), installed: installed(), battery: battery(), heat: warm }
+    v.last = .Some(r)
+    v.last_at = at
+    r
+}
+
+priv fn host_of_mac(mut v: Vitals) -> u32 needs { Kernel } {
+    if v.host == 0 { v.host = Kernel.host() }
+    v.host
+}
+
+priv fn Vitals.count(mut v: Vitals) -> Counters needs { Kernel, Registry, Power, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let ((busy, ticks), (read, written), (down, up)) = (core_ticks(host_of_mac(mut v)) ?? (0, 0), disk_bytes(mut v.disks), net_bytes())
+    Counters { at: Kernel.since_start(CLOCK), busy, ticks, read, written, down, up }
+}
+
+/// Busy ticks of all cores together, and all of them.
+priv fn core_ticks(host: u32) -> Option<(u64, u64)> needs { Kernel } {
+    let load: [u8; 16] = [0; 16]
+    let words: u32 = 4
+    if Kernel.totals(host, 3, mut load, mut words) != 0 { return .None }
+    // User, system, idle and low priority.
+    let busy = word(load, 0) + word(load, 4) + word(load, 12)
+    .Some((busy, busy + word(load, 8)))
+}
+
+/// Bytes in a page on Apple silicon.
+priv const PAGE: u64 = 16384
+priv const MEMORY_WORDS: u32 = 104
+
+/// What apps hold less what they would give back, then wired and compressed, as Activity Monitor counts it.
+priv fn memory_in_use(host: u32) -> u64 needs { Kernel } {
+    let pages: [u8; 416] = [0; 416]
+    let count = MEMORY_WORDS
+    if Kernel.totals(host, 4, mut pages, mut count) != 0 { return 0 }
+    (gained(word(pages, 140), word(pages, 88)) + word(pages, 12) + word(pages, 128)) * PAGE
+}
+
+priv fn word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+priv fn installed() -> u64 needs { Kernel } {
+    let to: [u8; 8] = [0; 8]
+    if read_table([6, 24], mut to) == .Some(8) { std.bytes.load_u64_le(to, 0) } else { 0 }
+}
+
+/// `struct ifmibdata`, which `netstat` reads too: the name, and from 52 on the kind of link and its bytes. The lists that other
+/// calls give have the same numbers cut to 32 bits.
+priv const LINK: u64 = 180
+/// `IFT_ETHER`: Ethernet and Wi-Fi. A tunnel's bytes go through one of those and are counted there.
+priv const ETHERNET: u8 = 6
+
+priv fn net_bytes() -> (u64, u64) needs { Kernel } {
+    let count: [u8; 4] = [0; 4]
+    if read_table([4, 18, 0, 1, 1], mut count) != .Some(4) { return (0, 0) }
+    let (down, up): (u64, u64) = (0, 0)
+    let link: [u8; 180] = [0; 180]
+    for i in 1..=std.bytes.load_u32_le(count, 0) {
+        if read_table([4, 18, 0, 2, i.to_i32(), 1], mut link) != .Some(LINK) || link[52] != ETHERNET || text_in(link[0..16]).starts_with("vmenet") { continue }
+        down += std.bytes.load_u64_le(link, 116)
+        up += std.bytes.load_u64_le(link, 124)
+    }
+    (down, up)
+}
+
+/// What macOS keeps on its hardware: `IOKit`.
+@target(os: "macos")
+pub shareable extern service Registry {
+    fn matching(name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "IOServiceMatching"
+    /// Lets go of `like`.
+    fn find(port: u32, like: blast.mac.base.Ref, mut all: u32) -> i32 = "IOServiceGetMatchingServices"
+    fn next(all: u32) -> u32 = "IOIteratorNext"
+    fn keep(thing: u32) -> i32 = "IOObjectRetain"
+    fn drop(thing: u32) -> i32 = "IOObjectRelease"
+    fn property(thing: u32, key: blast.mac.base.Ref, alloc: Option<blast.mac.base.Ref>, options: u32) -> Option<blast.mac.base.Ref> = "IORegistryEntryCreateCFProperty"
+    fn property_above(thing: u32, plane: std.ffi.CStr, key: blast.mac.base.Ref, alloc: Option<blast.mac.base.Ref>, options: u32) -> Option<blast.mac.base.Ref> = "IORegistryEntrySearchCFProperty"
+    fn name(thing: u32, @ptr mut to: [u8]) -> i32 = "IORegistryEntryGetName"
+    fn open(thing: u32, task: u32, kind: u32, mut line: u32) -> i32 = "IOServiceOpen"
+    fn ask(line: u32, what: u32, @ptr question: [u8], size: u64, @ptr mut answer: [u8], mut room: u64) -> i32 = "IOConnectCallStructMethod"
+    fn task() -> u32 = "mach_task_self"
+}
+
+/// Hands each piece of hardware called `kind` to `see`.
+priv fn each_thing(kind: std.ffi.CStr, see: u32 -> ()) needs { Registry } {
+    let .Some(like) = Registry.matching(kind) else { return }
+    let all: u32 = 0
+    if Registry.find(0, like, mut all) != 0 { return }
+    loop {
+        let one = Registry.next(all)
+        if one == 0 { break }
+        see(one)
+        let _ = Registry.drop(one)
+    }
+    let _ = Registry.drop(all)
+}
+
+/// The property `name` of `thing` itself, which the caller releases.
+priv fn property_of(thing: u32, name: str) -> Option<blast.mac.base.Ref> needs { Registry, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string(name) else { return .None }
+    defer blast.mac.base.Cf.release(key)
+    Registry.property(thing, key, .None, 0)
+}
+
+/// The disks, and how many looks ago they were found.
+priv struct Disks { all: Vec<u32> = [], looks: u64 = 0 }
+
+/// After how many looks they are found again: somebody may have plugged one in. That takes far longer than reading their counts.
+priv const LOOKS: u64 = 12
+
+/// Bytes read from and written to the disks since each of them was there.
+priv fn disk_bytes(mut d: Disks) -> (u64, u64) needs { Registry, Power, blast.mac.base.Cf } {
+    if d.looks == 0 {
+        for old in d.all { let _ = Registry.drop(old) }
+        d.all = []
+        each_thing(c"IOBlockStorageDriver") { disk => if !is_disk_image(disk) && Registry.keep(disk) == 0 { d.all.push(disk) } }
+    }
+    d.looks = (d.looks + 1) % LOOKS
+    let (read, written): (u64, u64) = (0, 0)
+    for disk in d.all {
+        let .Some(s) = property_of(disk, "Statistics") else { continue }
+        read += std.num.max(number(s, "Bytes (Read)") ?? 0, 0).to_u64()
+        written += std.num.max(number(s, "Bytes (Write)") ?? 0, 0).to_u64()
+        blast.mac.base.Cf.release(s)
+    }
+    (read, written)
+}
+
+/// `kIORegistryIterateRecursively | kIORegistryIterateParents`: what it hangs on, all the way up.
+priv const UPWARDS: u32 = 3
+
+priv fn is_disk_image(disk: u32) -> bool needs { Registry, Power, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string("Device Characteristics") else { return false }
+    defer blast.mac.base.Cf.release(key)
+    let .Some(about) = Registry.property_above(disk, c"IOService", key, .None, UPWARDS) else { return false }
+    defer blast.mac.base.Cf.release(about)
+    text(about, "Product Name") == .Some("Disk Image")
+}

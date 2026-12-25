@@ -35,7 +35,7 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
         .Files => { b.files.leave(); b.jobs.push(.Files(.Rest)) }
         .Clipboard => b.clips.leave()
         // Nothing is read while nobody looks, and the next look starts afresh.
-        .Processes => { b.procs = Procs.new(); b.jobs.push(.Procs(.Close)) }
+        .Processes | .Ports => { b.procs = Procs.new(); b.jobs.push(.Procs(.Close)) }
         .Uninstall => b.removal = Removal.new()
         // It keeps what it found for whoever comes back soon.
         .Disk => { b.space = b.space.anew(); b.jobs.push(.Space(.Close)) }
@@ -43,7 +43,8 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
         _ => {}
     }
     match screen {
-        .Processes => { b.procs = Procs.new(b.settings.busiest); b.jobs.push(.Procs(.Open)) }
+        .Processes => { b.procs = Procs.new(b.settings.busiest, b.now); b.jobs.push(.Procs(.Open)) }
+        .Ports => { b.procs = Procs.new(.Cpu, b.now); b.jobs.push(.Procs(.Ports)) }
         .Uninstall => b.start_removal()
         .Disk => { b.space = b.space.anew(); b.jobs.push(.Space(.Open)) }
         _ => {}
@@ -56,6 +57,7 @@ pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Optio
         .Files => .Some(b.files_page(query))
         .Clipboard => .Some(b.clips_page(query))
         .Processes => .Some(b.procs_page(query))
+        .Ports => .Some(b.ports_page(query))
         .Uninstall => .Some(b.removal_page(query))
         .Disk => .Some(b.space_page(query))
         .Notes => .Some(b.notes_page(query))
@@ -63,8 +65,12 @@ pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Optio
     }
 }
 
-/// Whether a worker is about to give the screen the rows it opened for.
-pub fn Blast.expects_rows(b: Blast) -> bool { b.awaits is .Some(_) || b.on(.Processes) && b.procs.list is .None }
+/// Whether a worker is about to give the screen the rows it opened for. The processes come at once or in a quarter of a second,
+/// and no letter waits for the second.
+pub fn Blast.expects_rows(b: Blast) -> bool { b.awaits is .Some(_) || (b.on(.Processes) || b.on(.Ports)) && b.procs.list is .None && b.now - b.procs.since < WITHOUT_WAIT }
+
+/// How long after a screen has opened its rows can still be called there at once, in nanoseconds.
+priv const WITHOUT_WAIT: i64 = 10_000_000
 
 /// Shows what a worker found out for the question on the screen. The first time, the list starts at its top,
 /// or at the row that a step was taken from, and the keys that waited are heard. After that the rows are brought
@@ -119,7 +125,6 @@ pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
 
 /// The keys that mean something of their own on a tool's screen. False when it is not one of them.
 pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
-    if b.on(.Processes) && b.take_process_key(input) { return true }
     if b.on(.Uninstall) && b.take_removal_key(input) { return true }
     if b.on(.Clipboard) && b.take_clip_key(input) { return true }
     if b.on(.Disk) { b.touch_space(input) }

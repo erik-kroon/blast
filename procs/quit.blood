@@ -1,4 +1,6 @@
-/// Quitting. Nothing is signalled before the kernel has said, just then, that the process is still the
+/// Quitting, pausing and going on. Pausing is adapted from tracer by lassejlv (github.com/lassejlv/tracer), with permission.
+///
+/// Nothing is signalled before the kernel has said, just then, that the process is still the
 /// one that was picked.
 namespace blast.procs
 
@@ -45,17 +47,43 @@ pub fn quit(t: Target) needs { Kernel, Apps, blast.mac.base.Cf } fails { Refusal
         // Looked up by process ID, so checked again now that the app is in hand.
         check(t)?
         if Apps.terminate(app) == 0 { fail .Denied }
-        return
-    }
-    send(t, ASK_TO_END)?
+    } else { send(t, ASK_TO_END)? }
+    // One that stands still would hear of it only when it goes on.
+    if is_paused(t) == .Some(true) { send(t, GO_ON)? }
 }
 
 /// Ends `targets` at once: the one that was picked, then its helpers, as `List.targets` gives them. Fails
 /// when the first can't be ended. A helper that is gone by its turn is what was wanted.
 pub fn force_quit(targets: [Target]) needs { Kernel } fails { Refusal } {
-    for i in 0..targets.len() {
-        try { send(targets[i], END)? } catch { r => if i == 0 { fail r } }
-    }
+    signal_all(targets, END)?
+}
+
+priv const PAUSE: i32 = 17
+priv const GO_ON: i32 = 19
+
+/// Has `targets` stand still, the one that was picked first, until `go_on`. They keep all they have, and do nothing: their
+/// windows take no click. Fails when the first can't be paused.
+pub fn pause(targets: [Target]) needs { Kernel } fails { Refusal } {
+    if runs_the_mac(path_of(targets[0].pid)) { fail .System }
+    signal_all(targets, PAUSE)?
+}
+
+pub fn go_on(targets: [Target]) needs { Kernel } fails { Refusal } { signal_all(targets, GO_ON)? }
+
+priv fn signal_all(targets: [Target], signal: i32) needs { Kernel } fails { Refusal } {
+    for i in 0..targets.len() { try { send(targets[i], signal)? } catch { r => if i == 0 { fail r } } }
+}
+
+/// Whether `t` stands still now, or nothing when it has ended.
+pub fn is_paused(t: Target) -> Option<bool> needs { Kernel } {
+    match entry_of(t.pid) { .Some(e) if !e.ended && e.started == t.started => .Some(e.paused), _ => .None }
+}
+
+/// The parts of macOS that run in the person's name: the Dock, what keeps settings, what opens apps. With one of those
+/// standing still every app waits for it, blast too, and then nobody could have it go on. Apple's apps are like any other.
+priv fn runs_the_mac(path: str) -> bool {
+    let apart = path.starts_with("/System/") && !path.contains("/Applications/") || path.starts_with("/usr/libexec/") || path.starts_with("/usr/sbin/") || path.starts_with("/Library/Apple/")
+    apart || path.is_empty()
 }
 
 /// Whether `t` is still running.

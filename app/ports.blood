@@ -1,0 +1,89 @@
+/// The ports: what listens on this Mac, the person's own servers first. A number says which one, so it stands large at the
+/// beginning of its row, and the rows go by it. Nothing here changes from second to second, so the rows are there at once and
+/// stay where they are.
+namespace blast
+
+/// Opens a port in the browser. As `PAUSE`, it goes by a number that no plugin's action has.
+pub const OPEN_PORT: blast.core.Verb = .Act(OPEN_PORT_AT)
+pub const OPEN_PORT_AT: u64 = 1002
+
+/// The port that the row with `key` is about: `proc:48213-1766650000123456/3000`.
+pub fn port_in(key: str) -> Option<str> {
+    if !key.starts_with("proc:") { return .None }
+    match (try key.split_once("/")) { .Ok(cut) => .Some(cut.after.clone()), .Err(_) => .None }
+}
+
+pub fn Blast.ports_page(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Ports", hint: "Number or name", split: true }
+    let .Some(list) = b.procs.list else { out.empty = READING.clone(); return out }
+    let text = query.trim()
+    let typed: str = if text.starts_with(":") { text[1..].clone() } else { text }
+    let digits: [u8] = typed
+    let (number, sought) = (!typed.is_empty() && digits.all({ d => d >= '0' && d <= '9' }), blast.find.Sought.new(typed))
+    let (own, others): (Vec<Line>, Vec<Line>) = ([], [])
+    for o in list.listeners() {
+        let line = b.port_line(list, o)
+        if !typed.is_empty() && !(if number { "${o.port}".starts_with(typed) } else { sought.is_in("${line.row.title} ${std.path.file_name(line.row.detail) ?? ""}") }) { continue }
+        if o.own { own.push(move line) } else { others.push(move line) }
+    }
+    let n = own.len() + others.len()
+    if !own.is_empty() { out.sections.push(Section { title: "Your servers", lines: move own }) }
+    if !others.is_empty() { out.sections.push(Section { title: "macOS and apps", lines: move others }) }
+    if n == 0 { out.empty = if typed.is_empty() { "Nothing is listening on a port" } else if number { "Nothing is listening on port $typed" } else { "Nothing called “$typed” is listening" } }
+    out.count = if typed.is_empty() { "" } else { results_text(n) }
+    out
+}
+
+/// `3000`, what listens there, and the folder it runs in.
+priv fn Blast.port_line(b: Blast, list: blast.procs.List, o: blast.procs.Listener) -> Line {
+    let p: view blast.procs.Process = list.all[o.at.to_u64()]
+    let row = list.row(o.at, b.procs.home)
+    Line {
+        row: blast.core.Row { key: "${row.key}/${o.port}", side: "", ..row }
+        art: match p.app { .Some(bundle) => .Of(bundle.clone()), .None => .Of(PROGRAM_ICON) }
+        lead: "${o.port}", learned: false
+    }
+}
+
+/// The rows for `port` in the main search: what listens there, or on a port that begins so while it is still being typed.
+pub fn Blast.port_lines(b: Blast, port: str) -> Vec<Line> {
+    let .Some(list) = b.procs.list else { return [] }
+    let all = list.listeners()
+    let exact = all.any({ o => "${o.port}" == port })
+    [b.port_line(list, o) for o in all if if exact { "${o.port}" == port } else { "${o.port}".starts_with(port) }]
+}
+
+/// Beside the list: what it is, since when it runs, and its command without the words that can hold secrets.
+pub fn Blast.beside_port(b: Blast, line: Line) -> blast.mac.panel.Preview {
+    let port = port_in(line.row.key) ?? ""
+    let facts: Vec<(str, str)> = [("Address", "localhost:$port")]
+    if b.procs.list is .Some(list) && blast.procs.Target.parse(id_of(line.row.key)) is .Some(t) && list.place(t) is .Some(at) {
+        let p: view blast.procs.Process = list.all[at.to_u64()]
+        facts.push(("Command", p.command(b.procs.home)))
+        if p.folder.len() > 1 { facts.push(("Folder", from_home(p.folder, b.procs.home))) }
+        facts.push(("Runs for", minutes_text(std.num.max(b.now / 1000 - p.started.to_i64(), 0).to_u64() / 60_000_000)))
+    }
+    // macOS's picture of a plain program is made for a row, and dull and soft at this size.
+    let big = if line.art == Art.Of(PROGRAM_ICON) { Tile.Terminal.icon() } else { b.icon_of(line.art) }
+    let note: str = if line.row.side.is_empty() { "Listens on port $port" } else { "Port $port is free now" }
+    blast.mac.panel.Preview { body: .About { icon: big, title: line.row.title.clone(), note }, facts: facts_said(facts) }
+}
+
+/// What can be done with a port, best first, and then with what listens there.
+pub fn Blast.port_verbs(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> {
+    let out: Vec<(blast.core.Verb, str)> = [(.Quit, "Free the Port"), (OPEN_PORT, ""), (.Copy, "Copy Address"), (.ForceQuit, ""), (PAUSE, b.pause_word(line.row.key)), (.CopyId, ""), (.Reveal, "")]
+    let offers = b.offers_for(line)
+    for i in 0..offers.len() { out.push((.Offer(i), offers[i].title.clone())) }
+    out
+}
+
+/// Does `verb` to `port`. False for what is done to the process, whatever it listens on.
+pub fn Blast.do_port(mut b: Blast, verb: blast.core.Verb, line: Line, port: str) -> bool {
+    match verb {
+        .Quit if !line.sure => b.confirm("Quit “${line.row.title}”, which listens on $port?", verb, line)
+        .Copy => b.start(.Copy("http://localhost:$port"), verb, line)
+        .Act(OPEN_PORT_AT) => b.start(.Open("http://localhost:$port"), verb, line)
+        _ => return false
+    }
+    true
+}
