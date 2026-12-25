@@ -32,6 +32,49 @@ test "Return sends the task to the front window's project, and nothing goes befo
     }
 }
 
+test "one line says where it will run, and the rest is as it was left last time" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            says(d, "thread start", STARTED)
+            // Nobody has a project yet, so its folder is asked for beside the task, and nothing else.
+            let bare = form_in(go(mut d, "start", Input { query: "x" }))
+            assert [f.id.clone() for f in bare.fields if !f.more] == ["task", "place"] && bare.summary == "in the project's folder, with its own model"
+            let found = form_in(go(mut d, "start", Input { query: "x" }, "$GARDEN/src"))
+            assert [f.id.clone() for f in found.fields if !f.more] == ["task"] && found.summary == "in ~/code/garden/src"
+
+            follows(mut d, "p-3", RECIPES, [a_thread("r", "p-3", "Soup", "\"model\":\"opus-5.6\",\"providerInstanceId\":\"claude\"")])
+            let _ = rows_now(mut d)
+            let first = go(mut d, "start", Input { query: "Soup of the day" }, RECIPES, "a secret selection")
+            assert form_in(first).summary == "in recipes, without the selected text"
+            let _ = submit(mut d, first, [("where", "A new worktree"), ("base", "next"), ("model", "claude / opus-5.6"), ("show", ""), ("add", "true")])
+            let next = go(mut d, "start", Input { query: "x" }, RECIPES, "another selection")
+            // What was selected goes only when it is ticked, each time anew.
+            assert form_in(next).summary == "in recipes, new worktree from next, opus-5.6, without the selected text"
+            assert value_in(next, "where") == "A new worktree" && value_in(next, "base") == "next" && value_in(next, "model") == "claude / opus-5.6" && value_in(next, "show") == "" && value_in(next, "add") == ""
+            assert !stored(d).contains("Soup of") && !stored(d).contains("secret")
+            let _ = calls(d)
+            assert submit(mut d, next, []) == .Said("Started in recipes")
+            assert calls(d) == ["thread start p-1 - --json --worktree next --provider claude --model opus-5.6 < x"]
+
+            // A branch that the person sets in the settings later goes before the one they used last.
+            let _ = try set_preference(d.f, "t3", "base", "trunk")
+            assert form_in(go(mut d, "start", Input { query: "x" }, RECIPES)).summary == "in recipes, new worktree from trunk, opus-5.6"
+            // Whoever comes back to change it sees all of it.
+            fails_with(d, "thread start", "No T3 Code project matches")
+            let refused = submit(mut d, next, [])
+            let again = pick(mut d, detail_in(refused).actions, "Change It")
+            assert form_in(again).summary == ""
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
 test "the project is the one that holds the folder, or the one the person names" {
     provide { Real, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("blast")?

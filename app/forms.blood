@@ -31,6 +31,8 @@ pub struct Filling {
     pub typed: bool = false
     /// All of the text above the fields, when it is a long one. The form has the lines that show.
     pub long: Option<LongText> = .None
+    /// The fields behind the line under the form. They come after those that show, and count like them.
+    pub rest: Vec<blast.mac.panel.Field> = []
 }
 
 /// What a form wants done after it heard something.
@@ -47,15 +49,35 @@ pub enum Next {
     Pass
 }
 
-pub fn Filling.value(f: Filling, at: u64) -> str { f.form.fields[at].value.clone() }
+pub fn Filling.value(f: Filling, at: u64) -> str { if at < f.form.fields.len() { f.form.fields[at].value.clone() } else { f.rest[at - f.form.fields.len()].value.clone() } }
 
-priv fn Filling.values(f: Filling) -> Vec<str> { [x.value.clone() for x in f.form.fields] }
+priv fn Filling.values(f: Filling) -> Vec<str> {
+    let out = [x.value.clone() for x in f.form.fields]
+    for x in f.rest { out.push(x.value.clone()) }
+    out
+}
+
+/// What the button is called that shows the fields behind the line, and its keys.
+pub const CHANGE: (str, str) = ("Change", "⌘E")
+
+/// Puts the fields behind the line under the others, and gives the first of them the keyboard.
+priv fn Filling.unfold(mut f: Filling) {
+    let shown = f.form.fields.len()
+    f.form.fields.append_move(std.mem.take(mut f.rest))
+    f.form.note = ""
+    f.form.buttons.retain { b => b.keys != CHANGE.1 }
+    f.form.focus = shown - 1
+    f.go(1)
+}
 
 /// Whether leaving it would lose something.
 priv fn Filling.changed(f: Filling) -> bool { (f.typed || f.values() != f.was) && f.has_words() }
 
 /// Drops what nobody but the person may ever see. blast closes, and it stays nowhere.
-pub fn Filling.forget_secrets(mut f: Filling) { for x in mut f.form.fields { if x.kind == .Secret { x.value = "" } } }
+pub fn Filling.forget_secrets(mut f: Filling) {
+    for x in mut f.form.fields { if x.kind == .Secret { x.value = "" } }
+    for x in mut f.rest { if x.kind == .Secret { x.value = "" } }
+}
 
 /// Whether something is written in it. A tick or a choice always holds something, and nobody wrote that.
 pub fn Filling.has_words(f: Filling) -> bool { f.form.fields.any({ x => x.kind.is_text() && !x.value.trim_view().is_empty() }) }
@@ -71,7 +93,8 @@ pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
         }
         .Key(key) => match key {
             .Escape => return .Leave
-            .Tab | .Down => f.go(1)
+            // What is behind the line comes next.
+            .Tab | .Down => if !f.rest.is_empty() && f.form.focus + 1 == f.form.fields.len() { f.unfold() } else { f.go(1) }
             .BackTab | .Up => f.go(-1)
             // On the way through the fields Return only goes on.
             .Return => return f.finish(0, true)
@@ -85,6 +108,7 @@ pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
         .Click { on, .. } => match on {
             .Cancel => return .Leave
             .Button(at) => return f.finish(at, false)
+            .Note => if !f.rest.is_empty() { f.unfold() }
             .Field(at) => {
                 if f.form.fields[at].is_fixed() { return .Stay }
                 f.form.focus = at
@@ -143,8 +167,10 @@ priv fn Filling.turn(mut f: Filling, by: i64, ticks: bool) {
 /// there already, or was sent there by a button, the form says what is missing.
 priv fn Filling.finish(mut f: Filling, at: u64, quietly: bool) -> Next {
     if !f.form.busy.is_empty() { return .Stay }
+    if !f.rest.is_empty() && f.form.buttons[at].keys == CHANGE.1 { f.unfold(); return .Stay }
     for i in f.needed {
-        if !f.form.fields[i].value.trim_view().is_empty() { continue }
+        if !f.value(i).trim_view().is_empty() { continue }
+        if i >= f.form.fields.len() { f.unfold() }
         if !quietly || f.form.focus == i { f.form.trouble = "Fill in “${f.form.fields[i].title}” first." }
         f.form.focus = i
         return .Stay

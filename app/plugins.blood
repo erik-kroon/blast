@@ -565,13 +565,19 @@ pub fn Blast.open_draft(mut b: Blast, at: u64) {
 }
 
 priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: blast.extend.PluginForm, text: Stretch, wrote: Vec<str>) {
-    let (fields, needed): (Vec<blast.mac.panel.Field>, Vec<u64>) = ([], [])
-    for x in form.fields {
-        if x.needed { needed.push(fields.len()) }
+    let (fields, rest, needed): (Vec<blast.mac.panel.Field>, Vec<blast.mac.panel.Field>, Vec<u64>) = ([], [], [])
+    // The fields behind the line come last, whatever their order.
+    let all = [x.clone() for x in form.fields if !x.more]
+    let shown = if form.summary.is_empty() || all.is_empty() { form.fields.len() } else { all.len() }
+    for x in form.fields { if x.more { all.push(x.clone()) } }
+    for i in 0..all.len() {
+        let x: view blast.extend.PluginField = all[i]
+        if x.needed { needed.push(i) }
         let kind: blast.mac.panel.FieldKind = match x.kind { .Text => .Text, .Area => .Area, .Secret => .Secret, .Check => .Check, .Choice => .Choice }
-        fields.push(blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: plain_text(x.value.clone()), hint: on_one_line(x.hint, 200), options: [blast.mac.panel.FieldOption { value: o.value.clone(), title: on_one_line(o.title, 200), detail: on_one_line(o.detail, 200) } for o in x.options] })
-        // What the plugin gets is not for reading, so it stays as the plugin wrote it.
-        if kind == .Choice { fields[fields.len() - 1].value = x.value.clone() }
+        let options = [blast.mac.panel.FieldOption { value: o.value.clone(), title: on_one_line(o.title, 200), detail: on_one_line(o.detail, 200) } for o in x.options]
+        // The value of a choice is not for reading, so it stays as the plugin wrote it.
+        let field = blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: if kind == .Choice { x.value.clone() } else { plain_text(x.value.clone()) }, hint: on_one_line(x.hint, 200), options }
+        if i < shown { fields.push(field) } else { rest.push(field) }
     }
     let focus = fields.find_index({ x => x.kind.is_text() && x.value.is_empty() && needed.contains(fields.find_index({ y => y.id == x.id }) ?? 0) }) ?? (fields.find_index({ x => x.kind.is_text() }) ?? 0)
     let id = "plugin-form:${b.extras.plugins.next}"
@@ -579,9 +585,13 @@ priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: bla
     let long: Option<LongText> = if text.lines.is_empty() { .None } else { .Some(LongText.of(text.clone(), false)) }
     let paper: Option<blast.mac.panel.Paper> = match long { .Some(t) => .Some(t.paper(blast.mac.panel.FORM_LINES)), .None => .None }
     let made = blast.mac.panel.Form { id, title: title.clone(), paper, fields: move fields, focus, buttons: [blast.mac.panel.Action { title: on_one_line(form.submit.title, 60), keys: "⌘↵" }] }
-    let fill = PluginFill { plugin: r.plugin.clone(), submit: form.submit.clone(), fields: form.fields.clone(), function: r.function.clone(), input: r.input.clone(), wrote: wrote.clone() }
+    if !rest.is_empty() {
+        made.note = on_one_line(form.summary, 300)
+        made.buttons.push(blast.mac.panel.Action { title: CHANGE.0.clone(), keys: CHANGE.1.clone() })
+    }
+    let fill = PluginFill { plugin: r.plugin.clone(), submit: form.submit.clone(), fields: move all, function: r.function.clone(), input: r.input.clone(), wrote: wrote.clone() }
     // Words that were typed on the way here are in it, or behind it. They count as typed.
-    b.open_form(Filling { purpose: .Plugin(move fill), form: made, needed: move needed, typed: !r.input.query.trim_view().is_empty() || !wrote.is_empty(), long })
+    b.open_form(Filling { purpose: .Plugin(move fill), form: made, needed: move needed, typed: !r.input.query.trim_view().is_empty() || !wrote.is_empty(), long, rest: move rest })
 }
 
 /// Sends the form that is open. It stays as it is until the plugin has answered.

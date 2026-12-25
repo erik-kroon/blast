@@ -607,6 +607,62 @@ test "the settings say which part of it is allowed" {
     }
 }
 
+priv const FOLDED: str = r#"{ "title": "Start", "submit": "send", "button": "Start Agent", "summary": "in recipes, new\nworktree", "form": [{ "id": "pin", "title": "Pin", "type": "secret", "more": true }, { "id": "task", "title": "Task", "type": "area", "needed": true }, { "id": "one", "title": "Project", "type": "choice", "options": ["recipes"], "more": true }, { "id": "base", "title": "From", "type": "text", "value": "main", "needed": true, "more": true }] }"#
+
+/// blast with that form, which shows one field of its four.
+priv fn in_folded() -> Blast needs { blast.mac.panel.Native } {
+    let b = with_demo("")
+    type_text(mut b, "write to")
+    hit(mut b, .Return)
+    hit(mut b, .Return)
+    let run = asked_run(mut b).0
+    gives(mut b, run, FOLDED)
+    b
+}
+
+priv fn titles_shown(b: Blast) -> str { match b.view().form { .Some(f) => std.text.join([x.title.clone() for x in f.fields], ", "), .None => "no form" } }
+
+test "a form shows what is needed, and the rest behind one line that a key or a click opens" {
+    provide { blast.mac.panel.Native } {
+        let b = in_folded()
+        assert b.view().form is .Some(f) && titles_shown(b) == "Task" && f.note == "in recipes, new worktree" && [x.title.clone() for x in f.buttons] == ["Start Agent", "Change"]
+        // All of it goes, whether or not the person looked at it.
+        let _ = b.hear(.Filled { at: 0, text: "Water" })
+        let _ = b.hear(.Chord("⌘↵"))
+        let (_, name, input) = asked_run(mut b)
+        assert name == "send" && [(v.0.id.clone(), v.1.clone()) for v in input.values] == [("task", "Water"), ("pin", ""), ("one", "recipes"), ("base", "main")]
+
+        for way in [blast.mac.panel.Input.Chord("⌘E"), .Key(.Tab), .Click { on: .Note, twice: false }, .Click { on: .Button(1), twice: false }] {
+            let c = in_folded()
+            let _ = c.hear(way)
+            assert c.view().form is .Some(f) && titles_shown(c) == "Task, Pin, Project, From" && f.note == "" && f.focus == 1 && f.buttons.len() == 1 && f.trouble == ""
+            // The plain words of a choice of one are passed by.
+            let _ = c.hear(.Key(.Tab))
+            assert c.view().form is .Some(g) && g.focus == 3
+        }
+    }
+}
+
+test "something needed behind the line comes out when it is empty, and what was typed there is kept but for passwords" {
+    provide { blast.mac.panel.Native } {
+        let b = in_folded()
+        let _ = b.hear(.Filled { at: 0, text: "Water" })
+        let _ = b.hear(.Chord("⌘E"))
+        let _ = b.hear(.Filled { at: 1, text: "1234" })
+        let _ = b.hear(.Filled { at: 3, text: "" })
+        let _ = b.hear(.Chord("⌘↵"))
+        assert b.view().form is .Some(f) && f.trouble == "Fill in “From” first." && f.focus == 3
+        let _ = b.hear(.Filled { at: 3, text: "next" })
+        let _ = b.hear(.Hotkey(1))
+        assert b.drafts.len() == 1 && [b.drafts[0].value(i) for i in 0..4u64] == ["Water", "", "recipes", "next"]
+        let c = in_folded()
+        if std.mem.take(mut c.form) is .Some(f) { f.rest[2].value = ""; f.rest[0].value = "1234"; c.form = .Some(f) }
+        let _ = c.hear(.Filled { at: 0, text: "Water" })
+        let _ = c.hear(.Chord("⌘↵"))
+        assert titles_shown(c) == "Task, Pin, Project, From" && c.view().form is .Some(f) && f.focus == 3 && f.trouble == "Fill in “From” first."
+    }
+}
+
 test "the command line draws a plugin on the screen that the person would get" {
     provide { blast.mac.panel.Native, std.sys.Host } {
         let shown = [blast.extend.read_view("main.js", 1, json, ["list", "send", "page"]).0.clone() for json in [FORM, FRUIT, "{ \"detail\": \"Hello\" }", "{ \"done\": \"Sent\" }"]]
