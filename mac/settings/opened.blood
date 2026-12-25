@@ -1,0 +1,88 @@
+/// Being opened as an app. When the person opens Blast.app while it runs, macOS starts no second one: it tells
+/// this one. The note waits in C memory, since a callback cannot see the program's state.
+namespace blast.mac.settings
+
+@target(os: "macos")
+pub shareable extern service Run {
+    fn parent() -> i32 = "getppid"
+    fn copy_file(from: i32, to: i32) -> i32 = "dup2"
+    fn class_new(super: blast.mac.base.Ref, name: std.ffi.CStr, extra: u64) -> Option<blast.mac.base.Ref> = "objc_allocateClassPair"
+    fn class_ready(class: blast.mac.base.Ref) = "objc_registerClassPair"
+    fn class_again(class: blast.mac.base.Ref, sel: blast.mac.base.Ref, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, u8) -> u8>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn class_first(class: blast.mac.base.Ref, sel: blast.mac.base.Ref, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> u8>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn create(class: blast.mac.base.Ref, extra: u64) -> Option<blast.mac.base.Ref> = "class_createInstance"
+    fn memory(o: blast.mac.base.Ref) -> blast.mac.base.Ref = "object_getIndexedIvars"
+    fn selector(name: std.ffi.CStr) -> blast.mac.base.Ref = "sel_registerName"
+    @c_symbol("blast_settings_again") fn again_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, u8) -> u8>
+    @c_symbol("blast_settings_first") fn first_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> u8>
+    @objc_class("NSObject") fn c_object() -> blast.mac.base.Ref
+    @objc_class("NSApplication") fn c_app() -> blast.mac.base.Ref
+    @objc("sharedApplication") fn app(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("setDelegate:") fn delegate(o: blast.mac.base.Ref, who: blast.mac.base.Ref)
+    @objc_class("NSAppleEventManager") fn c_events() -> blast.mac.base.Ref
+    @objc("sharedAppleEventManager") fn events(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("currentAppleEvent") fn current(m: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("paramDescriptorForKeyword:") fn part(e: blast.mac.base.Ref, key: u32) -> Option<blast.mac.base.Ref>
+    @objc("enumCodeValue") fn code(d: blast.mac.base.Ref) -> u32
+}
+
+/// Whether macOS started this program itself, as it does for an app that is opened and at login. One that a
+/// terminal starts would ask for permissions in the terminal's name.
+pub fn started_by_macos() -> bool needs { Run } { Run.parent() == 1 }
+
+/// Sends what this program writes to standard error to an open file from now on.
+pub fn errors_to(fd: std.os.Fd) -> bool needs { Run } { Run.copy_file(fd.borrow().raw_fd(), 2) == 2 }
+
+/// Hears of the app being opened. Belongs to the main thread, and lasts as long as the program.
+@derive(Copy)
+pub struct Door { priv ear: blast.mac.base.Ref }
+
+/// Call it once, after the app exists and before its first event.
+pub fn Door.open() -> Door needs { Run, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let made = Run.class_new(Run.c_object(), c"BlastDoor", 0)
+    assert made is .Some(_)
+    let class = made ?? Run.c_object()
+    let _ = Run.class_again(class, Run.selector(c"applicationShouldHandleReopen:hasVisibleWindows:"), Run.again_work(), c"B@:@B")
+    let _ = Run.class_first(class, Run.selector(c"applicationOpenUntitledFile:"), Run.first_work(), c"B@:@")
+    Run.class_ready(class)
+    let ear = Run.create(class, 1)
+    assert ear is .Some(_)
+    let d = Door { ear: ear ?? class }
+    d.set(0)
+    Run.delegate(Run.app(Run.c_app()), d.ear)
+    d
+}
+
+priv fn Door.set(d: Door, knocked: u8) needs { Run, blast.mac.base.Cf } { let _ = blast.mac.base.Cf.put(Run.memory(d.ear), [knocked]) }
+
+/// Whether the person has opened the app since this was last asked.
+pub fn Door.knocked(d: Door) -> bool needs { Run, blast.mac.base.Cf } {
+    let one: [u8; 1] = [0u8]
+    let _ = blast.mac.base.Cf.get(mut one[0..1], Run.memory(d.ear), 1)
+    if one[0] == 0 { return false }
+    d.set(0)
+    true
+}
+
+@c_fn("blast_settings_again")
+pub fn on_again(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _app: Option<blast.mac.base.Ref>, _seen: u8) -> u8 {
+    if me is .Some(ear) { provide { Run, blast.mac.base.Cf } { (Door { ear }).set(1) } }
+    0
+}
+
+/// `keyAEPropData` and `keyAELaunchedAsLogInItem`.
+priv const REASON: u32 = 0x7072_6474
+priv const AT_LOGIN: u32 = 0x6c67_6974
+
+/// macOS says this once after the start. At login nobody asked to see anything.
+@c_fn("blast_settings_first")
+pub fn on_first(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _app: Option<blast.mac.base.Ref>) -> u8 {
+    let .Some(ear) = me else { return 1 }
+    provide { Run, blast.mac.base.Cf } {
+        let why: u32 = if Run.current(Run.events(Run.c_events())) is .Some(event) && Run.part(event, REASON) is .Some(d) { Run.code(d) } else { 0 }
+        if why != AT_LOGIN { (Door { ear }).set(1) }
+    }
+    1
+}

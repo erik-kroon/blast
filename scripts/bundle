@@ -1,0 +1,122 @@
+#!/bin/sh
+# Builds Blast.app, with blast and its helpers inside.
+#
+#   scripts/bundle                      build/Blast.app, signed for this Mac only
+#   scripts/bundle --sign "NAME"        signed with that certificate from your keychain
+#   scripts/bundle --out FOLDER         somewhere else than build/
+#   scripts/bundle --plist              print the Info.plist and stop
+#
+# macOS ties the permissions that you give an app to its signature. Signed with a certificate, that is the
+# certificate, so the permissions last through every new build. Signed for this Mac only, it is this very
+# build, so after the next one macOS shows the old permissions as given and ignores them.
+#
+# This makes no certificate and trusts none.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/build
+sign=-
+only_plist=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --sign) sign=${2:?--sign needs the name of a certificate}; shift 2 ;;
+    --out) out=${2:?--out needs a folder}; shift 2 ;;
+    --plist) only_plist=1; shift ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "bundle: there is no option $1. Try scripts/bundle --help" >&2; exit 2 ;;
+  esac
+done
+
+# macOS knows the app by this name, and forgets every permission if it changes.
+id=app.blast.Blast
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/app/cli_bundle.blood")
+[ -n "$version" ] || { echo "bundle: app/cli_bundle.blood names no VERSION" >&2; exit 1; }
+number=$(git -C "$root" rev-list --count HEAD 2>/dev/null || echo 1)
+
+# The icon is not chosen yet. Once it is, it goes here, and nothing else has to change.
+icon=$root/brand/blast.icns
+icon_line=
+[ -f "$icon" ] && icon_line='  <key>CFBundleIconFile</key><string>blast</string>'
+
+plist() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>blast</string>
+  <key>CFBundleDisplayName</key><string>blast</string>
+  <key>CFBundleIdentifier</key><string>$id</string>
+  <key>CFBundleExecutable</key><string>blast</string>
+$icon_line
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$number</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSUIElement</key><true/>
+  <key>LSMultipleInstancesProhibited</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticTermination</key><false/>
+  <key>NSSupportsSuddenTermination</key><false/>
+  <key>NSAppleEventsUsageDescription</key><string>blast finds, shows and closes your open Ardia tabs. It also asks Finder and System Events to do what you pick, such as emptying the Trash or switching to dark mode.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>blast turns Bluetooth on and off when you ask it to.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>blast lists the names of the files on disks that you add to file search.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>blast lists the names of the files on disks that you add to file search.</string>
+</dict></plist>
+PLIST
+}
+if [ -n "$only_plist" ]; then plist; exit 0; fi
+
+[ "$(uname -s)" = Darwin ] || { echo "bundle: it makes a macOS app, so run it on a Mac" >&2; exit 1; }
+if [ "$sign" != - ] && ! security find-identity -v -p codesigning | grep -qF "$sign"; then
+  echo "bundle: your keychain has no valid certificate called “${sign}” for signing code." >&2
+  echo "        security find-identity -v -p codesigning   lists the ones there are" >&2
+  exit 1
+fi
+
+cd "$root"
+made=$(mktemp -d "${TMPDIR:-/tmp}/blast-bundle.XXXXXX")
+trap 'rm -rf "$made"' EXIT
+app=$made/Blast.app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+blood build blast.index.main -o "$app/Contents/MacOS/blast-index" & index=$!
+blood build blast.plugins.main -o "$app/Contents/MacOS/blast-plugins" & plugins=$!
+blood build blast.main -o "$app/Contents/MacOS/blast"
+wait $index
+wait $plugins
+cp -R plugins "$app/Contents/Resources/plugins"
+cp extend/PLUGINS.md THIRD-PARTY.md "$app/Contents/Resources/"
+[ -z "$icon_line" ] || cp "$icon" "$app/Contents/Resources/blast.icns"
+plist > "$app/Contents/Info.plist"
+plutil -lint -s "$app/Contents/Info.plist"
+
+# The hardened runtime keeps other programs from loading code into an app that may control this Mac. Under it,
+# macOS refuses to let blast ask another app anything, without a question, unless the signature says that it may.
+cat > "$made/may.plist" <<'MAY'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>
+MAY
+for helper in blast-index blast-plugins; do
+  codesign --force --sign "$sign" --options runtime --timestamp=none --identifier "$id.$helper" "$app/Contents/MacOS/$helper"
+done
+codesign --force --sign "$sign" --options runtime --timestamp=none --entitlements "$made/may.plist" --identifier "$id" "$app"
+codesign --verify --strict --deep "$app"
+
+mkdir -p "$out"
+rm -rf "$out/Blast.app"
+mv "$app" "$out/Blast.app"
+echo "Built $out/Blast.app, version $version ($number)."
+if [ "$sign" = - ]; then
+  cat <<'SAY'
+It is signed for this Mac only. macOS will give permissions to exactly this build. After you install the next
+one, open System Settings, Privacy & Security, and in each list remove blast with the minus button and allow
+it again. With a certificate that is not needed: scripts/bundle --sign "NAME"
+SAY
+else
+  echo "It is signed with “${sign}”, so the permissions you give it last through later builds signed with it."
+fi

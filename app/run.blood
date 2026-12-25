@@ -161,8 +161,8 @@ priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>) needs 
 /// What the main thread does while the workers are there.
 @derive(Copy, Eq)
 pub enum Part {
-    /// Serve the person until they quit.
-    Serve
+    /// Serve the person until they quit. With `show`, blast begins open.
+    Serve { show: bool }
     /// Take the steps on standard input.
     Rehearse
     BenchKeys
@@ -171,9 +171,9 @@ pub enum Part {
 }
 
 priv fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     match part {
-        .Serve => { serve_person(mut r, lanes); true }
+        .Serve { show } => { serve_person(mut r, lanes, show); true }
         .Rehearse => { rehearse(mut r, lanes); true }
         .BenchKeys => bench_keys(mut r, lanes)
         .BenchShow => bench_show(mut r, lanes)
@@ -183,7 +183,7 @@ priv fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
 
 /// Plays `part` with every worker at its place, and stops them after it. Answers whether it went well.
 pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let files: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let icons: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let eyes: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
@@ -235,8 +235,9 @@ pub fn folder_in(home: str) -> str { std.path.join(home, "Library/Application Su
 
 /// `blast start --alone`: shows on the desktop until the person quits it. With `trial`, a folder, it stays off
 /// every display, keeps its files there, does nothing to this Mac, and takes its steps from standard input.
-pub fn start(home: str, trial: Option<str>) -> u8
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn start(home: str, how: Start) -> u8
+    needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let trial = how.trial.clone()
     let at = Place { home: home.clone(), folder: match trial { .Some(folder) => folder.clone(), .None => folder_in(home) } }
     make_folder(at.folder)?
     let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(at.folder, "lock")), .ReadWriteCreateNoFollow, 0o600)?
@@ -247,12 +248,31 @@ pub fn start(home: str, trial: Option<str>) -> u8
     }
     let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand.new()) } else { .None })
     if trial is .None && !bind_all(mut r) { return NO_HOTKEY }
-    let _ = with_workers(mut r, at, if trial is .Some(_) { .Rehearse } else { .Serve })
+    let part: Part = if trial is .Some(_) { .Rehearse } else { .Serve { show: how.show } }
+    match how.bundle {
+        .Some(app) => {
+            let keeper = start_keeper(app, at.folder, how.crashes)?
+            defer std.sys.PipeChild.abort(move keeper)
+            let _ = with_workers(mut r, at, part)
+        }
+        .None => { let _ = with_workers(mut r, at, part) }
+    }
     0
 }
 
-priv fn serve_person(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Process } {
-    while !r.blast.quitting { let _ = turn(mut r, lanes, .None) }
+priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, blast.mac.settings.Run, std.sys.Clock, std.sys.Process } {
+    let door = blast.mac.settings.Door.open()
+    // What macOS says after the start is not the person's knock when blast was started without them.
+    let first = !show
+    while !r.blast.quitting {
+        let _ = turn(mut r, lanes, .None)
+        if !door.knocked() { continue }
+        if first { first = false } else if !r.blast.is_open() {
+            r.blast.apply(.Hotkey)
+            r.redraw()
+            r.hand_out(lanes)
+        }
+    }
     r.panel.unbind()
     // What was learned last is still on its way to the disk.
     let end = std.perf.now_ns() + LAST_NS

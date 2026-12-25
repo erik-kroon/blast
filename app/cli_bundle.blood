@@ -1,0 +1,72 @@
+/// blast as `Blast.app`, which `scripts/bundle` makes. macOS gives permissions to an app and not to a program in
+/// a terminal, so the app always runs as itself: `blast start` in a terminal has macOS open it.
+///
+/// Blood ends the whole program when any of its threads does something impossible. macOS knows the app by its
+/// first process, so nothing can stand in front of that one as `guard` does. A small process beside it waits
+/// for its end instead, and has macOS open the app again after a crash.
+namespace blast
+
+/// `scripts/bundle` reads it from here.
+pub const VERSION: str = "0.1.0"
+
+/// The app that the program at `exe` belongs to: `X.app/Contents/MacOS/blast` is in `X.app`.
+pub fn bundle_of(exe: str) -> Option<str> {
+    let .Ok(cut) = try exe.rsplit_once("/Contents/MacOS/") else { return .None }
+    if cut.before.ends_with(".app") && !cut.after.contains("/") { .Some(cut.before.clone()) } else { .None }
+}
+
+/// The app this program runs from, or nothing.
+pub fn own_bundle() -> Option<str> needs { std.sys.Process } { bundle_of(std.sys.Process.self_path() ?? "") }
+
+/// The folder this program is in.
+priv fn beside() -> str needs { std.sys.Process } { std.path.parent(std.sys.Process.self_path() ?? "") ?? "." }
+
+/// `blast-index` or `blast-plugins`: beside this program, in the app and in a build alike.
+pub fn helper_path(name: str) -> str needs { std.sys.Process } { "${beside()}/$name" }
+
+/// Where the plugins that come with blast are.
+pub fn own_plugins() -> str needs { std.sys.Process } {
+    match own_bundle() { .Some(app) => "$app/Contents/Resources/plugins", .None => std.path.normalize("${beside()}/../plugins") }
+}
+
+/// Has macOS open `app` in the background. With arguments it opens nothing on the screen.
+priv fn open_app(app: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, app)
+    std.sys.arg(mut cmd, "--args")
+    for a in args { std.sys.arg(mut cmd, a) }
+    (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code(0)
+}
+
+/// What Blood writes when a program ends in a way that nobody asked for. A kill or a logout leaves neither.
+pub fn tells_of_crash(errors: str) -> bool { errors.contains("blood trap: ") || errors.contains("blood crash: ") }
+
+priv fn errors_path(folder: str) -> str { std.path.join(folder, "errors.txt") }
+
+/// Starts the process that waits for this one, which has crashed `crashes` times in a row. It must be kept for
+/// as long as blast runs: its end of the pipe closes with it.
+priv fn start_keeper(app: str, folder: str, crashes: u64) -> std.sys.PipeChild needs { std.sys.Process, std.sys.Fs, blast.mac.settings.Run } fails { std.sys.IoError } {
+    let errors = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(errors_path(folder)), .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move errors)
+    let _ = blast.mac.settings.errors_to(errors)
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, "keep")
+    std.sys.arg(mut cmd, app)
+    std.sys.arg(mut cmd, folder)
+    std.sys.arg(mut cmd, "$crashes")
+    std.sys.spawn_stdin(cmd)?
+}
+
+/// `blast keep APP FOLDER CRASHES`: waits for the app to end, and starts it again if it crashed.
+priv fn keep(app: str, folder: str, crashes: u64) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    let nothing = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut nothing) ?? 0) > 0 { nothing.clear() }
+    if !tells_of_crash(std.text.from_utf8_lossy(std.sys.Fs.read(errors_path(folder)) ?? [])) { return 0 }
+    let quick = if std.perf.now_ns() - from < QUICK_NS { crashes + 1 } else { 1 }
+    if quick >= MOST_QUICK { return 1 }
+    // Until macOS knows that the first one is gone, it would tell that one to open.
+    std.sys.Clock.sleep(std.time.millis(700))
+    if open_app(app, ["start", "--crashes", "$quick"]) { 0 } else { 1 }
+}
