@@ -124,22 +124,134 @@ priv fn new_shade(at: blast.mac.base.Rect, round: f64, theme: Theme, scale: f64)
     match Mac.picture_of(c) { .Some(picture) => .Some(Shade { w: at.w, h: at.h, scale, color, picture }), .None => .None }
 }
 
-priv fn free_shade(shade: Option<Shade>) needs { Native } { if shade is .Some(s) { blast.mac.base.Cf.release(s.picture) } }
+/// Pictures that a page draws again and again, and that take longer to make than to copy.
+struct Pictures { shade: Option<Shade> = .None, all: Vec<Stored> = [] }
 
-/// Draws `p` on `c`, which is the panel's size and empty in its corners. `shade` is the shadow kept from earlier pages.
-priv fn paint(c: blast.mac.base.Ref, p: Page, theme: Theme, scale: f64, mut shade: Option<Shade>) needs { Native } {
+priv struct Stored { what: What, w: f64, h: f64, round: f64, scale: f64, picture: blast.mac.base.Ref }
+
+@derive(Eq)
+priv enum What { Burn(Burn), Plate(Plate) }
+
+/// How many it holds. Each layout has a row, an action and a tile or two, and a picture takes up to 0.4 MB.
+priv const MOST_KEPT: u64 = 8
+
+/// The picture of `what` in a box of this size, made if it isn't there yet.
+fn Pictures.picture(mut k: Pictures, what: What, at: blast.mac.base.Rect, round: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    for s in k.all { if s.w == at.w && s.h == at.h && s.round == round && s.scale == scale && s.what == what { return .Some(s.picture) } }
+    let .Some(picture) = store(what, at.w, at.h, round, scale) else { return .None }
+    if k.all.len() >= MOST_KEPT { if (try k.all.remove(0)) is .Ok(old) { blast.mac.base.Cf.release(old.picture) } }
+    k.all.push(Stored { what: what.clone(), w: at.w, h: at.h, round, scale, picture })
+    .Some(picture)
+}
+
+priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let .Some(c) = new_canvas(.None, (w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    add_rounded(c, rect(0.0, 0.0, w * scale, h * scale), round * scale)
+    Mac.clip(c)
+    match what {
+        .Burn(b) => paint_burn(c, b, w * scale, h * scale, (SQUARE * scale + 0.5).to_u64())
+        .Plate(p) => {
+            let parts: [f64; 8] = [p.top.r, p.top.g, p.top.b, p.top.a, p.bottom.r, p.bottom.g, p.bottom.b, p.bottom.a]
+            Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, h * scale), point(0.0, 0.0), 0)
+            // A thin light edge, or it would melt into a row that burns in the same red.
+            Mac.line_color(c, 1.0, 1.0, 1.0, 0.16)
+            Mac.line_width(c, scale)
+            add_rounded(c, rect(0.0, 0.0, w * scale, h * scale), round * scale)
+            Mac.stroke(c)
+        }
+    }
+    Mac.picture_of(c)
+}
+
+/// The side of a square's cell, in points.
+priv const SQUARE: f64 = 4.0
+
+/// Each cell has the color of the step it reached, and in it a square of the next step's that grows with the way
+/// there: the halftone of blast's icon.
+priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, cell: u64) needs { Native } {
+    let side = cell.to_f64()
+    for j in 0..(h / side).ceil().to_u64() {
+        for i in 0..(w / side).ceil().to_u64() {
+            let level = std.f64.min(burn_level(i, j, (i.to_f64() + 0.5) * side / w) * b.heat, 4.0)
+            if level < 0.05 { continue }
+            let step = std.num.min(level.to_u64(), 4)
+            let (x, y, way) = (i.to_f64() * side, h - (j + 1).to_f64() * side, level - step.to_f64())
+            if step > 0 {
+                fill_with(c, faded(b.ramp[step - 1], b.strength))
+                Mac.fill_rect(c, rect(x, y, side, side))
+            }
+            if step == 4 || way <= 0.03 { continue }
+            let grown = square_in(cell, way)
+            let edge = ((cell - grown) / 2).to_f64()
+            // The first ones fade in, or the burn would end at a line.
+            fill_with(c, faded(b.ramp[step], b.strength * (if step > 0 { 1.0 } else { std.f64.min((way - 0.03) / 0.28, 1.0) })))
+            Mac.fill_rect(c, rect(x + edge, y + edge, grown.to_f64(), grown.to_f64()))
+        }
+    }
+}
+
+/// How wide a square is that covers `part` of its cell, with as many pixels on its left as on its right.
+priv fn square_in(cell: u64, part: f64) -> u64 {
+    let w = std.num.clamp((cell.to_f64() * std.f64.sqrt(part) + 0.5).to_u64(), 1, cell)
+    if (cell - w) % 2 == 0 { w } else if w + 1 < cell { w + 1 } else { w - 1 }
+}
+
+/// How hot the cell `i`, `j` is, `part` of the way along the row: from about 2 at its start to nothing. It is a
+/// little uneven, but always in the same way, so that nothing flickers.
+priv fn burn_level(i: u64, j: u64, part: f64) -> f64 {
+    let left = 1.0 - part
+    let uneven = (scatter((i * 7 + 3).to_u32(), (j * 13 + 1).to_u32()) - 0.5) * 0.62 * std.f64.min(left * 3.2, 1.0) * std.f64.min(part * 3.0, 1.0)
+    std.f64.max(2.15 * std.f64.pow(left, 1.12) + uneven + (ordered(i, j) - 0.5) * 0.22 - 0.05, 0.0)
+}
+
+/// A number from 0 to 1 that looks like chance, the same one for the same cell.
+priv fn scatter(x: u32, y: u32) -> f64 {
+    let n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))
+    n = (n ^ n >> 13).wrapping_mul(1274126177)
+    ((n ^ n >> 16) & 65535).to_f64() / 65535.0
+}
+
+/// Bayer's 8 by 8 matrix, from 0 to 1.
+priv fn ordered(i: u64, j: u64) -> f64 {
+    let n: u64 = 0
+    for bit in 0..3u64 {
+        let (x, y) = (i >> bit & 1, j >> bit & 1)
+        n = n * 4 + (if y == 0 { x * 2 } else { 3 - x * 2 })
+    }
+    (n.to_f64() + 0.5) / 64.0
+}
+
+priv fn free_kept(k: Pictures) needs { Native } {
+    if k.shade is .Some(s) { blast.mac.base.Cf.release(s.picture) }
+    for s in k.all { blast.mac.base.Cf.release(s.picture) }
+}
+
+/// Draws `p` on `c`, which is the panel's size and empty in its corners. `kept` has pictures from earlier pages.
+priv fn paint(c: blast.mac.base.Ref, p: Page, theme: Theme, scale: f64, mut kept: Pictures) needs { Native } {
     let empty = Flat { at: rect(0.0, 0.0, WIDTH, HEIGHT), round: 0.0, color: rgb(0, 0.0) }
     let b = Brush { canvas: c, theme: theme.clone(), scale, flats: [empty] }
     Mac.save(c)
     Mac.scale(c, scale, scale)
-    for mark in p.marks { paint_mark(mut b, mark, mut shade) }
+    for mark in p.marks { paint_mark(mut b, mark, mut kept) }
     Mac.restore(c)
 }
 
-priv fn paint_mark(mut b: Brush, mark: Mark, mut shade: Option<Shade>) needs { Native } {
+priv fn paint_mark(mut b: Brush, mark: Mark, mut kept: Pictures) needs { Native } {
     let (c, scale) = (b.canvas, b.scale)
     match mark {
         .Box { at, round, tint } => fill_box(mut b, placed(at, scale), round, b.ink(tint))
+        .Row { at, round } => {
+            let r = placed(at, scale)
+            let .Some(burn) = b.theme.burn else { fill_box(mut b, r, round, b.ink(.Picked)); return }
+            fill_box(mut b, r, round, faded(burn.ash, b.fade))
+            if kept.picture(.Burn(burn), r, round, scale) is .Some(picture) { b.lay(r, picture) }
+        }
+        .Plate { at, color } => {
+            let r = placed(at, scale)
+            let .Some(plate) = b.theme.plate else { fill_box(mut b, r, at.w * 0.23, b.ink(.Plain(color))); return }
+            if kept.picture(.Plate(plate), r, at.w * 0.23, scale) is .Some(picture) { b.lay(r, picture) }
+        }
         .Ring { at, round, wide, tint } => {
             let color = b.ink(tint)
             let r = placed(at, scale)
@@ -166,12 +278,12 @@ priv fn paint_mark(mut b: Brush, mark: Mark, mut shade: Option<Shade>) needs { N
         }
         .Drawing { at, wide, shape, tint } => paint_shape(c, at, wide, shape, b.ink(tint))
         .Shadow { at, round } => {
-            let fits = shade is .Some(s) && s.w == at.w && s.h == at.h && s.scale == scale && s.color == color_of(.Menu, b.theme)
+            let fits = kept.shade is .Some(s) && s.w == at.w && s.h == at.h && s.scale == scale && s.color == color_of(.Menu, b.theme)
             if !fits {
-                free_shade(shade)
-                shade = new_shade(at, round, b.theme, scale)
+                if kept.shade is .Some(old) { blast.mac.base.Cf.release(old.picture) }
+                kept.shade = new_shade(at, round, b.theme, scale)
             }
-            if shade is .Some(s) { Mac.draw_picture(c, placed(rect(at.x - REACH, at.y - REACH, at.w + REACH * 2.0, at.h + REACH * 2.0), scale), s.picture) }
+            if kept.shade is .Some(s) { Mac.draw_picture(c, placed(rect(at.x - REACH, at.y - REACH, at.w + REACH * 2.0, at.h + REACH * 2.0), scale), s.picture) }
         }
         .Clip { at, round } => {
             Mac.save(c)
@@ -182,6 +294,13 @@ priv fn paint_mark(mut b: Brush, mark: Mark, mut shade: Option<Shade>) needs { N
         .Unclip => Mac.restore(c)
         .Fade(left) => b.fade = left
     }
+}
+
+/// Draws a picture that was made for exactly this box.
+priv fn Brush.lay(b: Brush, at: blast.mac.base.Rect, picture: blast.mac.base.Ref) needs { Native } {
+    if b.fade < 1.0 { Mac.alpha(b.canvas, b.fade) }
+    Mac.draw_picture(b.canvas, at, picture)
+    if b.fade < 1.0 { Mac.alpha(b.canvas, 1.0) }
 }
 
 priv fn paint_shape(c: blast.mac.base.Ref, at: blast.mac.base.Rect, wide: f64, shape: Shape, ink: Color) needs { Native } {
