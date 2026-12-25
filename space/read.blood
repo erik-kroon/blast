@@ -1,0 +1,157 @@
+/// What one folder holds, and how much room each thing in it takes, asked of macOS in one go.
+///
+/// What the numbers mean. A size is the room taken on the disk, never the length of a file: a file with holes in it or one
+/// that macOS keeps compressed takes less, and one that is only in the cloud takes none. Two names can stand for one file
+/// (a hard link), and on APFS two files can lie on the same blocks until one of them changes (a clone, which is how `cp -c`,
+/// pnpm and bun copy). In the folders of somebody who writes software most of all bytes are such copies, and whoever adds
+/// them up finds more than the disk can hold. So a file that shares its blocks with others counts for its share of them: a
+/// fourth, when there are four. All of them together then come to what they take, in whatever order they are read.
+namespace blast.space
+
+/// `struct attrlist`.
+@derive(Copy) @repr(C)
+priv struct Wanted { count: u16, zero: u16, common: u32, volume: u32, folder: u32, file: u32, more: u32 }
+
+@target(os: "macos")
+pub shareable extern service Disk {
+    fn list(folder: i32, mut wanted: Wanted, mut to: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+// `sys/attr.h` and `sys/stat.h`. macOS answers in the order of these numbers, kind by kind.
+priv const NAME: u32 = 0x1
+priv const KIND: u32 = 0x8
+priv const CHANGED: u32 = 0x400
+priv const FLAGS: u32 = 0x4_0000
+priv const FILE_ID: u32 = 0x200_0000
+priv const FAULT: u32 = 0x2000_0000
+priv const ANSWERED: u32 = 0x8000_0000
+priv const MOUNT: u32 = 0x4
+priv const LINKS: u32 = 0x1
+priv const TAKEN: u32 = 0x4
+priv const CLONE: u32 = 0x100
+priv const CLONES: u32 = 0x1000
+/// A link is described and not followed, and `more` asks about clones.
+priv const OPTIONS: u64 = 0x1 | 0x20
+priv const WANTED: Wanted = Wanted { count: 5, zero: 0, common: ANSWERED | NAME | KIND | CHANGED | FLAGS | FILE_ID | FAULT, volume: 0, folder: MOUNT, file: LINKS | TAKEN, more: CLONE | CLONES }
+
+/// Only programs of Apple's may look inside, whatever the person allows.
+priv const VAULT: u32 = 0x80
+
+/// How much macOS answers at a time.
+pub const CHUNK: u64 = 131_072
+
+@derive(Copy, Eq)
+pub enum Entry { File, Folder, Other }
+
+/// One thing in a folder.
+@derive(Copy)
+pub struct Seen {
+    pub entry: Entry
+    /// When it last changed, in seconds since 1970.
+    pub time: u32 = 0
+    /// The room it takes, and its share of that.
+    pub full: u64 = 0
+    pub bytes: u64 = 0
+    /// How many names there are for its blocks, itself included, and a number that they all have.
+    pub names: u32 = 1
+    pub id: u64 = 0
+    /// Only its name is on this Mac. Opening it would download it.
+    pub away: bool = false
+    /// Another disk begins here.
+    pub mounted: bool = false
+    pub vault: bool = false
+}
+
+/// Why a folder was not looked into.
+@derive(Copy, Eq, Show)
+pub enum Shut {
+    /// The person can allow it, with Full Disk Access.
+    Private
+    /// Nobody can.
+    Vault
+    /// It is not there any more.
+    Gone
+}
+
+/// `EDEADLK`: what `blast.files.never_download` makes macOS answer.
+priv const IN_CLOUD: i32 = 11
+
+/// Tells `see` of everything in the folder at `path`, by name. `buf` is room for what macOS answers.
+pub fn read_folder(path: [u8], mut buf: std.bytes.Bytes, see: ([u8], Seen) -> ()) needs { Disk, std.os.Libc } fails { Shut } {
+    try {
+        let dir = open_far(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if buf.len() < CHUNK { buf = std.bytes.Bytes.zeroed(CHUNK) }
+        loop {
+            let wanted = WANTED
+            let n = try { Disk.list(dir.raw_fd(), mut wanted, mut buf.slice_mut(0, CHUNK), OPTIONS)? } catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+            if n <= 0 { break }
+            let at: u64 = 0
+            for _ in 0..n {
+                let long = std.bytes.load_u32_le(buf, at).to_u64()
+                if long < 24 || at + long > CHUNK { break }
+                if entry_at(buf.view_range(at, at + long)) is .Some((from, to, seen)) { see(buf.view_range(at + from, at + to), seen) }
+                at += long
+            }
+        }
+    } catch {
+        std.os.Errno { code } => fail if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP || code == IN_CLOUD { Shut.Gone } else { Shut.Private }
+    }
+}
+
+/// What a path may have at most: macOS takes no longer one in one go, and folders of packages can lie deeper.
+priv const FAR: u64 = 1000
+
+/// Opens a folder, and never what a link points at. A long path is walked a part at a time.
+priv fn open_far(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len() <= FAR { return std.os.DirFd.open_dir_nofollow_bytes(path)? }
+    let end = cut_before(path, FAR)
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path[..end])?
+    while end < path.len() {
+        let from = end + 1
+        end = if path.len() - from <= FAR { path.len() } else { from + cut_before(path[from..], FAR) }
+        let next = try dir.open_dir_at_nofollow_bytes(path[from..end])
+        std.os.DirFd.close_quiet(move dir)
+        dir = next?
+    }
+    dir
+}
+
+/// The last `/` of `path` before `most`.
+priv fn cut_before(path: [u8], most: u64) -> u64 {
+    let at = most
+    while at > 1 && path[at] != '/' { at -= 1 }
+    at
+}
+
+/// Reads one answer: where the name is in it, and the rest. Nothing for one that macOS could not describe.
+priv fn entry_at(b: [u8]) -> Option<(u64, u64, Seen)> {
+    let (common, folder, file, more) = (std.bytes.load_u32_le(b, 4), std.bytes.load_u32_le(b, 12), std.bytes.load_u32_le(b, 16), std.bytes.load_u32_le(b, 20))
+    let q: u64 = 24
+    if common & FAULT != 0 { if std.bytes.load_u32_le(b, q) != 0 { return .None }; q += 4 }
+    if common & NAME == 0 { return .None }
+    let from = q + std.bytes.load_u32_le(b, q).to_u64()
+    // Its length counts the NUL after it.
+    let to = from + std.bytes.load_u32_le(b, q + 4).to_u64()
+    if to > b.len() || to < from + 2 { return .None }
+    q += 8
+    let s = Seen { entry: .Other }
+    if common & KIND != 0 { s.entry = match std.bytes.load_u32_le(b, q) { 1 => .File, 2 => .Folder, _ => .Other }; q += 4 }
+    if common & CHANGED != 0 { s.time = std.num.clamp(std.bytes.load_u64_le(b, q).to_i64(), 0, 0xffff_ffff).to_u32(); q += 16 }
+    if common & FLAGS != 0 {
+        let flags = std.bytes.load_u32_le(b, q)
+        s.away = flags & blast.files.IN_CLOUD != 0
+        s.vault = flags & VAULT != 0
+        q += 4
+    }
+    if common & FILE_ID != 0 { s.id = std.bytes.load_u64_le(b, q); q += 8 }
+    if folder & MOUNT != 0 { s.mounted = std.bytes.load_u32_le(b, q) != 0; q += 4 }
+    if file & LINKS != 0 { s.names = std.num.max(std.bytes.load_u32_le(b, q), 1); q += 4 }
+    if file & TAKEN != 0 { s.full = std.num.max(std.bytes.load_u64_le(b, q).to_i64(), 0).to_u64(); q += 8 }
+    // Only APFS knows of clones. All of them have one number in place of the file's own.
+    if more & CLONE != 0 { let clone = std.bytes.load_u64_le(b, q); if clone != 0 { s.id = clone }; q += 8 }
+    if more & CLONES != 0 { s.names += std.num.max(std.bytes.load_u32_le(b, q), 1) - 1 }
+    if s.away { s.full = 0 }
+    s.bytes = s.full / s.names.to_u64()
+    .Some((from, to - 1, s))
+}

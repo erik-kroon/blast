@@ -1,0 +1,46 @@
+/// The program behind `blast.probe.space.main`.
+namespace blast.space
+
+/// Stops after this long, so that a disk with tens of millions of files is a sample and no afternoon.
+priv const PROBE_NS: u64 = 45_000_000_000
+
+/// Reads, prints what came of it, and hands the survey over, so that somebody can see how much memory it holds.
+pub fn probe(args: [str]) -> Survey needs { Disk, Programs, blast.files.Policy, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let home = args[0].clone()
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u32()
+    let others: Vec<str> = if args.len() > 1 { [] } else { ["/Applications"] }
+    let s = Survey.new(home, others, false, now)
+    if args.len() > 1 { s = Survey.sizes_of(["$home/$a" for a in args[1..]], now); s.home = home.clone(); s.full_access = false; s.small = SMALL }
+    let from = std.perf.now_ns()
+    let uses = uses_in(home)
+    let looked = std.perf.now_ns() - from
+    s.uses = Uses.of(move uses)
+    let none: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move none)
+    let (start, beats, most): (u64, u64, u64) = (std.perf.now_ns(), 0, 0)
+    while !s.is_done() && std.perf.now_ns() - start < PROBE_NS {
+        let beat = std.perf.now_ns() + 250_000_000
+        s.work(beat, none)
+        beats += 1
+        most = std.num.max(most, s.nodes.len())
+        if beats is 1 | 4 | 40 { std.sys.Stdio.write_out("after ${(std.perf.now_ns() - start) / 1_000_000} ms: ${s.whole().files} files, ${s.whole().bytes / 1_000_000} MB\n")? }
+    }
+    let took = std.num.max((std.perf.now_ns() - start) / 1_000_000, 1)
+    let (w, c) = (s.whole(), s.clearing())
+    let summed = std.perf.now_ns()
+    let _ = s.clearing()
+    let sum_ns = std.perf.now_ns() - summed
+    std.sys.Stdio.write_out("${if w.done { "all" } else { "a part" }}: ${w.files} files in $took ms, ${w.files * 1000 / took} a second. ${w.bytes / 1_000_000} MB, and ${w.full / 1_000_000} MB with every copy counted whole\n")?
+    std.sys.Stdio.write_out("folders kept ${s.live}, room for $most at most, small is ${s.small}. ${s.closed().0} closed. Shared files remembered ${s.shares.groups.len()}, one in ${s.shares.every}\n")?
+    for i in 0..SORTS.len() {
+        let (n, full): (u64, u64) = (0, 0)
+        for p in c.all { if p.sort == SORTS[i] { n += 1; full += p.full } }
+        std.sys.Stdio.write_out("${std.text.show(SORTS[i])}: $n places, ${full / 1_000_000} MB, of which ${c.free[i] / 1_000_000} MB come free. ${c.used[i]} are open\n")?
+    }
+    let (waiting, fresh, offered, letters, long): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for p in s.places { match p.fate { .Waiting => waiting += 1, .Fresh => fresh += 1, _ => offered += 1 }; letters += p.path.len() + p.around.len() }
+    for n in s.nodes { if n.name.len() > 23 { long += 1 } }
+    std.sys.Stdio.write_out("places: $offered offered, $waiting wait for their project, $fresh are not old, $letters letters. Copies remembered ${s.shares.copies.len()}. Long names $long. Still to read ${s.lanes.fold(0, { n, l => n + l.len() })}\n")?
+    std.sys.Stdio.write_out("asking who has what open: ${looked / 1_000_000} ms for ${s.uses.all.len()}. Adding up what can go: ${sum_ns / 1_000} µs\n")?
+    s
+}

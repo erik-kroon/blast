@@ -1,0 +1,34 @@
+namespace blast.space
+
+priv fn names(i: Inside) -> Vec<str> { [x.name.clone() for x in i.items] }
+
+test "a folder shows what is in it, biggest first, and its small folders once they are sized" {
+    provide { std.sys.Host, Disk, blast.files.Policy, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("space")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        for (path, bytes) in [("code/large/a", 5_000_000u64), ("code/small/deep/b", 90_000), ("code/tiny/c", 4000), ("code/film.mov", 2_000_000), ("code/notes.txt", 4000), (".Trash/old", 3_000_000)] {
+            std.sys.Fs.make_dir_all(std.path.parent("$home/$path")?)?
+            fill("$home/$path", bytes)?
+        }
+        let none: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move none)
+        let l = Looker { survey: Survey.new(home, [], true, 1_800_000_000) }
+        // Before anything is read, its files are there already.
+        assert names(l.inside("$home/code", 9, false)) == ["film.mov", "notes.txt"]
+        while !l.is_done() { l.work(std.u64.MAX, none) }
+        // The Trash has a row of its own.
+        assert names(l.inside(home, 9, true)) == ["code"] && l.survey.trash().0 >= 3_000_000 && l.survey.trash().1
+        let first = l.inside("$home/code", 9, true)
+        assert names(first) == ["large", "film.mov", "notes.txt"] && first.busy
+        while !l.is_done() { l.work(std.u64.MAX, none) }
+        let all = l.inside("$home/code", 9, true)
+        assert names(all) == ["large", "film.mov", "small", "tiny", "notes.txt"] && !all.busy && all.left == 0 && all.left_bytes == 0
+        assert names(l.inside("$home/code/small", 9, true)) == ["deep"]
+        // Only so many, and what the rest comes to.
+        let two = l.inside("$home/code", 2, false)
+        assert two.items.len() == 2 && two.left == 3
+        assert all.items[0].weight is .Some(a) && all.items[1].weight is .Some(b) && two.left_bytes == all.whole.bytes - a.bytes - b.bytes
+        assert l.inside("$home/nowhere", 9, true).shut == .Some(.Gone)
+    }
+}
