@@ -1,0 +1,285 @@
+namespace blast.remove
+
+priv fn an_app(path: str, id: str, name: str) -> App { App { path: path.clone(), id: id.clone(), names: [name.clone()] } }
+priv fn ink() -> App { an_app("/Applications/Ink Well.app", "com.acme.Ink", "Ink Well") }
+
+/// Why `name` is the app's in a folder keyed as `keyed`, with `others` installed.
+priv fn asked(name: str, keyed: Keyed, others: [App]) -> Option<Reason> { reason(name, keyed, identify(ink(), others)) }
+
+// Whose file it is.
+
+test "an ID is matched at its joints, in any case" {
+    for name in ["com.acme.Ink", "COM.ACME.INK", "com.acme.Ink.plist", "com.acme.Ink.helper.plist", "com.acme.Ink-crash.log"] { assert asked(name, .Id, []) == .Some(.Id) }
+    for name in ["com.acme.Inkling", "com.acme.Ink_2", "com.acme", "x.com.acme.Ink", ".com.acme.Ink", ""] { assert asked(name, .IdOrName, []) is .None }
+}
+
+test "an app whose ID begins with another's shares nothing with it" {
+    let (edit, editor) = (an_app("/A.app", "com.acme.edit", "Edit"), an_app("/B.app", "com.acme.editor", "Editor"))
+    assert reason("com.acme.editor.plist", .Id, identify(edit, [editor.clone()])) is .None
+    assert reason("com.acme.edit.plist", .Id, identify(editor, [edit.clone()])) is .None
+    assert reason("com.acme.edit.plist", .Id, identify(edit, [editor])) == .Some(.Id)
+}
+
+test "an app whose ID goes on from this one's keeps its files" {
+    let beta = an_app("/B.app", "com.acme.ink.beta", "Ink Beta")
+    for name in ["com.acme.Ink.beta", "com.acme.Ink.Beta.plist", "com.acme.ink.beta-x"] { assert asked(name, .Id, [beta.clone()]) is .None }
+    for name in ["com.acme.Ink", "com.acme.Ink.betamax"] { assert asked(name, .Id, [beta.clone()]) == .Some(.Id) }
+    assert reason("com.acme.Ink", .Id, identify(beta, [ink()])) is .None
+}
+
+test "a company's ID doesn't claim what the company's other apps leave" {
+    for id in ["com.acme", "uk.co.acme", "io.github.acme"] {
+        let suite = an_app("/A.app", id, "Suite")
+        let alone = identify(suite, [])
+        assert reason("$id.plist", .Id, alone) == .Some(.Id)
+        assert reason("$id.ink.plist", .Id, alone) is .None && reason("$id.ink", .Id, alone) is .None
+        // With another of its apps about, even the company's own file may be shared.
+        assert reason("$id.plist", .Id, identify(suite, [an_app("/I.app", "$id.ink", "Ink")])) == .Some(.Shared)
+    }
+}
+
+test "a name is matched whole, whatever its case and ending" {
+    for name in ["Ink Well", "ink well", "Ink Well.savedState", " Ink Well "] { assert asked(name, .IdOrName, []) == .Some(.Name) }
+    for name in ["Ink", "Ink Well Pro", "Well", "Ink Well.v2"] { assert asked(name, .IdOrName, []) is .None }
+    assert asked("Ink Well", .Id, []) is .None
+}
+
+test "a name that another app has, or that is a folder of macOS's, says nothing" {
+    assert asked("Ink Well", .IdOrName, [an_app("/B.app", "org.other", "ink well")]) is .None
+    assert asked("Ink Well", .IdOrName, [App { path: "/Users/me/Ink Well.app" }]) is .None
+    for name in ["Preferences", "Fonts", "Go", "Music", "Library"] { assert identify(an_app("/$name.app", "org.d.d", name), []).names.is_empty() }
+}
+
+test "a folder called what another app's maker is called may be theirs" {
+    let search = an_app("/G.app", "com.goggle.search", "Goggle")
+    assert reason("Goggle", .IdOrName, identify(search, [])) == .Some(.Name)
+    assert reason("Goggle", .IdOrName, identify(search, [an_app("/C.app", "com.goggle.Chrome", "Goggle Chrome")])) == .Some(.Shared)
+}
+
+test "in its maker's folder an app goes by its short name" {
+    let chrome = an_app("/Goggle Chrome.app", "com.goggle.Chrome", "Goggle Chrome")
+    let canary = an_app("/Goggle Chrome Canary.app", "com.goggle.Chrome.canary", "Goggle Chrome Canary")
+    let who = identify(chrome, [canary.clone()])
+    assert who.maker == "goggle"
+    assert is_product("Chrome", who) && !is_product("Chrome Canary", who) && !is_product("Earth", who) && !is_product("Goggle", who)
+    assert is_product("Chrome Canary", identify(canary, [chrome.clone()])) && !is_product("Chrome", identify(canary, [chrome.clone()]))
+}
+
+test "what is only likely is never certain" {
+    for name in ["InkWell", "ink-well", "ink_well"] { assert asked(name, .IdOrName, []) == .Some(.Close) }
+    for name in ["Ink Well", "InkWell"] { assert asked(name, .Personal, []) == .Some(.Personal) }
+    assert asked(".inkwell", .Hidden, []) == .Some(.Personal)
+    assert asked("Ink Well", .Hidden, []) is .None
+    assert asked("com.acme.Ink", .Personal, []) is .None
+    for r in [Reason.Shared, .Close, .Personal] { assert !r.is_certain() }
+}
+
+test "a group container may carry a team, a group or both" {
+    for name in ["com.acme.Ink", "group.com.acme.Ink", "AB12CD34EF.com.acme.Ink.shared", "AB12CD34EF.group.com.acme.Ink", "group.AB12CD34EF.com.acme.Ink"] { assert asked(name, .Group, []) == .Some(.Id) }
+    for name in ["ab12cd34ef.com.acme.Ink", "AB12.com.acme.Ink", "group.group.com.acme.Ink", "AB12CD34EF", "group."] { assert asked(name, .Group, []) is .None }
+    assert asked("group.com.acme.Ink", .Id, []) is .None
+}
+
+// What may go.
+
+test "a lock never gives way to a milder one" {
+    let free = Facts { entry: .Folder }
+    assert lock_of(free, free, false) is .None
+    // Each step takes the last reason away, and what is left is the next.
+    let it = Facts { entry: .Folder, system: true, locked: true, mine: false, writable: false }
+    let folder = Facts { entry: .Folder, writable: false, sticky: true }
+    assert lock_of(it, folder, true) == .Some(.System)
+    it.system = false
+    assert lock_of(it, folder, true) == .Some(.Finder)
+    it.locked = false
+    assert lock_of(it, folder, true) == .Some(.Private)
+    assert lock_of(it, folder, false) == .Some(.Folder)
+    folder.writable = true
+    assert lock_of(it, folder, false) == .Some(.Owner)
+    it.mine = true
+    assert lock_of(it, folder, false) == .Some(.Admin)
+    it.entry = .File
+    assert lock_of(it, folder, false) is .None
+}
+
+priv fn item(path: str, mark: Mark, size: Option<Size>) -> Leftover { Leftover { path: path.clone(), name: path.clone(), place: "/", reason: .Id, mark, size } }
+
+test "ticks count what goes, and a locked item can't be ticked" {
+    let f = Found { app: ink(), items: [item("/a", .On, .None), item("/b", .Off, .Some(Size { bytes: 2 })), item("/c", .Locked(.Admin), .None), item("/d", .Locked(.Private), .None)] }
+    assert f.tally() == Tally { ticked: 1, able: 2, size: Size { least: true } }
+    f.counted("/a", Size { bytes: 40 })
+    f.toggle(1)
+    f.toggle(2)
+    f.toggle(9)
+    assert f.tally() == Tally { ticked: 2, able: 2, size: Size { bytes: 42 } }
+    assert f.ticked() == ["/a", "/b"]
+    f.toggle(0)
+    assert f.ticked() == ["/b"]
+}
+
+test "folders are counted one after another, and never one that would make macOS ask" {
+    let f = Found { app: ink(), items: [item("/a", .On, .None), item("/c", .Locked(.Admin), .None), item("/d", .Locked(.Private), .None)] }
+    assert f.uncounted() == .Some("/a")
+    f.counted("/a", Size {})
+    assert f.uncounted() == .Some("/c")
+    f.counted("/c", Size {})
+    assert f.uncounted() is .None
+}
+
+test "what is inside something ticked goes along with it" {
+    let f = Found { app: ink(), items: [item("/a/Goggle", .Off, .None), item("/a/Goggle/Ink", .On, .None)] }
+    assert f.ticked() == ["/a/Goggle/Ink"]
+    f.toggle(0)
+    assert f.ticked() == ["/a/Goggle"]
+}
+
+// On the disk, in a home folder made for the test.
+
+const LEFT: [str; 11] = [
+    "Library/Application Support/Ink Well/state.db", "Library/Application Support/com.acme.Ink/state.db"
+    "Library/Caches/com.acme.Ink.ShipIt/x", "Library/Caches/com.acme.Ink/x", "Library/Group Containers/AB12CD34EF.com.acme.Ink/x"
+    "Library/HTTPStorages/com.acme.Ink/x", "Library/LaunchAgents/com.acme.Ink.agent.plist", "Library/Logs/Ink Well/x.log"
+    "Library/Preferences/ByHost/com.acme.Ink.0A1B.plist", "Library/Preferences/com.acme.Ink.plist"
+    "Library/Saved Application State/com.acme.Ink.savedState/x"
+]
+
+/// Names much like the app's that aren't.
+const NOT_ITS: [str; 9] = [
+    "Library/Application Support/Ink/x", "Library/Application Support/Ink Well Pro/x", "Library/Caches/com.acme.Inkling/x", "Library/Preferences/com.acme.plist"
+    "Library/Preferences/com.acme.Ink_2.plist", "Library/Preferences/com.acme.Ink.beta.plist", "Library/Group Containers/AB12CD34EF.com.acme.Inkling/x"
+    "Library/Logs/com.other.Ink Well/x", "Music/Ink/x"
+]
+
+priv fn put(home: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent("$home/$file") ?? home)?
+    std.sys.write_text("$home/$file", "0123456789")?
+}
+
+/// A home folder with the app, the files it left, and others that aren't its own. `/tmp` is a link on
+/// macOS, so the path is resolved.
+priv fn furnish(folder: str) -> (str, App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = "${std.sys.Fs.resolve(folder)?}/home"
+    for f in LEFT { put(home, f)? }
+    for f in NOT_ITS { put(home, f)? }
+    let app = App { path: "$home/Applications/Ink Well.app", id: "com.acme.Ink", names: ["Ink Well"] }
+    put(home, "Applications/Ink Well.app/Contents/MacOS/ink")?
+    std.sys.Fs.make_dir_all("$home/.local/bin")?
+    std.sys.Fs.symlink("$home/Applications/Ink Well.app/Contents/MacOS/ink", "$home/.local/bin/ink")?
+    std.sys.Fs.symlink("$home/Applications/Other.app/Contents/MacOS/ink", "$home/.local/bin/other")?
+    (home, app)
+}
+
+priv fn beta() -> App { an_app("/Applications/Ink Beta.app", "com.acme.ink.beta", "Ink Beta") }
+priv fn blast() -> App { an_app("/Applications/Blast.app", "dev.blast", "blast") }
+
+test "the app and all it left are found and ticked, and nothing else" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        let f = leftovers(app, [beta()], blast(), home, true)?
+        assert f.items.len() == 13 && f.items[0].reason is .Bundle && !f.twin
+        for i in f.items { assert i.mark is .On }
+        for left in LEFT {
+            let path = "$home/$left"
+            assert f.items.any({ i => is_within(path, i.path) })
+        }
+        assert f.items.any({ i => i.path == "$home/.local/bin/ink" && i.reason is .Tool })
+        assert f.items[1].place.starts_with("~/")
+    }
+}
+
+test "what is less certain comes last and starts unticked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        for file in ["Music/Ink Well/song", "Documents/Ink Well/draft", ".inkwell/rc", ".config/ink-well/rc", "Library/Caches/InkWell/x"] { put(home, file)? }
+        let f = leftovers(app, [beta()], blast(), home, true)?
+        assert f.items.len() == 18
+        for i in 0..18u64 { assert f.items[i].reason.is_certain() == (i < 13) && (f.items[i].mark is .On) == (i < 13) }
+        // Without Full Disk Access looking in Documents would put a question on the screen.
+        let less = leftovers(app, [beta()], blast(), home, false)?
+        assert less.items.len() == 17 && less.unread.contains("~/Documents")
+    }
+}
+
+test "what needs Full Disk Access is shown and locked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        put(home, "Library/Containers/com.acme.Ink/x")?
+        let f = leftovers(app, [beta()], blast(), home, false)?
+        let locked: Vec<str> = [i.place.clone() for i in f.items if i.mark == .Locked(.Private)]
+        assert locked == ["~/Library/Containers", "~/Library/Group Containers"]
+        assert f.ticked().len() == 12
+        assert leftovers(app, [beta()], blast(), home, true)?.ticked().len() == 14
+    }
+}
+
+test "with a second copy installed only this copy is listed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        let copy = an_app("/Applications/Ink Well.app", "com.ACME.ink", "Ink Well")
+        let f = leftovers(app, [copy], blast(), home, true)?
+        assert f.twin && f.items.len() == 1 && f.items[0].path == app.path
+        // The app itself may be in the list of all apps.
+        assert leftovers(app, [app.clone(), beta()], blast(), home, true)?.items.len() == 13
+    }
+}
+
+test "a name is the same however its accents are written" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        // é as one letter in the app's name, and as e and an accent in the folder's.
+        app.names = ["Caf\u{e9}"]
+        put(home, "Library/Application Support/Cafe\u{301}/x")?
+        put(home, "Library/Application Support/Cafe/x")?
+        let f = leftovers(app, [beta()], blast(), home, true)?
+        assert [i.name.clone() for i in f.items if i.name.starts_with("Caf")].len() == 1
+    }
+}
+
+test "apps of macOS, parts of other apps and blast itself are refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (home, app) = furnish(t.path())?
+        assert refused(an_app("/System/Applications/Notes.app", "com.apple.Notes", "Notes"), home) == .Some(.System)
+        assert refused(an_app("/Applications/Safari.app", "com.apple.Safari", "Safari"), home) == .Some(.System)
+        assert refused(blast(), home) == .Some(.Own)
+        assert refused(an_app("$home/Blast.app", "dev.blast", "blast"), home) == .Some(.Own)
+        assert refused(an_app("${app.path}/Contents/Helper.app", "com.acme.h", "Helper"), home) == .Some(.Part)
+        assert refused(an_app("$home/Gone.app", "com.acme.gone", "Gone"), home) == .Some(.Gone)
+        for path in [home.clone(), "/", "", "Ink.app", "$home/Library/../Applications/Ink Well.app"] { assert refused(an_app(path, "com.acme.Ink", "Ink Well"), home) == .Some(.NotAnApp) }
+        assert refused(app, home) is .None
+    }
+}
+
+priv fn refused(app: App, home: str) -> Option<Refusal> needs { std.sys.Fs, std.os.Libc } {
+    try { let _ = leftovers(app, [], blast(), home, true)?; Option<Refusal>.None } catch { r => .Some(r) }
+}
+
+test "a folder's size is the room it takes, each file once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("remove")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder = "${t.path()}/f"
+        let one = "x".repeat(100_000)
+        std.sys.Fs.make_dir_all("$folder/deep/er")?
+        std.sys.write_text("$folder/a", one)?
+        std.sys.write_text("$folder/deep/er/b", one)?
+        let plain = count(folder)
+        assert plain.bytes >= 200_000 && plain.bytes < 300_000 && !plain.least
+        // A second name for a file, and a link to a folder, take no room of their own.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$folder/a"), std.path.OsPath.from_str("$folder/deep/again"))?
+        std.sys.Fs.symlink("/Library", "$folder/deep/library")?
+        assert count(folder).bytes == plain.bytes
+        assert count("$folder/none") == Size { least: true }
+    }
+}

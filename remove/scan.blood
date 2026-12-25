@@ -1,0 +1,167 @@
+/// Looking through the folders: which files are the app's, and how much each takes up. Adapted from
+/// Blood Type's `libs/uninstall` (MIT).
+namespace blast.remove
+
+/// `app` and what it leaves behind. `others` is every other app there is, `own` is blast, and
+/// `full_access` is what `has_full_access` said. Folders come without a size: `count` them after this.
+pub fn leftovers(app: App, others: [App], own: App, home: str, full_access: bool) -> Found needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    if refusal(app, own) is .Some(why) { fail why }
+    let folder = std.path.parent(app.path) ?? "/"
+    let bundle = look(folder, std.path.file_name(app.path) ?? "", .Bundle, home, false) ?? fail .Gone
+    if bundle.mark is .Locked(.System) { fail .System }
+    let who = identify(app, others)
+    let found = Found { app: app.clone(), twin: has_twin(app, others) }
+    let sure: Vec<Leftover> = []
+    let unsure: Vec<Leftover> = []
+    for p in PLACES {
+        if who.id.is_empty() && who.names.is_empty() { break }
+        let place = at_home(p.path, home)
+        if p.guard is .Whole && !full_access { found.unread.push(p.path.clone()); continue }
+        let entries: Vec<std.sys.DirEntry> = []
+        if !list(place, mut entries) { found.unread.push(p.path.clone()); continue }
+        let sealed = p.guard is .Inside && !full_access
+        for e in entries {
+            let why = reason(e.name, p.keyed, who)
+            if why is .None { why = as_on_disk(place, e.name, p.keyed, who) }
+            if why is .Some(r) {
+                if look(place, e.name, r, home, sealed) is .Some(i) { if r.is_certain() { sure.push(i) } else { unsure.push(i) } }
+            }
+            if p.keyed is .IdOrName && e.kind is .Dir && !(why is .Some(.Name)) && std.text.eq_fold(e.name, who.maker) {
+                let inside = "$place/${e.name}"
+                let made: Vec<std.sys.DirEntry> = []
+                let _ = list(inside, mut made)
+                for m in made { if is_product(m.name, who) { if look(inside, m.name, .Maker, home, sealed) is .Some(i) { sure.push(i) } } }
+            }
+        }
+    }
+    if !found.twin { for t in TOOL_FOLDERS { find_tools(at_home(t, home), app.path, home, mut sure) } }
+    found.items.push(bundle)
+    found.items.append_move(by_path(move sure, app.path, home))
+    found.items.append_move(by_path(move unsure, app.path, home))
+    found
+}
+
+/// `items` in order, less anything that holds the app itself or the home folder.
+priv fn by_path(move items: Vec<Leftover>, app: str, home: str) -> Vec<Leftover> {
+    items.retain({ i => !is_within(app, i.path) && !is_within(home, i.path) })
+    items.sort_by { a, b => a.path.cmp(b.path) }
+    items
+}
+
+priv fn refusal(app: App, own: App) -> Option<Refusal> needs { std.sys.Fs } {
+    if !app.path.starts_with("/") || !app.path.ends_with(".app") || std.path.normalize(app.path) != app.path { return .Some(.NotAnApp) }
+    if is_within(own.path, app.path) || !own.id.is_empty() && std.text.eq_fold(own.id, app.id) { return .Some(.Own) }
+    if app.path.contains(".app/") { return .Some(.Part) }
+    // Safari is a link in `/Applications` to where macOS keeps it.
+    let place = std.sys.Fs.resolve(app.path) ?? return .Some(.Gone)
+    if ["/System", "/usr", "/bin", "/sbin", "/Library/Apple"].any({ s => is_within(place, s) || is_within(app.path, s) }) { return .Some(.System) }
+    .None
+}
+
+/// Reads what `folder` holds. One that isn't there holds nothing. `false` when macOS won't say.
+priv fn list(folder: str, mut out: Vec<std.sys.DirEntry>) -> bool needs { std.os.Libc } {
+    try {
+        let open = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move open)
+        open.list_dir_into(mut out)?
+        true
+    } catch { std.os.Errno { code } => code == std.os.ENOENT || code == std.os.ENOTDIR }
+}
+
+/// `name` in `folder`, if it is still there, with what keeps it from being moved.
+priv fn look(folder: str, name: str, reason: Reason, home: str, sealed: bool) -> Option<Leftover> needs { std.os.Libc } {
+    try {
+        let open = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move open)
+        let (it, around) = (facts(open, name, sealed), facts(open, ".", sealed))
+        if it is .Some(i) && around is .Some(f) {
+            Option.Some(Leftover {
+                path: if folder == "/" { "/$name" } else { "$folder/$name" }
+                name: name.clone()
+                place: from_home(folder, home)
+                reason
+                mark: match lock_of(i, f, sealed) { .Some(by) => .Locked(by), .None => if reason.is_certain() { .On } else { .Off } }
+                size: if i.entry is .Folder { .None } else { .Some(Size { bytes: i.bytes }) }
+            })
+        } else { .None }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// The reason for a name that is the app's in another spelling. `é` can be one letter or two, and the
+/// disk knows them for the same file, so it is asked.
+priv fn as_on_disk(folder: str, name: str, keyed: Keyed, who: Identity) -> Option<Reason> needs { std.os.Libc } {
+    if keyed is .Id | .Group | .Hidden || !is_wide(name) { return .None }
+    let core = without_ending(name)
+    for n in who.names {
+        if is_wide(n) && is_same_file(folder, name, "$n${name[core.len()..]}") { return reason(n, keyed, who) }
+    }
+    .None
+}
+
+priv fn is_wide(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.any({ b => b >= 0x80 })
+}
+
+priv fn is_same_file(folder: str, a: str, b: str) -> bool needs { std.os.Libc } {
+    try {
+        let open = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move open)
+        let (one, two) = (facts(open, a), facts(open, b))
+        one is .Some(x) && two is .Some(y) && x.inode == y.inode
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Links in `folder` to a program in the app at `bundle`.
+priv fn find_tools(folder: str, bundle: str, home: str, mut out: Vec<Leftover>) needs { std.sys.Fs, std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = []
+    let _ = list(folder, mut entries)
+    for e in entries {
+        if !(e.kind is .Symlink) { continue }
+        let to = std.sys.Fs.read_link("$folder/${e.name}") ?? continue
+        if !is_within(std.path.normalize(if to.starts_with("/") { to } else { "$folder/$to" }), bundle) { continue }
+        if look(folder, e.name, .Tool, home, false) is .Some(i) { out.push(i) }
+    }
+}
+
+/// Enough for any app. Past it a size is "at least".
+priv const MOST_ENTRIES: u64 = 2_000_000
+
+/// How deep folders are followed: each level keeps one open.
+priv const DEEPEST: u64 = 100
+
+/// How much room `path` takes on the disk. Links aren't followed, and a file with two names counts once.
+/// Slow for a large app: call it on a worker, after the list is shown.
+pub fn count(path: str) -> Size needs { std.os.Libc } {
+    let size = Size {}
+    let left = MOST_ENTRIES
+    let twice: Set<u64> = Set.new()
+    try {
+        let top = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move top)
+        if facts(top, ".") is .Some(f) { size.bytes += f.bytes }
+        add_up(top, 1, mut left, mut twice, mut size)
+    } catch { std.os.Errno { .. } => { size.least = true } }
+    size
+}
+
+priv fn add_up(folder: std.os.DirFd, depth: u64, mut left: u64, mut twice: Set<u64>, mut size: Size) needs { std.os.Libc } {
+    let entries = folder.list_dir() ?? {
+        size.least = true
+        return
+    }
+    for e in entries {
+        if left == 0 { size.least = true; return }
+        left -= 1
+        let .Some(f) = facts(folder, e.name) else { size.least = true; continue }
+        if f.links > 1 && !(f.entry is .Folder) && !twice.insert(f.inode) { continue }
+        size.bytes += f.bytes
+        if !(f.entry is .Folder) { continue }
+        if depth == DEEPEST { size.least = true; continue }
+        try {
+            let inner = folder.open_dir_at_nofollow(e.name)?
+            defer std.os.DirFd.close_quiet(move inner)
+            add_up(inner, depth + 1, mut left, mut twice, mut size)
+        } catch { std.os.Errno { .. } => { size.least = true } }
+    }
+}

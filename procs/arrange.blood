@@ -1,0 +1,105 @@
+/// Which processes are an app, and which only help one.
+namespace blast.procs
+
+/// The outermost app bundle that `path` is a program of.
+priv fn bundle_of(path: str) -> Option<str> {
+    let from = 0u64
+    while (try path.find_from(".app/", from)).ok() is .Some(at) {
+        let inside: view str = path[at + 5..]
+        // A folder can be called `shop.app` too, so what is in it must look like an app.
+        if inside.starts_with("Contents/") || inside.starts_with("Wrapper/") || !inside.contains("/") { return .Some(path[0..at + 4].clone()) }
+        from = at + 5
+    }
+    .None
+}
+
+/// Whether `path` is where `bundle` keeps the program that Finder starts.
+priv fn is_main_place(path: str, bundle: str) -> bool {
+    let inside: view str = path[bundle.len() + 1..]
+    if inside.starts_with("Contents/MacOS/") { return !inside[15..].contains("/") }
+    inside.starts_with("Wrapper/") || !inside.contains("/")
+}
+
+/// An app's name as Finder shows it.
+priv fn app_name(bundle: str) -> str {
+    let file = std.path.file_name(bundle) ?? bundle.clone()
+    if file.ends_with(".app") { file[0..file.len() - 4].clone() } else { file }
+}
+
+/// A service that macOS itself runs for apps, such as the one that draws a web page.
+priv fn is_system_service(path: str) -> bool { path.starts_with("/System/") && path.contains(".xpc/") }
+
+/// Finds the apps in `all`, which is oldest first, puts their helpers under them, and adds up each whole.
+priv fn arrange(mut all: Vec<Process>) {
+    let places: Map<u32, u64> = Map.new()
+    let bundles: Vec<Option<str>> = []
+    for i in 0..all.len() {
+        places.insert(all[i].pid, i)
+        bundles.push(bundle_of(all[i].path))
+    }
+    // A bundle can hold several programs. The app is the one with its name, or else the oldest.
+    let mains: Map<str, str> = Map.new()
+    let tops: Vec<u64> = []
+    for i in 0..all.len() {
+        let .Some(bundle) = bundles[i] else { continue }
+        if !is_main_place(all[i].path, bundle) || parent_place(all, places, i) is .Some(up) && bundles[up] == bundles[i] { continue }
+        tops.push(i)
+        let named = std.text.eq_fold(std.path.file_name(all[i].path) ?? "", app_name(bundle))
+        if named || !mains.contains(bundle) { mains.insert(bundle.clone(), all[i].path.clone()) }
+    }
+    let leads: Vec<u64> = []
+    for i in tops {
+        let .Some(bundle) = bundles[i] else { continue }
+        if mains.get_view(bundle) is .Some(main) && main == all[i].path {
+            all[i].name = app_name(bundle)
+            all[i].app = .Some(bundle.clone())
+            leads.push(i)
+        }
+    }
+    for i in 0..all.len() {
+        if all[i].app is .Some(_) { continue }
+        let lead: Option<u64> = if bundles[i] is .Some(_) { lead_of(all, places, bundles, leads, i) } else if is_system_service(all[i].path) { host_of(all, leads, i) } else { .None }
+        let .Some(at) = lead else { continue }
+        all[i].helps = .Some(at.to_u32())
+    }
+    // The apps are marked by now, so a helper can take its app's bundle without being taken for one.
+    for i in 0..all.len() { if all[i].helps is .Some(at) { all[i].app = all[at.to_u64()].app.clone() } }
+    add_up(mut all)
+}
+
+priv fn parent_place(all: [Process], places: Map<u32, u64>, i: u64) -> Option<u64> { places.lookup(all[i].parent) }
+
+/// The app of the same bundle that started `i`, however many steps up, or else the oldest one running.
+priv fn lead_of(all: [Process], places: Map<u32, u64>, bundles: [Option<str>], leads: [u64], i: u64) -> Option<u64> {
+    let at = i
+    for _ in 0..32u64 {
+        let .Some(up) = parent_place(all, places, at) else { break }
+        if leads.any({ l => l == up }) && bundles[up] == bundles[i] { return .Some(up) }
+        at = up
+    }
+    for l in leads { if bundles[l] == bundles[i] { return .Some(l) } }
+    .None
+}
+
+/// The app a system service runs for.
+priv fn host_of(all: [Process], leads: [u64], i: u64) -> Option<u64> {
+    if all[i].coalition == 0 { return .None }
+    for l in leads { if all[l].coalition == all[i].coalition { return .Some(l) } }
+    .None
+}
+
+priv fn add_up(mut all: Vec<Process>) {
+    for p in mut all { p.whole = Whole { cpu: p.cpu, memory: p.memory, ports: p.ports.clone() } }
+    for i in 0..all.len() {
+        let .Some(lead) = all[i].helps else { continue }
+        let (cpu, memory, ports) = (all[i].cpu, all[i].memory, all[i].ports.clone())
+        let whole = std.mem.replace(mut all[lead.to_u64()].whole, Whole {})
+        whole.count += 1
+        whole.memory += memory
+        if cpu is .Some(more) { whole.cpu = .Some((whole.cpu ?? 0.0) + more) }
+        whole.ports.append_move(move ports)
+        whole.ports.sort()
+        whole.ports.dedup()
+        all[lead.to_u64()].whole = move whole
+    }
+}

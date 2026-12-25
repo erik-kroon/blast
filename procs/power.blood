@@ -1,0 +1,59 @@
+/// The battery, as the menu bar knows it.
+namespace blast.procs
+
+@derive(Copy, Eq, Show)
+pub struct Battery {
+    pub percent: u8
+    /// Plugged in, whether or not it is filling.
+    pub plugged: bool
+    pub charging: bool
+    /// Minutes until empty, or until full while charging. `None` while macOS works it out.
+    pub minutes: Option<u32> = .None
+}
+
+@target(os: "macos")
+pub shareable extern service Power {
+    fn read() -> Option<blast.mac.base.Ref> = "IOPSCopyPowerSourcesInfo"
+    fn sources(info: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "IOPSCopyPowerSourcesList"
+    fn about(info: blast.mac.base.Ref, source: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "IOPSGetPowerSourceDescription"
+    fn count(list: blast.mac.base.Ref) -> i64 = "CFArrayGetCount"
+    fn at(list: blast.mac.base.Ref, i: i64) -> blast.mac.base.Ref = "CFArrayGetValueAtIndex"
+    @objc("objectForKey:") fn value(dictionary: blast.mac.base.Ref, key: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("longLongValue") fn whole(number: blast.mac.base.Ref) -> i64
+}
+
+priv fn battery() -> Option<Battery> needs { Power, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(info) = Power.read() else { return .None }
+    defer blast.mac.base.Cf.release(info)
+    let .Some(list) = Power.sources(info) else { return .None }
+    defer blast.mac.base.Cf.release(list)
+    for i in 0..Power.count(list) {
+        let .Some(about) = Power.about(info, Power.at(list, i)) else { continue }
+        if text(about, "Type") != .Some("InternalBattery") { continue }
+        let full = number(about, "Max Capacity") ?? 100
+        let left = number(about, "Current Capacity") ?? 0
+        let charging = (number(about, "Is Charging") ?? 0) != 0
+        let minutes = number(about, if charging { "Time to Full Charge" } else { "Time to Empty" }) ?? -1
+        return .Some(Battery {
+            percent: std.num.clamp(left * 100 / std.num.max(full, 1), 0, 100).to_u8()
+            plugged: text(about, "Power Source State") == .Some("AC Power")
+            charging
+            minutes: if minutes > 0 { .Some(minutes.to_u32()) } else { .None }
+        })
+    }
+    .None
+}
+
+priv fn value(about: blast.mac.base.Ref, name: str) -> Option<blast.mac.base.Ref> needs { Power, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string(name) else { return .None }
+    defer blast.mac.base.Cf.release(key)
+    Power.value(about, key)
+}
+
+priv fn text(about: blast.mac.base.Ref, name: str) -> Option<str> needs { Power, blast.mac.base.Cf } { blast.mac.base.text_of(value(about, name)) }
+
+priv fn number(about: blast.mac.base.Ref, name: str) -> Option<i64> needs { Power, blast.mac.base.Cf } {
+    match value(about, name) { .Some(n) => .Some(Power.whole(n)), .None => .None }
+}

@@ -1,0 +1,63 @@
+/// One file as it is on disk, a link being the link and not what it points at.
+namespace blast.remove
+
+@derive(Copy, Eq, Show)
+priv enum Entry { File, Folder, Link }
+
+@derive(Copy, Eq, Show)
+priv struct Facts {
+    entry: Entry
+    /// Room taken on the disk.
+    bytes: u64 = 0
+    inode: u64 = 0
+    links: u16 = 1
+    /// Protected by macOS.
+    system: bool = false
+    /// Finder's "Locked" checkbox.
+    locked: bool = false
+    mine: bool = true
+    writable: bool = true
+    /// A folder like `/tmp`, where only its owner may remove a thing.
+    sticky: bool = false
+}
+
+/// `st_flags`: what the person locked, and what macOS did.
+priv const BY_USER: u32 = 0x2 | 0x4
+priv const BY_SYSTEM: u32 = 0x20000 | 0x40000 | 0x80000 | 0x100000
+
+/// `W_OK` in `unistd.h`.
+priv const MAY_WRITE: i32 = 2
+
+/// `name` in `folder`, `.` being the folder itself. The words are `struct stat` on 64-bit macOS. What is
+/// `sealed` is only looked at from outside, so that macOS has nothing to ask the person.
+priv fn facts(folder: std.os.DirFd, name: str, sealed: bool = false) -> Option<Facts> needs { std.os.Libc } {
+    let st = folder.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return .None
+    let first = st.words[0].to_u64()
+    let mode = (first >> 32).to_u32() & 0xFFFF
+    let flags = (st.words[14].to_u64() >> 32).to_u32()
+    let entry: Entry = match mode & 0xF000 { 0x4000 => .Folder, 0xA000 => .Link, _ => .File }
+    .Some(Facts {
+        entry
+        links: (first >> 48).to_u16()
+        inode: st.words[1].to_u64()
+        bytes: st.words[13].to_u64() * 512
+        system: flags & BY_SYSTEM != 0
+        locked: flags & BY_USER != 0
+        mine: std.os.current_euid() == .Some(st.words[2].to_u64().to_u32())
+        writable: sealed || !(entry is .Folder) || folder.access_bytes(name, MAY_WRITE)
+        sticky: mode & 0x200 != 0
+    })
+}
+
+/// What keeps a file from being moved out of `folder`, the most lasting reason first. `sealed`: it needs
+/// Full Disk Access, and blast has none.
+priv fn lock_of(it: Facts, folder: Facts, sealed: bool) -> Option<Lock> {
+    if it.system { return .Some(.System) }
+    if it.locked { return .Some(.Finder) }
+    if sealed { return .Some(.Private) }
+    if !folder.writable || folder.system || folder.locked { return .Some(.Folder) }
+    if folder.sticky && !it.mine { return .Some(.Owner) }
+    // Moving a folder rewrites the `..` inside it; a file needs nothing of its own.
+    if it.entry is .Folder && !it.writable { return .Some(.Admin) }
+    .None
+}
