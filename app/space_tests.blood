@@ -247,7 +247,7 @@ test "the surveyor reads a home folder, answers for a folder in it, and stops wh
         put_file("$home/work/small/a", 5000)?
         let (jobs, done): (std.sync.Channel<SpaceJob>, std.sync.Channel<Done>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
         let to = done.sink()
-        let (first, inside): (Option<SpaceNews>, Option<SpaceNews>) = (.None, .None)
+        let (first, inside, again): (Option<SpaceNews>, Option<SpaceNews>, Option<SpaceNews>) = (.None, .None, .None)
         scope {
             let t = fork { serve_space(jobs, to, home, []) }
             let _ = jobs.try_send(.Open)
@@ -255,12 +255,19 @@ test "the surveyor reads a home folder, answers for a folder in it, and stops wh
             first = told_whole(done, "")
             let _ = jobs.try_send(.Look { path: "$home/work", most: 50 })
             inside = told_whole(done, "$home/work")
+            // Whoever comes back soon finds all of it in the first answer.
+            let _ = jobs.try_send(.Close)
+            while done.try_recv() is .Ok(_) {}
+            let _ = jobs.try_send(.Open)
+            let _ = jobs.try_send(.Look { path: "", most: 50 })
+            if move done.recv_timeout(20_000_000_000) is .Ok(d) { if move d is .Space(s) { if move s is .Told(t) { again = .Some(move t) } } }
             std.sync.Channel.close(jobs)
             std.tasks.Task.join_ok(move t)
         }
         assert first is .Some(t) && [i.name.clone() for i in t.inside.items] == ["rust", "work"] && t.days[0] == "Today"
         assert first is .Some(t) && [p.path.clone() for p in t.clearing.all] == ["$home/rust/target"] && t.clearing.free[1] >= 3_000_000
         assert inside is .Some(t) && [i.name.clone() for i in t.inside.items] == ["target", "small"]
+        assert again is .Some(t) && !t.inside.busy && t.clearing.all.len() == 1 && [i.name.clone() for i in t.inside.items] == ["rust", "work"]
         std.sync.Sink.release(move to)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move done)
