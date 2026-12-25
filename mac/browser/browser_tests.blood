@@ -1,0 +1,377 @@
+/// Listing and acting, against a made-up Ardia that notes everything it is asked.
+namespace blast.mac.browser
+
+priv struct Page { id: str, title: str, address: str, pinned: bool = false, selected: bool = false }
+/// `private` is what the window answers when asked whether it is.
+priv struct Pane { id: str, private: Value, pages: Vec<Page> }
+
+/// Something that goes wrong at Ardia's end.
+@derive(Eq)
+priv enum Twist {
+    Nothing
+    /// The page closes once that many more questions are answered. With `opens`, another opens then too,
+    /// so the count stays the same.
+    Closes { after: u64, tab: str, opens: bool }
+    /// Every column of that property reads as this.
+    Says { what: What, value: Value }
+    /// Every deed gets this error.
+    Fails(Trouble)
+}
+
+priv struct Fake {
+    panes: Vec<Pane> = []
+    running: bool = true
+    may: Permission = .Allowed
+    /// How long each answer takes.
+    wait_ns: u64 = 0
+    twist: Twist = .Nothing
+    asked: Vec<Ask> = []
+    person_asked: u64 = 0
+}
+
+priv fn Fake.closes(mut f: Fake, tab: str) {
+    for i in 0..f.panes.len() {
+        let kept: Vec<Page> = []
+        for p in f.panes[i].pages { if p.id != tab { kept.push(p.clone()) } }
+        f.panes[i].pages = move kept
+    }
+}
+
+priv fn words(text: str) -> Value { .Text { text: text.clone(), cut: false } }
+
+priv fn Fake.answer(mut f: Fake, ask: Ask) -> Result<Value, Trouble> {
+    f.asked.push(ask.clone())
+    if f.may is .NotAsked { return .Err(.NotAsked) }
+    if !(f.may is .Allowed) { return .Err(.Refused) }
+    if f.twist.clone() is .Closes { after, tab, opens } {
+        if after > 0 { f.twist = .Closes { after: after - 1, tab, opens } } else {
+            f.closes(tab)
+            if opens { f.panes[0].pages.push(page("n", "New", "https://new.example/")) }
+            f.twist = .Nothing
+        }
+    }
+    match ask {
+        .Activate => .Ok(.Other)
+        .Windows => .Ok(.List([words(p.id) for p in f.panes]))
+        .Private { window } => {
+            for p in f.panes { if p.id == window { return .Ok(p.private.clone()) } }
+            .Err(.Gone)
+        }
+        .Tabs { window, what } => {
+            if f.twist is .Says { what: odd, value } && odd == what { return .Ok(value.clone()) }
+            for p in f.panes { if p.id == window { return .Ok(.List([shown(page, what) for page in p.pages])) } }
+            .Err(.Gone)
+        }
+        .Do { at, deed } => {
+            if f.twist is .Fails(e) { return .Err(e) }
+            let found: Option<Value> = .None
+            for p in f.panes { if p.id == at.window { for page in p.pages { if page.id == at.tab { found = .Some(words(page.address)) } } } }
+            let .Some(address) = found.clone() else { return .Err(.Gone) }
+            if deed == .Close { f.closes(at.tab) }
+            .Ok(if deed == .Address { address.clone() } else { .Other })
+        }
+    }
+}
+
+priv fn shown(p: Page, what: What) -> Value {
+    match what { .Id => words(p.id), .Title => words(p.title), .Address => words(p.address), .Pinned => .Flag(p.pinned), .Selected => .Flag(p.selected) }
+}
+
+priv layer Ardia.Made(fake: std.sync.Shared<std.sync.Mutex<Fake>>): Ardia needs { std.sys.Clock.TestControl } {
+    fn process() -> Option<i32> { std.sync.Shared.with_mutex(fake) { mut f => if f.running { .Some(7) } else { Option<i32>.None } } }
+    fn permission(_process: i32) -> Permission { std.sync.Shared.with_mutex(fake) { mut f => f.may } }
+    fn ask_person(_process: i32) -> Permission {
+        std.sync.Shared.with_mutex(fake) { mut f =>
+            f.person_asked += 1
+            if f.may is .NotAsked { f.may = .Allowed }
+            f.may
+        }
+    }
+    fn send(process: i32, ask: Ask, within: std.time.Duration) -> Value fails { Trouble } {
+        assert process == 7
+        let wait = std.sync.Shared.with_mutex(fake) { mut f => f.wait_ns }
+        let limit = within.ns.to_u64()
+        std.sys.Clock.Test.advance(std.time.nanos(std.num.min(wait, limit)))
+        // A late order is still carried out. Only the answer is lost.
+        let answer = std.sync.Shared.with_mutex(fake) { mut f => f.answer(ask) }
+        if wait > limit { fail .Slow }
+        match answer { .Ok(v) => v.clone(), .Err(e) => fail e }
+    }
+}
+
+priv fn page(id: str, title: str, address: str) -> Page { Page { id: id.clone(), title: title.clone(), address: address.clone() } }
+
+/// Two plain windows, a private one, and one that will not say.
+priv fn usual() -> Fake {
+    let work = Pane { id: "w1", private: .Flag(false), pages: [page("a", "Mail", "https://mail.example/"), Page { pinned: true, selected: true, ..page("b", "Källa ✓ 日本", "https://example.org/källa") }] }
+    let secret = Pane { id: "w2", private: .Flag(true), pages: [page("s", "Secret title", "https://secret.example/")] }
+    let mute = Pane { id: "w3", private: .Other, pages: [page("m", "Mute title", "https://mute.example/")] }
+    let home = Pane { id: "w4", private: .Flag(false), pages: [page("c", "", "https://untitled.example/"), page("d", "", "")] }
+    Fake { panes: [move work, move secret, move mute, move home] }
+}
+
+priv fn made(move f: Fake) -> std.sync.Shared<std.sync.Mutex<Fake>> { std.sync.Shared.new_mutex(move f) }
+priv fn asked(fake: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<Ask> { std.sync.Shared.with_mutex(fake) { mut f => f.asked.clone() } }
+priv fn person_asked(fake: std.sync.Shared<std.sync.Mutex<Fake>>) -> u64 { std.sync.Shared.with_mutex(fake) { mut f => f.person_asked } }
+priv fn left(fake: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(fake) { mut f =>
+        let out: Vec<str> = []
+        for pane in f.panes { for p in pane.pages { out.push(p.id.clone()) } }
+        out
+    }
+}
+priv fn here(window: str, tab: str) -> At { At { window: window.clone(), tab: tab.clone() } }
+
+test "every tab of the plain windows is listed, with what it shows" {
+    let fake = made(usual())
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        let tabs = list()?
+        assert [t.at.key() for t in tabs] == ["tab:w1/a", "tab:w1/b", "tab:w4/c", "tab:w4/d"]
+        assert tabs[1].title == "Källa ✓ 日本"
+        assert tabs[1].address == "https://example.org/källa"
+        assert tabs[1].pinned && tabs[1].selected
+        assert !tabs[0].pinned && !tabs[0].selected
+        assert person_asked(fake) == 0
+    }
+}
+
+test "a private window, and one that does not say, are never asked for anything else" {
+    let fake = made(usual())
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        let _ = list()?
+        for at in [here("w2", "s"), here("w3", "m")] {
+            assert (try focus(at)).err() == .Some(.Gone)
+            assert (try close(at)).err() == .Some(.Gone)
+            assert (try address(at)).err() == .Some(.Gone)
+        }
+        for a in asked(fake) {
+            assert !(a is .Tabs { window: "w2" | "w3", .. })
+            if a is .Do { at, .. } { assert at.window != "w2" && at.window != "w3" }
+        }
+        assert left(fake).len() == 6
+    }
+}
+
+test "a page with no title goes by its address, and one with neither is a new tab" {
+    let fake = made(usual())
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        let tabs = list()?
+        assert tabs[2].row() == blast.core.Row { kind: .Tab, key: "tab:w4/c", title: "https://untitled.example/", detail: "https://untitled.example/" }
+        assert tabs[3].row().title == "New Tab"
+        assert (try address(tabs[3].at)).err() == .Some(.NoAddress)
+    }
+}
+
+test "switching asks for that tab and then brings Ardia forward" {
+    let fake = made(usual())
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        focus(here("w1", "a"))?
+        let all = asked(fake)
+        assert all.len() == 3
+        assert all[1] == .Do { at: here("w1", "a"), deed: .Focus }
+        assert all[2] == .Activate
+        assert address(here("w1", "b"))? == "https://example.org/källa"
+    }
+}
+
+test "closing closes one tab, and one that has already closed is reported" {
+    let fake = made(usual())
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        let tabs = list()?
+        close(tabs[0].at)?
+        assert left(fake) == ["b", "s", "m", "c", "d"]
+        assert (try close(tabs[0].at)).err() == .Some(.Gone)
+        assert (try focus(tabs[0].at)).err() == .Some(.Gone)
+        assert (try address(tabs[0].at)).err() == .Some(.Gone)
+        assert left(fake) == ["b", "s", "m", "c", "d"]
+        assert !asked(fake).contains(.Activate)
+    }
+}
+
+test "a tab that moved to another window is found there" {
+    let f = usual()
+    let moved = f.panes[0].pages.pop()?
+    f.panes[3].pages.push(move moved)
+    let fake = made(move f)
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        close(here("w1", "b"))?
+        assert left(fake) == ["a", "s", "m", "c", "d"]
+    }
+}
+
+test "tabs that close and open while their window is read never mix two pages" {
+    for after in 0..12u64 {
+        for opens in [false, true] {
+            let fake = made(Fake { twist: .Closes { after, tab: "a", opens }, ..usual() })
+            defer std.sync.Shared.release_mutex(move fake)
+            provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+                let tabs = list()?
+                assert tabs.len() >= 3
+                for t in tabs {
+                    if t.at.tab == "a" { assert t.title == "Mail" && t.address == "https://mail.example/" && !t.pinned }
+                    if t.at.tab == "b" { assert t.title == "Källa ✓ 日本" && t.address == "https://example.org/källa" && t.pinned }
+                    if t.at.tab == "n" { assert t.title == "New" && t.address == "https://new.example/" && !t.pinned }
+                }
+            }
+        }
+    }
+}
+
+test "windows of one profile that list the same tab give it once, in the window that shows it" {
+    let f = usual()
+    f.panes[3].pages.push(Page { selected: true, ..page("a", "Mail", "https://mail.example/") })
+    let fake = made(move f)
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        assert [t.at.key() for t in list()?] == ["tab:w4/a", "tab:w1/b", "tab:w4/c", "tab:w4/d"]
+    }
+}
+
+test "without permission nothing is listed or done, and only one function makes macOS ask" {
+    let cases: Vec<(Permission, Trouble)> = [(.NotAsked, .NotAsked), (.Refused, .Refused)]
+    for (may, why) in cases {
+        let fake = made(Fake { may, ..usual() })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            assert permission() == may
+            assert (try list()).err() == .Some(why)
+            assert (try focus(here("w1", "a"))).err() == .Some(why)
+            assert (try close(here("w1", "a"))).err() == .Some(why)
+            assert (try address(here("w1", "a"))).err() == .Some(why)
+            assert person_asked(fake) == 0 && left(fake).len() == 6
+            assert ask_permission() == if may == .NotAsked { .Allowed } else { .Refused }
+            assert person_asked(fake) == 1
+        }
+    }
+}
+
+test "an Ardia that is not running is sent nothing" {
+    let fake = made(Fake { running: false, ..usual() })
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        assert list()?.is_empty()
+        assert (try focus(here("w1", "a"))).err() == .Some(.NotRunning)
+        assert permission() == .NotRunning && ask_permission() == .NotRunning
+        assert asked(fake).is_empty() && person_asked(fake) == 0
+    }
+}
+
+test "a late answer ends the call within its time" {
+    // The first never answers in time. The others do, but add up to too much.
+    for wait_ms in [60_000u64, 999, 400, 150] {
+        let fake = made(Fake { wait_ns: wait_ms * 1_000_000, ..usual() })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            let from = std.sys.Clock.now()
+            assert (try list()).err() == .Some(.Slow)
+            assert std.sys.Clock.now() - from <= 2_000_000_000
+        }
+    }
+    let fake = made(Fake { wait_ns: 5_000_000_000, ..usual() })
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        assert (try close(here("w1", "a"))).err() == .Some(.Slow)
+        assert asked(fake).len() == 1 && left(fake).len() == 6
+    }
+}
+
+test "a malformed column leaves its window out or its text empty, and never shifts a row" {
+    let odd: Vec<(What, Value, u64)> = [
+        (.Id, .Other, 0)
+        (.Id, .List([.Flag(true), .Flag(false)]), 0)
+        (.Id, .List([words(""), words("b")]), 0)
+        (.Id, .List([words("a\u{202e}"), words("b")]), 0)
+        (.Title, .List([words("only one")]), 0)
+        (.Title, words("not a list"), 0)
+        (.Address, .Other, 0)
+        (.Pinned, .List([]), 0)
+        // Both windows have two tabs, so both read these.
+        (.Title, .List([.Other, .Flag(true)]), 4)
+        (.Selected, .List([.Other, words("yes")]), 4)
+    ]
+    for (what, value, count) in odd {
+        let fake = made(Fake { twist: .Says { what, value: value.clone() }, ..usual() })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            let tabs = list()?
+            assert tabs.len() == count
+            for t in tabs { assert if what == .Title { t.title.is_empty() } else { !t.selected } }
+        }
+    }
+}
+
+test "an error from Ardia is reported as a number and not tried again" {
+    let fake = made(Fake { twist: .Fails(.Odd { code: -10000 }), ..usual() })
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        assert (try close(here("w1", "a"))).err() == .Some(.Odd { code: -10000 })
+        assert asked(fake).len() == 2
+    }
+}
+
+test "titles and addresses lose what a page could use to mislead" {
+    assert clean("pay\u{202e}moc.knab\u{2066}!\u{200f}", 100) == "paymoc.knab!"
+    assert clean("a\u{0}b\nc\td\u{1b}[31m\u{7f}\u{85}\u{2028}e", 100) == "abcd[31me"
+    assert clean("日本語", 2) == "日本"
+    assert clean("👩‍💻 ok", 100) == "👩‍💻 ok"
+    let long: str = ""
+    for _ in 0..5_000u64 { long.push("ä") }
+    let f = usual()
+    f.panes[0].pages[0].title = long.clone()
+    f.panes[0].pages[0].address = long.clone()
+    let fake = made(move f)
+    defer std.sync.Shared.release_mutex(move fake)
+    provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+        let tabs = list()?
+        assert tabs[0].title.len() == TITLE_MOST * 2
+        assert tabs[0].address.len() == ADDRESS_MOST * 2
+        // The copy is whole.
+        assert address(tabs[0].at)? == long
+    }
+}
+
+test "an address too long to copy whole is refused" {
+    provide { std.sys.Clock.Test, Ardia.Cut } {
+        assert (try address(here("w1", "a"))).err() == .Some(.TooLong)
+    }
+}
+
+/// Answers every deed with the start of something longer.
+priv layer Ardia.Cut: Ardia {
+    fn process() -> Option<i32> { .Some(7) }
+    fn permission(_process: i32) -> Permission { .Allowed }
+    fn ask_person(_process: i32) -> Permission { .Allowed }
+    fn send(_process: i32, ask: Ask, _within: std.time.Duration) -> Value fails { Trouble } {
+        if ask is .Do { .. } { .Text { text: "https://long.example/", cut: true } } else { .Flag(false) }
+    }
+}
+
+test "a key names one tab, whatever its ids hold" {
+    for at in [here("w1", "a"), here("a/b", "c%2Fd"), here("%25", "/"), here("tab:1", "x:y")] { assert at_of(at.key()) == .Some(at.clone()) }
+    for key in ["tab:", "tab:w1", "tab:w1/", "tab:/a", "tab:a/b/c", "app:w1/a", ""] { assert at_of(key) == .None }
+}
+
+priv fn many(n: u64) -> Fake {
+    let pages: Vec<Page> = []
+    for i in 0..n { pages.push(Page { selected: i == 0, ..page("t$i", "Page $i", "https://example.org/$i") }) }
+    Fake { panes: [Pane { id: "w", private: .Flag(false), pages: move pages }] }
+}
+
+test "200 tabs take as many questions as 2" {
+    let counts: Vec<u64> = []
+    for n in [2u64, 200] {
+        let fake = made(many(n))
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            assert list()?.len() == n
+            counts.push(asked(fake).len())
+        }
+    }
+    assert counts == [8, 8]
+}

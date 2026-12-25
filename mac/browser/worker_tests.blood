@@ -1,0 +1,57 @@
+/// The worker, on a thread of its own, while Ardia hangs.
+namespace blast.mac.browser
+
+/// An Ardia that says it has been asked, and then answers nothing until `open`.
+priv struct Gate { asked: std.sync.WaitFlag, open: std.sync.Atomic<bool>, sent: std.sync.Atomic<u64> }
+
+priv layer Ardia.Hung(gate: std.sync.Shared<Gate>): Ardia needs { std.sys.Clock } {
+    fn process() -> Option<i32> { .Some(7) }
+    fn permission(_process: i32) -> Permission { .Allowed }
+    fn ask_person(_process: i32) -> Permission { .Allowed }
+    fn send(_process: i32, ask: Ask, _within: std.time.Duration) -> Value fails { Trouble } {
+        std.sync.Shared.with(gate) { g =>
+            let _ = g.sent.fetch_add(1, .AcqRel)
+            g.asked.notify_all()
+        }
+        while !is_open(gate) { std.sys.Clock.sleep(std.time.nanos(200_000)) }
+        match ask { .Windows => .List([]), .Private { .. } => .Flag(false), _ => .Other }
+    }
+}
+
+priv fn is_open(gate: std.sync.Shared<Gate>) -> bool { std.sync.Shared.with(gate) { g => g.open.load(.Acquire) } }
+
+priv fn run_hung(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Done>) needs { std.sys.Clock, Ardia } {
+    work(jobs) { move d => let _ = out.send(move d) }
+}
+
+test "adding a job never waits, and of the lists that pile up only the newest is made" {
+    let gate = std.sync.Shared.new(Gate { asked: std.sync.WaitFlag.new(), open: std.sync.Atomic.new(false), sent: std.sync.Atomic.new(0) })
+    defer std.sync.Shared.release(move gate)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let out: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move out)
+    provide { std.sys.Clock.Live, Ardia.Hung(gate), std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { run_hung(jobs, out) }
+            let _ = jobs.try_send(.List { turn: 1 })
+            assert std.sync.Shared.with(gate) { g => g.asked.wait_timeout(5_000_000_000) }
+            // Ardia hangs from here on.
+            let from = std.sys.Clock.now()
+            for turn in 2..1_001u64 { let _ = jobs.try_send(.List { turn }) }
+            let _ = jobs.try_send(.Close(At { window: "w", tab: "t" }))
+            let spent = std.sys.Clock.now() - from
+            assert out.len() == 0 && std.sync.Shared.with(gate) { g => g.sent.load(.Acquire) } == 1
+            assert spent < 20_000_000
+            std.sync.Shared.with(gate) { g => g.open.store(true, .Release) }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+    let told: Vec<Done> = []
+    while out.try_recv() is .Ok(d) { told.push(move d) }
+    assert told.len() == 3
+    assert told[0] is .Listed { turn: 1, tabs: .Ok(_) }
+    assert told[1] is .Closed { trouble: .None, .. }
+    assert told[2] is .Listed { turn: 1_000, tabs: .Ok(_) }
+}
