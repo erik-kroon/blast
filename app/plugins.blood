@@ -18,6 +18,8 @@ pub struct PluginDesk {
     pub left_out: Vec<(str, str)> = []
     /// Commands that wait to know where the person was.
     pub held: Vec<PluginRun> = []
+    /// How many runs have failed, for the measurements.
+    pub failed: u64 = 0
     /// The form that the question about permissions lies over.
     pub parked: Option<Filling> = .None
 }
@@ -72,7 +74,7 @@ pub fn prepared(move n: blast.extend.PluginNews) -> PluginDone needs { blast.mac
                 .Nothing => .Nothing
                 .Said(text) => .Said(on_one_line(text))
                 .List(l) => .List(list_screen(title, l))
-                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(readable(d.markdown.clone()), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
+                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(unescaped(readable(d.markdown.clone())), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
                 .Form(f) => .Form { text: if f.text.is_empty() { Stretch {} } else { stretch_from(readable(f.text.clone()), false) }, form: f.clone() }
             }
             .Shown { run, title: title.clone(), replace: shown.replace, screen: move screen, faults }
@@ -81,6 +83,29 @@ pub fn prepared(move n: blast.extend.PluginNews) -> PluginDone needs { blast.mac
         other => .News(move other)
     }
 }
+
+/// Markdown as plain text: a sign with a `\` before it stands for itself. In a block of code a `\` is a `\`.
+pub fn unescaped(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let (out, fence): (Vec<str>, u64) = ([], 0)
+    for line in text.split("\n") {
+        let ticks: u64 = 0
+        while ticks < line.len() && line.byte(ticks) == '`' { ticks += 1 }
+        if ticks >= 3 && (fence == 0 || ticks >= fence) { fence = if fence == 0 { ticks } else { 0 }; out.push(line.clone()); continue }
+        if fence > 0 || !line.contains("\\") { out.push(line.clone()); continue }
+        let (b, i): (std.bytes.Bytes, u64) = (std.bytes.Bytes.with_capacity(line.len()), 0)
+        while i < line.len() {
+            // A sign of ASCII that is no letter, digit or space.
+            if line.byte(i) == '\\' && i + 1 < line.len() && std.text.ascii_upper(line.byte(i + 1)) > ' ' && line.byte(i + 1) < 127 && !is_letter_or_digit(line.byte(i + 1)) { i += 1 }
+            b.push_byte(line.byte(i))
+            i += 1
+        }
+        out.push(b.to_str() ?? line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
 
 priv fn plain_item(i: blast.extend.PluginItem) -> blast.extend.PluginItem {
     blast.extend.PluginItem { title: on_one_line(i.title), detail: on_one_line(i.detail), side: on_one_line(i.side, 80), actions: [blast.extend.PluginAction { title: on_one_line(a.title, 120), does: a.does.clone() } for a in i.actions], words: i.words.clone() }
@@ -328,7 +353,10 @@ priv fn Blast.land_news(mut b: Blast, move n: blast.extend.PluginNews) {
         }
         // The ones before stay, and say how old they are.
         .RowsFailed { plugin, why } => b.note_faults(plugin, [blast.extend.Fault { code: "", file: "${b.plugin_name(plugin)}", line: 0, what: "its rows could not be made new: ${first_words(why)}", closest: .None, fix: "blast tries again the next time it opens" }])
-        .Failed { run, why, .. } => if b.run_over(run) is .Some(r) { b.show_failure(r, why) }
+        .Failed { run, why, .. } => {
+            b.extras.plugins.failed += 1
+            if b.run_over(run) is .Some(r) { b.show_failure(r, why) }
+        }
         .Do { ticket, plugin, act } => b.do_for_plugin(ticket, plugin, act)
         .On { plugin, title, awake } => b.turned_on(plugin, on_one_line(title, 200), awake)
         .Off { plugin, why } => b.turned_off(plugin, why)
@@ -424,6 +452,8 @@ priv fn Blast.new_rows(mut b: Blast, move screen: Screened, name: str) {
 priv fn Blast.show_failure(mut b: Blast, r: PluginRun, why: str) {
     // Who was asked a moment ago need not be sent to the settings.
     let words: str = if why.contains(" is not allowed yet: allow ") { "It needs something that you haven’t allowed. Look under What It May Do." } else { sentence(first_words(why)) }
+    // The mistake in the plugin's files that keeps it from running is said with its place and what to do.
+    for (id, faults) in b.extras.plugins.faults { if id == r.plugin && faults.len() > 0 && why == faults[0].text() { words = "${fault_place(faults[0])}: ${sentence(on_one_line(faults[0].what))} ${sentence(on_one_line(faults[0].fix))}" } }
     if r.from is .Form(id) { b.form_failed(id, words); return }
     if !b.is_open() { b.report("${r.title} didn’t finish. $words"); return }
     if r.from == .Search {

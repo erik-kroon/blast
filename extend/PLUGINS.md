@@ -2,7 +2,7 @@
 
 A plugin is a folder with `plugin.json` and `main.js`. It can add commands, rows in the main search, and actions on files, processes, clipboard items and selected text. It returns lists, details and forms as data, and blast draws them.
 
-A plugin has no access of its own. It asks `blast` for each thing by name, and blast checks that `plugin.json` lists the permission and that the person allowed it in blast's settings window. Nothing in the plugin's folder can grant a permission.
+A plugin has no access of its own. It asks `blast` for each thing by name, and blast checks that `plugin.json` lists the permission and that the person allowed it. The first time a command needs something that they have not allowed, blast shows them everything in `permissions`, in its own words, and they tick what they allow. The call waits for their answer. Nothing in the plugin's folder can grant a permission.
 
 Saving any file in the folder reloads the plugin. If the new version has a mistake, blast reports it and the last version that worked goes on.
 
@@ -65,19 +65,19 @@ A function returns nothing, or exactly one of these. All of them may have `title
 | Return | Shows |
 | --- | --- |
 | `{ list: [row], search, empty }` | Rows. blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
-| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page |
+| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. blast shows it as plain text, without the `\` that Markdown puts before a sign, and six facts at most |
 | `{ form: [field], text, submit: "save", with }` | A form. `submit` names the function that gets `input.values`. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
-| `{ done: "Saved" }` | One line, and blast closes |
+| `{ done: "Saved" }` | One line. The next Return or Escape closes blast. If it is closed already, it says the line when it next opens |
 
 - A row has `title`, and may have `detail`, `side` (at the right edge), `words` and `actions`.
-- An action has `title` and one of `open: "https://..."`, `copy: "text"`, `paste: "text"`, or `run: "function"` with an optional `with: anything`. Return does the first.
-- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice` (with `options`). `value`, `hint` and `needed` are optional.
+- An action has `title` and one of `open: "https://..."`, `copy: "text"`, `paste: "text"`, or `run: "function"` with an optional `with: anything`. Return does the first, and ⌘↵ the second. The rest are in the menu.
+- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice` (with `options`). `value`, `hint` and `needed` are optional. What the person typed is kept when they leave the form, until it is sent and the plugin says `done`, or they clear it. A `secret` is dropped when blast closes.
 
 The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and blast shows it first while nothing is typed. blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press. It also keeps the moment when it asked, and says how old the rows are when that matters, so leave words such as "2 minutes ago" out of them.
 
 ## What blast does for a plugin
 
-Every call returns a promise. A refused call throws an error that says why.
+Every call returns a promise. A refused call throws an error that says why. A command that can go on without what was refused should catch it: the person may allow some things and not others, and is asked once for each run.
 
 | Call | Permission | |
 | --- | --- | --- |

@@ -85,6 +85,8 @@ pub struct Host {
     priv program: Vec<str>
     /// One, or none.
     priv helper: Vec<Helper>
+    /// The last one did not even start, which is no plugin's fault.
+    priv missing: bool = false
     priv used: u64
     priv known: Vec<Plugin>
     priv kept: Vec<Kept>
@@ -286,12 +288,14 @@ priv fn Host.exchange(mut h: Host, ask: blast.plugins.Ask) -> Option<blast.plugi
         Result.Ok(h.helper[0].ask(ask, ANSWER_MS)?)
     } catch { Lost { why } => Result.Err(why) }
     h.used = std.sys.Clock.now()
+    h.missing = got is .Err(_) && h.helper.is_empty()
     match got {
         .Ok(a) => .Some(a)
         .Err(why) => { h.let_go(why, true); .None }
     }
 }
 
+priv const NO_HELPER: str = "blast's own program for plugins, blast-plugins, is missing or cannot start, so no plugin runs"
 priv const UNASKED: str = "the plugin program sent something blast did not ask for"
 
 /// Sends `first`, and then every answer that blast can give at once, until the plugin waits or is done.
@@ -392,6 +396,7 @@ priv fn Host.ready(mut h: Host, id: str, name: str) -> Result<u64, str> needs { 
         if !plain_name(id) { return .Err("there is no plugin called $id") }
         let faults = h.load(id, name)
         if faults.is_empty() { return .Ok(h.kept.len() - 1) }
+        if h.missing { return .Err(NO_HELPER) }
         let why = faults[0].text()
         h.news.push(.Faulty { plugin: id.clone(), faults, kept: false })
         return .Err(why)
@@ -401,7 +406,7 @@ priv fn Host.ready(mut h: Host, id: str, name: str) -> Result<u64, str> needs { 
     match h.exchange(.Load { plugin: name.clone(), modules: h.kept[i].modules.clone() }) {
         .Some(.Loaded { .. }) => { h.kept[i].up = true; .Ok(i) }
         .Some(.Broken { why }) => .Err(why)
-        _ => .Err("the plugin program ended")
+        _ => .Err(if h.missing { NO_HELPER.clone() } else { "the plugin program ended" })
     }
 }
 
@@ -418,6 +423,7 @@ priv fn Host.changed(mut h: Host, id: str) needs { std.sys.Fs, std.sys.Process, 
         return
     }
     let faults = h.load(id, id)
+    if h.missing { return }
     if faults.len() > 0 { h.news.push(.Faulty { plugin: id.clone(), faults, kept: h.kept.any({ k => k.name == id }) }); return }
     let .Some(i) = h.kept.find_index({ k => k.name == id }) else { return }
     let p = h.kept[i].plugin.clone()
