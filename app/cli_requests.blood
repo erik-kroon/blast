@@ -1,0 +1,144 @@
+/// What the running blast makes of a command from the socket. Most are answered at once. One that a worker has to
+/// do is answered when the worker is done, by its key.
+///
+/// Whatever asks first in the window is refused here without `--yes`, by the same rule of `blast.core.update`.
+/// Nothing here can allow anything: that is for the settings window alone.
+namespace blast
+
+/// A question that waits for a worker.
+priv struct Pending { to: i32, on: Waits }
+priv enum Waits { Key(str), Sum(str), Copied }
+
+
+
+/// Has a worker write an answer. blast does not end before it is written, or `blast blast.quit` would get none.
+priv fn Blast.reply(mut b: Blast, to: i32, reply: Reply) {
+    b.saving += 1
+    b.jobs.push(.Reply { to, reply: reply.clone() })
+}
+
+/// Answers the question on the connection `to`, now or later.
+pub fn Blast.asked(mut b: Blast, to: i32, r: Request) {
+    if b.answer_now(to, r) is .Some(reply) { b.reply(to, reply) }
+}
+
+priv fn Blast.answer_now(mut b: Blast, to: i32, r: Request) -> Option<Reply> {
+    let a = Asked { args: r.args.clone(), yes: r.yes }
+    if a.args.is_empty() { return .Some(failure("missing-argument", "Nothing was asked.", "blast help")) }
+    if refused(a) is .Some(why) { return .Some(why) }
+    let name = a.args[0].clone()
+    let text = std.text.join(a.args.slice(1, a.args.len()), " ")
+    match name {
+        "status" => return .Some(b.status_reply())
+        "search" => return .Some(rows_reply(b.rows_for(text)))
+        "calc" => return b.sum_reply(to, text)
+        "clipboard" => {
+            if !b.permits.allowed.clipboard { return .Some(failure("not-allowed", "The person has not allowed the command line to read the clipboard.", "Only they can: blast blast.settings, then Clipboard, Let the command line read it")) }
+            b.pending.push(Pending { to, on: .Copied })
+            b.jobs.push(.ReadCopied)
+            return .None
+        }
+        "note" => {
+            b.pending.push(Pending { to, on: .Key("note") })
+            b.jobs.push(.AddNote(text))
+            return .None
+        }
+        "run" => return b.run_key(to, a.args[1], a.yes)
+        _ => b.run_key(to, if name.contains(":") { name } else { blast.core.key_of(.Command, name) }, a.yes)
+    }
+}
+
+/// What search finds, as the window would list it. Open pages and the menus of the app in front are left out: their
+/// titles are nobody else's.
+pub fn Blast.rows_for(mut b: Blast, query: str) -> Vec<blast.core.Row> {
+    let out: Vec<blast.core.Row> = []
+    for s in b.fill(.Search, query).sections { for l in s.lines { if !(l.row.kind is .Tab | .MenuItem) && l.row.key != "cmd:$ON_IN_FILES" && !l.row.key.starts_with("answer:selected") && l.row.key != SELECTED_LINK { out.push(l.row.clone()) } } }
+    out
+}
+
+priv fn Blast.sum_reply(mut b: Blast, to: i32, text: str) -> Option<Reply> {
+    if b.counted(text) is .Some(x) { return .Some(Reply { text: if x.note.is_empty() { x.text.clone() } else { "${x.text}  (${x.note})" }, data: "{\"answer\":${std.json.encode(x.copy)},\"shown\":${std.json.encode(x.text)},\"note\":${std.json.encode(x.note)}}" }) }
+    // The calculator is still being built, or the rates of the day are on their way.
+    let _ = b.fill(.Search, text)
+    if b.reckoning() {
+        b.pending.push(Pending { to, on: .Sum(text.clone()) })
+        return .None
+    }
+    .Some(failure("not-found", "“$text” is nothing to calculate.", "blast calc \"15% of 340\""))
+}
+
+/// Does the first action of the row with `key`.
+priv fn Blast.run_key(mut b: Blast, to: i32, given: str, yes: bool) -> Option<Reply> {
+    let key = if given.contains(":") { given.clone() } else { blast.core.key_of(.Command, given) }
+    let .Some(line) = b.known_line(key) else {
+        let known = [k.0.clone() for k in b.nameable(true)]
+        return .Some(mistyped("not-found", "Nothing has the key $given.", key, known, "blast search NAME lists keys"))
+    }
+    let verb = blast.core.verbs(line.row.kind)[0]
+    if blast.core.asks_first(line.row.kind, verb, key) && !yes { return .Some(failure("needs-yes", "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
+    let (before, news) = (b.jobs.len(), b.news_now())
+    b.carry_out(verb, line)
+    if b.jobs.slice(before, b.jobs.len()).any({ j => j is .Do { key: k, .. } && k == key }) {
+        b.pending.push(Pending { to, on: .Key(key) })
+        return .None
+    }
+    let said = b.news_now()
+    if said != news { return .Some(failure("not-available", said, "")) }
+    .Some(done_reply(key, ""))
+}
+
+priv fn done_reply(key: str, said: str) -> Reply { Reply { text: if said.is_empty() { "Done." } else { said.clone() }, data: "{\"key\":${std.json.encode(key)},\"said\":${std.json.encode(said)}}" } }
+
+/// The row with `key`, if there is one.
+priv fn Blast.known_line(b: Blast, key: str) -> Option<Line> {
+    if !b.nameable(true).any({ k => k.0 == key }) && key != OPEN { return .None }
+    .Some(b.line_for(key))
+}
+
+/// A worker is done with the row with `key`. True when that answered a command, and the window has nothing to say.
+pub fn Blast.answer_cli(mut b: Blast, key: str, said: Result<str, Trouble>) -> bool {
+    let .Some(i) = b.pending.find_index({ p => p.on is .Key(k) && k == key }) else { return false }
+    let to = b.pending[i].to
+    b.pending = [b.pending[j].clone() for j in 0..b.pending.len() if j != i]
+    b.reply(to, match said {
+        .Ok(words) => done_reply(key, words)
+        .Err(why) => failure(if why.fix is .Again { "failed" } else { "not-allowed" }, why.text, match why.fix { .Again => "", _ => "The person can allow it: blast blast.settings, then Permissions" })
+    })
+    true
+}
+
+/// The clipboard was read for the command line.
+pub fn Blast.copied_read(mut b: Blast, text: Result<str, Trouble>) {
+    let all = std.mem.take(mut b.pending)
+    for p in move all {
+        if p.on is .Copied { b.reply(p.to, match text { .Ok(t) => Reply { text: t.clone(), data: std.json.encode(t) }, .Err(why) => failure("failed", why.text, "") }) } else { b.pending.push(move p) }
+    }
+}
+
+/// The calculator or the rates are here, or are not coming.
+pub fn Blast.sums_again(mut b: Blast) {
+    let all = std.mem.take(mut b.pending)
+    for p in move all {
+        if p.on is .Sum(text) { if b.sum_reply(p.to, text) is .Some(reply) { b.reply(p.to, reply) } } else { b.pending.push(move p) }
+    }
+}
+
+priv fn Blast.status_reply(b: Blast) -> Reply {
+    let f: view Facts = b.room.facts
+    let screen: str = match b.state.phase { .Hidden => "", .Shown { screen, .. } | .Asking { screen, .. } => screen_name(screen) }
+    let lines = [
+        "blast $VERSION is running${if screen.is_empty() { ", hidden" } else { ", showing $screen" }}."
+        "${b.settings.hotkeys[0].keys} opens it."
+    ]
+    let out: Vec<str> = [l.clone() for l in lines]
+    for (keys, why) in b.config.unbound { out.push("$keys does nothing. $why") }
+    if !b.config.faults.is_empty() { out.push("${b.config.faults.len()} ${if b.config.faults.len() == 1 { "mistake" } else { "mistakes" }} in your files: blast config check") }
+    if !f.accessibility { out.push("Accessibility is not allowed, so it cannot move windows or paste.") }
+    if b.permits.allowed.expand { out.push(if b.listens() { "Snippets expand as you type." } else { "Snippets do not expand now: ${if f.keywords.is_empty() { "none has a keyword" } else { "the permission is missing" }}." }) }
+    let unbound = [k.0.clone() for k in b.config.unbound]
+    Reply { text: std.text.join(out, "\n"), data: "{\"version\":${std.json.encode(VERSION)},\"open\":${b.is_open()},\"screen\":${std.json.encode(screen)},\"hotkey\":${std.json.encode(keys_in_words(b.settings.hotkeys[0].keys))},\"unbound\":${std.json.encode(unbound)},\"mistakes\":${b.config.faults.len()},\"accessibility\":${f.accessibility},\"full_disk\":${f.full_disk},\"expanding\":${b.listens()},\"clipboard_allowed\":${b.permits.allowed.clipboard}}" }
+}
+
+pub fn screen_name(s: blast.core.Screen) -> str {
+    match s { .Search => "search", .Files => "files", .Clipboard => "clipboard", .Processes => "processes", .Uninstall => "uninstall", .Menus => "menus", .Emoji => "emoji", .Snippets => "snippets", .Notes => "notes" }
+}

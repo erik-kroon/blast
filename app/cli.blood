@@ -1,0 +1,116 @@
+/// `blast COMMAND`: the command line that people, scripts and agents use. What needs the running blast is asked
+/// over the socket. What only reads or checks files is done right here, so it works without one.
+namespace blast
+
+/// Commands that only the command line has, with what follows them.
+pub const CLI_COMMANDS: [(str, str, str); 7] = [
+    ("clipboard", "", "Print the text on the clipboard, once you allow it in settings")
+    ("look", "WHAT OUT.png", "Draw a screen, settings.PAGE, a theme or a plugin into a file")
+    ("config", "check", "Find mistakes in your settings, themes, quicklinks and scripts")
+    ("plugin", "check [NAME]", "Find mistakes in your plugins")
+    ("skill", "", "Print the guide for agents: what to edit, what not to touch, how to check it")
+    ("start", "", "Run blast, or open it when it runs already")
+    ("version", "", "Print the version")
+]
+
+/// Every name that can come after `blast`.
+pub fn cli_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in blast.core.commands() { out.push(c.id.clone()) }
+    for c in CLI_COMMANDS { out.push(c.0.clone()) }
+    out.push("help")
+    out
+}
+
+/// How the command line was used.
+pub struct Asked {
+    pub args: Vec<str>
+    pub json: bool = false
+    pub yes: bool = false
+    /// The folder of a test, in place of the person's own.
+    pub trial: Option<str> = .None
+}
+
+/// Takes out the flags that every command has. A flag that no command knows stays, for the command to refuse.
+pub fn read_asked(args: [str]) -> Asked {
+    let a = Asked { args: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--json" => a.json = true
+            "--yes" => a.yes = true
+            "--test" if i + 1 < args.len() => { i += 1; a.trial = .Some(args[i].clone()) }
+            // Whatever follows is text, even when it looks like a flag.
+            "--" => { for j in i + 1..args.len() { a.args.push(args[j].clone()) }; return a }
+            _ => a.args.push(args[i].clone())
+        }
+        i += 1
+    }
+    a
+}
+
+/// Whether `name` is something the running blast answers. If not, what to say about it.
+pub fn refused(a: Asked) -> Option<Reply> {
+    let name = a.args[0].clone()
+    let rest = a.args.len() - 1
+    if name == "clipboard" { return if rest == 0 { .None } else { .Some(unknown_option(name, a.args[1])) } }
+    let plain = if name.starts_with("cmd:") { name[4..].clone() } else { name }
+    if plain.starts_with(LAYOUT) { return .None }
+    let .Some(c) = blast.core.command(plain) else { return .Some(mistyped("unknown-command", "There is no command called $name.", name, cli_names(), "blast help")) }
+    if c.takes == .Text && rest == 0 { return .Some(failure("missing-argument", "blast $name needs ${if name == "run" { "a key" } else { "a text" }} after it.", if name == "run" { "blast run app:com.apple.Safari" } else { "blast $name \"...\"" })) }
+    if c.takes == .Nothing && rest > 0 { return .Some(unknown_option(name, a.args[1])) }
+    .None
+}
+
+priv fn unknown_option(name: str, given: str) -> Reply { mistyped("unknown-option", "blast $name takes nothing like $given.", given, ["--json", "--yes"], "blast $name") }
+
+/// Does a command of the command line. `home` is the person's home folder.
+pub fn cli(a: Asked, home: str) -> Reply needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+    let desk = desk_for(home, a.trial)
+    match a.args[0] {
+        "look" => return look(a.args.slice(1, a.args.len()), mut desk)
+        "skill" => return Reply { text: skill(), data: std.json.encode(skill()) }
+        "config" => return if a.args.len() == 2 && a.args[1] == "check" { check_config(desk) } else { failure("missing-argument", "blast config can do one thing: check.", "blast config check") }
+        "plugin" => return if a.args.len() is 2 | 3 && a.args[1] == "check" { check_plugins(desk, if a.args.len() == 3 { a.args[2].clone() } else { "" }) } else { failure("missing-argument", "blast plugin can do one thing: check.", "blast plugin check") }
+        "files" if a.args.len() > 1 => return files_reply(desk, std.text.join(a.args.slice(1, a.args.len()), " "))
+        _ => {}
+    }
+    if refused(a) is .Some(why) { return why }
+    // Emptying a full Trash takes minutes, and so does whatever waits for the person.
+    ask_running(desk.folder, Request { args: a.args.clone(), yes: a.yes }, 900)
+}
+
+/// The files that `query` finds, from the index on disk. The running blast keeps that up to date.
+priv fn files_reply(desk: Desk, query: str) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let read: ReadSettings = match read_config(desk.root).text {
+        .Ok(text) => read_settings("settings.toml", text, []) catch { blast.extend.Fault { .. } => ReadSettings { settings: Settings.new(), faults: [] } }
+        .Err(_) => ReadSettings { settings: Settings.new(), faults: [] }
+    }
+    let scope = read.settings.file_rules(desk.home).scope()
+    let ix = blast.files.Index.open(index_path(desk.folder), scope) catch {
+        blast.files.Refused.Missing => return failure("not-available", "There is no file index yet.", "blast open.files builds it")
+        blast.files.Refused.OtherScope => return failure("not-available", "The file index is for other folders than your settings name.", "blast open.files builds a new one")
+        blast.files.Refused.NotAnIndex | blast.files.Refused.OtherVersion | blast.files.Refused.Short | blast.files.Refused.Damaged => return failure("failed", "The file index cannot be read.", "blast open.files builds a new one")
+    }
+    let hits = ix.search(query, blast.files.Here { now: std.num.max(std.time.wall_ns(), 0).to_u64() / 1_000_000_000 }, 50)
+    let rows: Vec<blast.core.Row> = []
+    for h in hits { if ix.row(h, desk.home) is .Some(r) { rows.push(r.clone()) } }
+    blast.files.Index.close(move ix)
+    rows_reply(rows)
+}
+
+/// Rows for people as columns, and for programs as JSON.
+pub fn rows_reply(rows: [blast.core.Row]) -> Reply {
+    if rows.is_empty() { return Reply { text: "Nothing was found.", data: "[]" } }
+    let wide: u64 = 0
+    for r in rows { wide = std.num.max(wide, std.num.min(std.text.grapheme_count(r.title), 40)) }
+    let (lines, parts): (Vec<str>, Vec<str>) = ([], [])
+    for r in rows {
+        let line = r.title.clone()
+        for _ in std.text.grapheme_count(r.title)..wide + 2 { line.push(" ") }
+        line.push(r.key)
+        lines.push(line)
+        parts.push("{\"key\":${std.json.encode(r.key)},\"title\":${std.json.encode(r.title)},\"detail\":${std.json.encode(r.detail)},\"side\":${std.json.encode(r.side)},\"kind\":${std.json.encode(r.kind.name())}}")
+    }
+    Reply { text: std.text.join(lines, "\n"), data: "[${std.text.join(parts, ",")}]" }
+}

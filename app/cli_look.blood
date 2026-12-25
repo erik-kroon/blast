@@ -1,0 +1,187 @@
+/// `blast look WHAT OUT.png`: a picture of what the person would see, with nothing shown to them. An agent that
+/// changed a setting, a theme or a plugin looks at the result here.
+///
+/// WHAT is a screen (`search`), a page of the settings window (`settings.windows`), a theme (`theme.ember`) or a
+/// plugin (`plugin.news`, or `plugin.news.top` for one of its functions). A theme and a plugin are found by their
+/// name alone too.
+namespace blast
+
+priv const LOOK_SCREENS: [str; 13] = ["search", "ask", "files", "clipboard", "processes", "uninstall", "emoji", "snippets", "blanks", "editor", "notes", "note", "menus"]
+
+@derive(Eq)
+priv struct Looking { what: str = "", out: str = "", dark: Option<bool> = .None, query: str = "", tall: bool = true }
+
+priv fn looking(args: [str]) -> Result<Looking, Reply> {
+    let l = Looking {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--dark" => l.dark = .Some(true)
+            "--light" => l.dark = .Some(false)
+            "--for" if i + 1 < args.len() => { i += 1; l.query = args[i].clone() }
+            a => if a.starts_with("--") { return .Err(mistyped("unknown-option", "blast look has no option $a.", a, ["--dark", "--light", "--for"], "It has --dark, --light and --for TEXT.")) } else if l.what.is_empty() { l.what = a.clone() } else if l.out.is_empty() { l.out = a.clone() } else { return .Err(failure("unknown-option", "blast look takes a name and one file, and got $a too.", "blast look search out.png")) }
+        }
+        i += 1
+    }
+    if l.what.is_empty() || !l.out.ends_with(".png") { return .Err(failure("missing-argument", "blast look needs a name and a file that ends in .png.", "blast look search out.png")) }
+    .Ok(l)
+}
+
+/// Draws and writes the file. `desk` says whose settings, themes and plugins they are.
+pub fn look(args: [str], mut desk: Desk) -> Reply needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env } {
+    let l = match looking(args) { .Ok(l) => l, .Err(r) => return r }
+    let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
+    b.config.home = desk.home.clone()
+    b.take_config(read_config(desk.root))
+    let dark = l.dark ?? blast.mac.panel.system_mode() == .Dark
+    let (kind, name): (str, str) = match (try l.what.split_once(".")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (l.what.clone(), "") }
+    let theme = b.settings.theme(b.config.themes, if dark { .Dark } else { .Light })
+    let png: Option<Vec<u8>> = if kind == "settings" {
+        let page = if name.is_empty() { "general" } else { name }
+        let pages = [std.text.lower(p.name()) for p in PAGES]
+        if !pages.contains(std.text.lower(page)) { return mistyped("not-found", "The settings window has no page called $page.", page, pages, "Its pages are ${std.text.join(pages, ", ")}.") }
+        look_settings(mut b, desk, page, dark)
+    } else if LOOK_SCREENS.any({ s => s == l.what }) {
+        look_screen(mut b, mut desk, l.what, l.query, theme)
+    } else {
+        let themes = b.config.theme_names()
+        let wanted: str = if kind == "theme" { name.clone() } else { l.what.clone() }
+        if theme_named(b.config.themes, wanted, if dark { .Dark } else { .Light }) is .Some(t) {
+            look_screen(mut b, mut desk, "search", if l.query.is_empty() { "c" } else { l.query }, t)
+        } else {
+            let plugin = if kind == "plugin" { name.clone() } else { l.what.clone() }
+            let known = plugin_ids(desk)
+            let (id, function): (str, str) = match (try plugin.split_once(".")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (plugin.clone(), "") }
+            if kind == "theme" || !known.contains(id) { return nothing_called(l.what, kind, themes, known) }
+            match look_plugin(desk, id, function, l.query, theme) { .Ok(p) => p, .Err(r) => return r }
+        }
+    }
+    let .Some(bytes) = png else { return failure("failed", "macOS could not draw the picture.", "") }
+    std.sys.Fs.write(l.out, bytes) catch { std.sys.IoError { .. } => return failure("failed", "blast can't write ${l.out}.", "Name a file in a folder that exists.") }
+    let notes = ["${n.0}: ${std.text.join(n.1, ", ")}" for n in b.config.notes if n.0 == l.what || l.what == "theme.${n.0}"]
+    Reply { text: if notes.is_empty() { l.out.clone() } else { "${l.out}\nMade easier to read in ${std.text.join(notes, "; ")}." }, data: "{\"file\":${std.json.encode(l.out)},\"corrected\":${std.json.encode(notes)}}" }
+}
+
+priv fn nothing_called(what: str, kind: str, themes: [str], plugins: [str]) -> Reply {
+    let known: Vec<str> = [s.clone() for s in LOOK_SCREENS]
+    known.push("settings")
+    for t in themes { known.push(if kind == "theme" { "theme.$t" } else { t.clone() }) }
+    for p in plugins { known.push(if kind == "plugin" { "plugin.$p" } else { p.clone() }) }
+    mistyped("not-found", "There is no screen, theme or plugin called $what.", what, known, "There are ${std.text.join(known, ", ")}.")
+}
+
+priv fn plugin_ids(desk: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for place in ["${desk.root}/plugins", desk.plugins.clone()] { for e in std.sys.Fs.list(place) ?? [] { if e.kind is .Dir && !e.name.starts_with(".") && !out.contains(e.name) { out.push(e.name.clone()) } } }
+    out
+}
+
+/// A page of the settings window, tall enough for all of it.
+priv fn look_settings(mut b: Blast, desk: Desk, page: str, dark: bool) -> Option<Vec<u8>> needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let own = desk.anew()
+    b.land(work(.List, mut own, []))
+    b.land_settings(.Facts(read_facts(desk)))
+    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p } }
+    let w = blast.mac.settings.Window.open(.Away)
+    w.draw(b.settings_view(dark))
+    w.fit_page()
+    w.picture()
+}
+
+priv fn look_screen(mut b: Blast, mut desk: Desk, name: str, query: str, theme: blast.mac.panel.Theme) -> Option<Vec<u8>> needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env } {
+    // The lists first: what comes in later is put below, and nobody would see it like that.
+    let .Ok(temp) = move try std.r#test.TempDir.with_prefix("blast-look") else { return .None }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    write_samples(temp.path()) catch { std.sys.IoError { .. } => return .None }
+    b.do_all(mut desk, temp.path())
+    if !b.pose(name, query) { return .None }
+    b.do_all(mut desk, temp.path())
+    if b.pose_form(name) { b.do_all(mut desk, temp.path()) }
+    blast.mac.panel.snap(b.view(), theme, 2.0)
+}
+
+/// What a plugin's function shows, drawn as blast draws rows and texts. It runs as a trial: nothing is saved, and
+/// it can neither send nor open nor start anything.
+priv fn look_plugin(desk: Desk, id: str, function: str, query: str, theme: blast.mac.panel.Theme) -> Result<Option<Vec<u8>>, Reply> needs { blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let folders = plugin_folders(desk, id)
+    let source = blast.extend.read_plugin("${folders.plugins()}/$id")
+    let .Some(p) = source.plugin else { return .Err(faults_reply(source.faults)) }
+    let names = [c.run.clone() for c in p.commands]
+    let run = if function.is_empty() { names[0].clone() } else { function.clone() }
+    let Permits { grants, .. } = read_permits(desk.root, desk.home)
+    let host = blast.extend.Host.new(folders, [helper_path("blast-plugins")], move grants)
+    let seen = host.look(id, run, blast.extend.Input { query: query.clone() }, blast.extend.Environment.read())
+    host.close()
+    if seen.shown is .None && seen.rows.is_empty() { return .Err(faults_reply(seen.faults)) }
+    .Ok(blast.mac.panel.snap(plugin_view(p.name, seen), theme, 2.0))
+}
+
+/// The folders that hold the plugin `id`: the person's, or those of blast itself.
+pub fn plugin_folders(desk: Desk, id: str) -> blast.extend.Folders needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${desk.root}/plugins/$id") ?? false { return blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() } }
+    blast.extend.Folders { root: std.path.parent(desk.plugins) ?? "/", home: desk.home.clone() }
+}
+
+priv fn plugin_row(title: str, detail: str, side: str) -> blast.mac.panel.Item {
+    blast.mac.panel.Item { row: blast.core.Row { kind: .Plugin, key: "plugin:look", title: title.clone(), detail: detail.clone(), side: side.clone() }, icon: Tile.More.icon() }
+}
+
+priv fn plugin_view(name: str, seen: blast.extend.Looked) -> blast.mac.panel.View {
+    let v = blast.mac.panel.View { crumb: name.clone() }
+    let items: Vec<blast.mac.panel.Item> = []
+    match seen.shown {
+        .Some(s) => {
+            let heading = if s.title.is_empty() { name.clone() } else { s.title.clone() }
+            match s.view {
+                .Nothing => v.empty = "It is done, and shows nothing."
+                .Said(text) => v.empty = text.clone()
+                .List(l) => {
+                    for i in l.items { items.push(plugin_row(i.title, i.detail, i.side)) }
+                    if l.items.is_empty() { v.empty = l.empty.clone() } else { for a in l.items[0].actions { v.actions.push(blast.mac.panel.Action { title: a.title.clone(), keys: if v.actions.is_empty() { "↵" } else { "" } }) } }
+                }
+                .Detail(d) => {
+                    v.layout = .Split { preview: blast.mac.panel.Preview { body: .Text(d.markdown.clone()), facts: [blast.mac.panel.Fact { name: f.0.clone(), value: f.1.clone() } for f in d.facts] } }
+                    items.push(plugin_row(heading, "", ""))
+                }
+                .Form(f) => for field in f.fields { items.push(plugin_row(field.title, if field.value.is_empty() { field.hint.clone() } else { field.value.clone() }, if field.options.is_empty() { "" } else { std.text.join(field.options, " · ") })) }
+            }
+            v.groups = [blast.mac.panel.Group { title: heading, items: move items }]
+        }
+        .None => {
+            for r in seen.rows { items.push(plugin_row(r.item.title, r.item.detail, r.item.side)) }
+            v.groups = [blast.mac.panel.Group { title: name.clone(), items: move items }]
+        }
+    }
+    v.count = "${v.len()} shown"
+    v
+}
+
+/// Mistakes in files, as one answer.
+pub fn faults_reply(faults: [blast.extend.Fault]) -> Reply {
+    if faults.is_empty() { return Reply { text: "No mistakes.", data: "[]" } }
+    let lines = [f.text() for f in faults]
+    let first = faults[0]
+    Reply { text: std.text.join(lines, "\n"), data: std.json.encode(faults.to_vec()), error: .Some(CliError { code: "mistakes", what: if faults.len() == 1 { "There is 1 mistake." } else { "There are ${faults.len()} mistakes." }, closest: first.closest.clone(), fix: first.fix.clone() }) }
+}
+
+/// `settings-probe keyboard FOLDER`: whether Tab reaches every control of every page, and VoiceOver has a name for
+/// each. FOLDER holds the files of a test.
+pub fn check_keyboard(desk: Desk) -> Reply needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
+    b.take_config(read_config(desk.root))
+    b.land(work(.List, mut desk.anew(), []))
+    b.land_settings(.Facts(read_facts(desk)))
+    let w = blast.mac.settings.Window.open(.Away)
+    let (lines, wrong): (Vec<str>, u64) = ([], 0)
+    for p in PAGES {
+        b.room.page = p
+        w.draw(b.settings_view(false))
+        let met = w.tab_order()
+        let mute = [m.0.clone() for m in met if m.2.trim_view().is_empty()]
+        let good = met.len() == w.controls() && mute.is_empty()
+        if !good { wrong += 1 }
+        lines.push("${if good { "ok  " } else { "FAIL" }} ${p.name()}: Tab reaches ${met.len()} of ${w.controls()} controls, without a name: ${if mute.is_empty() { "none" } else { std.text.join(mute, ", ") }}")
+        if p == .General { for m in met { lines.push("       ${m.1}  ${m.2}") } }
+    }
+    if wrong == 0 { Reply { text: std.text.join(lines, "\n") } } else { Reply { text: std.text.join(lines, "\n"), error: .Some(CliError { code: "failed", what: "$wrong pages are not complete." }) } }
+}

@@ -1,0 +1,88 @@
+/// The socket between `blast COMMAND` in a terminal and the blast that runs. It lies in blast's own folder, which
+/// only the person can open, and both ends ask the kernel who the other one is: another user gets no answer, and
+/// a socket that another user put there gets no question.
+///
+/// A question is one line of JSON and so is its answer. One thread takes questions in, the main thread answers
+/// them, and a worker writes each answer, so a command that takes long holds up no other.
+namespace blast
+
+/// What a command asks of the running blast.
+@derive(Eq, std.Json)
+pub struct Request {
+    pub args: Vec<str>
+    /// The person has agreed to what asks first.
+    pub yes: bool = false
+}
+
+/// The longest question. No command needs more.
+priv const REQUEST_BYTES: u64 = 1_048_576
+/// How long each end may keep the other waiting for bytes that are due.
+priv const DUE_SECONDS: i64 = 5
+
+pub fn socket_path(folder: str) -> str { "$folder/socket" }
+
+/// Whether the other end of `fd` is this same user.
+pub fn is_own(fd: std.os.Fd) -> bool needs { std.sys.Unix } { same_user((try std.sys.Unix.peer(fd)).ok().map({ move p => p.uid() }), std.os.current_euid()) }
+
+/// Nobody is let in when either is not known.
+pub fn same_user(other: Option<u32>, own: Option<u32>) -> bool { if other is .Some(a) && own is .Some(b) { a == b } else { false } }
+
+/// Reads up to the end of the line, for as long as `within` seconds in all.
+priv fn read_line(fd: std.os.Fd, most: u64, within: i64) -> Option<str> needs { blast.mac.settings.Run, std.sys.Fs } {
+    let end = std.perf.now_ns() + within.to_u64() * 1_000_000_000
+    let from = std.bytes.Bytes.new()
+    while from.len() <= most {
+        let now = std.perf.now_ns()
+        if now >= end || !blast.mac.settings.has_bytes(fd, (end - now) / 1_000_000) { return .None }
+        if (std.sys.Fs.read_some(fd, mut from) ?? 0) == 0 { return .None }
+        if from.view_of()[from.len() - 1] == '\n' { from.truncate(from.len() - 1); return (try from.to_str()).ok() }
+    }
+    .None
+}
+
+/// Takes questions in and hands each to `ask` with the number of its connection, until `over`. `knock` ends the
+/// wait for a last one.
+pub fn serve_socket(folder: str, over: () -> bool, ask: (i32, Request) -> ()) needs { std.sys.Unix, blast.mac.settings.Run, std.sys.Fs, std.os.Libc } {
+    let path = socket_path(folder)
+    // Whoever holds the lock is the only blast here, so one that is left over belongs to nobody.
+    if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) { return }
+    let .Ok(listener) = move (try std.sys.Unix.listen(path, 16)) else { return }
+    defer std.sys.Fs.close_quiet(move listener)
+    // The folder keeps others out already. This holds even in a folder that somebody opened up.
+    if !blast.mac.settings.keep_private(path, false) { return }
+    while true {
+        let .Ok(fd) = move (try std.sys.Unix.accept(listener)) else { if over() { return }; continue }
+        if over() { std.sys.Fs.close_quiet(move fd); return }
+        if !is_own(fd) { std.sys.Fs.close_quiet(move fd); continue }
+        let line = read_line(fd, REQUEST_BYTES, DUE_SECONDS)
+        let read: Option<Request> = match line { .Some(text) => try std.json.decode<Request>(text), .None => .None }
+        match read {
+            // The worker that answers closes it.
+            .Some(r) => ask(std.os.into_raw(move fd), r)
+            .None => { send_reply(fd, failure("unknown-command", "That was no question blast knows.", "")); std.sys.Fs.close_quiet(move fd) }
+        }
+    }
+}
+
+/// Makes `serve_socket` look at whether it is over.
+pub fn knock(folder: str) needs { std.sys.Unix, std.sys.Fs } { if move (try std.sys.Unix.connect(socket_path(folder))) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) } }
+
+/// Writes the answer. Whoever asked may have gone by now.
+priv fn send_reply(fd: std.os.Fd, r: Reply) needs { std.sys.Fs } { if (try std.sys.Fs.write_all(fd, "${std.json.encode(r)}\n")) is .Err(_) { return } }
+
+/// Answers the question that came in on the connection `to`, and closes it.
+pub fn answer_on(to: i32, r: Reply) needs { std.sys.Fs } {
+    let fd = std.os.from_raw(to)
+    send_reply(fd, r)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Asks the running blast. Waits `within` seconds at most.
+pub fn ask_running(folder: str, r: Request, within: i64) -> Reply needs { std.sys.Unix, blast.mac.settings.Run, std.sys.Fs } {
+    let .Ok(fd) = move (try std.sys.Unix.connect(socket_path(folder))) else { return failure("not-running", "blast is not running.", "blast start") }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !is_own(fd) { return failure("wrong-user", "The socket of blast belongs to another user, so nothing was asked.", "Remove ${socket_path(folder)}, and start blast again") }
+    if (try std.sys.Fs.write_all(fd, "${std.json.encode(r)}\n")) is .Err(_) { return failure("not-running", "blast ended before it could be asked.", "blast start") }
+    let .Some(line) = read_line(fd, 64_000_000, within) else { return failure("failed", "blast did not answer.", "blast status") }
+    std.json.decode<Reply>(line) catch { std.json.Bad { .. } => failure("failed", "blast answered something that this version does not know.", "Use the blast of the app that runs: they have to be the same version") }
+}

@@ -1,0 +1,181 @@
+/// `blast skill`: all that an agent needs to set blast up for somebody. What it lists comes from the same tables
+/// that the program goes by. The guide for plugins is PLUGINS.md, which comes with the app.
+namespace blast
+
+/// Where PLUGINS.md is: in the app, or beside a build.
+priv fn plugins_guide() -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = match own_bundle() { .Some(app) => "$app/Contents/Resources/PLUGINS.md", .None => std.path.normalize("${beside()}/../extend/PLUGINS.md") }
+    blast.extend.read_text(path, 1_048_576) ?? "PLUGINS.md is missing from this copy of blast."
+}
+
+priv fn setting_line(s: Setting, usual: Settings) -> str {
+    let takes: str = match s.kind {
+        .Flag => "true or false"
+        .One(words) => std.text.join([std.json.encode(w) for w in words], ", ")
+        .Whole { least, most } => "a number from $least to $most"
+        .Texts => "a list of texts"
+        .Theme => "the name of a theme"
+    }
+    "| `${s.table}.${s.name}` | ${s.says} | $takes | `${usual.get(s.table, s.name).text()}` |"
+}
+
+pub fn skill() -> str needs { std.sys.Fs, std.sys.Process } {
+    let usual = Settings.new()
+    let settings = [setting_line(s, usual) for s in settings_table()]
+    let items = ["| `${f.0}` | ${f.1} |" for f in ITEM_FIELDS]
+    let commands = ["`${c.id}` ${c.title}" for c in blast.core.commands() if !(c.does is .Ask)]
+    let codes = ["| `${c.0}` | ${c.1} |" for c in CLI_CODES]
+    let colors = std.text.join(NEEDED.to_vec(), ", ")
+    let more = std.text.join(MORE_COLORS.to_vec(), ", ")
+    let parts = ["| `${q.name}` | ${match q.kind { .Color => "a color", .Ramp => "four colors in a list", .Share => "a number from 0 to 1" }} | ${q.says} |" for q in theme_parts()]
+    """
+# Setting up blast
+
+blast is a launcher for macOS. A person opens it with a hotkey, types, and picks. You set it up by editing text files in `~/.config/blast/` and checking the result with `blast` commands. blast notices a saved file at once: there is nothing to restart.
+
+## Rules
+
+- Edit only the files below. Change what you were asked to change and keep the person's comments, order and other entries.
+- Never write in `~/.config/blast/data/` or in `~/Library/Application Support/blast/`. They are blast's own. What is allowed there is sealed, so an edit takes permissions away and never gives one.
+- You cannot allow anything. Text expansion, what a plugin may do, and reading the clipboard from the command line are turned on by the person, in the settings window. Do not look for a way around it: say what they have to turn on, and where. `blast blast.settings` opens the window.
+- What is typed, copied, selected or open in the browser is private. Do not put it into a setting, a script or a log.
+- Do not use `--yes` unless the person has agreed to that very action.
+- After every change run the check that belongs to it, and look at the picture.
+
+## Files
+
+| File | Holds | Check |
+| --- | --- | --- |
+| `settings.toml` | Settings, hotkeys, aliases, names of commands | `blast config check` |
+| `themes/NAME.toml` | One theme each | `blast config check`, `blast look theme.NAME out.png` |
+| `links.json` | Quicklinks | `blast config check`, `blast look settings.extensions out.png` |
+| `commands.json` | Saved shell commands | `blast config check` |
+| `scripts/` | Scripts, one file each | `blast config check` |
+| `plugins/NAME/` | Plugins, one folder each | `blast plugin check NAME`, `blast look plugin.NAME out.png` |
+| `hooks/EVENT/` | Scripts that run after an event | |
+| `layouts.json` | Saved window layouts. The person makes them in the settings window | `blast config check` |
+
+Make a file or a folder that is missing.
+
+## settings.toml
+
+It holds only what differs from the defaults. A mistake is reported with its line and left out, and the rest applies. `settings.schema.json` beside it is the JSON schema.
+
+```toml
+[look]
+appearance = "dark"
+
+[items."window.left-half"]
+hotkey = "control+option+left"
+
+[items."app:com.apple.Safari"]
+alias = "web"
+```
+
+| Setting | What it does | Takes | Default |
+| --- | --- | --- | --- |
+${std.text.join(settings, "\n")}
+
+`[items."NAME"]` changes one thing that blast finds, and only in the fields it gives. NAME is a command from the list below, or the key that `blast search` prints for anything else, such as `app:com.apple.Safari`.
+
+| Field | |
+| --- | --- |
+${std.text.join(items, "\n")}
+
+A hotkey is one or more of `control`, `option`, `shift`, `command`, and a key: a letter, a digit, a sign, `f1` to `f20`, `left`, `right`, `up`, `down`, `return`, `delete`, `escape`, `tab` or `space`. It needs `control`, `option` or `command`, unless it is an F key. Two things cannot have the same one. The hotkey of `blast.show` opens blast: it can be changed, and never taken away.
+
+Commands: ${std.text.join(commands, ", ")}.
+
+## Themes
+
+A theme is a TOML file of colors, in the format of Omarchy's `colors.toml`, so a file from there works as it is.
+
+```toml
+mode = "dark"
+accent = "#e0885a"
+selection = "#3a2a24"
+muted = "#8a746a"
+background = "#1d1614"
+foreground = "#ecdcd2"
+```
+
+It needs $colors. It may also have $more, and `mode`, which is `"dark"` or `"light"`. A color is `"#rrggbb"`. The theme is used once `look.dark` or `look.light` names it, without `.toml`.
+
+blast has two of its own, each for dark and light: `blast/default`, which is how it comes, and `blast/plain`, which is gray. A file starts from the plain one. These are optional and give it more of what blast's own look has:
+
+| Name | Takes | What it is |
+| --- | --- | --- |
+${std.text.join(parts, "\n")}
+
+`theme.schema.json` beside `settings.toml` is the JSON schema for a theme.
+
+Text has to be readable: 4.5 to 1 against what is behind it, and 3 to 1 for hints and marks. blast makes a color lighter or darker until it is, and `blast config check` says which. When `foreground` and `background` are under 3 to 1, it refuses the theme.
+
+## Quicklinks
+
+`links.json` is a list. `{query}` stands for what the person types after the keyword.
+
+```json
+[
+  { "name": "Search Google", "keyword": "g", "target": "https://www.google.com/search?q={query}" },
+  { "name": "Projects", "target": "~/code" }
+]
+```
+
+`target` is an address, or a path that starts with `/` or `~`. `keyword` is optional, and no two may be the same.
+
+## Shell commands and scripts
+
+`commands.json` is a list of `{ "name", "keyword", "command" }`. The text after the keyword is `$$1` in the command.
+
+A script is an executable file in `scripts/` in any language, with Raycast's script command header:
+
+```sh
+#!/bin/sh
+# @raycast.schemaVersion 1
+# @raycast.title Free Space
+# @raycast.mode compact
+df -h / | tail -1
+```
+
+## Hooks
+
+An executable file in `hooks/EVENT/` runs after that event, for 10 seconds at most. It gets names and never contents.
+
+| Event | Its argument |
+| --- | --- |
+| `theme.changed` | The name of the theme, then `dark` or `light` |
+| `layout.saved` | The name of the layout |
+| `awake.changed` | `on` or `off` |
+| `settings.changed` | Nothing |
+
+## Commands
+
+Every command prints text, and one JSON object with `--json`: `{"ok":true,"data":...}`, or `{"ok":false,"error":{"code","what","closest","fix"}}`. It ends with 0 when it worked, 2 when it was asked wrongly, 3 when blast is not running, and else 1.
+
+| Command | |
+| --- | --- |
+| `blast search TEXT` | What search finds, with the key of each row |
+| `blast run KEY` | Does the first action of a row. `blast COMMAND` does a command |
+| `blast files TEXT` | Files by name |
+| `blast calc TEXT` | A calculation, a unit, a currency or a date |
+| `blast note TEXT` | Adds a line to the person's notes |
+| `blast status` | What blast is doing, and what is missing |
+| `blast look WHAT OUT.png` | Draws a screen (`search`), a page of the settings window (`settings.windows`), a theme (`theme.NAME`) or a plugin (`plugin.NAME`, `plugin.NAME.FUNCTION`), and shows the person nothing. `--dark`, `--light`, `--for TEXT` |
+| `blast config check` | Every mistake in the files, with its line and the fix |
+| `blast plugin check [NAME]` | The same for plugins |
+| `blast clipboard` | What is on the clipboard, if the person has allowed it |
+
+A command that ends work or removes something is refused without `--yes`.
+
+| Code | |
+| --- | --- |
+${std.text.join(codes, "\n")}
+
+## Plugins
+
+A plugin that is new, or asks for more than before, does nothing with its permissions until the person allows it in the settings window, under Extensions. Tell them so. `blast look` shows what it would show without that.
+
+${plugins_guide()}
+"""
+}

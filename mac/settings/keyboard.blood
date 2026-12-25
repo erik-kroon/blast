@@ -1,0 +1,43 @@
+/// What the keys are called on the person's own keyboard layout. A hotkey is bound by where its key sits, and the
+/// person thinks of the letter on it: `Z` is in one place on a German keyboard and in another on a French one.
+namespace blast.mac.settings
+
+/// The places of keys that type something, on any keyboard. The last is the extra key of European ones.
+priv const TYPING_KEYS: u16 = 51
+
+/// Each such key's place and what it types, in capitals. With a layout that has no Latin letters, macOS answers for the
+/// Latin one that was used last, as it does for ⌘C. Main thread.
+pub fn key_names() -> Vec<(u32, str)> needs { Run, blast.mac.base.Cf } {
+    let .Some(source) = Run.layout_source() else { return [] }
+    defer blast.mac.base.Cf.release(source)
+    let table = table_of(source)
+    let out: Vec<(u32, str)> = []
+    if table.is_empty() { return out }
+    for code in 0..TYPING_KEYS {
+        // Return, Tab and Space have names of their own.
+        if code == 36 || code == 48 || code == 49 { continue }
+        let name = typed_by(table, code)
+        if !name.is_empty() && name.byte(0) > ' ' { out.push((code.to_u32(), std.text.upper(name))) }
+    }
+    out
+}
+
+priv fn table_of(source: blast.mac.base.Ref) -> Vec<u8> needs { Run, blast.mac.base.Cf } {
+    let .Some(name) = blast.mac.base.string("TISPropertyUnicodeKeyLayoutData") else { return [] }
+    defer blast.mac.base.Cf.release(name)
+    let .Some(data) = Run.property(source, name) else { return [] }
+    let .Some(bytes) = Run.data_bytes(data) else { return [] }
+    let size = Run.data_length(data)
+    let out: Vec<u8> = Vec.filled(size, 0)
+    if size > 0 { let _ = blast.mac.base.Cf.get(mut out.items.slice_mut(0, size), bytes, size) }
+    out
+}
+
+/// What the key at `code` types with nothing held. A dead key gives its accent.
+priv fn typed_by(table: [u8], code: u16) -> str needs { Run } {
+    let (dead, count): (u32, u64) = (0, 0)
+    let out = [0u16; 8]
+    // `kUCKeyActionDisplay`, and `kUCKeyTranslateNoDeadKeysMask`.
+    if Run.translate(table, code, 3, 0, Run.keyboard().to_u32(), 1, mut dead, 8, mut count, mut out[0..8]) != 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(out[0..std.num.min(count, 8)])
+}

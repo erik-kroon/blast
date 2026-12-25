@@ -10,6 +10,20 @@ pub enum Job {
     Recall
     /// Keep what was learned.
     Save(str)
+    /// Read the person's settings and themes.
+    ReadConfig
+    /// Change the settings file, and read it again.
+    ChangeConfig(Vec<Edit>)
+    /// For the settings window.
+    Settings(SettingsJob)
+    /// Answers a command on the socket.
+    Reply { to: i32, reply: Reply }
+    /// Reads the clipboard for a command that may.
+    ReadCopied
+    /// Adds a line to the person's notes.
+    AddNote(str)
+    /// Tells the person's hooks what happened, by names.
+    Hook(blast.extend.Happened)
     /// Build the calculator, with the rates that were downloaded last.
     Reckon
     /// Download the rates of the day, then build the calculator.
@@ -54,6 +68,8 @@ pub enum Act {
     System(str)
     /// A `window.*` command, to that window or to the one in front.
     Place { id: str, on: Option<blast.windows.WindowId> }
+    /// Puts every window of a saved layout in its place.
+    Arrange(blast.windows.Layout)
     /// A `format.*` command, to that text or to what is on the clipboard. The result goes on the clipboard.
     Format { id: str, text: Option<str> }
     /// Puts text on the clipboard.
@@ -97,6 +113,17 @@ pub enum Done {
     Did { key: str, said: Result<str, Trouble> }
     /// The text is on the clipboard, and ⌘V can be pressed.
     Ready { key: str }
+    /// What the person's folder holds, or why it could not be changed.
+    Configured(Result<Config, Trouble>)
+    /// Something in that folder changed.
+    Touched
+    Settings(SettingsDone)
+    /// A command came in on the connection `to`.
+    Asked { to: i32, request: Request }
+    CopiedRead(Result<str, Trouble>)
+    Hooked(blast.extend.HookNews)
+    /// A command got its answer.
+    Answered
     Peeked(Peeked)
     Rested
     /// What came of `Act.Trash` for the row with `key`, and of `Act.PutBack`.
@@ -140,7 +167,14 @@ pub enum Lane {
 
 pub fn Job.lane(j: Job) -> Lane {
     match j {
-        .List | .Recall | .Save(_) | .Reckon | .Notes(_) => .Files
+        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) | .Notes(_) => .Files
+        .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
+        // The keychain and macOS's own questions can wait for the person.
+        .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
+        .Settings(_) | .AddNote(_) | .Hook(_) => .Files
+        .ReadCopied => .Hands
+        // Whoever asked may read slowly, and nothing else waits in this lane for long.
+        .Reply { .. } => .Net
         .Emoji(what) => if what is .Draw { .. } { .Icons } else { .Files }
         // One that reads the clipboard waits for the app that made the copy.
         .Snippets(what) => if what is .Write { .. } | .Wait { .. } { .Hands } else { .Files }
@@ -159,6 +193,12 @@ pub struct Desk {
     pub home: str
     /// Where blast keeps its own files.
     pub folder: str
+    /// The person's folder: settings, themes, scripts, plugins.
+    pub root: str
+    /// Where the plugins that come with blast are.
+    pub plugins: str = ""
+    /// This blast is a test, and asks macOS nothing about the person's Mac.
+    pub apart: bool = false
     pub gap: f64
     /// blast itself, for the one place that must not remove it.
     pub program: str = ""
@@ -167,21 +207,32 @@ pub struct Desk {
     pub bin: Option<str>
 }
 
-pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), gap, memory: blast.windows.Memory.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
+pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
+
+/// The same places, with nothing remembered.
+pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), bin: d.bin.clone() } }
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
-    blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Naps, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc,
+    blast.mac.login.Login.Live, blast.mac.login.Mac, blast.mac.typing.Permit.Live, blast.mac.typing.Mac, blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Naps, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc,
     blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, blast.procs.Kernel, blast.procs.Power, blast.procs.Apps, blast.files.Mac
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
-pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     match move job {
         .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home) }
         .Recall => .Recalled(recall(desk.folder))
         .Save(text) => .Saved(save(desk.folder, text))
+        .Reply { to, reply } => { answer_on(to, reply); .Answered }
+        .ReadCopied => .CopiedRead(try copied(blast.mac.clipboard.Board.general()))
+        .AddNote(line) => .Did { key: "note", said: try add_note(desk.folder, line) }
+        // `serve_hook` does these.
+        .Hook(_) => .Touched
+        .Settings(what) => .Settings(work_settings(move what, desk, displays))
+        .ReadConfig => .Configured(.Ok(read_config(desk.root)))
+        .ChangeConfig(edits) => .Configured(try change_config(desk.root, edits))
         .Reckon => {
             let (calculator, at) = reckon(desk.folder)
             .Reckoned { calculator, at }
@@ -256,6 +307,13 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
             let _ = try { blast.mac.access.run(id, on, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why) }
             ""
         }
+        .Arrange(layout) => {
+            let out = try { blast.mac.access.apply_layout(layout, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why) }
+            let words = [m.says() for m in out.missing]
+            for (app, why) in out.refused { words.push("$app stayed where it was: ${why.says()}") }
+            if out.moved == 0 && !words.is_empty() { fail Trouble { text: sentence(words[0]) } }
+            if words.is_empty() { "" } else { sentence(std.text.join(words, ". ")) }
+        }
         .Format { id, text } => {
             let from: str = match text { .Some(t) => t.clone(), .None => if id == "format.uuid" { "" } else { copied(board)? } }
             put(board, try { blast.clips.format(id, from)? } catch { blast.clips.Refused { why } => fail Trouble { text: sentence(why) } })?
@@ -318,6 +376,13 @@ priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { bla
     let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why) }
     for w in all.windows { if app.id == .Some(w.app.clone()) && !w.minimized { return w.id } }
     fail Trouble { text: "${app.name} has no window open here." }
+}
+
+/// Where the notes are: with what blast itself keeps, as the note screen has them.
+priv fn add_note(folder: str, line: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let notes = blast.texts.Notes.open(notes_in(folder))
+    try { notes.append(blast.texts.INBOX, line)? } catch { std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." } }
+    "Added to ${blast.texts.INBOX}"
 }
 
 /// `why` as a whole sentence.
