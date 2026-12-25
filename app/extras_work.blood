@@ -1,0 +1,117 @@
+/// The worker behind what the person adds. It reads their folder, passes asks on to the plugin host, and starts what
+/// they run. At rest there are only the two of them. While commands run, a few more stand by, and go again after.
+namespace blast
+
+/// What it hears: a job, news of the plugins, or the end of an order.
+pub enum ExtraWork { Job(ExtraJob), News(blast.extend.PluginNews), Over(u64) }
+
+priv fn as_news(move n: blast.extend.PluginNews) -> ExtraWork { .News(move n) }
+
+/// What the worker needs to know about the person's folder and blast's own programs.
+pub struct ExtraPlace {
+    pub folders: blast.extend.Folders
+    /// `blast-plugins`.
+    pub helper: str
+    pub around: blast.extend.Environment
+}
+
+/// In a test the test's folder is also the home of whatever runs.
+pub fn extra_place(at: Place) -> ExtraPlace needs { std.sys.Process } {
+    ExtraPlace { folders: blast.extend.Folders { root: at.root.clone(), home: if at.apart { at.folder.clone() } else { at.home.clone() }, shipped: at.plugins.clone() }, helper: helper_path("blast-plugins"), around: at.environment.clone() }
+}
+
+/// All that runs in a test sees only the test's folder: its home, its programs, and the files that a shell reads
+/// when it starts. So no test can reach a program or a file of the person's by name.
+pub fn test_environment(folder: str) -> blast.extend.Environment {
+    blast.extend.Environment.of([("HOME", folder.clone()), ("ZDOTDIR", folder.clone()), ("SHELL", "/bin/zsh"), ("PATH", "$folder/bin:/usr/bin:/bin:/usr/sbin:/sbin"), ("TMPDIR", folder.clone()), ("LANG", "en_US.UTF-8")])
+}
+
+/// The order that ends all of them.
+priv const ALL: u64 = std.u64.MAX
+
+/// Does what is asked until the app closes `work`. `into` is the other end of it.
+pub fn serve_extras(work: std.sync.Channel<ExtraWork>, into: std.sync.Sink<ExtraWork>, done: std.sync.Sink<Done>, at: ExtraPlace)
+    needs { blast.mac.panel.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Without them there is nothing in them, and that is all.
+    let _ = try at.folders.make()
+    let asks = std.sync.Channel.unbounded<blast.extend.PluginAsk>()
+    let stops = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let (folders, helper, around) = (at.folders.clone(), at.helper.clone(), at.around.clone())
+    let awake: Vec<(u64, blast.extend.Job)> = []
+    // What the person has allowed comes from the worker that may read the keychain.
+    let nothing = blast.extend.Grants.none()
+    scope {
+        let host = fork { blast.extend.serve_plugins(asks, into, as_news, folders, helper, nothing, around) }
+        loop {
+            let got = try { work.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let begun = do_extra(move got, asks, stops, done, at, mut awake)
+            if begun is .Some(first) && !run_orders(first, work, into, asks, stops, done, at, mut awake) { break }
+        }
+        std.sync.Channel.close(asks)
+        host.join_ok()
+    }
+    for (_, job) in move awake { job.stop() }
+    std.sync.Channel.release(move asks)
+    std.sync.Shared.release_mutex(move stops)
+}
+
+/// Does one thing. An order that was given comes back, for the workers.
+priv fn do_extra(move got: ExtraWork, asks: std.sync.Channel<blast.extend.PluginAsk>, stops: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, done: std.sync.Sink<Done>, at: ExtraPlace, mut awake: Vec<(u64, blast.extend.Job)>) -> Option<Order>
+    needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move got {
+        .News(n) => { hand_back(done, .Extra(.Plugin(prepared(move n)))); .None }
+        .Over(id) => { stops.with_mutex { mut s => s.retain { x => x != id } }; .None }
+        .Job(job) => do_extra_job(move job, asks, stops, done, at, mut awake)
+    }
+}
+
+priv fn do_extra_job(move job: ExtraJob, asks: std.sync.Channel<blast.extend.PluginAsk>, stops: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, done: std.sync.Sink<Done>, at: ExtraPlace, mut awake: Vec<(u64, blast.extend.Job)>) -> Option<Order>
+    needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Process } {
+    match move job {
+        .Start(o) => return .Some(move o)
+        .Ask(ask) => { let _ = asks.send(move ask) }
+        .StayAwake(o) => if (try blast.extend.start(o.program, at.around)) is .Ok(held) { awake.push((o.id, move held)) }
+        .Stop(id) => match awake.find_index({ a => a.0 == id }) {
+            .Some(i) => if awake.try_remove(i) is .Some((_, held)) { held.stop() }
+            .None => stops.with_mutex { mut s => s.push(id) }
+        }
+        other => hand_back(done, .Extra(work_extra(other, at.folders)))
+    }
+    .None
+}
+
+/// Serves with workers for orders beside it, until the last order is over. False when the app has closed `work`.
+priv fn run_orders(first: Order, work: std.sync.Channel<ExtraWork>, into: std.sync.Sink<ExtraWork>, asks: std.sync.Channel<blast.extend.PluginAsk>, stops: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, done: std.sync.Sink<Done>, at: ExtraPlace, mut awake: Vec<(u64, blast.extend.Job)>) -> bool
+    needs { blast.mac.panel.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let orders = std.sync.Channel.unbounded<Order>()
+    let _ = orders.send(first.clone())
+    let (left, open): (u64, bool) = (1, true)
+    let around = at.around.clone()
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..RUN_WORKERS { all.push_linear(fork { do_orders(orders, around, stops, done, into) }) }
+        while left > 0 {
+            let got = try { work.recv()? } catch { std.sync.ChannelClosed {} => { open = false; break } }
+            if got is .Over(_) { left -= 1 }
+            if do_extra(move got, asks, stops, done, at, mut awake) is .Some(next) { left += 1; let _ = orders.send(next) }
+        }
+        if !open { stops.with_mutex { mut s => s.push(ALL) } }
+        std.sync.Channel.close(orders)
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move orders)
+    open
+}
+
+priv fn do_orders(orders: std.sync.Channel<Order>, around: blast.extend.Environment, stops: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, done: std.sync.Sink<Done>, into: std.sync.Sink<ExtraWork>) needs { blast.mac.panel.Native, std.sys.Process, std.sys.Clock } {
+    serve_orders(orders, around, { id => is_stopped(stops, id) }, { move n => pass_on(move n, done, into) })
+}
+
+priv fn is_stopped(stops: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, id: u64) -> bool { stops.with_mutex { mut s => s.contains(id) || s.contains(ALL) } }
+
+/// Tells the main thread, and the worker when an order is over.
+priv fn pass_on(move n: OrderNews, done: std.sync.Sink<Done>, into: std.sync.Sink<ExtraWork>) needs { blast.mac.panel.Native } {
+    let over: Option<u64> = match n { .Over { id, .. } | .Never { id, .. } => .Some(id), _ => .None }
+    hand_back(done, .Extra(.Order(move n)))
+    if over is .Some(id) { let _ = into.try_send(.Over(id)) }
+}

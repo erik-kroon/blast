@@ -32,6 +32,20 @@ done
 echo "the stand-in has no answer to: $*" >&2; exit 3
 "#
 
+/// What `t3 --help` looks like, with these commands.
+priv fn help_with(names: [str]) -> str {
+    let out = "DESCRIPTION\n  Run it.\n\nGLOBAL FLAGS\n  --help, -h    Show help information\n\nSUBCOMMANDS\n"
+    for n in names { out.push("  $n      What it is for.  And two spaces.\n") }
+    out
+}
+
+/// This `t3` calls itself `version` and has these commands of `t3 thread`.
+priv fn is_version(d: Desk, version: str, threads: [str]) needs { std.sys.Fs } {
+    says(d, "--version", "$version\n")
+    says(d, "--help", help_with(["app", "project", "thread", "usage"]))
+    says(d, "thread --help", help_with(threads))
+}
+
 /// A desk in the folder `root`, with everything allowed. `run_engine` has to run beside it.
 priv fn desk_at(root: str) -> Desk needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let f = Folders { root: "$root/blast", home: root.clone() }
@@ -46,6 +60,7 @@ priv fn desk_at(root: str) -> Desk needs { std.sys.Fs, std.sys.Process, std.sys.
     let d = Desk { root: root.clone(), f, h: Host.new(f, ["/bin/sh", "$root/helper.sh"], Grants.none()), runs: 0, title: "", limit_ms: 10_000, news: [] }
     let _ = d.h.perform(.List)
     allow_but(mut d, "")
+    is_version(d, "t3 v1", ["list", "start", "send", "show", "settle"])
     d
 }
 
@@ -101,6 +116,11 @@ priv fn carry_on(mut d: Desk, move came: Vec<PluginNews>) -> Vec<PluginNews> nee
         for n in move came {
             match move n {
                 .Start { ticket, work } => next.append_move(d.h.perform(.Worked { ticket, answer: call_t3(d, work) }))
+                // Whoever sits at this desk says no.
+                .Asks { plugin, permission, .. } => {
+                    out.push(.NotAllowed { plugin: plugin.clone(), permission })
+                    next.append_move(d.h.perform(.Declined { plugin }))
+                }
                 other => out.push(move other)
             }
         }
@@ -142,7 +162,7 @@ priv fn pick(mut d: Desk, actions: [PluginAction], title: str) -> View needs { s
         .Run { name, with } => go(mut d, name, Input { with: with.clone() })
         .Act(act) => {
             let said = ""
-            for n in d.h.perform(.Act { plugin: "t3", act: act.clone() }) { match n { .Do { act: .Open(to), .. } => said = "opens $to", .Refused { why, .. } => said = "refused: $why", _ => {} } }
+            for n in carry(mut d, .Act { plugin: "t3", act: act.clone() }) { match n { .Do { act: .Open(to), .. } => said = "opens $to", .Refused { why, .. } => said = "refused: $why", _ => {} } }
             .Said(said)
         }
     }
@@ -181,8 +201,15 @@ priv fn rows_now(mut d: Desk) -> Option<Vec<PluginRow>> needs { std.sys.Fs, std.
     out
 }
 
-/// Each call that reached `t3` since the last look: its arguments, and after `<` its input.
+/// Each call that reached `t3` since the last look: its arguments, and after `<` its input. Questions about `t3`
+/// itself are left out.
 priv fn calls(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let all = every_call(d)
+    all.retain { c => !c.ends_with("--version") && !c.ends_with("--help") }
+    all
+}
+
+priv fn every_call(d: Desk) -> Vec<str> needs { std.sys.Fs } {
     let folder = "${d.root}/bin/calls"
     let out: Vec<str> = []
     for e in std.sys.Fs.list(folder) ?? [] {
@@ -244,6 +271,10 @@ priv fn titles_in(v: View) -> Vec<str> {
 priv fn value_in(v: View, id: str) -> str {
     for f in form_in(v).fields { if f.id == id { return f.value.clone() } }
     "there is no field $id"
+}
+priv fn options_in(v: View, id: str) -> Vec<PluginOption> {
+    for f in form_in(v).fields { if f.id == id { return f.options.clone() } }
+    []
 }
 priv fn item_called(items: [PluginItem], title: str) -> PluginItem {
     for i in items { if i.title == title { return i.clone() } }

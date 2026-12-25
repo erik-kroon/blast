@@ -1,0 +1,166 @@
+/// Long texts on the screen: what a command prints, and the pages and messages of plugins. A worker cleans a text
+/// and finds its lines, so that the main thread only keeps the parts and copies the few lines that show.
+namespace blast
+
+/// A piece of a text, and where each of its lines is in it.
+pub struct Stretch { pub text: str = "", pub lines: Vec<(u32, u32)> = [] }
+
+/// For a worker: `text` with its lines found. `code` sets it as a program's output.
+pub fn stretch_from(move text: str, code: bool) -> Stretch needs { blast.mac.panel.Native } {
+    let lines = blast.mac.panel.fold(text, code)
+    Stretch { text, lines }
+}
+
+pub struct LongText {
+    pub parts: Vec<Stretch> = []
+    /// The last line so far, which has not ended.
+    pub tail: Stretch = Stretch {}
+    /// The first line that shows.
+    pub top: u64 = 0
+    /// Stays at the end while more arrives.
+    pub follows: bool = false
+    /// The oldest lines were let go.
+    pub cut: bool = false
+    pub code: bool = false
+    lines: u64 = 0
+    bytes: u64 = 0
+}
+
+/// How much of a text is kept.
+pub const MOST_TEXT: u64 = blast.extend.TRANSCRIPT_BYTES
+/// Small parts are joined up to this, or a program that prints a line a second would leave thousands of them.
+priv const JOINED: u64 = 16_384
+
+pub fn LongText.of(move part: Stretch, code: bool) -> LongText {
+    let t = LongText { code }
+    t.add(move part)
+    t
+}
+
+pub fn LongText.len(t: LongText) -> u64 { t.lines + t.tail.lines.len() }
+
+/// Adds whole lines at the end, and lets go of the oldest once there are too many.
+pub fn LongText.add(mut t: LongText, move part: Stretch) {
+    if part.lines.is_empty() { return }
+    t.lines += part.lines.len()
+    t.bytes += part.text.len()
+    let last = t.parts.len()
+    if last > 0 && t.parts[last - 1].text.len() + part.text.len() < JOINED {
+        let from = t.parts[last - 1].text.len().to_u32()
+        t.parts[last - 1].text.push(part.text)
+        for l in part.lines { t.parts[last - 1].lines.push((l.0 + from, l.1 + from)) }
+    } else { t.parts.push(move part) }
+    while t.bytes > MOST_TEXT && t.parts.len() > 1 {
+        let .Some(gone) = t.parts.try_remove(0) else { break }
+        t.bytes -= gone.text.len()
+        t.lines -= gone.lines.len()
+        // What the person reads stays where it is, as long as it is there.
+        t.top -= std.num.min(t.top, gone.lines.len())
+        t.cut = true
+    }
+}
+
+/// Moves by `by` lines in a window of `room` of them.
+pub fn LongText.scroll(mut t: LongText, by: i64, room: u64) {
+    let end = t.end(room)
+    let from = if t.follows { end } else { std.num.min(t.top, end) }
+    t.top = std.num.clamp(from.to_i64() + by, 0, end.to_i64()).to_u64()
+    // Back at the end, it goes on with what arrives.
+    t.follows = by > 0 && t.top == end
+}
+
+priv fn LongText.end(t: LongText, room: u64) -> u64 { t.len() - std.num.min(t.len(), room) }
+
+/// The `room` lines that show.
+pub fn LongText.paper(t: LongText, room: u64) -> blast.mac.panel.Paper {
+    let end = t.end(room)
+    let before = if t.follows { end } else { std.num.min(t.top, end) }
+    let lines: Vec<str> = Vec.with_capacity(room)
+    let from: u64 = 0
+    for p in t.parts {
+        if lines.len() == room { break }
+        lines_from(p, from, before, room, mut lines)
+        from += p.lines.len()
+    }
+    lines_from(t.tail, from, before, room, mut lines)
+    blast.mac.panel.Paper { lines: move lines, before, of: t.len(), code: t.code }
+}
+
+/// The lines of `p`, whose first is line `from` of the text, that are at `before` or after it.
+priv fn lines_from(p: Stretch, from: u64, before: u64, room: u64, mut out: Vec<str>) {
+    if from + p.lines.len() <= before { return }
+    for i in before - std.num.min(before, from)..p.lines.len() {
+        if out.len() == room { return }
+        out.push(spaced(p.text, p.lines[i].0.to_u64(), p.lines[i].1.to_u64()))
+    }
+}
+
+/// One line, with spaces where a tab would be.
+priv fn spaced(text: str, from: u64, to: u64) -> str {
+    let part: str = text[from..to].clone()
+    if !part.contains("\t") { return part }
+    let (out, column): (str, u64) = ("", 0)
+    for piece in part.split("\t") {
+        out.push(piece)
+        column += std.text.grapheme_count(piece)
+        let next = column + 8 - column % 8
+        while column < next { out.push(" "); column += 1 }
+    }
+    // The last piece had no tab after it.
+    out.trim_end()
+}
+
+/// All that is kept of it, as it was written.
+pub fn LongText.whole(t: LongText) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.bytes + t.tail.text.len())
+    for p in t.parts { out.push_str(p.text) }
+    out.push_str(t.tail.text)
+    out.to_str() ?? ""
+}
+
+// ---- text that somebody else wrote
+
+/// `text` with nothing in it but what can be read: no terminal codes, no other control characters, and none that
+/// turn the text beside them around.
+pub fn plain_text(move text: str) -> str {
+    let bytes: [u8] = text
+    if !bytes.any({ b => b < 32 && b != '\n' && b != '\t' || b >= 127 }) { return text }
+    let plain = blast.extend.without_codes(text)
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    let i: u64 = 0
+    while i < plain.len() {
+        let b = plain.byte(i)
+        if b == 8 {
+            // `man` prints a bold letter as the letter, a step back, and the letter again.
+            let n = out.len()
+            while n > 0 && out.view_of()[n - 1] & 0xc0 == 0x80 { n -= 1 }
+            if n > 0 && out.view_of()[n - 1] != '\n' { out.truncate(n - 1) }
+            i += 1
+            continue
+        }
+        if b < 32 && b != '\n' && b != '\t' || b == 127 { i += 1; continue }
+        // U+0080 to U+009F are controls too.
+        if b == 0xc2 && i + 1 < plain.len() && plain.byte(i + 1) < 0xa0 { i += 2; continue }
+        if b == 0xe2 && i + 2 < plain.len() && turns(plain.byte(i + 1), plain.byte(i + 2)) { i += 3; continue }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// U+202A to U+202E and U+2066 to U+2069, by their last two bytes.
+priv fn turns(b: u8, c: u8) -> bool { b == 0x80 && c >= 0xaa && c <= 0xae || b == 0x81 && c >= 0xa6 && c <= 0xa9 }
+
+/// The same on one line, for a row, a title or a question. `most` bytes of it, and then an ellipsis.
+pub fn on_one_line(text: str, most: u64 = 400) -> str {
+    let all = text.len() <= most * 2
+    let start: str = if all { text.clone() } else { text[..text.floor_char_boundary(most * 2)].clone() }
+    let out = ""
+    for word in plain_text(start).replace("\t", " ").replace("\n", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if out.len() <= most && all { return out }
+    "${out[..out.floor_char_boundary(std.num.min(out.len(), most))].trim_end()}…"
+}

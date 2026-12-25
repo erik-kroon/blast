@@ -1,0 +1,90 @@
+/// Long texts: where lines are broken, how much of one shows, and what the wheel and VoiceOver make of it.
+namespace blast.mac.panel
+
+priv fn folded(text: str, code: bool) -> Vec<str> needs { Native } { [text[p.0.to_u64()..p.1.to_u64()].clone() for p in fold(text, code)] }
+
+test "a text is broken at its own ends, and an empty line stays one" {
+    provide { Native } {
+        for code in [true, false] {
+            assert folded("a\n\nb c\n", code) == ["a", "", "b c"]
+            assert folded("", code) == [] && folded("x", code) == ["x"] && folded("\n\n", code) == ["", ""]
+        }
+    }
+}
+
+test "a line that is too wide goes on below, and nothing of it is lost" {
+    provide { Native } {
+        for text in [std.text.repeat("x", 1000), std.text.repeat("wide 漢字 é 🎉 ", 60), std.text.repeat("some words to read ", 40), std.text.repeat("\ta", 200)] {
+            for code in [true, false] {
+                let parts = folded(text, code)
+                assert parts.len() > 1 && std.text.join(parts, "") == text
+                let s = new_setter()
+                // Drawn, a tab stands for up to eight spaces.
+                for p in parts { if !p.contains("\t") { assert one_line(mut s, p.trim_end(), paper_face(code)).width <= PAPER.w } }
+                free_setter(move s)
+            }
+        }
+    }
+}
+
+test "a hundred thousand short lines are broken without a wait" {
+    provide { Native } {
+        let text = std.text.repeat("a line that a program prints\n", 100_000)
+        let from = std.perf.now_ns()
+        assert fold(text, true).len() == 100_000
+        // Measuring each would take over a second.
+        assert std.perf.now_ns() - from < 700_000_000
+    }
+}
+
+priv fn read_out(lines: u64, before: u64, facts: u64) -> View {
+    View {
+        reading: .Some(Reading { title: "ls", paper: Paper { lines: ["line ${before + i}" for i in 0..std.num.min(lines, reading_lines(facts))], before, of: lines, code: true }, facts: [Fact { name: "Fact $i", value: "x" } for i in 0..facts] })
+        count: "Ended well", actions: [Action { title: "Run Again", keys: "↵" }, Action { title: "Copy", keys: "" }]
+        groups: [Group { title: "", items: [Item { row: blast.core.Row { kind: .Script, key: "script:x", title: "ls" }, icon: .Color(0) }] }]
+    }
+}
+
+test "something to read has no text box and no rows, and its lines stay between the bars" {
+    provide { Native } {
+        for facts in [0u64, 3, 6] {
+            let page = page_of(read_out(100, 0, facts), Scroll {})
+            assert !page.spots.any({ s => s.1 is .Item(_) }) && page.spots.any({ s => s.1 is .Menu })
+            let bottom = PAPER.y + PAPER.h - facts_tall(facts)
+            assert page.paper.y >= PAPER.y && page.paper.y + page.paper.h <= bottom
+        }
+        assert reading_lines(0) == 19 && reading_lines(6) >= 14
+        // The menu lies over the text, with an action that has no key.
+        let v = read_out(100, 0, 0)
+        v.menu = .Some(1)
+        assert page_of(v, Scroll {}).spots.any({ s => s.1 is .Action(1) })
+    }
+}
+
+test "the bar at the edge says how far down the text is, and is there only when some is left out" {
+    provide { Native } {
+        let tops: Vec<f64> = []
+        for before in [0u64, 40, 81] {
+            for m in page_of(read_out(100, before, 0), Scroll {}).marks { if m is .Box { at, tint: .Hint, .. } { tops.push(at.y); assert at.y >= PAPER.y && at.y + at.h <= PAPER.y + PAPER.h } }
+        }
+        assert tops.len() == 3 && tops[0] < tops[1] && tops[1] < tops[2]
+        assert !page_of(read_out(19, 0, 0), Scroll {}).marks.any({ m => m is .Box { tint: .Hint, .. } })
+    }
+}
+
+test "VoiceOver hears what is read and how it ended" {
+    assert spoken_pick(read_out(3, 0, 0)) == "ls, Ended well"
+    let none = read_out(0, 0, 0)
+    none.empty = "Nothing yet"
+    assert spoken_pick(none) == "ls, Nothing yet"
+}
+
+test "a long text above a form's fields shows eight lines, and leaves the fields where they can be seen" {
+    provide { Native } {
+        let f = Form { id: "a", title: "Answer", paper: .Some(Paper { lines: ["l$i" for i in 0..FORM_LINES], of: 400 }), fields: [Field { id: "t", title: "Your answer", kind: .Area }], buttons: [] }
+        let v = View { form: .Some(f) }
+        let page = page_of(v, Scroll {})
+        assert page.reach == 0.0 && page.boxes.len() == 1 && page.boxes[0].1.y > page.paper.y + page.paper.h
+        assert page.boxes[0].1.h >= 100.0
+    }
+}

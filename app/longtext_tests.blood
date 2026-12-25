@@ -1,0 +1,79 @@
+/// Long texts: how much of one is kept, which lines show, and what is taken out of text that somebody else wrote.
+namespace blast
+
+/// `n` lines called `NAME 0` and up, already folded.
+priv fn stretch(name: str, n: u64) -> Stretch {
+    let s = Stretch {}
+    for i in 0..n {
+        let from = s.text.len().to_u32()
+        s.text.push("$name $i")
+        s.lines.push((from, s.text.len().to_u32()))
+        s.text.push("\n")
+    }
+    s
+}
+
+test "the lines that show follow the end until the person scrolls up, and again once they are back" {
+    let t = LongText { follows: true, code: true }
+    t.add(stretch("a", 30))
+    assert t.paper(10).before == 20 && t.paper(10).lines[9] == "a 29" && t.paper(10).of == 30
+    t.scroll(-5, 10)
+    t.add(stretch("b", 30))
+    assert t.paper(10).before == 15 && t.paper(10).lines[0] == "a 15"
+    t.scroll(1000, 10)
+    assert t.paper(10).before == 50
+    t.add(stretch("c", 5))
+    assert t.paper(10).lines[9] == "c 4"
+    t.scroll(-1000, 10)
+    assert t.paper(10).before == 0 && t.paper(10).lines[0] == "a 0"
+}
+
+test "a short text cannot be scrolled, and an empty one shows nothing" {
+    let t = LongText.of(stretch("a", 3), false)
+    for by in [1i64, -1, 100] { t.scroll(by, 10); assert t.paper(10).before == 0 && t.paper(10).lines.len() == 3 }
+    assert LongText {}.paper(10).lines.is_empty() && LongText {}.len() == 0
+}
+
+test "the last line shows before it has ended, and is replaced as it grows" {
+    let t = LongText { follows: true, code: true }
+    t.add(stretch("a", 2))
+    for part in ["10%", "10% 20%"] {
+        t.tail = Stretch { text: part.clone(), lines: [(0, part.len().to_u32())] }
+        assert t.paper(5).lines == ["a 0", "a 1", part.clone()]
+    }
+    assert t.whole() == "a 0\na 1\n10% 20%"
+}
+
+test "only the newest megabyte is kept, and what the person reads stays in its place" {
+    let t = LongText { code: true }
+    let one = Stretch { text: "${std.text.repeat("x", 1023)}\n", lines: [(0, 1023)] }
+    for _ in 0..1000u64 { t.add(one.clone()) }
+    t.top = 900
+    assert !t.cut
+    let line = t.top
+    for _ in 0..500u64 { t.add(one.clone()) }
+    assert t.cut && t.bytes <= MOST_TEXT && t.lines == t.bytes / 1024
+    assert t.top == line - (1500 - t.lines)
+    // Lines that come one by one do not leave a part each.
+    assert t.parts.len() < 200
+}
+
+test "tabs line up as in a terminal" {
+    let t = LongText.of(Stretch { text: "a\tb\tc\n12345678\tx\n\ty\n", lines: [(0, 5), (6, 16), (17, 19)] }, true)
+    assert t.paper(9).lines == ["a       b       c", "12345678        x", "        y"]
+    assert t.whole().contains("a\tb")
+}
+
+test "what cannot be read is taken out, and everything else stays" {
+    for (text, want) in [
+        ("\u{1b}[31mred\u{1b}[0m", "red"), ("10%\r20%\n", "20%\n"), ("a\r\nb", "a\nb"), ("N\u{8}NA\u{8}A", "NA"), ("é\u{8}é", "é"), ("bell\u{7}\u{0}!", "bell!")
+        ("a\u{202e}b\u{2066}c", "abc"), ("tab\tkept\n", "tab\tkept\n"), ("漢字 é 🎉 “x”…", "漢字 é 🎉 “x”…"), ("a\u{9b}31mb", "a31mb"), ("plain", "plain")
+    ] { assert plain_text(text.clone()) == want }
+}
+
+test "a title is one line, however it was written" {
+    assert on_one_line("a\n\n  b\tc ") == "a b c" && on_one_line("") == "" && on_one_line("\u{1b}[1mbold\u{1b}[0m\nx") == "bold x"
+    let long = on_one_line(std.text.repeat("é ", 1000), 50)
+    assert long.len() <= 53 && long.ends_with("…")
+    assert on_one_line("exactly", 7) == "exactly"
+}
