@@ -1,0 +1,45 @@
+/// An amount alone, in the person's own money and units.
+namespace blast
+
+priv fn counting(settings: str, currency: str, metric: bool) -> Blast {
+    let b = ready()
+    let rates = try blast.calc.Rates.parse("{\"date\":\"2027-01-15\",\"eur\":{\"usd\":2,\"gbp\":0.5,\"sek\":10}}")
+    let made = match move rates { .Ok(r) => blast.calc.Calculator.new(blast.calc.Zones.utc(), .Some(r)), .Err(_) => blast.calc.Calculator.new(blast.calc.Zones.utc()) }
+    b.land(.Reckoned { calculator: move made, at: 1_800_000_000, local: blast.mac.apps.Region { currency: currency.clone(), metric } })
+    b.wear(settings_from(settings))
+    b
+}
+
+priv fn says(b: Blast, query: str) -> str { match b.counted(query) { .Some(a) => a.text.clone(), .None => "" } }
+
+test "an amount alone shows in what the Mac's region uses" {
+    let b = counting("", "eur", true)
+    for (query, want) in [("120 usd", "60.00 eur"), ("$$120", "60.00 eur"), ("5 dollars", "2.50 eur"), ("£1", "2.00 eur"), ("5 miles", "8.04672 km"), ("72 f", "22.222222 °C"), ("50 °F", "10 °C"), ("50 fahrenheit", "10 °C"), ("10 in", "25.4 cm")] { assert says(b, query) == want }
+    let c = counting("", "usd", false)
+    for (query, want) in [("10 eur", "20.00 usd"), ("100 km", "62.137119 mi"), ("20 c", "68 °F"), ("2 kg", "4.409245 lb")] { assert says(c, query) == want }
+}
+
+test "what is in the person's own way already, and what is no amount, gets no answer, as before" {
+    let b = counting("", "eur", true)
+    for query in ["12 eur", "€12", "5 km", "20 c", "7", "miles", "usd", "5 miles away", "calculator", "2 legit", "-", "1.2.3.x", ""] { assert says(b, query) == "" }
+    // A question that says what it wants is answered as it is asked.
+    assert says(b, "120 usd to gbp") == "30.00 gbp" && says(b, "5 miles in ft") == "26,400 ft" && says(b, "2 + 2") == "4"
+}
+
+test "the person's own word goes before the region's, for money and for units each by itself" {
+    let b = counting("[calculator]\ncurrency = \"sek\"\n", "eur", true)
+    assert says(b, "2 usd") == "10.00 sek" && says(b, "5 miles") == "8.04672 km"
+    let c = counting("[calculator]\nunits = \"imperial\"\n", "eur", true)
+    assert says(c, "2 usd") == "1.00 eur" && says(c, "8 km") == "4.97097 mi" && says(c, "5 miles") == ""
+    // A region without a currency leaves the amount alone.
+    assert says(counting("", "", true), "2 usd") == ""
+    assert faults_of("[calculator]\ncurrency = \"euros\"\nunits = \"both\"\n") == ["bad-value:2", "bad-value:3"]
+    for m in OFFERED_MONEY { assert is_currency(m.0) }
+}
+
+test "the region of this Mac is read without asking anybody" {
+    provide { blast.mac.apps.RegionSys, blast.mac.base.Cf } {
+        let here = blast.mac.apps.own_region()
+        assert here.currency.is_empty() || here.currency.len() == 3 && here.currency == std.text.lower(here.currency)
+    }
+}

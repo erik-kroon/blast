@@ -1,0 +1,120 @@
+/// Two kinds of command come by the dozen: window positions and text formats. Search shows those that the person uses,
+/// and one row stands for the rest and opens their list. The exact name of one still finds it.
+namespace blast
+
+@derive(Copy, Eq)
+pub enum Shelf { Positions, Formats }
+
+/// The row for each: its command, its name with an ellipsis for what opens, and other words that find it.
+pub const SHELVES: [(str, Shelf, str, str); 2] = [
+    ("open.positions", .Positions, "Window Positions", "window move resize arrange tile snap half third fourth quarter")
+    ("open.formats", .Formats, "Text Formats", "format clipboard convert change case json base64 encode decode uuid")
+]
+
+pub fn Shelf.id(s: Shelf) -> str { match s { .Positions => "open.positions", .Formats => "open.formats" } }
+pub fn Shelf.title(s: Shelf) -> str { match s { .Positions => "Window Positions", .Formats => "Text Formats" } }
+pub fn shelf_called(id: str) -> Option<Shelf> { match SHELVES.find_index({ s => s.0 == id }) { .Some(i) => .Some(SHELVES[i].1), .None => .None } }
+
+/// The shelf that a command is on.
+pub fn shelf_of(c: blast.core.Command) -> Option<Shelf> { match c.does { .Place => .Some(.Positions), .Format => .Some(.Formats), _ => .None } }
+
+/// Which commands of a shelf search shows.
+@derive(Copy, Eq)
+pub enum Shown { Used, All }
+
+pub fn Settings.shows_of(s: Settings, shelf: Shelf) -> Shown { match shelf { .Positions => s.positions, .Formats => s.formats } }
+
+/// The commands that stand for a shelf.
+pub fn shelf_commands() -> Vec<blast.core.Command> { [blast.core.Command { id: s.0.clone(), title: "${s.2}…", words: s.3.clone(), does: .Own, takes: .Nothing, asks: false } for s in SHELVES] }
+
+/// Whether the person has made the command with `key` their own: by a hotkey, an alias, a name, a pin, or by using it.
+pub fn Blast.is_in_use(b: Blast, key: str) -> bool {
+    !b.settings.keys_of(key).is_empty() || b.settings.alias_of(key) is .Some(_) || b.settings.change_of(key) is .Some(_) || b.pinned_as(key) is .Some(_) || b.is_learned(blast.find.Query.new(""), key)
+}
+
+/// Works out which commands nobody uses. Their number and the ways of the person change seldom, and search asks for
+/// each of them at every key.
+pub fn Blast.sort_shelves(mut b: Blast) {
+    let out: Vec<Option<Shelf>> = Vec.with_capacity(b.commands.len())
+    for c in b.commands { out.push(match shelf_of(c) { .Some(s) if b.settings.shows_of(s) == .Used && !b.is_in_use(blast.core.key_of(.Command, c.id)) => .Some(s), _ => .None }) }
+    b.unused = move out
+}
+
+/// Puts the row of a shelf where the first of its unused commands was, and takes those out. One alone stays: a row that
+/// leads to one other says less than that one.
+pub fn Blast.gather(b: Blast, mut hits: Vec<blast.core.Hit>) {
+    for (_, shelf, _, _) in SHELVES {
+        let unused: Vec<u64> = []
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.kind == .Command && b.unused[h.at.to_u64()] == .Some(shelf) && !blast.find.is_named(h.score) { unused.push(i) }
+        }
+        if unused.len() < 2 { continue }
+        let own = b.commands.find_index({ c => c.id == shelf.id() }) ?? 0
+        let first = unused[0]
+        // Its own name may have found it higher up already.
+        let above = hits[..first].any({ h => h.kind == .Command && h.at.to_u64() == own })
+        let kept: Vec<blast.core.Hit> = Vec.with_capacity(hits.len())
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if i == first && !above { kept.push(blast.core.Hit { at: own.to_u32(), ..h }) }
+            if h.kind == .Command && h.at.to_u64() == own && !(above && i < first) || unused.contains(i) { continue }
+            kept.push(h)
+        }
+        hits = move kept
+    }
+}
+
+
+/// The list that shows, and what was typed when it opened.
+@derive(Eq)
+pub struct OnShelf { pub shelf: Shelf, pub from: str = "" }
+
+/// Opens the list of a shelf. What was typed goes along when something on the shelf answers it.
+pub fn Blast.open_shelf(mut b: Blast, shelf: Shelf) {
+    if !b.is_open() { b.apply(.Hotkey) }
+    let typed: str = if b.on(.Search) { b.query_now() ?? "" } else { b.apply(.Go { screen: .Search }); "" }
+    b.shelf = .Some(OnShelf { shelf, from: typed.clone() })
+    let fits = !typed.trim_view().is_empty() && !b.on_shelf(shelf, typed).is_empty()
+    b.apply(.Typed { text: if fits { typed } else { "" } })
+}
+
+/// One step back, to the search as it was.
+pub fn Blast.leave_shelf(mut b: Blast) -> bool {
+    let .Some(s) = std.mem.take(mut b.shelf) else { return false }
+    b.apply(.Typed { text: s.from })
+    b.pick(blast.core.key_of(.Command, s.shelf.id()))
+    true
+}
+
+/// The commands of a shelf that answer `query`, or all of them.
+priv fn Blast.on_shelf(b: Blast, shelf: Shelf, query: str) -> Vec<Line> {
+    let all = [b.line_for(blast.core.key_of(.Command, c.id)) for c in b.commands if shelf_of(c) == .Some(shelf)]
+    let lines: Vec<Line> = if query.trim_view().is_empty() { all } else if !b.settings.find_commands { matching(all, query) } else {
+        [b.line_for(blast.core.key_of(.Command, b.commands[h.at.to_u64()].id)) for h in b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS) if h.kind == .Command && shelf_of(b.commands[h.at.to_u64()]) == .Some(shelf)]
+    }
+    // All of them are commands here, so saying so tells nothing.
+    for l in mut lines { if !l.keys { l.row.side = "" } }
+    lines
+}
+
+/// The list of a shelf. With `app`, a window of that app is what moves.
+pub fn Blast.fill_shelf(b: Blast, shelf: Shelf, query: str, app: str) -> Page {
+    let lines = b.on_shelf(shelf, query)
+    let n = lines.len()
+    let (one, hint, heading): (str, str, str) = match shelf { .Positions => ("position", "Where to", "Positions"), .Formats => ("format", "Format", "Formats") }
+    Page {
+        crumb: if app.is_empty() { shelf.title() } else { "Move $app" }, hint
+        sections: [Section { title: if n == 0 { "No $one is called “$query”" } else { heading }, lines: move lines }]
+        count: if n == 1 { "1 $one" } else { "$n ${one}s" }
+    }
+}
+
+// ---- in Settings
+
+pub fn Blast.shelves_group(b: Blast) -> blast.mac.settings.Group {
+    group("Commands that come by the dozen", [
+        b.choice("search", "positions", "Window positions", "The others are behind one row, and their exact names find them.", true)
+        b.choice("search", "formats", "Text formats", "", true)
+    ])
+}

@@ -1,0 +1,87 @@
+/// Apps in which the hotkeys rest, how processes are sorted first, and the last word of a plugin.
+namespace blast
+
+test "the hotkeys rest while one of the person's apps is in front, and work again after it" {
+    let b = ready()
+    b.wear(settings_from("[hotkeys]\nnot_in = [\"com.test.Game\"]\n"))
+    b.config.rebind = false
+    for (app, binds, changes) in [("com.test.Editor", true, false), ("com.test.Game", false, true), ("com.test.Game", false, false), ("com.test.Editor", true, true)] {
+        let _ = b.hear(.Front(app.clone()))
+        assert b.may_bind() == binds && b.config.rebind == changes
+        b.config.rebind = false
+    }
+    let _ = b.hear(.Front("com.test.Game"))
+    b.config.rebind = false
+    // Taken off the list while it is in front.
+    b.wear(Settings.new())
+    assert b.may_bind() && b.config.rebind
+}
+
+test "without such an app nothing about the front app matters" {
+    let b = ready()
+    b.config.rebind = false
+    let _ = b.hear(.Front("com.test.Game"))
+    assert b.may_bind() && !b.config.rebind && !b.is_open()
+}
+
+test "an app is chosen with the picker, and taken off again" {
+    let b = at_page("hotkeys")
+    b.apps[0].id = .Some("com.test.Pen")
+    does(mut b, .Pressed("more"))
+    assert page_ids(b).contains("rest-add")
+    does(mut b, .Picked { id: "rest-add", path: "/Pen.app" })
+    assert edits(mut b) == ["hotkeys/not_in=[\"com.test.Pen\"]"]
+    b.settings.not_in = ["com.test.Pen"]
+    does(mut b, .Pressed("rest-drop:com.test.Pen"))
+    assert edits(mut b) == ["hotkeys/not_in="]
+}
+
+test "processes come in the person's order first, and the key still turns it round" {
+    for (word, first) in [("cpu", blast.procs.Order.Cpu), ("memory", .Memory)] {
+        let b = ready()
+        b.wear(settings_from("[processes]\nfirst = \"$word\"\n"))
+        for _ in 0..2u64 {
+            b.apply(.Go { screen: .Processes })
+            assert b.procs.order == first
+            b.apply(.Go { screen: .Search })
+        }
+    }
+}
+
+test "the last word of a plugin goes away by itself, and blast with it" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        b.run_plugin("demo", "Fruit List", "list", blast.extend.Input {}, [])
+        let (run, _, _) = asked_run(mut b)
+        gives(mut b, run, "{ \"done\": \"Started in src\" }")
+        assert b.view().empty == "Started in src" && b.nap() is .Some(s) && s > 1.4 && s < 1.6
+        b.now += 1_400_000_000
+        b.tick()
+        assert b.is_open()
+        b.now += 200_000_000
+        b.tick()
+        assert !b.is_open()
+    }
+}
+
+test "it stays for whoever does something with it, and a failure stays until the person leaves" {
+    provide { blast.mac.panel.Native } {
+        for key in [blast.mac.panel.Input.Held("⌘"), .Chord("⌘K"), .Chord("⌘C")] {
+            let b = with_demo("")
+            b.run_plugin("demo", "Fruit List", "list", blast.extend.Input {}, [])
+            let (run, _, _) = asked_run(mut b)
+            gives(mut b, run, "{ \"done\": \"Started in src\" }")
+            let _ = b.hear(key)
+            b.now += 9_000_000_000
+            b.tick()
+            assert b.is_open()
+        }
+        let c = with_demo("")
+        c.run_plugin("demo", "Fruit List", "list", blast.extend.Input {}, [])
+        let (run, _, _) = asked_run(mut c)
+        hear_news(mut c, .Failed { run, plugin: "demo", why: "Error: No fruit" })
+        c.now += 9_000_000_000
+        c.tick()
+        assert c.is_open() && c.view().reading is .Some(_)
+    }
+}

@@ -1,0 +1,99 @@
+/// Where the text goes when nothing is called that.
+namespace blast
+
+priv fn agents() -> blast.extend.Plugin {
+    let read = blast.extend.read_manifest("t3", "plugin.json", r#"{ "blast": 1, "name": "T3 Code", "commands": [{ "run": "start", "title": "Start an Agent", "text": "What should the agent do?" }], "permissions": ["run:t3", "folder"] }"#).0
+    assert read is .Some(_)
+    read ?? demo()
+}
+
+/// What the person allowed, as the settings window would have kept it.
+priv fn granted(allowed: [str]) -> blast.extend.Grants {
+    provide { std.sys.MemFs } {
+        let g = blast.extend.Grants.none()
+        try { g.allow(agents(), allowed, blast.extend.Folders { root: "/r", home: "/h" }, "0123456789abcdef0123456789abcdef")? } catch { std.sys.IoError { .. } => assert false }
+        g
+    }
+}
+
+/// blast with a quicklink that takes text, the T3 plugin, and what the person allowed it.
+priv fn at_a_loss(settings: str, allowed: [str]) -> Blast needs { blast.mac.panel.Native } {
+    let b = ready()
+    let links: Vec<blast.extend.Link> = [blast.extend.Link { name: "Google", keyword: "g", target: "https://www.google.com/search?q={query}" }, blast.extend.Link { name: "Docs", keyword: "", target: "https://example.com" }]
+    b.land(.Extra(.Found(Added { links: links.clone(), saved: [], scripts: [], faults: [], history: [] })))
+    hear_news(mut b, .Listed { plugins: [agents()], faults: [] })
+    b.land_settings(.Facts(Facts { links, plugins: [PluginFacts { id: "t3", name: "T3 Code", detail: "", asks: ["run:t3", "folder"] }] }))
+    b.land(.Settings(.Permits(Permits { grants: granted(allowed) })))
+    b.wear(settings_from(settings))
+    open_it(mut b)
+    b.land(.Seen { opening: b.opening, seen: seen_with(.None, .None), offers: [] })
+    b.jobs = []
+    b
+}
+
+priv fn rows_for_words(mut b: Blast, text: str) -> Vec<str> {
+    type_text(mut b, text)
+    [r.key.clone() for r in b.page.rows()]
+}
+
+const ALL_ON: str = "[nothing]\nweb = \"Google\"\nagent = true\n"
+
+test "each way on shows only when it is on, and only when nothing is found" {
+    provide { blast.mac.panel.Native } {
+        let files = "cmd:$ON_IN_FILES"
+        for (settings, want) in [("", [files.clone()].to_vec()), ("[nothing]\nweb = \"Google\"\n", ["link:Google", files.clone()].to_vec()), ("[nothing]\nfiles = false\n", []), ("[nothing]\nagent = true\n", [files.clone(), "plugin:t3.start"].to_vec()), (ALL_ON, ["link:Google", files.clone(), "plugin:t3.start"].to_vec())] {
+            let b = at_a_loss(settings, ["run:t3"])
+            assert rows_for_words(mut b, "zqx vv") == want
+            // What is found needs no other way, and keeps the one into files.
+            let found = rows_for_words(mut b, "sketch")
+            assert found[0] == "app:com.test.Sketch" && found.contains(files) && !found.contains("plugin:t3.start")
+        }
+    }
+}
+
+test "nothing leaves blast before Return, and then it is exactly the text" {
+    provide { blast.mac.panel.Native } {
+        let b = at_a_loss(ALL_ON, ["run:t3"])
+        let _ = rows_for_words(mut b, "how to tie & knot")
+        assert acts(b).is_empty() && asks(mut b).is_empty() && b.picked() is .Some(l) && l.row.title == "Google" && l.row.detail == "how to tie & knot"
+        hit(mut b, .Return)
+        assert acts(b) == ["open https://www.google.com/search?q=how%20to%20tie%20%26%20knot"] && saves(b).is_empty()
+        let c = at_a_loss("[nothing]\nfiles = false\nagent = true\n", ["run:t3"])
+        let _ = rows_for_words(mut c, "zqx vv")
+        hit(mut c, .Return)
+        let (_, name, input) = asked_run(mut c)
+        // It opens the form of the plugin, which sends nothing by itself.
+        assert name == "start" && input.query == "zqx vv"
+    }
+}
+
+test "an agent is offered only once the plugin is there and allowed, and a link only while it exists" {
+    provide { blast.mac.panel.Native } {
+        assert !rows_for_words(mut at_a_loss(ALL_ON, []), "zqx vv").contains("plugin:t3.start")
+        assert !rows_for_words(mut at_a_loss(ALL_ON, ["folder"]), "zqx vv").contains("plugin:t3.start")
+        // Docs has no place for the text.
+        for name in ["Docs", "Gone"] { assert !rows_for_words(mut at_a_loss("[nothing]\nweb = \"$name\"\n", []), "zqx vv").any({ k => k.starts_with("link:") }) }
+    }
+}
+
+test "an engine that is picked in Settings becomes a quicklink, and one that is there does not come twice" {
+    let b = at_page("search")
+    b.room.facts.links = [blast.extend.Link { name: "Google", keyword: "g", target: "https://www.google.com/search?q={query}" }]
+    let all = [o.1.clone() for o in b.choices("nothing", "web")]
+    assert all == ["Don’t", "Google", "DuckDuckGo", "Bing", "Kagi", "Ecosia"]
+    does(mut b, .Chosen { id: "set:nothing.web", at: 2 })
+    assert b.jobs.any({ j => j is .Settings(.AddLink(l)) && l.name == "DuckDuckGo" && l.takes_text() }) && edits(mut b) == ["nothing/web=\"DuckDuckGo\""]
+    does(mut b, .Chosen { id: "set:nothing.web", at: 1 })
+    assert !b.jobs.any({ j => j is .Settings(.AddLink(_)) })
+    b.settings.nothing_web = "Gone"
+    assert said_there(b) == ["You have no quicklink called “Gone” with a place for the text."]
+}
+
+test "the check names a quicklink that is not there, with its line" {
+    let links = [blast.extend.Link { name: "Google", keyword: "", target: "https://g/?q={query}" }, blast.extend.Link { name: "Docs", keyword: "", target: "https://d" }]
+    assert engine_fault("s", "[nothing]\nweb = \"Google\"\n", links) is .None && engine_fault("s", "", links) is .None
+    assert engine_fault("s", "[look]\nrows = \"compact\"\n[nothing]\nweb = \"Gogle\"\n", links) is .Some(f) && f.line == 4 && f.closest == .Some("Google") && f.code == "unknown-link"
+    assert engine_fault("s", "[nothing]\nweb = \"Docs\"\n", links) is .Some(_)
+    // Whoever has no quicklink yet is told how to get one, and not to pick from nothing.
+    assert engine_fault("s", "[nothing]\nweb = \"Google\"\n", []) is .Some(g) && !g.fix.contains("Use one of") && g.fix.contains("links.json")
+}

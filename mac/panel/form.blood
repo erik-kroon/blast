@@ -37,8 +37,8 @@ priv struct Slot { label: blast.mac.base.Rect, at: blast.mac.base.Rect, chips: V
 /// A form without its scrolling: how tall it is, and where each field goes from its top.
 priv struct Fitting { slots: Vec<Slot>, note: blast.mac.base.Rect, tall: f64, beside: bool }
 
-/// `text` is how much room the words above the fields take.
-priv fn fit_form(f: Form, mut s: Setter, text: f64) -> Fitting needs { Native } {
+/// `text` is how much room the words above the fields take, and `high` how much there is.
+priv fn fit_form(f: Form, mut s: Setter, text: f64, high: f64) -> Fitting needs { Native } {
     let label = 0.0
     for x in f.fields { if x.kind != .Check { label = std.f64.max(label, one_line(mut s, x.title, .Detail).width) } }
     let beside = label <= LABEL_MOST
@@ -63,7 +63,7 @@ priv fn fit_form(f: Form, mut s: Setter, text: f64) -> Fitting needs { Native } 
         chips.push(own)
     }
     fixed += std.num.max(f.fields.len(), 1).to_f64() * BETWEEN - BETWEEN
-    let room = ((FORM.h - fixed) / std.f64.max(areas, 1.0)).floor()
+    let room = ((high - fixed) / std.f64.max(areas, 1.0)).floor()
     let area = if room >= AREA_SHORT { room } else { AREA }
     let y = FORM_ABOVE + text
     for i in 0..f.fields.len() {
@@ -103,16 +103,17 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
     let lines = if f.text.is_empty() || f.paper is .Some(_) { [] } else { wrapped(mut s, f.text, .Note, WIDTH - FORM_SIDE * 2.0, TEXT_LINES) }
     let above = match f.paper { .Some(x) => std.num.min(x.of, FORM_LINES), .None => lines.len() }
     let text = if above == 0 { 0.0 } else { above.to_f64() * TEXT_LEADING + 14.0 }
-    let fit = fit_form(f, mut s, text)
-    p.reach = std.f64.max(fit.tall - FORM.h, 0.0)
+    let form = down_to(FORM, p.tall)
+    let fit = fit_form(f, mut s, text, form.h)
+    p.reach = std.f64.max(fit.tall - form.h, 0.0)
     p.top = std.f64.clamp(scroll.top, 0.0, p.reach)
     if scroll.follow && f.focus < fit.slots.len() {
         let (from, to) = (fit.slots[f.focus].label.y, fit.slots[f.focus].at.y + fit.slots[f.focus].at.h)
-        p.top = std.f64.clamp(std.f64.min(std.f64.max(p.top, to + FORM_ABOVE - FORM.h), from - FORM_ABOVE), 0.0, p.reach)
+        p.top = std.f64.clamp(std.f64.min(std.f64.max(p.top, to + FORM_ABOVE - form.h), from - FORM_ABOVE), 0.0, p.reach)
         if f.focus == 0 { p.top = std.f64.min(p.top, 0.0) }
     }
     let down = FORM.y - p.top
-    if p.reach > 0.0 { p.marks.push(.Clip { at: FORM, round: 0.0 }) }
+    if p.reach > 0.0 { p.marks.push(.Clip { at: form, round: 0.0 }) }
     for i in 0..lines.len() { p.say(lines[i], s, .Note, .Quiet, FORM_SIDE, down + FORM_ABOVE + (i.to_f64() + 0.5) * TEXT_LEADING) }
     if f.paper is .Some(paper) { p.put_paper(paper, mut s, .Quiet, down + FORM_ABOVE, FORM_LINES, TEXT_LEADING) }
     let below: u64 = 0
@@ -121,7 +122,7 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
         // Half a line at the edge says nothing, so a field shows from its first whole line on. One that is scrolled
         // away still has a place, or macOS would leave its text where it was.
         let line = std.f64.min(slot.at.h, FIELD)
-        let away = if slot.at.y + down + line > FORM.y + FORM.h + 0.5 { below += 1; FORM.h } else if slot.at.y + slot.at.h + down < FORM.y + line - 0.5 { -FORM.h } else { 0.0 }
+        let away = if slot.at.y + down + line > form.y + form.h + 0.5 { below += 1; form.h } else if slot.at.y + slot.at.h + down < form.y + line - 0.5 { -form.h } else { 0.0 }
         slot.label.y += down + away
         slot.at.y += down + away
         for c in mut slot.chips { c.y += down + away }
@@ -136,8 +137,8 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
         p.marks.push(.Unclip)
         // The text above has a mark of its own at the same place.
         if !(f.paper is .Some(x) && x.of > FORM_LINES) {
-            let thumb = std.f64.max(FORM.h * FORM.h / fit.tall, 24.0)
-            p.marks.push(.Box { at: rect(WIDTH - 9.0, FORM.y + 4.0 + (FORM.h - 8.0 - thumb) * p.top / p.reach, 4.0, thumb), round: 2.0, tint: .Hint })
+            let thumb = std.f64.max(form.h * form.h / fit.tall, 24.0)
+            p.marks.push(.Box { at: rect(WIDTH - 9.0, form.y + 4.0 + (form.h - 8.0 - thumb) * p.top / p.reach, 4.0, thumb), round: 2.0, tint: .Hint })
         }
     }
     p.put_form_foot(f, mut s, below)
@@ -214,7 +215,7 @@ priv fn Page.put_typed(mut p: Page, x: Field, mut s: Setter, at: blast.mac.base.
 
 /// What is wrong at the left, or how many fields are further down, and at the right what can be done.
 priv fn Page.put_form_foot(mut p: Page, f: Form, mut s: Setter, below: u64) needs { Native } {
-    let (y, middle, right) = (HEIGHT - 42.0, HEIGHT - 20.5, WIDTH - 10.0)
+    let (y, middle, right) = (p.tall - 42.0, p.tall - 20.5, WIDTH - 10.0)
     p.marks.push(.Box { at: rect(0.0, y, WIDTH, 1.0), round: 0.0, tint: .Line })
     if f.busy.is_empty() { for i in 0..f.buttons.len() { right = p.put_button(mut s, f.buttons[i].title, f.buttons[i].keys, .Button(i), right, middle) - 8.0 } }
     right = p.put_button(mut s, "Cancel", "Esc", .Cancel, right, middle) - 8.0

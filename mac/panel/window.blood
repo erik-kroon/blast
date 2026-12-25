@@ -36,6 +36,8 @@ pub enum Input {
     Left
     /// macOS went light or dark.
     Mode(Mode)
+    /// The app with this ID is in front now. Only after `Panel.hear_front`.
+    Front(str)
     /// Another thread called `wake`.
     Woken
 }
@@ -49,6 +51,7 @@ pub struct Panel {
     pub opens_on: OpensOn = .Pointer
     priv app: blast.mac.base.Ref
     priv window: blast.mac.base.Ref
+    priv sheet: blast.mac.base.Ref
     priv layer: blast.mac.base.Ref
     priv field: blast.mac.base.Ref
     /// What a form's text fields are in, and the form that has some.
@@ -74,6 +77,8 @@ pub struct Panel {
     priv kept: Pictures
     priv voice: Voice
     priv hotkeys: Vec<blast.mac.base.Ref>
+    /// Which app is in front is being watched.
+    priv watches: bool = false
     /// A key has been typed since the last frame.
     priv typed: bool
     /// The event behind the last `Chord`.
@@ -135,13 +140,14 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let scale: f64 = match screen { .Some(s) => Mac.screen_scale(s), .None => 2.0 }
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
-        app, window, layer, field, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
+        app, window, sheet, layer, field, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
         drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
         pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
     let _ = Mac.focus(window, field)
     p.dress()
+    p.fit()
     p.follow_form()
     p.flush()
     p
@@ -261,6 +267,21 @@ pub fn Panel.wear(mut p: Panel, theme: Theme) needs { Native } {
     p.flush()
 }
 
+/// Makes the window as tall as the view wants it. Its surfaces are made anew, since each is as large as the window.
+priv fn Panel.fit(mut p: Panel) needs { Native } {
+    let tall = p.view.height.points()
+    if tall == p.pool.tall { return }
+    free_pool(std.mem.replace(mut p.pool, new_pool(p.pool.scale, tall)))
+    Mac.resize(p.window, point(WIDTH, tall))
+    Mac.set_frame(p.sheet, rect(0.0, 0.0, WIDTH, tall))
+    let form = down_to(FORM, tall)
+    Mac.set_frame(p.holder, rect(form.x, tall - form.y - form.h, form.w, form.h))
+    // Where the text box is counts from the bottom.
+    p.field_at = rect(0.0, 0.0, 0.0, 0.0)
+    p.stale = true
+    if p.shown && p.stage == .Desktop { p.find_screen() }
+}
+
 /// Shows `view`: at once if a surface is free, or else at the next refresh. A newer view replaces one
 /// that still waits.
 pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
@@ -275,6 +296,7 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
     if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
     p.view = move view
+    p.fit()
     p.follow_form()
     if hinted && p.open is .None {
         p.put_hint()
@@ -335,7 +357,7 @@ priv fn Panel.place_field(mut p: Panel, at: blast.mac.base.Rect) needs { Native 
     let tall = Mac.frame(p.field).h
     let base = to_pixel(at.y + at.h / 2.0 + p.setter.drops[slot_of(.Query)], p.pool.scale)
     // A text box keeps 2 points clear on each side of its text.
-    Mac.set_frame(p.field, rect(at.x - 2.0, HEIGHT - base + Mac.first_base(p.field) - tall, at.w + 4.0, tall))
+    Mac.set_frame(p.field, rect(at.x - 2.0, p.pool.tall - base + Mac.first_base(p.field) - tall, at.w + 4.0, tall))
 }
 
 /// Shows the window with whatever was drawn last, and gives it the keyboard.
@@ -374,16 +396,34 @@ priv fn chosen_screen(on: OpensOn) -> Option<blast.mac.base.Ref> needs { Native 
     Mac.first(all)
 }
 
-/// Moves to the display that the person chose, a little above its middle.
+/// How much of the room under the window's own height is below it.
+priv fn Sits.share(s: Sits) -> f64 { match s { .Top => 0.94, .Upper => 0.72, .Middle => 0.5 } }
+
+/// Moves to the display that the person chose, and to the place there that they like.
 priv fn Panel.find_screen(mut p: Panel) needs { Native } {
     let .Some(screen) = chosen_screen(p.opens_on) else { return }
     let at = Mac.screen_frame(screen)
     let scale = Mac.screen_scale(screen)
     p.refresh = 1.0 / std.num.max(Mac.screen_rate(screen), 30).to_f64()
-    Mac.origin(p.window, point(to_pixel(at.x + (at.w - WIDTH) / 2.0, scale), to_pixel(at.y + (at.h - HEIGHT) * 0.72, scale)))
+    Mac.origin(p.window, point(to_pixel(at.x + (at.w - WIDTH) / 2.0, scale), to_pixel(at.y + std.f64.max(at.h - p.pool.tall, 0.0) * p.view.sits.share(), scale)))
     if scale == p.pool.scale { return }
-    free_pool(std.mem.replace(mut p.pool, new_pool(scale)))
+    free_pool(std.mem.replace(mut p.pool, new_pool(scale, p.pool.tall)))
     p.stale = true
+}
+
+/// Tells from now on which app is in front, beginning with the one that is, or stops doing so.
+pub fn Panel.hear_front(mut p: Panel, on: bool) needs { Native } {
+    if on == p.watches { return }
+    p.watches = on
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (space, path) = (Mac.workspace(Mac.c_workspace()), ns("frontmostApplication"))
+    if on { Mac.watch(space, p.ear, path, 0, .None); leave_and_wake(p.box, .Front) } else { Mac.unwatch(space, p.ear, path) }
+}
+
+/// The ID of the app in front, or nothing.
+priv fn front_id() -> str needs { Native } {
+    match Mac.frontmost(Mac.workspace(Mac.c_workspace())) { .Some(app) => blast.mac.base.text_of(Mac.app_id(app)) ?? "", .None => "" }
 }
 
 /// Hides the window. The app that was in front gets the keyboard back.
@@ -473,6 +513,7 @@ priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
             .Key(key) => .Key(key)
             .Left => .Left
             .Theme => .Mode(system_mode())
+            .Front => .Front(front_id())
             .Hotkey(id) => .Hotkey(id)
         })
     }
@@ -500,7 +541,7 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
         }
         MOUSE_DOWN => {
             let at = Mac.pointer(event)
-            let hit = if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, HEIGHT - at.y) } else { Option<Spot>.None }
+            let hit = if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, p.pool.tall - at.y) } else { Option<Spot>.None }
             match hit {
                 // macOS puts the caret where the click was.
                 .Some(.Field(i)) if p.view.form is .Some(f) && f.fields[i].kind.is_text() => {
@@ -515,10 +556,10 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
         }
         WHEEL => {
             let at = Mac.pointer(event)
-            if p.over_area(at.x, HEIGHT - at.y) { Mac.send(p.app, event); return }
+            if p.over_area(at.x, p.pool.tall - at.y) { Mac.send(p.app, event); return }
             // A wheel that clicks counts lines, not points.
             let by = Mac.wheel(event) * (if Mac.precise(event) != 0 { 1.0 } else { 20.0 })
-            if within(p.paper_at, at.x, HEIGHT - at.y) {
+            if within(p.paper_at, at.x, p.pool.tall - at.y) {
                 p.turned -= by / PAPER_LEADING
                 let lines = p.turned.to_i64()
                 p.turned -= lines.to_f64()

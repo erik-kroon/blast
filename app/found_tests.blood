@@ -1,0 +1,156 @@
+/// Which kinds search shows, what comes first between two that fit equally well, and files among the results.
+namespace blast
+
+priv fn mango_snippet() -> blast.texts.Snippets {
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/s")?; std.sys.write_text("/s/Mango.txt", "---\nname: Mango\n---\nm\n")? } catch { std.sys.IoError { .. } => assert false }
+        blast.texts.Snippets.open("/s")
+    }
+}
+
+/// blast with one thing called "Mango" of nearly every kind.
+priv fn mangos(settings: str) -> Blast needs { blast.mac.panel.Native } {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.land(.Recalled(.Ok("")))
+    b.land(.Listed { apps: [app("Mango")], panes: [blast.mac.apps.Pane { key: "com.test.Mango", name: "Mango", path: "/M.appex" }] })
+    b.land(.Snippets(.Listed(.Ok(mango_snippet()))))
+    b.land(.Extra(.Found(Added { links: [blast.extend.Link { name: "Mango", keyword: "", target: "https://example.com" }], saved: [blast.extend.Saved { name: "Mango", keyword: "", command: "ls", folder: "/", confirm: false }], scripts: [], faults: [], history: [] })))
+    hear_news(mut b, .Listed { plugins: [demo()], faults: [] })
+    b.land(.Files(.Ready { count: 9, how: .None }))
+    b.wear(settings_from(settings))
+    open_it(mut b)
+    b
+}
+
+/// The kinds of the rows for `text`, once the tabs and the menus are in.
+priv fn kinds_for(mut b: Blast, text: str) -> Vec<blast.core.Kind> {
+    type_text(mut b, text)
+    if b.settings.find_tabs { b.land(.Tabs(.Listed { turn: b.opening, tabs: .Ok([blast.mac.browser.Tab { at: blast.mac.browser.At { window: "w", tab: "t" }, title: "Mango", address: "https://example.com/mango", pinned: false, selected: false }]) })) }
+    if b.menus.turn > 0 { b.land(.Menus(.Read { turn: b.menus.turn, menus: .Ok(made_up_menus("Editor", ["File/Mango"])) })) }
+    let out: Vec<blast.core.Kind> = []
+    for r in b.page.rows() { if !out.contains(r.kind) && r.key != "cmd:$ON_IN_FILES" { out.push(r.kind) } }
+    out
+}
+
+test "each kind goes away by itself, and nobody is asked about one that is off" {
+    provide { blast.mac.panel.Native } {
+        let all = kinds_for(mut mangos(""), "mango")
+        let tried: Vec<(str, Vec<blast.core.Kind>)> = [("apps", [blast.core.Kind.App]), ("settings", [.Pane]), ("links", [.Link, .Script]), ("snippets", [.Snippet]), ("tabs", [.Tab]), ("menus", [.MenuItem])]
+        for (name, kinds) in tried {
+            for k in kinds { assert all.contains(k) }
+            let b = mangos("[search]\n$name = false\n")
+            let left = kinds_for(mut b, "mango")
+            for k in all { assert left.contains(k) != kinds.contains(k) }
+            if name == "menus" { assert b.menus.turn == 0 }
+        }
+        assert kinds_for(mut mangos(""), "fruit list").contains(.Plugin) && !kinds_for(mut mangos("[search]\nplugins = false\n"), "fruit list").contains(.Plugin)
+        assert kinds_for(mut mangos(""), "lock screen").contains(.Command) && !kinds_for(mut mangos("[search]\ncommands = false\n"), "lock screen").contains(.Command)
+    }
+}
+
+test "with tabs off, Ardia is never asked and nothing asks for the permission" {
+    let b = ready()
+    b.wear(settings_from("[search]\ntabs = false\n"))
+    b.no_tabs = .Some(.NotAsked)
+    b.list_commands()
+    b.jobs = []
+    let _ = b.hear(.Hotkey(1))
+    assert !b.jobs.any({ j => j is .Tabs(_) }) && !keys_shown(b).contains("cmd:$ALLOW_TABS")
+}
+
+test "without answers a sum is only words" {
+    let b = ready()
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.new([], "UTC")), at: 0 })
+    open_it(mut b)
+    type_text(mut b, "12*4")
+    assert keys_shown(b)[0].starts_with("answer:")
+    b.wear(settings_from("[search]\nanswers = false\n"))
+    assert !keys_shown(b).any({ k => k.starts_with("answer:") })
+}
+
+test "between two that fit equally well, the person's order decides, and nothing else changes" {
+    provide { blast.mac.panel.Native } {
+        let usual = kinds_for(mut mangos(""), "mango")
+        assert usual[..3].to_vec() == [blast.core.Kind.App, .Pane, .Script] || usual[..2].to_vec() == [blast.core.Kind.App, .Script]
+        let own = mangos("[search]\norder = [\"snippets\", \"links\"]\n")
+        type_text(mut own, "mango")
+        assert [r.kind for r in own.page.rows()][..3].to_vec() == [blast.core.Kind.Snippet, .Link, .App]
+        // A better match still goes first.
+        type_text(mut own, "lock")
+        assert own.page.rows()[0].title == "Lock Screen"
+        assert faults_of("[search]\norder = [\"apps\", \"files\"]\nfiles = 21\n") == ["bad-value:2", "bad-value:3"]
+    }
+}
+
+priv fn file_row(path: str) -> Line { Line { row: blast.core.Row { kind: .File, key: "file:$path", title: std.path.file_name(path) ?? "" }, art: .Of(".txt"), learned: false } }
+
+test "files come among the results, as many as the person wants, under the row that leads to all of them" {
+    provide { blast.mac.panel.Native } {
+        let b = mangos("[search]\nfiles = 2\n")
+        type_text(mut b, "mango")
+        let asks = [a.clone() for a in find_asks(b)]
+        assert asks.len() == 1 && asks[0].query == "mango" && !b.expects_rows()
+        let before = keys_shown(b)
+        b.land(.Files(.Found { turn: asks[0].turn, lines: [file_row("/a/mango.txt"), file_row("/b/mango.txt"), file_row("/c/mango.txt")], more: true }))
+        let now = keys_shown(b)
+        assert now[..before.len()].to_vec() == before && now[before.len()..].to_vec() == ["file:/a/mango.txt", "file:/b/mango.txt"]
+        assert b.page.sections[b.page.sections.len() - 1].title == "Files" && b.page.count == "${before.len() + 1} results"
+        // Asked again for another reason, the page comes out the same.
+        b.catch_up()
+        assert keys_shown(b) == now && b.page.count == "${before.len() + 1} results" && find_asks(b).len() == 1
+        // An answer to an earlier letter is dropped, and one question is asked once.
+        type_text(mut b, "mang")
+        b.land(.Files(.Found { turn: asks[0].turn, lines: [file_row("/a/mango.txt")], more: false }))
+        assert !keys_shown(b).contains("file:/a/mango.txt")
+        b.catch_up()
+        assert find_asks(b).len() == 2
+    }
+}
+
+priv fn find_asks(b: Blast) -> Vec<FileAsk> {
+    let out: Vec<FileAsk> = []
+    for j in b.jobs { if j is .Files(.Find(a)) { out.push(a.clone()) } }
+    out
+}
+
+test "as blast comes, no file is looked for until Tab" {
+    provide { blast.mac.panel.Native } {
+        let b = mangos("")
+        type_text(mut b, "mango")
+        assert find_asks(b).is_empty() && b.page.sections[b.page.sections.len() - 1].title == "Elsewhere"
+    }
+}
+
+test "a file in the main list goes to the Trash and back from there" {
+    provide { blast.mac.panel.Native } {
+        let b = mangos("[search]\nfiles = 2\n")
+        type_text(mut b, "mango")
+        b.land(.Files(.Found { turn: find_asks(b)[0].turn, lines: [file_row("/a/mango.txt")], more: false }))
+        b.pick("file:/a/mango.txt")
+        b.jobs = []
+        let _ = b.hear(.Chord("⌘⌫"))
+        assert b.state.phase is .Asking { .. } && acts(b).is_empty()
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["trash /a/mango.txt"]
+        let moved: Vec<blast.mac.trash.Moved> = [blast.mac.trash.Moved { from: "/a/mango.txt", to: "/Trash/mango.txt" }]
+        b.land(.Binned { key: "file:/a/mango.txt", out: blast.mac.trash.Outcome { moved } })
+        assert !keys_shown(b).contains("file:/a/mango.txt") && b.view().count.contains("⌘Z puts it back")
+        b.jobs = []
+        let _ = b.hear(.Chord("⌘Z"))
+        assert acts(b) == ["put back /a/mango.txt"]
+    }
+}
+
+test "blast says that nothing is found once the finder has said so too" {
+    provide { blast.mac.panel.Native } {
+        for found in [true, false] {
+            let b = mangos("[search]\nfiles = 2\n")
+            type_text(mut b, "zebra")
+            assert [s.title.clone() for s in b.page.sections] == ["Files"]
+            let lines: Vec<Line> = if found { [file_row("/a/zebra.txt")] } else { [] }
+            b.land(.Files(.Found { turn: find_asks(b)[0].turn, lines, more: false }))
+            assert [s.title.clone() for s in b.page.sections] == (if found { ["Files"] } else { ["Nothing is called “zebra”", "Files"] })
+            assert b.page.count == (if found { "1 result" } else { "No results" }) && b.picked() is .Some(l) && l.row.key == "cmd:$ON_IN_FILES"
+        }
+    }
+}

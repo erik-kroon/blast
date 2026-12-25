@@ -401,19 +401,22 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U26 Your own way
 
-- [ ] Needs: U24, U25
-- [ ] Edits: `app/`, `core/` for the order of actions
-- [ ] What Return does, for each kind: paste or only copy a clip, open a file or show it in Finder. The keys of the actions, like every other hotkey
-- [ ] What shows when blast opens: rows that are pinned to the top, how many suggestions, the selected text, waiting agents, each on or off and in the person's order
-- [ ] What search shows: which kinds, in which order, how many of each, and files among the results or only behind Tab
-- [ ] What comes when nothing is found: search the web with the engine they name, search files, or start an agent with the text
-- [ ] The window: how tall, where on the display, and the preview beside a list on or off for each screen
-- [ ] What asks first. What can be undone need not. What cannot always does
-- [ ] The commands of window positions and text formats that show: those with a hotkey or a past use, and the rest behind one row each, or all of them
-- [ ] Processes by CPU or by memory first. The person's own currency and units first in the calculator
-- [ ] Apps in which blast's hotkeys do nothing
-- [ ] Result: each has a default that nobody has to change, a row in Settings with a picture where one helps, a line in the settings file, and a place in `blast skill`. The pages stay short: what few people change is behind "More"
-- [ ] Unit: every setting changes what it says and nothing else, and a value that makes no sense is refused with its line
+- [x] Needs: U24, U25
+- [x] Edits: `app/`, `core/` for the order of actions
+- [x] What Return does, for each kind: paste or only copy a clip, open a file or show it in Finder. The keys of the actions, like every other hotkey
+- [x] What shows when blast opens: rows that are pinned to the top, how many suggestions, the selected text, waiting agents, each on or off and in the person's order
+- [x] What search shows: which kinds, in which order, how many of each, and files among the results or only behind Tab
+- [x] What comes when nothing is found: search the web with the engine they name, search files, or start an agent with the text
+- [x] The window: how tall, where on the display, and the preview beside a list on or off for each screen
+- [x] What asks first. What can be undone need not. What cannot always does
+- [x] The commands of window positions and text formats that show: those with a hotkey or a past use, and the rest behind one row each, or all of them
+- [x] Processes by CPU or by memory first. The person's own currency and units first in the calculator
+- [x] Apps in which blast's hotkeys do nothing
+- [x] Result: each has a default that nobody has to change, a row in Settings with a picture where one helps, a line in the settings file, and a place in `blast skill`. The pages stay short: what few people change is behind "More"
+- [x] Unit: every setting changes what it says and nothing else, and a value that makes no sense is refused with its line
+- [ ] Live, by Erik: hotkeys that rest in an app, ⌘Z after a real file went to the Trash, and where the window opens on a display
+- [ ] Rows that are put in order by dragging. For now Settings has Move Up and Move Down
+- [x] Perf: 1.4% more instructions for the same 3,120 keys than before. Times on this Mac differ more than that from run to run, so compare instructions and not milliseconds
 
 ## Wave 3: the whole program
 

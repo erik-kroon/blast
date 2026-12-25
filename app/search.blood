@@ -4,11 +4,10 @@ namespace blast
 pub const HINT: str = "Search apps, files and commands"
 
 /// How many matches to look at, and how many of each group to show.
-priv const MOST_HITS: u64 = 200
+pub const MOST_HITS: u64 = 200
 priv const MOST_RESULTS: u64 = 14
 priv const MOST_BESIDE: u64 = 6
-/// Suggestions on the empty screen. One more, and what suits the moment would be out of sight.
-priv const SUGGESTED: u64 = 5
+
 /// A longer selection is no calculation.
 priv const MOST_COUNTED: u64 = 200
 
@@ -26,7 +25,8 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
         .Uninstall => return b.removal_page(query)
     }
     if !b.extras.layers.is_empty() { return b.fill_layer(query) }
-    if b.moving is .Some(m) { return b.fill_positions(query, m.app) }
+    if b.moving is .Some(m) { return b.fill_shelf(.Positions, query, m.app) }
+    if b.shelf is .Some(s) { return b.fill_shelf(s.shelf, query, "") }
     if query.starts_with(">") { return b.fill_typed(query) }
     if query.trim_view().is_empty() { b.fill_empty() } else { b.fill_found(query) }
 }
@@ -34,71 +34,56 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
 priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
     let out = Page { hint: HINT }
     out.sections.append_move(b.extra_found(query))
-    if b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
+    if b.settings.find_answers && b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
     if quick_note(query) is .Some(line) { out.sections.push(Section { title: "Notes", lines: [line.clone()] }) }
     let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
     b.lean(mut hits)
+    b.gather(mut hits)
     out.sections.append_move(b.sections_of(hits))
     out.sections.append_move(b.menu_sections(query, MOST_BESIDE))
-    let n = out.len()
-    if n == 0 { out.sections.push(Section { title: if b.apps.is_empty() { "Still reading your apps" } else { "Nothing is called “$query”" }, lines: [] }) }
-    out.count = if n == 0 { "No results" } else if n == 1 { "1 result" } else { "$n results" }
-    out.sections.push(Section { title: "Elsewhere", lines: [on_in_files(query)] })
+    let files = b.files_beside(query, out.len())
+    let n = out.len() + files.len()
+    // While the finder looks, that is not certain.
+    if n == 0 && !b.files_awaited() { out.sections.push(Section { title: if b.apps.is_empty() { "Still reading your apps" } else { "Nothing is called “$query”" }, lines: [] }) }
+    out.count = results_text(n)
+    // The files come a moment later, under the row that leads to all of them.
+    let on = Section { title: if b.settings.files_among > 0 { FILES_AMONG } else { "Elsewhere" }, lines: b.go_on_rows(query, n > 0) }
+    on.lines.append_move(files)
+    if !on.lines.is_empty() { out.sections.push(move on) }
     out
 }
 
-/// What is used most, a way on into files, and below them what suits the moment: that is only known once
-/// blast is open, and must not move the rest.
-priv fn Blast.fill_empty(mut b: Blast) -> Page {
-    let out = Page { hint: HINT, sections: b.extra_first() }
-    out.sections.push(Section { title: "Suggestions", lines: b.suggestions() })
-    out.sections.push(Section { title: "Elsewhere", lines: [on_in_files("")] })
+/// What suits the text that was selected when blast opened.
+pub fn Blast.for_selection(b: Blast) -> Vec<Line> {
     let selected: Vec<Line> = []
     if b.seen is .Some(s) && s.context.selection is .Some(text) && text.len() <= MOST_COUNTED && b.counted(text.trim()) is .Some(a) {
         selected.push(Line { row: blast.core.Row { kind: .Answer, key: "answer:selected/sum", title: a.text.clone(), detail: "", side: a.note.clone() }, art: .Drawn(Tile.Equals.icon()), gives: a.copy.clone(), learned: false })
     }
     for l in b.offers { selected.push(l.clone()) }
     selected.append_move(b.selection_offers())
-    if !selected.is_empty() { out.sections.push(Section { title: SELECTED, lines: move selected }) }
-    out.sections.append_move(b.extra_after())
-    if b.no_tabs is .Some(.NotAsked) { out.sections.push(Section { title: "Not set up yet", lines: [b.line_for(blast.core.key_of(.Command, ALLOW_TABS))] }) }
-    out
+    selected
 }
 
 /// What the person picks most, whatever they typed for it, and until there is enough of that, the commands
 /// that have a hotkey.
-priv fn Blast.suggestions(b: Blast) -> Vec<Line> {
-    let empty = blast.find.Query.new("")
+pub fn Blast.suggestions(b: Blast) -> Vec<Line> {
+    let (empty, most) = (blast.find.Query.new(""), b.settings.suggestions)
+    // What is pinned shows already.
+    let pinned: Vec<str> = if b.settings.shows.contains(.Pinned) { [l.row.key.clone() for l in b.pinned_lines()] } else { [] }
     let out: Vec<Line> = []
-    for hit in b.find.search(empty, b.secs(), SUGGESTED) {
-        if b.line_of(hit) is .Some(l) && b.is_learned(empty, l.row.key) && !b.settings.hides(l.row.key) { out.push(l.clone()) }
+    for hit in b.find.search(empty, b.secs(), most + pinned.len()) {
+        if out.len() < most && b.line_of(hit) is .Some(l) && b.is_learned(empty, l.row.key) && !b.settings.hides(l.row.key) && !pinned.contains(l.row.key) { out.push(l.clone()) }
     }
     let more = [h.key.clone() for h in b.settings.hotkeys if h.key != OPEN]
     more.push("cmd:system.keep-awake")
     for key in more {
-        if out.len() >= SUGGESTED { break }
-        if b.settings.hides(key) || out.any({ l => l.row.key == key }) { continue }
+        if out.len() >= most { break }
+        if b.settings.hides(key) || pinned.contains(key) || out.any({ l => l.row.key == key }) { continue }
         // A screen that is not here yet is nothing to suggest.
         if blast.core.command(id_of(key)) is .Some(c) && c.does is .Go(_) { continue }
         out.push(b.line_for(key))
     }
     out
-}
-
-/// The window commands alone, for the window of one app.
-priv fn Blast.fill_positions(b: Blast, query: str, app: str) -> Page {
-    let lines: Vec<Line> = []
-    if query.trim_view().is_empty() {
-        for c in b.commands { if c.does is .Place { lines.push(b.line_for(blast.core.key_of(.Command, c.id))) } }
-    } else {
-        for hit in b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS) {
-            if hit.kind == .Command && b.commands[hit.at.to_u64()].does is .Place && b.line_of(hit) is .Some(l) { lines.push(l.clone()) }
-        }
-    }
-    // All of them are commands here, so saying so tells nothing.
-    for l in mut lines { if !l.keys { l.row.side = "" } }
-    let n = lines.len()
-    Page { crumb: "Move $app", hint: "Where to", sections: [Section { title: if n == 0 { "No position is called “$query”" } else { "Positions" }, lines: move lines }], count: if n == 1 { "1 position" } else { "$n positions" } }
 }
 
 /// Ranks a little by what the person was doing: the format tools with text selected, and open tabs with Ardia
@@ -194,7 +179,7 @@ priv fn Blast.command_line(b: Blast, c: blast.core.Command) -> Line {
     Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Command, key, title: c.title.clone(), detail, side: if keys.is_empty() { "Command" } else { keys } }, art: if c.id.starts_with("blast.") { b.own_art() } else { .Drawn(command_tile(c.id)) }, learned: c.id != ALLOW_TABS && c.id != ALLOW_WINDOWS }
 }
 
-priv fn on_in_files(query: str) -> Line {
+pub fn on_in_files(query: str) -> Line {
     let title: str = if query.is_empty() { "Search files" } else { "Search files for “$query”" }
     Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ON_IN_FILES), title, side: "Tab" }, art: .Drawn(Tile.Search.icon()), keys: true, learned: false }
 }
@@ -213,7 +198,11 @@ pub fn Blast.answer(mut b: Blast, query: str) -> Option<Line> {
 }
 
 pub fn Blast.counted(b: Blast, query: str) -> Option<blast.calc.Answer> {
-    match b.calculator { .Some(c) => c.answer(blast.calc.Instant.of(b.now), query), .None => .None }
+    let .Some(c) = b.calculator else { return .None }
+    let now = blast.calc.Instant.of(b.now)
+    if c.answer(now, query) is .Some(a) { return .Some(a) }
+    // An amount alone is no question, but for whoever counts in something else.
+    match b.in_own(query) { .Some(own) => c.answer(now, own), .None => .None }
 }
 
 /// Asks for new rates once the last ones are a day old.

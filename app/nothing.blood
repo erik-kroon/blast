@@ -1,0 +1,74 @@
+/// Where the text goes on when nothing is called that: to the web, to file search, or to an agent. The search engine is
+/// one of the person's own quicklinks, so there is one place for such addresses and not two.
+namespace blast
+
+/// What starts an agent, from the plugin that comes with blast.
+priv const AGENT: str = "plugin:t3.start"
+priv const AGENTS: str = "t3"
+
+/// Engines to pick in Settings by whoever has no quicklink for one yet. Picking one makes it a quicklink.
+pub const ENGINES: [(str, str); 5] = [
+    ("Google", "https://www.google.com/search?q={query}"), ("DuckDuckGo", "https://duckduckgo.com/?q={query}"), ("Bing", "https://www.bing.com/search?q={query}")
+    ("Kagi", "https://kagi.com/search?q={query}"), ("Ecosia", "https://www.ecosia.org/search?q={query}")
+]
+
+/// The quicklink that the settings name, if it is there and has a place for the text.
+priv fn Blast.engine(b: Blast) -> Option<blast.extend.Link> { b.extras.links.find { l => l.name == b.settings.nothing_web && l.takes_text() } }
+
+/// Whether the person has let the plugin run what starts agents.
+priv fn Blast.may_start_agents(b: Blast) -> bool {
+    let .Some(p) = b.room.facts.plugins.find({ p => p.id == AGENTS }) else { return false }
+    b.plugin_for(AGENT) is .Some(_) && b.permits.permissions(p).any({ a => a.allowed && a.asks.starts_with("run:") })
+}
+
+/// The rows that take `query` on, when nothing was found for it or `found` tells that something was. None of them does
+/// anything before Return.
+pub fn Blast.go_on_rows(b: Blast, query: str, found: bool) -> Vec<Line> {
+    if found { return [on_in_files(query)] }
+    let (out, text): (Vec<Line>, str) = ([], query.trim())
+    if b.engine() is .Some(l) { out.push(with_text(b.link_line(l), text)) }
+    if b.settings.nothing_files { out.push(on_in_files(query)) }
+    if b.settings.nothing_agent && b.may_start_agents() && b.plugin_for(AGENT) is .Some(l) { out.push(with_text(l.clone(), text)) }
+    out
+}
+
+// ---- in Settings
+
+/// What the web can be searched with: the person's quicklinks that take text, and the engines they have none for.
+pub fn Blast.engines(b: Blast) -> Vec<(blast.toml.Value, str)> {
+    let out: Vec<(blast.toml.Value, str)> = [(.Text(""), "Don’t")]
+    for l in b.room.facts.links { if l.takes_text() { out.push((.Text(l.name.clone()), l.name.clone())) } }
+    for e in ENGINES { if !b.room.facts.links.any({ l => l.name == e.0 }) { out.push((.Text(e.0.clone()), e.0.clone())) } }
+    out
+}
+
+/// Makes the engine that was picked a quicklink, if it is not one yet.
+pub fn Blast.add_engine(mut b: Blast, name: str) {
+    if b.room.facts.links.any({ l => l.name == name }) { return }
+    for e in ENGINES { if e.0 == name { b.jobs.push(.Settings(.AddLink(blast.extend.Link { name: name.clone(), keyword: "", target: e.1.clone() }))) } }
+}
+
+pub fn Blast.nothing_group(b: Blast) -> blast.mac.settings.Group {
+    let web = b.choice("nothing", "web", "Search the web with", "One of your quicklinks. Pick another engine, and it becomes one.", false)
+    let named = b.settings.nothing_web
+    if !named.is_empty() && !b.room.facts.links.any({ l => l.name == named && l.takes_text() }) { web.say = .Some(blast.mac.settings.Say { text: "You have no quicklink called “$named” with a place for the text." }) }
+    let agent = b.flag("nothing", "agent", "Start an agent with it", "Your words go into the form. Nothing is sent until you press Return there.")
+    if b.settings.nothing_agent && !b.may_start_agents() { agent.say = .Some(blast.mac.settings.Say { text: "It waits until you allow T3 Code, under Extensions." }) }
+    group("When nothing is found", [move web, b.flag("nothing", "files", "Search files for it", ""), move agent])
+}
+
+/// What `blast config check` has to say about the engine in `text`, which the settings file alone cannot tell.
+pub fn engine_fault(file: str, text: str, links: [blast.extend.Link]) -> Option<blast.extend.Fault> {
+    let doc: Option<blast.toml.Doc> = try blast.toml.read(text)
+    let .Some(d) = doc else { return .None }
+    for e in d.entries {
+        if e.path.len() != 2 || e.path[0] != "nothing" || e.path[1] != "web" { continue }
+        let .Text(name) = e.value else { return .None }
+        if name.is_empty() || links.any({ l => l.name == name && l.takes_text() }) { return .None }
+        let one = stranger("unknown-link", file, e.line, "no quicklink with {query} in it is called “$name”", name, [l.name.clone() for l in links if l.takes_text()])
+        // Settings makes the quicklink when an engine is picked there.
+        if !links.any({ l => l.takes_text() }) { one.fix = "Pick an engine in Settings, Search, or add a quicklink with {query} to links.json" }
+        return .Some(one)
+    }
+    .None
+}

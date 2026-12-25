@@ -107,6 +107,12 @@ pub struct Files {
 /// How many files and folders the open index has.
 pub fn Files.count(f: Files) -> Option<u64> { if f.state is .Ready { count } { .Some(count) } else { .None } }
 
+/// Whether a question gets an answer now, or sets off the making of the first index.
+pub fn Files.can_answer(f: Files) -> bool { f.state is .Ready { .. } | .Asleep }
+
+/// Whether the file with `key` went to the Trash and may still be in the index.
+pub fn Files.has_gone(f: Files, key: str) -> bool { f.gone.contains(key) }
+
 pub fn Files.is_making(f: Files) -> bool { f.anew || f.state is .Listing }
 
 pub fn Files.new() -> Files { Files { gone: [] } }
@@ -165,7 +171,7 @@ pub fn Blast.ask_files(mut b: Blast, query: str, named: Option<str>) {
 
 /// The page for what is known now.
 pub fn Blast.files_page(b: Blast, query: str) -> Page {
-    let out = Page { crumb: "Files", hint: "Name or folder", beside: true }
+    let out = Page { crumb: "Files", hint: "Name or folder", beside: b.settings.preview_files }
     if b.files.last() is .Some(s) && s.step is .With { title, apps, .. } {
         out.crumb = "Open $title"
         out.hint = "App"
@@ -245,6 +251,7 @@ pub fn Blast.ask_files_again(mut b: Blast) {
 pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
     match move done {
         .Found { turn, lines, more } => {
+            if b.take_beside(turn, lines) { return }
             if turn != b.state.turn || !b.on(.Files) || b.files.state is .Listing | .Failed(_) { return }
             b.files.lines = [l.clone() for l in lines if !b.files.gone.contains(l.row.key)]
             b.files.more = more
@@ -262,6 +269,7 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
             // It is another size now, too.
             if b.room.open { b.jobs.push(.Settings(.Facts)) }
             if how is .Some(h) { b.files.closed = h.clone(); b.files.gone = [] }
+            if b.files_awaited() { b.beside.asked = 0; b.catch_up() }
             if !b.on(.Files) { return }
             let turn = b.state.turn
             if b.query_now() is .Some(query) && !query.trim_view().is_empty() {
@@ -293,9 +301,12 @@ pub fn Blast.do_file(mut b: Blast, verb: blast.core.Verb, line: Line) {
     match verb {
         .Reveal => b.start(.Reveal(path), verb, line)
         .CopyPath => b.start(.Copy(path), verb, line)
+        .PastePath => b.start(.Paste(path), verb, line)
         // blast stays until the preview has the keyboard, and goes when it does.
         .QuickLook => b.start_here(.QuickLook(path), verb, line)
         .OpenWith => {
+            // The apps to choose from are a step within file search.
+            if !b.on(.Files) { let query = b.query_now() ?? ""; b.apply(.Go { screen: .Files }); b.apply(.Typed { text: query }) }
             b.jobs.push(.Openers(path.clone()))
             b.step_into(.With { path, title: line.row.title.clone(), apps: .None }, line.row.key)
         }

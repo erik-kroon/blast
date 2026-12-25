@@ -45,6 +45,13 @@ const remember = async (blast, target, id, add) => {
   await blast.storage.set("projects", [project, ...all.filter((p, i) => i !== at)].slice(0, PROJECTS_MOST));
 };
 
+// For a folder that is in no project: the action that makes it one, and what that runs. Only a full path will do, since
+// t3 would look for any other from a folder of its own. `form` is what the person wrote, to go on with.
+const adding = async (blast, e, { folder, name }, form) => {
+  if (e.kind !== "gone" || folder[0] !== "/" || !(await t3.abilities(blast))("project add")) return { more: "" };
+  return { more: "“Add the Folder to T3 Code”, under Actions, runs this:\n\n" + block(t3.adding(blast, folder)), action: { title: "Add the Folder to T3 Code", run: "addProject", with: { folder, name, form } } };
+};
+
 // ---- start an agent
 
 const FOLDER = "The project's folder";
@@ -153,8 +160,9 @@ exports.launch = async (input, blast) => {
     const launched = await t3.launch(blast, target.id || target.folder, text, { base, provider: model.provider, model: model.model });
     await remember(blast, target, launched.projectId, s.show);
   } catch (e) {
-    const add = (await t3.abilities(blast))("app") && { title: "Open the Folder in T3 Code", run: "openProject", with: target };
-    return page("Not started", e, "What you wrote:\n\n" + block(text), e.kind === "gone" ? [change, add] : [change]);
+    const show = (await t3.abilities(blast))("app") && { title: "Open the Folder in T3 Code", run: "openProject", with: target };
+    const add = await adding(blast, e, target, s);
+    return page("Not started", e, (add.more ? add.more + "\n\n" : "") + "What you wrote:\n\n" + block(text), e.kind === "gone" ? [change, show, add.action] : [change]);
   }
   return { done: "Started in " + target.name };
 };
@@ -331,6 +339,14 @@ exports.openProject = async (input, blast) => {
   return { done: "Opened " + input.with.name + " in T3 Code" };
 };
 
+exports.addProject = async (input, blast) => {
+  if (input.trial) return { done: "Added to T3 Code" };
+  const { folder, name, form } = input.with;
+  try { await t3.add(blast, folder); } catch (e) { return page("Not added", e, "", [{ title: "Try Again", run: "addProject", with: input.with }]); }
+  // On from where it was refused: with the form as it was written, or with the project that blast was to show.
+  return form ? startForm({ ...form, title: "Start an Agent", again: true, open: false }) : exports.keep({ values: { folder, name } }, blast);
+};
+
 // ---- projects
 
 exports.projects = async (input, blast) => {
@@ -370,7 +386,8 @@ exports.keep = async (input, blast) => {
     const threads = await t3.list(blast, { folder: folder[0] === "-" ? "./" + folder : folder, name });
     await remember(blast, { folder, name }, (threads[0] || {}).projectId, true);
   } catch (e) {
-    return page("Not added", e, "", [{ title: "Change It", run: "follow", with: { folder, name } }, e.kind === "gone" && (await t3.abilities(blast))("app") && { title: "Open the Folder in T3 Code", run: "openProject", with: { folder, name } }]);
+    const add = await adding(blast, e, { folder, name });
+    return page("Not added", e, add.more, [{ title: "Change It", run: "follow", with: { folder, name } }, e.kind === "gone" && (await t3.abilities(blast))("app") && { title: "Open the Folder in T3 Code", run: "openProject", with: { folder, name } }, add.action]);
   }
   return { done: "blast shows the threads of " + name };
 };

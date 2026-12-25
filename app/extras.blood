@@ -36,6 +36,8 @@ pub struct Extras {
     pub heard: u64 = 0
     /// When the ages of rows were last looked at, in nanoseconds since 1970.
     pub ticked: i64 = 0
+    /// When the last word of a plugin goes away by itself, unless the person does something with it.
+    pub word_until: Option<i64> = .None
 }
 
 pub struct Inline { pub file: str, pub said: str, pub at: i64, pub order: Option<u64> }
@@ -133,18 +135,20 @@ priv fn Blast.put_added(mut b: Blast, move all: Added) {
 pub fn Blast.put_extras(mut b: Blast) {
     let wanted = b.settings.find_links
     let (links, scripts): (Vec<blast.find.Entry>, Vec<blast.find.Entry>) = ([], [])
-    for f in blast.extend.link_rows(b.extras.links) { links.push(b.entry_of(f, f.words, wanted)) }
-    // The place of a hit is the place here: scripts, then saved commands.
-    for f in blast.extend.script_rows(b.extras.scripts) { scripts.push(b.entry_of(f, "", wanted)) }
-    for f in blast.extend.saved_rows(b.extras.saved) { scripts.push(b.entry_of(f, f.words, wanted)) }
+    if wanted {
+        for f in blast.extend.link_rows(b.extras.links) { links.push(b.entry_of(f, f.words)) }
+        // The place of a hit is the place here: scripts, then saved commands.
+        for f in blast.extend.script_rows(b.extras.scripts) { scripts.push(b.entry_of(f, "")) }
+        for f in blast.extend.saved_rows(b.extras.saved) { scripts.push(b.entry_of(f, f.words)) }
+    }
     b.find.put(.Link, move links)
     b.find.put(.Script, move scripts)
     b.put_plugins()
 }
 
 /// A keyword is what the person types for it, so it counts as an alias. One from the settings goes before it.
-pub fn Blast.entry_of(b: Blast, f: blast.extend.Found, keyword: str, wanted: bool) -> blast.find.Entry {
-    let e = b.entry(f.row.key, on_one_line(f.row.title), if keyword.is_empty() { "${f.words} ${f.row.detail}" } else { f.row.detail.clone() }, wanted)
+pub fn Blast.entry_of(b: Blast, f: blast.extend.Found, keyword: str) -> blast.find.Entry {
+    let e = b.entry(f.row.key, on_one_line(f.row.title), if keyword.is_empty() { "${f.words} ${f.row.detail}" } else { f.row.detail.clone() })
     if e.alias is .None && !e.title.is_empty() && !keyword.is_empty() { e.alias = .Some(keyword.clone()) }
     e
 }
@@ -181,7 +185,7 @@ priv fn Blast.found_line(b: Blast, f: blast.extend.Found, side: str, tile: Tile)
     Line { keys: !keys.is_empty(), learned: true, ..extra_line(f.row.kind, f.row.key, on_one_line(f.row.title), on_one_line(f.row.detail), if keys.is_empty() { side } else { keys }, tile) }
 }
 
-priv fn Blast.link_line(b: Blast, l: blast.extend.Link) -> Line {
+pub fn Blast.link_line(b: Blast, l: blast.extend.Link) -> Line {
     let line = b.found_line(blast.extend.link_rows([l.clone()])[0], "Link", .Link)
     // A folder or a file has an icon of its own.
     if blast.extend.scheme(l.target) is .None && !l.takes_text() { line.art = .Of(blast.extend.at_home(l.target, b.extras.folders.home)) }
@@ -239,7 +243,7 @@ pub fn Blast.extra_found(b: Blast, query: str) -> Vec<Section> {
 pub fn Blast.calls(b: Blast, word: str, key: str, keyword: str) -> bool { !keyword.is_empty() && keyword.lower() == word || b.settings.alias_of(key) is .Some(a) && a.lower() == word }
 
 /// `line` with the text it gets. That is never learned.
-priv fn with_text(move line: Line, text: str) -> Line { Line { row: blast.core.Row { detail: on_one_line(text), ..line.row }, gives: text.clone(), learned: false, ..line } }
+pub fn with_text(move line: Line, text: str) -> Line { Line { row: blast.core.Row { detail: on_one_line(text), ..line.row }, gives: text.clone(), learned: false, ..line } }
 
 /// Whether a saved command uses the text that is typed after its keyword.
 pub fn takes_text(s: blast.extend.Saved) -> bool { s.command.contains("$$1") || s.command.contains("$${1") || s.command.contains("$$@") || s.command.contains("$$*") }
@@ -262,21 +266,20 @@ pub fn Blast.fill_typed(b: Blast, query: str) -> Page {
     out
 }
 
-/// Above the suggestions: what waits for the person.
-pub fn Blast.extra_first(b: Blast) -> Vec<Section> {
-    let out: Vec<Section> = []
-    let running = [run_line(r) for r in b.extras.runs if r.shows]
-    if !running.is_empty() { out.push(Section { title: "Your commands", lines: move running }) }
+/// What waits for the person.
+pub fn Blast.what_waits(b: Blast) -> Vec<Line> {
     let waiting = b.pages_kept()
     waiting.append_move(b.waiting_rows(MOST_WAITING))
-    if !waiting.is_empty() { out.push(Section { title: "Waits for you", lines: move waiting }) }
-    out
+    waiting
 }
 
-/// Below them: what was left unfinished, what a plugin has turned on, and what has a mistake in it.
+/// Below what the person wants to see: what was left unfinished, what a plugin has turned on, and what has a mistake
+/// in it.
 pub fn Blast.extra_after(b: Blast) -> Vec<Section> {
     let out: Vec<Section> = []
     let unfinished = b.unfinished_rows()
+    // Nobody would see the answer to something they sent.
+    if !b.settings.shows.contains(.Waiting) { unfinished.append_move(b.pages_kept()) }
     if !unfinished.is_empty() { out.push(Section { title: "Not finished", lines: move unfinished }) }
     let on = b.switch_rows()
     if !on.is_empty() { out.push(Section { title: "Turned on by a plugin", lines: move on }) }
@@ -430,6 +433,7 @@ pub fn Blast.open_extras(mut b: Blast) {
 
 /// blast has closed. What runs goes on, and what was typed is kept, but for passwords.
 pub fn Blast.close_extras(mut b: Blast) {
+    b.extras.word_until = .None
     b.drop_layers()
     b.send_held()
     if std.mem.take(mut b.extras.plugins.parked) is .Some(f) { b.drafts.push(f) }
@@ -442,12 +446,14 @@ priv const TICK: i64 = 30_000_000_000
 
 /// How long the loop may sleep, in seconds. Hidden, blast has nothing to look at.
 pub fn Blast.nap(b: Blast) -> Option<f64> {
+    if b.is_open() && b.extras.word_until is .Some(until) { return .Some(std.f64.clamp((until - b.now).to_f64() / 1e9, 0.01, 30.0)) }
     if !b.is_open() || b.extras.plugins.rows.is_empty() && !b.extras.scripts.any({ s => s.mode == .Inline }) { return .None }
     .Some(std.f64.clamp((b.extras.ticked + TICK - b.now).to_f64() / 1e9, 0.05, 30.0))
 }
 
 /// Brings what goes by the clock up to date.
 pub fn Blast.tick(mut b: Blast) {
+    b.end_word()
     if !b.is_open() || b.now - b.extras.ticked < TICK { return }
     b.extras.ticked = b.now
     b.start_inline()

@@ -165,7 +165,7 @@ test "whatever takes something away asks first, on every kind that has it" {
     for k in KINDS {
         for v in verbs(k) {
             if k == .Command { continue }
-            assert asks_first(k, v, key_of(k, "x")) == (v is .Trash | .TrashTicked | .Delete)
+            assert asks_first(k, v, key_of(k, "x"), Ways {}, false) == (v is .Trash | .TrashTicked | .Delete)
         }
     }
     assert verbs(.File).contains(.Trash) && verbs(.Clip).contains(.Delete) && verbs(.Leftover)[0] == .TrashTicked
@@ -192,5 +192,39 @@ test "a question goes away with the row it is about, and follows that row while 
         // Return now is about the row that shows as picked, and trashes nothing.
         assert picked(s) == 1
         assert !update(mut s, .Return).any({ e => e is .Do { verb: .Trash, .. } })
+    }
+}
+
+test "Return does what the person chose for a kind, and what it did before comes next" {
+    let s = shown(.Search, [row(.Clip, "one")])
+    s.ways = Ways { firsts: [(.Clip, .Copy)] }
+    assert s.ways.verbs(.Clip)[..2].to_vec() == [Verb.Copy, .Paste] && s.ways.verbs(.File) == verbs(.File)
+    assert update(mut s, .Return)[1] == Effect.Do { verb: .Copy, key: "clip:one" }
+    // Something that the kind cannot do changes nothing.
+    assert (Ways { firsts: [(.Clip, .Reveal)] }).verbs(.Clip) == verbs(.Clip)
+}
+
+test "only a question whose answer blast can take back can be left out" {
+    // As if somebody had written every question into the settings.
+    let all: Vec<(Kind, Verb)> = []
+    for k in KINDS { for v in verbs(k) { all.push((k, v)) } }
+    let ways = Ways { unasked: all }
+    let left: Vec<(Kind, Verb)> = []
+    for k in KINDS { for v in verbs(k) { if k != .Command && asks_first(k, v, key_of(k, "x"), Ways {}, false) && !asks_first(k, v, key_of(k, "x"), ways, false) { left.push((k, v)) } } }
+    assert left == [(Kind.File, Verb.Trash), (.Leftover, .TrashTicked)]
+    for c in commands() { assert asks_first(.Command, .Run, key_of(.Command, c.id), ways, false) == c.asks }
+    // Nor one that also has an app quit.
+    for (k, v) in left { assert asks_first(k, v, key_of(k, "x"), ways, true) }
+}
+
+test "with its question left out, a file goes at once, and a clip still asks" {
+    let ways = Ways { unasked: [(.File, .Trash), (.Clip, .Delete)] }
+    for (kind, verb, asks) in [(Kind.File, Verb.Trash, false), (.Clip, .Delete, true)] {
+        let s = shown(.Files, [row(kind, "a")])
+        s.ways = ways.clone()
+        let at = verbs(kind).find_index({ v => v == verb }) ?? 0
+        let _ = update(mut s, .Menu)
+        let _ = update(mut s, .Move { by: at.to_i64() })
+        assert update(mut s, .Return).any({ e => e is .Do { .. } }) != asks && s.phase is .Asking { .. } == asks
     }
 }
