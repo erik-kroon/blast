@@ -207,13 +207,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U9 Windows
 
-- [ ] Needs: U1
-- [ ] Edits: `windows/`, `mac/access/`
-- [ ] Builds: every position as a table row (halves, quarters, thirds, fourths, sizes, center, maximize, next display, and restore), saved layouts, and the window list
+- [x] Needs: U1
+- [x] Edits: `windows/`, `mac/access/`
+- [x] Builds: every position as a table row (halves, quarters, thirds, fourths, sizes, center, maximize, next display, and restore), saved layouts, and the window list
 - [ ] Result: halves, maximize, and center have hotkeys. The rest are in search
-- [ ] Unit: every position on one and two displays, with gaps, and with a window that refuses its size
+- [x] Unit: every position on one and two displays, with gaps, and with a window that refuses its size
 - [ ] Live: move a test window through every position. Its frame is within 2 points of the target
-- [ ] Perf: time each move. Fails if blast's own work is over 5 ms
+- [x] Perf: time each move. Fails if blast's own work is over 5 ms
 
 ### U10 Uninstall
 
