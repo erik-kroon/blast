@@ -1,0 +1,334 @@
+/// Uninstalling an app: pick it, or come from its actions, tick what goes, and Return moves that to the Trash
+/// after a question. Nothing here deletes, and the last page puts everything back.
+namespace blast
+
+/// Both only read.
+pub enum RemoveJob {
+    /// What `app` leaves behind. `others` are all the apps there are.
+    List { app: blast.mac.apps.App, others: Vec<blast.remove.App> }
+    /// How much room a folder takes. One at a time, as they share a disk.
+    Count { path: str }
+}
+
+pub enum RemoveDone {
+    Listed { key: str, found: Result<blast.remove.Found, str>, running: bool }
+    Counted { path: str, size: blast.remove.Size }
+    /// What came of moving what was ticked, or why nothing was moved.
+    Moved(Result<blast.mac.trash.Outcome, Trouble>)
+}
+
+@derive(Eq)
+priv enum RemoveStage { Picking, Looking, Refused(str), Ticking, Finished { kept: Vec<blast.mac.trash.Kept> } }
+
+/// What the main thread knows of the app that is to go.
+pub struct Removal {
+    /// The app whose own action led here. The screen starts with it, and Escape goes back to the search.
+    pub wanted: Option<blast.mac.apps.App> = .None
+    priv app: Option<blast.mac.apps.App> = .None
+    priv direct: bool = false
+    priv stage: RemoveStage = .Picking
+    priv found: blast.remove.Found
+    /// It runs, so it has to quit first.
+    priv running: bool = false
+    /// What of it is a folder, by path.
+    priv folders: Set<str>
+}
+
+pub fn Removal.new() -> Removal { Removal { found: blast.remove.Found { app: blast.remove.App { path: "" } }, folders: [] } }
+
+pub const UNINSTALL: str = "uninstall/"
+pub const UNREAD: str = "unread-folders"
+
+/// `app` as the search for leftovers knows it.
+priv fn plain_app(app: blast.mac.apps.App) -> blast.remove.App {
+    let names: Vec<str> = [app.name.clone()]
+    for n in app.others { names.push(n.clone()) }
+    blast.remove.App { path: app.path.clone(), id: app.id.clone() ?? "", names: move names }
+}
+
+priv fn Removal.name(r: Removal) -> str { match r.app { .Some(a) => a.name.clone(), .None => "" } }
+
+/// Starts the screen, with the app that led here if one did.
+pub fn Blast.start_removal(mut b: Blast) {
+    let wanted = std.mem.take(mut b.removal.wanted)
+    b.removal = Removal.new()
+    if wanted is .Some(app) { b.look_for_leftovers(app); b.removal.direct = true }
+}
+
+priv fn Blast.look_for_leftovers(mut b: Blast, app: blast.mac.apps.App) {
+    b.removal = Removal { app: .Some(app.clone()), stage: .Looking, ..Removal.new() }
+    b.jobs.push(.Remove(.List { app: app.clone(), others: [plain_app(a) for a in b.apps if a.path != app.path] }))
+}
+
+pub fn Blast.removal_page(b: Blast, query: str) -> Page {
+    let r: view Removal = b.removal
+    let name = r.name()
+    let out = Page { crumb: "Uninstall $name", hint: "Filter files", beside: true }
+    match r.stage {
+        .Picking => {
+            out.crumb = "Uninstall"
+            out.hint = "App to uninstall"
+            let lines = b.removable(query)
+            out.empty = if b.apps.is_empty() { "Reading your apps…" } else { "No app here is called “$query”." }
+            if !lines.is_empty() { out.sections.push(Section { title: "Apps", lines: move lines }) }
+        }
+        .Looking => out.empty = "Looking for what $name leaves behind…"
+        .Refused(why) => out.empty = why.clone()
+        .Ticking => {
+            let words = std.text.split_whitespace(std.text.lower(query))
+            for certain in [true, false] {
+                let lines: Vec<Line> = []
+                for i in r.found.items {
+                    if i.reason.is_certain() != certain { continue }
+                    let text = std.text.lower("${i.name} ${i.place}")
+                    if words.all({ w => text.contains(w) }) { lines.push(r.line(i)) }
+                }
+                if !lines.is_empty() { out.sections.push(Section { title: if certain { "Belongs to $name" } else { "Less certain" }, lines: move lines }) }
+            }
+            out.empty = "Nothing of $name’s is called “$query”."
+            if !r.found.unread.is_empty() { out.sections.push(Section { title: "Not looked in", lines: [unread_line(r.found.unread)] }) }
+            out.count = tally_text(r.found.tally())
+        }
+        .Finished { kept } => {
+            out.hint = "Escape goes back"
+            if b.binned is .Some(bin) { out.sections.push(Section { title: "In the Trash", lines: [Line { note: "Until you empty the Trash, everything can go back to where it was.", ..choice(PUT_BACK, if bin.many { "Put them all back" } else { "Put it back" }, bin.what.lower(), .Restart, "Put Back") }] }) }
+            let stayed: Vec<Line> = []
+            for k in kept {
+                let row = blast.core.Row { kind: .File, key: blast.core.key_of(.File, k.path), title: k.name.clone(), detail: match r.found.items.find_index({ i => i.path == k.path }) { .Some(at) => r.found.items[at].place.clone(), .None => std.path.parent(k.path) ?? "" } }
+                stayed.push(Line { row, note: sentence(k.why), learned: false, art: .Of(if r.folders.contains(k.path) { FOLDER_ICON } else { icon_place(k.path, false) }) })
+            }
+            if !stayed.is_empty() { out.sections.push(Section { title: "Still where they were", lines: move stayed }) }
+            out.empty = "Everything is back where it was."
+        }
+    }
+    out
+}
+
+/// The apps that can go, for `query`.
+priv fn Blast.removable(b: Blast, query: str) -> Vec<Line> {
+    let q = blast.find.Query.new(query.trim())
+    let scored: Vec<(u32, Line)> = []
+    for a in b.apps {
+        // These are part of macOS, which keeps them.
+        if a.path.starts_with("/System/") { continue }
+        let score = if q.text.is_empty() { 1 } else { blast.find.score(a.name, q) }
+        if score == 0 { continue }
+        let line = Line { art: .Of(a.path.clone()), note: "Return shows what it leaves behind. Nothing moves before you say so.", ..choice("$UNINSTALL${a.key}", a.name, std.path.parent(a.path) ?? "", .Trash, "Show Its Files") }
+        scored.push((score, move line))
+    }
+    scored.sort_by { x, y => y.0.cmp(x.0) }
+    [s.1.clone() for s in scored]
+}
+
+/// A leftover as a row. One that is alone in a folder of macOS's goes by that folder's name, which says what it
+/// is: `Caches`. Its own name, often an ID, stands beside the list.
+pub fn Removal.line(r: Removal, i: blast.remove.Leftover) -> Line {
+    let alone = i.place.contains("Library/") && r.found.items.filter({ o => o.place == i.place }).len() == 1
+    let size: str = match i.size { .Some(s) => size_of(s), .None => "" }
+    let tick: blast.mac.panel.Tick = match i.mark { .On => .On, .Off => .Off, .Locked(_) => .Locked }
+    let all = r.found.tally()
+    Line {
+        row: blast.core.Row { kind: .Leftover, key: blast.core.key_of(.Leftover, i.path), title: if alone { std.path.file_name(i.place) ?? i.name } else { i.name.clone() }, detail: i.place.clone(), side: size }
+        // Asking macOS for the icon of a private folder could make it ask the person.
+        art: .Of(if i.reason is .Bundle { i.path.clone() } else if r.folders.contains(i.path) { FOLDER_ICON } else { icon_place(i.path, false) })
+        tick: .Some(tick), learned: false
+        called: [(blast.core.Verb.TickAll, if all.ticked == all.able { "Select none" } else { "Select all" }), (blast.core.Verb.Tick, if i.mark is .On { "Untick" } else { "Tick" })]
+    }
+}
+
+priv fn size_of(s: blast.remove.Size) -> str { if s.least { "over ${size_text(s.bytes)}" } else { size_text(s.bytes) } }
+
+priv fn tally_text(t: blast.remove.Tally) -> str {
+    if t.ticked == 0 { return "Nothing ticked" }
+    let items: str = if t.ticked == 1 { "1 item" } else { "${t.ticked} items" }
+    if t.size.bytes == 0 { items } else { "$items, ${size_of(t.size)}" }
+}
+
+priv fn unread_line(unread: [str]) -> Line {
+    let title: str = if unread.len() == 1 { unread[0].clone() } else { "${unread.len()} folders" }
+    let all: Vec<str> = [u.clone() for u in unread]
+    Line { note: "macOS doesn’t let blast look in ${std.text.join(all, ", ")}. Give blast Full Disk Access to search there too.", ..choice(UNREAD, title, "macOS doesn’t let blast look there", .Lock, "Open Settings") }
+}
+
+/// What stands beside a leftover: why it is listed, or what keeps it where it is.
+pub fn Blast.beside_leftover(b: Blast, line: Line, icon: blast.mac.panel.Icon) -> blast.mac.panel.Preview {
+    let path = id_of(line.row.key)
+    let .Some(at) = b.removal.found.items.find_index({ i => i.path == path }) else { return blast.mac.panel.Preview {} }
+    let r: view Removal = b.removal
+    let i: view blast.remove.Leftover = r.found.items[at]
+    let facts: Vec<blast.mac.panel.Fact> = []
+    let note: str = match i.mark { .Locked(by) => by.why(), _ => i.reason.why(r.found.app) }
+    if i.reason is .Bundle && !(i.mark is .Locked(_)) {
+        note = if r.found.twin { "Another copy of it is installed and keeps its files, so only this copy goes." } else { "Everything ticked goes to the Trash, so you can put it back." }
+        facts.push(blast.mac.panel.Fact { name: "Goes to", value: "Trash" })
+        let shut: Vec<str> = [r.line(o).row.title.clone() for o in r.found.items if o.mark == .Locked(.Private)]
+        if !shut.is_empty() { facts.push(blast.mac.panel.Fact { name: "Still needs access", value: std.text.join(shut, ", ") }) }
+        if r.running { facts.push(blast.mac.panel.Fact { name: "First", value: "It quits" }) }
+    } else {
+        facts.push(blast.mac.panel.Fact { name: "Where", value: i.place.clone() })
+        // No size where macOS would have to ask the person before blast could tell.
+        if i.size is .Some(s) { facts.push(blast.mac.panel.Fact { name: "Size", value: size_of(s) }) } else if !(i.mark is .Locked(_)) { facts.push(blast.mac.panel.Fact { name: "Size", value: "Counting…" }) }
+    }
+    blast.mac.panel.Preview { body: .About { icon: icon.clone(), title: i.name.clone(), note }, facts }
+}
+
+/// What to ask before everything ticked goes.
+pub fn Blast.ask_removal(b: Blast) -> str {
+    let t = b.removal.found.tally()
+    let (name, whole) = (b.removal.name(), b.removal.takes_app())
+    let rest = t.ticked - (if whole { 1u64 } else { 0 })
+    let files: str = if rest == 1 { "1 file" } else { "$rest files" }
+    let what: str = if !whole { "$files of $name’s" } else if rest == 0 { name.clone() } else { "$name and $files" }
+    let quits: str = if b.removal.running && whole { " It quits first." } else { "" }
+    let size: str = if t.size.bytes == 0 { "" } else { " (${size_of(t.size)})" }
+    "Move $what$size to the Trash?$quits"
+}
+
+/// Whether the app itself is ticked, and not only files of its.
+priv fn Removal.takes_app(r: Removal) -> bool { r.found.items.any({ i => i.reason is .Bundle && i.mark is .On }) }
+
+pub fn Blast.land_removal(mut b: Blast, move done: RemoveDone) {
+    let .Some(app) = b.removal.app.clone() else { return }
+    match move done {
+        .Listed { key, found, running } => {
+            if key != app.key || b.removal.stage != .Looking { return }
+            match move found {
+                .Ok(f) => {
+                    // Only a folder comes without a size.
+                    b.removal.folders = []
+                    for i in f.items { if i.size is .None { let _ = b.removal.folders.insert(i.path.clone()) } }
+                    b.removal.found = f
+                    b.removal.running = running
+                    b.removal.stage = .Ticking
+                    b.count_next()
+                }
+                .Err(why) => b.removal.stage = .Refused(why)
+            }
+            b.answered()
+        }
+        .Counted { path, size } => {
+            b.removal.found.counted(path, size)
+            b.count_next()
+            b.answered()
+        }
+        .Moved(what) => {
+            let doing = b.done_with(blast.core.key_of(.Choice, UNINSTALL))
+            match move what {
+                .Ok(out) => {
+                    if !out.moved.is_empty() { b.binned = .Some(Bin { what: if out.moved.len() == 1 { "1 file" } else { "All ${out.moved.len()} files" }, many: out.moved.len() > 1, moved: out.moved.clone() }) }
+                    b.removal.stage = .Finished { kept: out.kept.clone() }
+                    b.apply(.Typed { text: "" })
+                    if b.is_open() { b.said = if out.kept.is_empty() { "${app.name} is in the Trash. ⌘Z puts it back" } else if out.moved.is_empty() { "Nothing could be moved" } else { "${out.moved.len()} moved, ${out.kept.len()} stayed" } }
+                }
+                .Err(why) => { b.said = ""; b.tell(why, doing) }
+            }
+        }
+    }
+}
+
+priv fn Blast.count_next(mut b: Blast) { if b.removal.found.uncounted() is .Some(path) { b.jobs.push(.Remove(.Count { path })) } }
+
+/// Everything went back, so the list is made again.
+pub fn Blast.removal_undone(mut b: Blast) { if b.removal.stage is .Finished { .. } && b.removal.app is .Some(app) { let direct = b.removal.direct; b.look_for_leftovers(app.clone()); b.removal.direct = direct } }
+
+pub fn Blast.do_leftover(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let path = id_of(line.row.key)
+    let .Some(at) = b.removal.found.items.find_index({ i => i.path == path }) else { return }
+    match verb {
+        .Reveal => b.start(.Reveal(path), verb, line)
+        .Tick => {
+            let mark = b.removal.found.items[at].mark
+            b.removal.found.toggle(at)
+            b.answered()
+            if mark is .Locked(by) { b.said = by.why() }
+        }
+        .TickAll => {
+            let all = b.removal.found.tally()
+            let to: blast.remove.Mark = if all.ticked == all.able { .Off } else { .On }
+            for i in mut b.removal.found.items { if !(i.mark is .Locked(_)) { i.mark = to } }
+            b.answered()
+        }
+        _ => {
+            let .Some(app) = b.removal.app.clone() else { return }
+            let paths = b.removal.found.ticked()
+            if paths.is_empty() { b.said = "Tick something first"; return }
+            let quits = b.removal.takes_app()
+            b.start_here(.Uninstall { app: app.clone(), paths, quits }, .Choose, choice(UNINSTALL, app.name, "", .Trash, "Try Again"))
+            b.said = if quits && b.removal.running { "Waiting for ${app.name} to quit…" } else { "Moving…" }
+        }
+    }
+}
+
+/// Return with nothing ticked asks nothing.
+pub fn Blast.take_removal_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    if b.removal.stage != .Ticking || b.removal.found.tally().ticked > 0 { return false }
+    if !(input is .Key(.Return) | .Click { on: .Action(0), .. }) || !(b.picked() is .Some(l) && l.row.kind == .Leftover) { return false }
+    if b.state.phase is .Shown { menu: .Some(_), .. } { return false }
+    b.said = "Tick something first"
+    true
+}
+
+pub fn Blast.choose_app(mut b: Blast, key: str) {
+    // Asked again after it would not quit: what was ticked still is.
+    if key.is_empty() {
+        if b.removal.app is .Some(app) {
+            let act: Act = .Uninstall { app: app.clone(), paths: b.removal.found.ticked(), quits: b.removal.takes_app() }
+            b.start_here(act, .Choose, choice(UNINSTALL, app.name, "", .Trash, "Try Again"))
+        }
+        return
+    }
+    let .Some(i) = b.apps.find_index({ a => a.key == key }) else { b.said = "It isn’t on this Mac any more"; return }
+    b.look_for_leftovers(b.apps[i].clone())
+    b.apply(.Typed { text: "" })
+}
+
+/// Escape on an empty text box goes back to the apps, unless an app's own action led here.
+pub fn Blast.step_back_removal(mut b: Blast) -> bool {
+    let .Some(app) = b.removal.app.clone() else { return false }
+    if b.removal.direct { return false }
+    b.removal = Removal.new()
+    b.apply(.Typed { text: "" })
+    if b.page.rows().find_index({ r => r.key == blast.core.key_of(.Choice, "$UNINSTALL${app.key}") }) is .Some(at) { b.apply(.Move { by: at.to_i64() }) }
+    true
+}
+
+// On a worker.
+
+/// Does `job`. `program` is blast itself, which nothing here may remove.
+pub fn look_through(move job: RemoveJob, home: str, program: str) -> RemoveDone needs { blast.mac.apps.Machine, std.sys.Fs, std.os.Libc } {
+    match move job {
+        .List { app, others } => {
+            let own = blast.remove.App { path: program.clone() }
+            let found: Result<blast.remove.Found, str> = match move (try blast.remove.leftovers(plain_app(app), others, own, home, blast.remove.has_full_access(home))) { .Ok(f) => .Ok(f), .Err(why) => .Err(why.why()) }
+            .Listed { key: app.key.clone(), found: move found, running: !running_parts(app).is_empty() }
+        }
+        .Count { path } => .Counted { size: blast.remove.count(path), path }
+    }
+}
+
+/// The app and whatever else runs from inside it, such as its part in the menu bar.
+priv fn running_parts(app: blast.mac.apps.App) -> Vec<blast.mac.apps.Running> needs { blast.mac.apps.Machine } {
+    let out = blast.mac.apps.running_of(app)
+    for r in blast.mac.apps.running() { if r.path.starts_with("${app.path}/") { out.push(r.clone()) } }
+    out
+}
+
+/// How long an app has to quit.
+pub const LEAVE_NS: u64 = 10_000_000_000
+
+/// Has `app` quit when it is to go, and then moves `paths` to the Trash. When it won't quit, nothing moves:
+/// an app that runs without its files can lose more than they hold.
+pub fn quit_and_trash(app: blast.mac.apps.App, paths: [str], quits: bool, patience: u64) -> blast.mac.trash.Outcome needs { blast.mac.apps.Machine, blast.mac.trash.Bin, blast.mac.base.Cf, std.sys.Clock } fails { Trouble } {
+    if quits {
+        for r in running_parts(app) {
+            // One that can't be asked is still there below, and then nothing moves.
+            let _ = try blast.mac.apps.quit(r, false)
+        }
+        let end = std.perf.now_ns() + patience
+        while !running_parts(app).is_empty() {
+            if std.perf.now_ns() > end { fail Trouble { text: "${app.name} is still open, so nothing was moved. It may be asking you to save something." } }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    blast.mac.trash.trash(paths)
+}

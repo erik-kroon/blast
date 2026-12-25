@@ -100,7 +100,7 @@ pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
     let .Some(s) = r.stand else { return false }
     if job is .Do { act, .. } && s.refuse is .None && s.may_do(act) { return false }
     // The person's own files are no test's business.
-    job.reaches_out() || job is .Files(_) && s.own is .None
+    job.reaches_out() || job is .Files(_) | .Remove(_) && s.own is .None
 }
 
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
@@ -169,9 +169,9 @@ pub fn Lanes.release(move l: Lanes) {
 }
 
 /// A worker: does each errand and hands back what came of it, until its lane closes.
-priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, home: str, folder: str, gap: f64)
+priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, home: str, folder: str, gap: f64, program: str)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let desk = Desk.new(home, folder, gap)
+    let desk = Desk { program: program.clone(), ..Desk.new(home, folder, gap) }
     loop {
         let e = try { errands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let pool = blast.mac.base.Cf.push()
@@ -230,17 +230,17 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }
     // The workers read these, so they have to outlive all of them.
-    let (home, folder) = (at.home.clone(), at.folder.clone())
+    let (home, folder, program) = (at.home.clone(), at.folder.clone(), std.sys.Process.self_path() ?? "")
     let good = false
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        all.push_linear(fork { serve(files, done, home, folder, gap) })
-        all.push_linear(fork { serve(icons, done, home, folder, gap) })
-        all.push_linear(fork { serve(eyes, done, home, folder, gap) })
-        all.push_linear(fork { serve(windows, done, home, folder, gap) })
-        all.push_linear(fork { serve(net, done, home, folder, gap) })
-        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap) }) }
-        all.push_linear(fork { serve(peeks, done, home, folder, gap) })
+        all.push_linear(fork { serve(files, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(icons, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(eyes, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(windows, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(net, done, home, folder, gap, program) })
+        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap, program) }) }
+        all.push_linear(fork { serve(peeks, done, home, folder, gap, program) })
         all.push_linear(fork { serve_tabs(tabs, done) })
         if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done) }) }
         r.hand_out(lanes)

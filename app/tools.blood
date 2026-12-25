@@ -35,10 +35,12 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
         .Clipboard => { b.clips.formatting = .None; b.clips.sections = [] }
         // Nothing is read while nobody looks, and the next look starts afresh.
         .Processes => { b.procs = Procs.new(); b.jobs.push(.Procs(.Close)) }
+        .Uninstall => b.removal = Removal.new()
         _ => {}
     }
     match screen {
         .Processes => b.jobs.push(.Procs(.Open))
+        .Uninstall => b.start_removal()
         _ => {}
     }
 }
@@ -49,6 +51,7 @@ pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Optio
         .Files => .Some(b.files_page(query))
         .Clipboard => .Some(b.clips_page(query))
         .Processes => .Some(b.procs_page(query))
+        .Uninstall => .Some(b.removal_page(query))
         _ => .None
     }
 }
@@ -102,10 +105,11 @@ pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
 pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     let .Shown { query, picked, menu, .. } = b.state.phase.clone() else { return false }
     if b.on(.Processes) && b.take_process_key(input) { return true }
+    if b.on(.Uninstall) && b.take_removal_key(input) { return true }
     match input {
         .Key(.Escape) if menu is .None && query.is_empty() => return b.step_back()
         .Key(.Up | .Down | .PageUp | .PageDown) | .Click { .. } => b.browsing = true
-        .Chord("⌘Z") if b.binned is .Some(bin) && bin.fresh && b.on(.Files) => { b.put_back(); return true }
+        .Chord("⌘Z") if b.binned is .Some(bin) && bin.fresh && (b.on(.Files) || b.on(.Uninstall)) => { b.put_back(); return true }
         .Typed(text) => {
             if text == query { return false }
             let spaced = text == "$query " && menu is .None && b.space_acts(query)
@@ -147,6 +151,7 @@ priv fn Blast.step_back(mut b: Blast) -> bool {
     match b.visited {
         .Files => b.step_back_files()
         .Clipboard => b.step_back_clips()
+        .Uninstall => b.step_back_removal()
         _ => false
     }
 }
@@ -163,6 +168,7 @@ pub fn Blast.choose(mut b: Blast, line: Line) {
         }
         return
     }
+    if id.starts_with(UNINSTALL) { b.choose_app(id[UNINSTALL.len()..].clone()); return }
     if id == PUT_BACK { b.put_back() }
     if id == MORE {
         // The new rows come where this one is, below the last that is known.
@@ -170,7 +176,7 @@ pub fn Blast.choose(mut b: Blast, line: Line) {
         b.apply(.Move { by: -1 })
         match b.visited { .Files => b.want_more_files(end), .Clipboard => b.want_more_clips(end), _ => {} }
     }
-    if id == CLOSED_FOLDERS { b.start(.Open(DISK_ACCESS), verb, line) }
+    if id == CLOSED_FOLDERS || id == UNREAD { b.start(.Open(DISK_ACCESS), verb, line) }
     if id == CLIP_ACCESS { b.start(.Open(PASTEBOARD), verb, line) }
     if id == OPEN_CLIPS { b.jobs.push(.Clips(.Open)) }
     if id == LIST_FILES {
@@ -215,6 +221,7 @@ pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
     let left_none = left.is_empty()
     b.binned = if left_none { .None } else { .Some(Bin { what: named(left), many: left.len() > 1, moved: move left, fresh: false }) }
     if b.on(.Files) { b.ask_files_again() }
+    if b.on(.Uninstall) && left_none { b.removal_undone() }
     b.answered()
     if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else if b.is_open() { b.said = if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" } }
 }
