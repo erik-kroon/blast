@@ -1,0 +1,407 @@
+/// What the T3 Code plugin does when something is wrong: `t3` stopped, failing, slow or missing, and each permission
+/// that the person can hold back.
+namespace blast.extend
+
+priv const NOISE: str = "ERROR: failed to copy trust settings of system certificate-25291\n"
+priv const OFF: str = "No running T3 Code server uses /x/.t3. Start T3 Code, then retry."
+priv const CRASH: str = "[12:00:00.000] ERROR (#1): DatabaseError: the database is locked\n    at open (file:///app/bin.mjs:1:1)\n    at async run (file:///app/bin.mjs:2:2)"
+priv const RUNNING: str = "\"status\":\"running\""
+
+/// Why each time that something was turned off, or `by itself`.
+priv fn turned_off(mut d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in move std.mem.replace(mut d.news, []) { if n is .Off { why, .. } { out.push(why ?? "by itself") } }
+    out
+}
+
+/// Runs what the plugin turned on, as if its time had come.
+priv fn next_tick(mut d: Desk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for s in mut d.h.switches { s.due = 0 }
+    let came = d.h.tick()
+    let _ = carry_and_keep(mut d, move came)
+}
+
+priv fn carry_and_keep(mut d: Desk, move came: Vec<PluginNews>) -> View needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = carry_on(mut d, move came)
+    shown_in(mut d, move all)
+}
+
+/// The permissions that blast was told are missing since the last look.
+priv fn not_allowed(mut d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in move std.mem.replace(mut d.news, []) { if n is .NotAllowed { permission, .. } { if !out.contains(permission) { out.push(permission.clone()) } } }
+    out
+}
+
+test "every command says what is wrong with t3, and nothing typed is lost" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha"), a_thread("b", "p-1", "Beta", "$RUNNING,\"waitingForInput\":true")])
+            said_last(d, "b", "Well?", "\"pendingQuestionRequestIds\":[\"q\"]")
+            let rows = rows_now(mut d) ?? []
+            let (alpha, beta) = (row_called(rows, "Alpha"), row_called(rows, "Beta"))
+            for c in [(OFF, "No running T3 Code server uses"), (CRASH, "the database is locked"), ("", "t3 answered with something this plugin does not know")] {
+                if c.0.is_empty() { says(d, "all", "Update available: 9.9.9\n<html>") } else { fails_with(d, "all", "$NOISE$NOISE${c.0}") }
+                let start = go(mut d, "start", Input { query: "Do it" }, "/w/garden")
+                let answer = pick(mut d, beta.actions, "Answer")
+                let follow = go(mut d, "follow", Input {}, "/w/other")
+                let pages = [
+                    go(mut d, "threads"), go(mut d, "limits"), go(mut d, "awake"), pick(mut d, beta.actions, "Read the Last Messages")
+                    submit(mut d, start, []), submit(mut d, answer, [("text", "my answer")]), submit(mut d, follow, [])
+                ]
+                for p in pages {
+                    let page = detail_in(p)
+                    assert page.markdown.replace("\\", "").contains(c.1)
+                    assert !page.markdown.contains("certificate") && !page.markdown.contains("at open")
+                    assert page.actions.len() > 0
+                }
+                assert detail_in(pages[4]).markdown.contains("Do it") && detail_in(pages[5]).markdown.contains("my answer")
+                let settle = pick(mut d, alpha.actions, "Settle")
+                assert d.title == "Not settled" && detail_in(settle).actions.len() > 0
+                // When T3 Code is not running nothing can wait there. After any other failure the rows before stay.
+                assert rows_now(mut d) == (if c.0 == OFF { Option.Some([]) } else { .None })
+            }
+            assert !d.news.any({ n => n is .Said { .. } || n is .On { .. } })
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "one project in trouble does not hide another, and one that is gone can be dropped" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            follows(mut d, "p-2", "/w/recipes", [a_thread("b", "p-2", "Beta")])
+            fails_with(d, "thread list --project p-2 --json", "The server sent an unexpected result.")
+            let some = go(mut d, "threads")
+            assert titles_in(some) == ["recipes: the threads could not be read", "Alpha"]
+            let rows = rows_now(mut d) ?? []
+            assert rows.len() == 1 && rows[0].id == "a"
+            fails_with(d, "thread list --project p-2 --json", "No T3 Code project matches 'p-2'.")
+            let gone = list_in(go(mut d, "threads"))
+            assert gone[0].title == "recipes is no longer a project in T3 Code"
+            let left = pick(mut d, gone[0].actions, "Stop Showing It")
+            assert titles_in(left) == ["garden", "Show another project"]
+            fails_with(d, "app /w/garden", "[12:00:00.000] ERROR (#1): DesktopAppUnreachableError: Could not reach the T3 Code desktop app.\n    at catch (file:///app/bin.mjs:1:1) {\n  [cause]: Error: connect ENOENT\n}")
+            let app = pick(mut d, list_in(left)[0].actions, "Open in T3 Code")
+            assert d.title == "Not opened" && detail_in(app).markdown.starts_with("Could not reach the T3 Code desktop app.")
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "a t3 that never answers is stopped, and other commands go on meanwhile" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            answer_with(d, "thread start", ".slow", "")
+            says(d, "usage limits", "{\"accounts\":[],\"quotaSources\":[],\"notices\":[\"Codex: No limits reported.\"]}")
+            let form = go(mut d, "start", Input { query: "Do it" }, "/w/garden")
+            let (name, input) = filled(form, [])
+            let waits = d.h.perform(.Run { run: 900, plugin: "t3", name, input, context: blast.core.Context {} })
+            let limits = go(mut d, "limits")
+            assert titles_in(limits) == ["Codex: No limits reported."]
+            d.limit_ms = 1000
+            let began = std.sys.Clock.now()
+            let page = detail_in(carry_and_keep(mut d, move waits))
+            assert std.sys.Clock.now() - began < 5_000 * MS
+            assert d.title == "Not started" && page.markdown.contains("t3 took longer than 1 seconds")
+            assert page.markdown.contains("It may have worked all the same") && page.markdown.contains("Do it")
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "without t3 on this Mac the plugin says how to get it" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            remove_quiet("$root/bin/t3")
+            assert detail_in(go(mut d, "limits")).markdown.starts_with("There is no t3 command on this Mac's path.")
+            assert rows_now(mut d) is .None
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+priv fn in_minutes(n: i64) -> str needs { std.sys.Clock } {
+    let second: i64 = 1_000_000_000
+    std.time.format_rfc3339(std.time.Timestamp { ns: (std.sys.Clock.wall().ns / second + n * 60 + 5) * second })
+}
+
+/// `resets` is a time, or `""` for none.
+priv fn a_window(label: str, left: str, resets: str) -> str {
+    let until = if resets.is_empty() { "" } else { ",\"resetsAt\":\"$resets\"" }
+    "{\"label\":\"$label\",\"remainingPercent\":$left$until}"
+}
+
+test "usage limits say what is left and when it comes back" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            let work = "{\"driver\":\"claudeAgent\",\"displayName\":\"Work\",\"email\":\"a@example.com\",\"limits\":{\"checkedAt\":\"${in_minutes(-30)}\",\"windows\":[${a_window("5 hours", "0.3", in_minutes(120))},${a_window("Weekly", "80", in_minutes(4800))}],\"resetCredits\":{\"availableCount\":2}}}"
+            let second = "{\"driver\":\"claudeAgent\",\"displayName\":\"Work\",\"email\":\"b@example.com\",\"limits\":{\"checkedAt\":\"${in_minutes(-30)}\",\"windows\":[${a_window("Weekly", "0", in_minutes(-60))}]}}"
+            let nameless = "{\"driver\":\"claudeAgent\",\"displayName\":null,\"limits\":{\"checkedAt\":\"${in_minutes(-30)}\",\"windows\":[${a_window("Weekly", "100", "")}]}}"
+            let plan = "{\"label\":\"Plan\",\"checkedAt\":\"${in_minutes(-180)}\",\"accounts\":[{\"label\":\"My plan\",\"windows\":[${a_window("Month", "65", in_minutes(12_960))}]}]}"
+            says(d, "usage limits", "{\"accounts\":[$work,$second,$nameless],\"quotaSources\":[$plan],\"notices\":[\"Codex: No limits reported.\"]}")
+            let said: Vec<str> = []
+            for i in list_in(go(mut d, "limits")) { said.push("${i.title} | ${i.side} | ${i.detail}") }
+            assert said == [
+                "Work: 5 hours | Under 1% left | a@example.com · Resets in 2 h · checked 29 min ago · 2 extra resets to use"
+                "Work: Weekly | 80% left | a@example.com · Resets in 3 days 8 h · checked 29 min ago · 2 extra resets to use"
+                "Work: Weekly | 0% left | b@example.com · Has reset since it was checked · checked 29 min ago"
+                "Claude: Weekly | 100% left | No reset time given · checked 29 min ago"
+                "My plan: Month | 65% left | Resets in 9 days · checked 2 h ago"
+                "Codex: No limits reported. |  | "
+            ]
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "the Mac stays awake until the last agent is done, or t3 is, or the person says so" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            let busy = a_thread("a", "p-1", "Alpha", RUNNING)
+            let waits = a_thread("w", "p-1", "Waits", "$RUNNING,\"waitingForInput\":true")
+            follows(mut d, "p-2", "/w/recipes", [waits.clone()])
+            follows(mut d, "p-1", "/w/garden", [busy.clone(), waits.clone()])
+            assert go(mut d, "awake") == .Said("This Mac stays awake until the agents finish")
+            assert d.news.any({ n => match n { .On { title, awake, .. } => awake && title == "Awake until the agents finish", _ => false } })
+            let _ = calls(d)
+            next_tick(mut d)
+            assert calls(d) == ["thread list --project p-1 --json"]
+            assert turned_off(mut d) == []
+            // One that waits for the person does not count as working.
+            has_project(d, "p-1", "/w/garden", [waits])
+            next_tick(mut d)
+            assert turned_off(mut d) == ["by itself"]
+            assert go(mut d, "awake") == .Said("No agent is working in the projects that blast shows")
+
+            has_project(d, "p-1", "/w/garden", [busy])
+            let _ = go(mut d, "awake")
+            fails_with(d, "all", CRASH)
+            next_tick(mut d)
+            assert turned_off(mut d) == []
+            next_tick(mut d)
+            let crashed = turned_off(mut d)
+            assert crashed.len() == 1 && crashed[0].contains("the database is locked")
+            forget(d, "all")
+            let _ = go(mut d, "awake")
+            fails_with(d, "all", OFF)
+            next_tick(mut d)
+            let quit = turned_off(mut d)
+            assert quit.len() == 1 && quit[0].starts_with("Error: T3 Code has quit")
+            forget(d, "all")
+            let _ = go(mut d, "awake")
+            assert go(mut d, "sleep") == .Said("This Mac sleeps as usual again")
+            assert turned_off(mut d) == ["by itself"]
+            let _ = go(mut d, "awake")
+            let off = carry(mut d, .TurnOff { plugin: "t3" })
+            assert off.len() == 1 && off[0] is .Off { .. }
+            let _ = calls(d)
+            next_tick(mut d)
+            assert calls(d) == []
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "without a permission a command goes on without it, or says what to allow" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha", RUNNING)])
+            let alpha = row_called(rows_now(mut d) ?? [], "Alpha")
+            let _ = calls(d)
+            d.news = []
+
+            allow_but(mut d, "run:t3")
+            let start = go(mut d, "start", Input { query: "Do it" }, "/w/garden")
+            for p in [go(mut d, "threads"), go(mut d, "limits"), go(mut d, "awake"), submit(mut d, start, [])] { assert detail_in(p).markdown.contains("allow \"run:t3\" for T3 Code in blast's settings") }
+            assert calls(d) == [] && not_allowed(mut d) == ["run:t3"]
+
+            allow_but(mut d, "open:t3code")
+            assert pick(mut d, alpha.actions, "Open in T3 Code") == .Said("refused: this action is not allowed yet: allow \"open:t3code\" for T3 Code in blast's settings")
+
+            allow_but(mut d, "folder")
+            let nowhere = form_in(go(mut d, "start", Input { query: "Do it" }, "/w/private"))
+            assert nowhere.fields.len() > 0 && !nowhere.fields.any({ f => f.value.contains("private") || f.options.any({ o => o.contains("private") }) })
+            assert not_allowed(mut d) == ["folder"]
+            allow_but(mut d, "selection")
+            let unselected = form_in(go(mut d, "start", Input { query: "Do it" }, "", "private words"))
+            assert unselected.fields.len() > 0 && !unselected.fields.any({ f => f.id == "extra" })
+            assert not_allowed(mut d) == ["selection"]
+
+            let items: Vec<Item> = [.Selection { text: "an error" }, .Clip { text: "an error" }, .File { path: "/w/x" }, .Process { pid: 1, name: "node" }]
+            for item in items {
+                let kind = item.thing().name()
+                allow_but(mut d, kind)
+                for name in ["ask", "fix"] {
+                    if name == "fix" && (item is .File { .. } | .Process { .. }) { continue }
+                    assert go(mut d, name, Input { item: .Some(item.clone()) }) == .Said("failed: this action is not allowed yet: allow \"$kind\" for T3 Code in blast's settings")
+                }
+            }
+            d.news = []
+            for one in ["background", "awake"] {
+                allow_but(mut d, one)
+                let page = detail_in(go(mut d, "awake"))
+                assert d.title == "Not staying awake" && page.markdown.contains("allow \"$one\"")
+                assert !d.news.any({ n => n is .On { .. } })
+                assert not_allowed(mut d) == [one.clone()]
+            }
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+/// `plugin.json` with other permissions.
+priv fn listing(manifest: str, permissions: [str]) -> str {
+    let from = manifest.find("\"permissions\": [") ?? 0
+    let to = manifest.find_from("]", from) ?? 0
+    "${manifest[..from]}\"permissions\": ${std.json.encode(permissions.to_vec())}${manifest[to + 1..]}"
+}
+
+test "the plugin has no mistakes, and a trial of any command sends and keeps nothing" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            assert told(d.h.check("t3")) == []
+            let e = Environment { vars: [] }
+            let (error, words): (str, str) = ("TypeError: x is undefined", "some text")
+            let items: Vec<(str, Item)> = [("ask", .Selection { text: words.clone() }), ("ask", .Clip { text: words }), ("ask", .File { path: "$GARDEN/a.txt" }), ("ask", .Process { pid: 1, name: "node" }), ("fix", .Clip { text: error.clone() }), ("fix", .Selection { text: error })]
+            let looks: Vec<(str, Input)> = []
+            for i in items { looks.push((i.0.clone(), Input { item: .Some(i.1.clone()) })) }
+            for name in ["start", "threads", "show", "message", "projects", "begin", "follow", "limits", "awake", "sleep", "openProject", "settle", "rows"] { looks.push((name.clone(), Input {})) }
+            let form = d.h.look("t3", "start", Input { query: "Do it" }, e).shown
+            let launch = filled(match form { .Some(s) => s.view.clone(), .None => .Nothing }, [])
+            looks.push((launch.0.clone(), launch.1.clone()))
+            looks.push(("again", launch.1.clone()))
+            looks.push(("forget", Input { with: "{\"folder\":\"/x\"}" }))
+            for x in looks {
+                let seen = d.h.look("t3", x.0, x.1, e)
+                assert told(seen.faults) == [] && seen.said.is_empty()
+                assert seen.rows.len() > 0 || (match seen.shown { .Some(s) => s.view != .Nothing, .None => false })
+            }
+            assert calls(d) == [] && stored(d).is_empty()
+
+            // Without a permission in plugin.json, blast finds the place that needs it.
+            let file = "${d.f.plugins()}/t3/plugin.json"
+            let manifest = read_text(file, MANIFEST_BYTES) ?? ""
+            let .Some(p) = read_manifest("t3", file, manifest).0 else { assert false; return }
+            for one in p.permissions {
+                let others = p.permissions.clone()
+                others.retain { o => o != one }
+                let _ = try std.sys.write_text(file, listing(manifest, others))
+                // Keeping the Mac awake is asked for in an argument, which only shows when it runs.
+                assert d.h.check("t3").is_empty() == (one == "awake")
+            }
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+/// Saves a program that says it was started, and otherwise acts as the stand-in does.
+priv fn another_t3(root: str, name: str) -> str needs { std.sys.Fs } {
+    let file = "$root/$name/t3"
+    let _ = try std.sys.Fs.make_dir_all("$root/$name")
+    assert (try save(file, "#!/bin/sh\n: > '$root/$name/started'\nexec '$root/bin/t3' \"$$@\"\n", EXE)).is_ok()
+    file
+}
+
+test "another program, or an app with other links, needs a new yes" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            let (theirs, stranger) = (another_t3(root, "theirs"), another_t3(root, "stranger"))
+            let before = row_called(rows_now(mut d) ?? [], "Alpha")
+            d.news = []
+
+            let _ = try set_preference(d.f, "t3", "program", theirs)
+            assert detail_in(go(mut d, "threads")).markdown.replace("\\", "").contains("allow \"run:t3\", which is now $theirs, for T3 Code in blast's settings")
+            assert not_allowed(mut d) == ["run:t3=$theirs"]
+            assert !(std.sys.Fs.exists("$root/theirs/started") ?? true)
+            allow_but(mut d, "")
+            assert titles_in(go(mut d, "threads")) == ["Alpha"]
+            assert std.sys.Fs.exists("$root/theirs/started") ?? false
+            remove_quiet(theirs)
+            assert detail_in(go(mut d, "threads")).markdown.replace("\\", "").contains("there is no program at $theirs. Change `The t3 command, if there are several` for T3 Code in blast's settings")
+
+            // Whoever writes to the file of preferences gets no further than the question.
+            let kept = preferences_path(d.f, "t3")
+            for value in [stranger, "", "/bin/zsh", "$root/nothing", "t3"] {
+                let _ = calls(d)
+                assert (try save_private(kept, "{\"program\":${std.json.encode(value)}}")).is_ok()
+                let _ = go(mut d, "threads")
+                assert calls(d) == []
+            }
+            assert !(std.sys.Fs.exists("$root/stranger/started") ?? true)
+
+            let _ = try std.sys.Fs.remove(kept)
+            allow_but(mut d, "")
+            let _ = try set_preference(d.f, "t3", "scheme", "garden")
+            let row = row_called(rows_now(mut d) ?? [], "Alpha")
+            assert row.actions[0].does == .Act(.Open("garden://threads/env-1/a"))
+            assert pick(mut d, row.actions, "Open in T3 Code") == .Said("refused: this action is not allowed yet: allow \"open:t3code\", which is now garden, for T3 Code in blast's settings")
+            allow_but(mut d, "")
+            assert pick(mut d, row.actions, "Open in T3 Code") == .Said("opens garden://threads/env-1/a")
+            // The app before it is no longer the one that was chosen.
+            assert pick(mut d, before.actions, "Open in T3 Code") == .Said("refused: this action opens t3code: links, and blast's settings name others for T3 Code")
+            assert (try save_private(kept, "{\"scheme\":\"shortcuts\"}")).is_ok()
+            allow_but(mut d, "")
+            let ran = row_called(rows_now(mut d) ?? [], "Alpha")
+            assert pick(mut d, ran.actions, "Open in T3 Code") == .Said("refused: a plugin cannot open a shortcuts: link, which runs a shortcut")
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}

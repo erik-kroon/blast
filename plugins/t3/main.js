@@ -5,12 +5,13 @@
 // timer needs (`watch`). Titles and messages are never stored.
 const t3 = require("./t3.js");
 const sample = require("./sample.js");
-const { visible, clip, line, block, plain, isError, span, ago, lastPart, atHome } = require("./text.js");
+const { visible, clip, line, block, plain, span, ago, lastPart, atHome } = require("./text.js");
 
 const PROMPT_MOST = 120000; // T3 Code refuses a longer one
 const EXTRA_BYTES = 200000;
 const PROJECTS_MOST = 30;
 const LAST_WORDS = 6; // each takes a call to t3
+const MESSAGE_BYTES = 100000; // of an agent's last message, above the answer to it
 
 // ---- small helpers
 
@@ -102,13 +103,8 @@ exports.ask = async (input, blast) => {
   return prepare(input, blast, [front], { title, extra: extra(text), about: kind === "clip" ? "The clipboard item" : "Selected text" });
 };
 
-exports.fix = async (input, blast) => {
-  const text = (input.item && input.item.text) || "";
-  const known = isError(text);
-  return prepare(input, blast, [await allowed(blast.folder())], {
-    title: known ? "Fix This" : "Fix This (it does not look like an error)", task: known ? "Find out what causes this error, and fix it." : "", extra: extra(text), about: "The error",
-  });
-};
+exports.fix = async (input, blast) =>
+  prepare(input, blast, [await allowed(blast.folder())], { title: "Fix This", task: "Find out what causes this error, and fix it.", extra: extra(input.item && input.item.text), about: "The error" });
 
 exports.again = (input) => startForm(input.with);
 
@@ -157,30 +153,35 @@ const gather = async (blast, projects) => {
     const now = await allowed(t3.show(blast, t.id, 3));
     if (!now) return;
     t.ask = now.asks;
-    t.said = lastWords(now.messages);
+    t.last = lastMessage(now.messages);
     if (!now.asks) Object.assign(t, { asks: false, live: true, state: "Working" });
   });
   return { threads, failed };
 };
 
-const lastWords = (messages) => { const last = messages.filter((m) => m.role === "assistant" && m.text.trim()).pop(); return last ? line(last.text, 440) : ""; };
+const lastMessage = (messages) => {
+  const text = (messages.filter((m) => m.role === "assistant" && m.text.trim()).pop() || { text: "" }).text.trim();
+  const start = clip(text, MESSAGE_BYTES);
+  return start === text ? text : start + "\n\n[The message goes on. Read the rest in T3 Code.]";
+};
 
 const goesThere = (t, blast) => blast.preferences.opens !== "Opens its project" && t.env !== "";
 const opens = (t, blast) => goesThere(t, blast)
-  ? { title: "Open in T3 Code", open: "t3code://threads/" + t.env + "/" + encodeURIComponent(t.id) }
+  ? { title: "Open in T3 Code", open: blast.preferences.scheme + "://threads/" + t.env + "/" + encodeURIComponent(t.id) }
   : { title: "Open Its Project in T3 Code", run: "openProject", with: { folder: t.folder, name: t.project } };
 
 const actions = (t, blast) => {
-  const { id, title, project, folder, env, asks, ask, said, live } = t;
-  const card = { id, title, project, folder, env, asks, ask, said, live };
+  const { id, title, project, folder, env, asks, ask, last, live } = t;
+  const card = { id, title, project, folder, env, asks, ask, live };
+  const talk = last ? { ...card, last } : card; // a copy for every row would make a long list slow
   const read = { title: "Read the Last Messages", run: "show", with: card };
   if (asks && (ask === "approval" || ask === "questions")) return [opens(t, blast), read];
-  if (asks) return [{ title: "Answer", run: "message", with: card }, read, opens(t, blast)];
-  return [opens(t, blast), read, { title: "Send a Message", run: "message", with: card }, ...(t.settled || live ? [] : [{ title: "Settle", run: "settle", with: card }])];
+  if (asks) return [{ title: "Answer", run: "message", with: talk }, read, opens(t, blast)];
+  return [opens(t, blast), read, { title: "Send a Message", run: "message", with: talk }, ...(t.settled || live ? [] : [{ title: "Settle", run: "settle", with: card }])];
 };
 
 const waitsFor = (t) =>
-  t.ask === "approval" ? "Wants your approval: give it in T3 Code" : t.ask === "questions" ? "Has several questions: answer them in T3 Code" : t.said ? "Last said: " + t.said : "Waits for your answer";
+  t.ask === "approval" ? "Wants your approval: give it in T3 Code" : t.ask === "questions" ? "Has several questions: answer them in T3 Code" : t.last ? "Last said: " + line(t.last, 440) : "Waits for your answer";
 
 const row = (t, blast, side) => ({
   title: t.title, side, words: clip([t.project, t.provider, t.model, "agent thread t3"].join(" "), 500),
@@ -243,7 +244,7 @@ exports.show = async (input, blast) => {
   const card = input.trial ? sample.threads()[0] : input.with;
   let now;
   try { now = input.trial ? sample.shown() : await t3.show(blast, card.id, 6); } catch (e) { return page(card.title, e, "", [{ title: "Try Again", run: "show", with: card }, opens(card, blast)]); }
-  const t = { ...card, asks: now.asks !== "", ask: now.asks, said: lastWords(now.messages) };
+  const t = { ...card, asks: now.asks !== "", ask: now.asks, last: lastMessage(now.messages) };
   // An image in a message would be fetched from wherever it says.
   const said = now.messages.map((m) => "**" + (WHO[m.role] || "T3 Code") + "**\n\n" + clip(m.text, 40000).replace(/!\[/g, "["));
   const notes = [t.asks ? "**" + waitsFor({ ask: t.ask }) + ".** The t3 command does not give the question itself. This is what was said last." : "", now.error ? "**Stopped by an error:** " + plain(clip(now.error, 4000)) : ""];
@@ -257,8 +258,9 @@ exports.show = async (input, blast) => {
 
 exports.message = (input) => {
   const card = input.with || sample.threads()[0];
-  const hint = card.said ? "Last said: " + card.said : card.live ? "The agent reads it when its turn is over" : "";
+  const hint = card.live ? "The agent reads it when its turn is over" : "";
   return {
+    text: card.last ? "The agent's last message:\n\n" + card.last : "",
     title: clip((card.asks ? "Answer: " : "Message to: ") + card.title, 490), replace: card.text !== undefined, submit: "deliver", with: card,
     form: [{ id: "text", title: card.asks ? "Your answer" : "Your message", type: "area", value: card.text || "", hint, needed: true }],
   };
