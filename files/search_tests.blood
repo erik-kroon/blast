@@ -92,9 +92,75 @@ test "a second word may match a folder, and has to match something" {
         assert rows(mut ix, "plan blast", .None, 10) == ["other/blast-plan.md", "blast/docs/plan.md"]
         assert rows(mut ix, "plan blast docs", .None, 10) == ["blast/docs/plan.md"]
         assert rows(mut ix, "plan  zebra", .None, 10).is_empty()
-        // The first word names the file, never a folder.
+        // One word names the file, never a folder above it.
         assert rows(mut ix, "docs", .None, 10) == ["blast/docs", "other/docs"]
     }
+}
+
+test "words find the same in any order, over the name and its folders" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("Documents/Work/annual-report.pdf", OLD), ("Documents/notes.md", OLD), ("Downloads/report.pdf", OLD), ("Documents/report/readme.md", OLD), ("report-documents.txt", OLD)])?
+        defer Index.close(move ix)
+        let one = rows(mut ix, "documents report", .None, 10)
+        assert one == rows(mut ix, "report documents", .None, 10)
+        // Both in the name, then one in the name and one above it. Where neither is in the name, nothing is found.
+        assert one == ["report-documents.txt", "Documents/report", "Documents/Work/annual-report.pdf"]
+        assert rows(mut ix, "work report documents", .None, 10) == ["Documents/Work/annual-report.pdf"] && rows(mut ix, "documents work report", .None, 10) == ["Documents/Work/annual-report.pdf"]
+        // Two letters of a folder do as well as all of it.
+        assert rows(mut ix, "do re", .None, 10) == rows(mut ix, "re do", .None, 10)
+        // More words than are compared still find what has them.
+        assert rows(mut ix, "report documents report documents report documents report documents report", .None, 1) == ["report-documents.txt"]
+    }
+}
+
+test "several words find what looking at every file would, in any order" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let w = World { home: "", state: seed + 5 }
+        let (files, seen): (Vec<(str, u32)>, Set<str>) = ([], [])
+        for _ in 0u64..300 {
+            let path = ""
+            for _ in 0..w.next(4) { path.push("${["work", "docs", "old-work", "x"][w.next(4)]}/") }
+            path.push(w.name())
+            if seen.insert(path.clone()) { files.push((move path, OLD)) }
+        }
+        let ix = made(files)?
+        defer Index.close(move ix)
+        for (one, other) in [("read work", "work read"), ("docs file", "file docs"), ("work docs only", "only docs work"), ("o w", "w o")] {
+            assert rows(mut ix, one, .None, 500) == rows(mut ix, other, .None, 500)
+            let asked = words(one)
+            let want: Set<str> = []
+            ix.each { whole, _, _ =>
+                let parts = whole[3..].clone().split("/")
+                let named = false
+                let all = asked.all({ q => {
+                    let here = blast.find.score(parts[parts.len() - 1], q) > 0
+                    named = named || here
+                    here || parts[..parts.len() - 1].any({ p => blast.find.score(p, q) > 0 })
+                } })
+                if all && named { let _ = want.insert(parts[parts.len() - 1].clone()) }
+            }
+            let got: Set<str> = []
+            for r in rows(mut ix, one, .None, 500) { let name: str = r.split("+")[0].clone(); let _ = got.insert(std.path.file_name(name) ?? name) }
+            assert got.len() == want.len() && want.items_view().all({ n => got.contains(n) })
+        }
+    }
+}
+
+priv fn used(ix: Index, opened: Vec<(str, u64)>, most: u64) -> Vec<str> { [shown(ix, u.0) for u in ix.used_last(opened, NOW, most)] }
+
+test "the files used last are those a person changed or opened, and not what a program wrote" {
+    let now = NOW.to_u32()
+    let files: Vec<(str, u32)> = [("letter.txt", now - 50), ("old/plan.pdf", OLD), ("old/other.pdf", OLD), ("notes.md", now - 500), ("future.txt", now + 9000)]
+    // A checkout: many at once, after everything else.
+    for i in 0u64..30 { files.push(("repo/src/file$i.rs", now - 10)) }
+    let ix = made(files)?
+    defer Index.close(move ix)
+    assert used(ix, [], 2) == ["letter.txt", "notes.md"]
+    let opened: Vec<(str, u64)> = [("/r/old/plan.pdf", NOW - 100), ("/r/repo/src/file3.rs", NOW - 5), ("/r/old", NOW - 1), ("/elsewhere/x", NOW), ("/r/gone.txt", NOW)]
+    assert used(ix, opened, 4) == ["repo/src/file3.rs", "letter.txt", "old/plan.pdf", "notes.md"]
+    // One that changed since the index was made is found where it is now.
+    let _ = ix.take([Listing { path: std.bytes.of_str("/r/old"), there: true, deep: false, held: Held {} }])
+    assert used(ix, opened, 3) == ["repo/src/file3.rs", "letter.txt", "notes.md"]
 }
 
 test "copies near or new are shown, and the rest fold into one row that opens" {

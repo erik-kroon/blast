@@ -18,6 +18,9 @@ pub struct FileAsk {
     /// Where the person was when they opened blast.
     pub folder: Option<str> = .None
     pub most: u64
+    /// With nothing typed, the files used last: those that changed, and these, which the person opened lately in any app,
+    /// each with when that was, in seconds since 1970.
+    pub opened: Option<Vec<(str, u64)>> = .None
 }
 
 /// For the finder.
@@ -72,6 +75,8 @@ pub enum FileDone {
     Changed
     /// The apps that can open the file at `path`.
     Openers { path: str, lines: Vec<Line> }
+    /// What macOS says was opened lately.
+    Opened { opening: u64, files: Vec<(str, u64)> }
 }
 
 @derive(Eq)
@@ -102,6 +107,15 @@ pub struct Files {
     priv gone: Set<str>
     /// A new index is being made, and the one there is answers meanwhile.
     priv anew: bool = false
+    /// What was opened lately, asked for once at every visit.
+    priv opened: Option<Vec<(str, u64)>> = .None
+}
+
+/// Lets go of what showed, when the screen goes.
+pub fn Files.leave(mut f: Files) {
+    f.steps = []
+    f.lines = []
+    f.opened = .None
 }
 
 /// How many files and folders the open index has.
@@ -127,6 +141,8 @@ priv fn Files.is_opening(f: Files) -> bool { f.last() is .Some(s) && s.step is .
 /// How many files one answer has. The list asks for more when the pick comes near its end.
 priv const FILES_ASKED: u64 = 60
 priv const MOST_FILES: u64 = 2000
+/// How many of the files used last show.
+priv const USED_LAST: u64 = 20
 /// How near.
 priv const NEAR_END: u64 = 12
 
@@ -150,21 +166,25 @@ pub fn choice(id: str, title: str, detail: str, tile: Tile, called: str) -> Line
 
 pub fn Blast.fill_files(mut b: Blast, query: str) -> Page {
     if b.files.is_opening() { return b.files_page(query) }
-    let named = b.files.named()
-    if b.files.state is .Listing | .Failed(_) || named is .None && query.trim_view().is_empty() {
-        // Nothing to ask, but the index may as well open.
-        if b.files.state is .Asleep { b.ask_files(query, .None) }
+    if b.files.state is .Listing | .Failed(_) {
         b.files.lines = []
         b.files.more = false
         return b.files_page(query)
     }
     b.files.most = FILES_ASKED
-    b.ask_files(query, named)
+    b.ask_files(query, b.files.named())
     b.awaits = .Some(b.state.turn)
     b.files_page(query)
 }
 
 pub fn Blast.ask_files(mut b: Blast, query: str, named: Option<str>) {
+    if named is .None && query.trim_view().is_empty() {
+        b.jobs.push(match b.files.opened {
+            .Some(all) => .Files(.Find(FileAsk { turn: b.state.turn, query: "", most: USED_LAST, opened: .Some(all.clone()) }))
+            .None => .LastOpened { opening: b.opening, folders: b.settings.file_rules(b.config.home).folders }
+        })
+        return
+    }
     let folder: Option<str> = match b.seen { .Some(s) => s.context.folder.clone(), .None => .None }
     b.jobs.push(.Files(.Find(FileAsk { turn: b.state.turn, query: query.clone(), named: named.clone(), folder, most: b.files.most })))
 }
@@ -195,7 +215,9 @@ pub fn Blast.files_page(b: Blast, query: str) -> Page {
     if named is .None && query.trim_view().is_empty() {
         out.empty = if b.files.state is .Ready { count } { "Search ${counted_text(count)} files and folders" } else { "Search your files and folders" }
         out.more = "Type part of a name."
+        if b.files.state is .Ready { count } { out.count = "${counted_text(count)} files and folders" }
         if b.binned is .Some(bin) { out.sections.push(Section { title: "In the Trash", lines: [choice(PUT_BACK, "Put back ${bin.what}", "It goes where it was", .Restart, "Put Back")] }) }
+        if !b.files.lines.is_empty() { out.sections.push(Section { title: "Used last", lines: b.files.lines.clone() }) }
     } else if b.files.lines.is_empty() {
         // Said only once it is certain.
         if b.awaits is .None { out.empty = if named is .Some(_) { "No folder with one matches “$query”" } else { "Nothing is called “$query”" } }
@@ -239,9 +261,7 @@ pub fn Blast.want_more_files(mut b: Blast, picked: u64) {
 pub fn Blast.ask_files_again(mut b: Blast) {
     // Under a question too: the person is deciding about a row that may be gone.
     let (.Shown { screen: .Files, query, .. } | .Asking { screen: .Files, query, .. }) = b.state.phase.clone() else { return }
-    let named = b.files.named()
-    if b.files.is_opening() || named is .None && query.trim_view().is_empty() { return }
-    b.ask_files(query, named)
+    if !b.files.is_opening() { b.ask_files(query, b.files.named()) }
 }
 
 pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
@@ -268,7 +288,7 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
             if b.files_awaited() { b.beside.asked = 0; b.catch_up() }
             if !b.on(.Files) { return }
             let turn = b.state.turn
-            if b.query_now() is .Some(query) && !query.trim_view().is_empty() {
+            if b.query_now() is .Some(query) && !b.files.is_opening() {
                 // The question that waited for the index.
                 b.awaits = .Some(turn)
                 b.ask_files_again()
@@ -280,7 +300,13 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
             b.show_settings()
             b.answered()
         }
-        .Changed => if b.on(.Files) && b.awaits is .None { b.ask_files_again() }
+        // Something changes all the time, and what was used last must not move under the person's finger.
+        .Changed => if b.on(.Files) && b.awaits is .None && !(b.files.named() is .None && (b.query_now() ?? "").trim_view().is_empty()) { b.ask_files_again() }
+        .Opened { opening, files } => {
+            if opening != b.opening || !b.on(.Files) { return }
+            b.files.opened = .Some(files)
+            if (b.query_now() ?? "").trim_view().is_empty() { b.ask_files_again() }
+        }
         .Openers { path, lines } => {
             let last = b.files.steps.len()
             if last == 0 { return }
@@ -450,6 +476,15 @@ priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, foll
 priv fn found(mut ix: blast.files.Index, ask: FileAsk, home: str) -> FileDone needs { std.sys.Clock, std.tasks.Tasks } {
     let today = Today.now()
     let here = blast.files.Here { folder: ask.folder.clone(), now: std.num.max(today.ns, 0).to_u64() / 1_000_000_000 }
+    if ask.opened is .Some(opened) {
+        let lines: Vec<Line> = []
+        for (h, at) in ix.used_last(opened, here.now, ask.most) {
+            let .Some(l) = file_line(ix, h, home, today) else { continue }
+            // When it was used says more here than when it changed.
+            lines.push(Line { row: blast.core.Row { side: today.day(at.to_i64() * 1_000_000_000), ..l.row }, ..l })
+        }
+        return .Found { turn: ask.turn, lines: move lines, more: false }
+    }
     let hits = match ask.named { .Some(name) => ix.copies_of(name, here, MOST_FILES), .None => ix.search(ask.query, here, ask.most) }
     let lines: Vec<Line> = Vec.with_capacity(hits.len())
     for h in hits { if file_line(ix, h, home, today) is .Some(l) { lines.push(l.clone()) } }
@@ -501,6 +536,33 @@ pub fn openers_of(path: str) -> Vec<Line> needs { Hands, blast.mac.base.Cf } {
         // The first is what Return on the file itself would use.
         let detail: str = if out.is_empty() { "Opens it unless you say otherwise" } else { std.path.parent(app) ?? "" }
         out.push(Line { art: .Of(app.clone()), ..choice("$OPEN_WITH$app", name, detail, .More, "Open") })
+    }
+    out
+}
+
+/// How long to wait for macOS to say what was opened. It takes some 20 ms, and never answers where its search is off.
+priv const OPENED_NS: u64 = 400_000_000
+
+/// The files in `folders` that were opened in the last 30 days, in any app. Nothing when macOS doesn't say.
+pub fn last_opened(folders: [str]) -> Vec<(str, u64)> needs { std.sys.Process } {
+    if folders.is_empty() { return [] }
+    let cmd = std.sys.command("/usr/bin/mdfind")
+    for a in ["-attr", "kMDItemLastUsedDate"] { std.sys.arg(mut cmd, a) }
+    for f in folders { std.sys.arg(mut cmd, "-onlyin"); std.sys.arg(mut cmd, f) }
+    std.sys.arg(mut cmd, "kMDItemLastUsedDate >= $$time.now(-2592000)")
+    std.sys.timeout(mut cmd, OPENED_NS)
+    opened_in(try { std.sys.Process.run(cmd)?.stdout.clone() } catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => return [] })
+}
+
+/// Reads lines such as `/a/plan.pdf   kMDItemLastUsedDate = 2026-12-24 10:30:00 +0000`.
+priv fn opened_in(said: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for line in said.lines() {
+        let .Ok(cut) = try line.rsplit_once("   kMDItemLastUsedDate = ") else { continue }
+        let at = cut.after.trim()
+        if at.len() < 19 { continue }
+        let when = std.time.parse_rfc3339("${at[..10]}T${at[11..19]}Z") ?? continue
+        out.push((cut.before.clone(), (std.num.max(when.ns, 0) / 1_000_000_000).to_u64()))
     }
     out
 }
