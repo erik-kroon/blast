@@ -40,7 +40,8 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | **Menus** | Search every menu item of the app in front, and the icons in your menu bar. |
 | **Calculator** | Math, units, currencies, dates and time zones, answered as you type. |
 | **Snippets** | Text you use often, with places to fill in. Type a keyword such as `;sig` in any app to expand it, once you turn that on. |
-| **Notes** | Markdown files in a folder of yours. `note buy milk` adds a line without opening anything. |
+| **Inbox** | Select text in any app and press a hotkey, or Shift twice, and it is kept for later without leaving the app. Paste it back, tick it off, sort it into sections, or hand it to an agent. `note buy milk` adds a line too. It is one Markdown file of yours. |
+| **Notes** | Markdown files in a folder of yours, with a preview and a small editor. |
 | **Emoji and symbols** | Find them by name or by feeling. |
 | **Text formats** | Pretty JSON, change case, Base64, URL encoding, a new UUID. |
 | **Your Mac** | Lock, sleep, restart, dark mode, volume, Wi-Fi, Bluetooth, keep awake, pick a color, eject disks, empty the Trash. |
@@ -251,6 +252,7 @@ Your coding agent can set blast up for you. `blast skill` prints a guide that te
 - There is no account, no telemetry and no sync.
 - blast itself uses the network for one thing: a public table of exchange rates. It downloads that once a day at most, and only after you type an amount of money.
 - The folder and the selected text of the window in front are used once, when you open blast, and never saved. You can turn that off.
+- If you turn on Shift Shift for the inbox, blast hears when you press Shift. It hears no other key for that, and nothing in password fields.
 - Clipboard history stays on your Mac. You choose how long it is kept, and which apps it ignores.
 - Files that you remove with blast go to the Trash, so you can put them back.
 - Other programs can only reach blast as you, on your Mac, and they cannot read the clipboard through it unless you allow it.

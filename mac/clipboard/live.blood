@@ -3,6 +3,7 @@
 ///
 ///     blood build blast.probe.clipboard.main -o build/clips-live
 ///     build/clips-live kinds
+///     build/clips-live borrow
 ///     build/clips-live make FOLDER && build/clips-live check FOLDER
 ///     build/clips-live idle SECONDS & build/clips-live idle-own SECONDS & wait
 ///     build/clips-live fill FOLDER & build/clips-live fill-long OTHER & wait
@@ -36,11 +37,12 @@ pub fn run_live(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     defer board.discard()
     let failed: u64 = match name {
         "kinds" => kinds(board)?
+        "borrow" => borrow(board)?
         "make" => make(board, rest)?
         "check" => check(board, rest)?
         "idle" => idle(board, .None, std.num.parse_u64(rest) ?? 60)?
         "idle-own" => idle(board, .Some(Board.general()), std.num.parse_u64(rest) ?? 60)?
-        _ => { std.sys.Stdio.eprintln("Say kinds, make FOLDER, check FOLDER, idle SECONDS, idle-own SECONDS, fill FOLDER, fill-long FOLDER or search FOLDER."); return 2 }
+        _ => { std.sys.Stdio.eprintln("Say kinds, borrow, make FOLDER, check FOLDER, idle SECONDS, idle-own SECONDS, fill FOLDER, fill-long FOLDER or search FOLDER."); return 2 }
     }
     if failed == 0 { 0 } else { say("$failed failed")?; 1 }
 }
@@ -232,6 +234,56 @@ priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast
     let _ = Pb.clear(b.ref)
     let _ = Pb.write(b.ref, list)
     pieces_on(b)
+}
+
+/// An app in front that has `selected` and copies it on ⌘C, `late` milliseconds after the press.
+priv layer Keys.Copying(b: Board, selected: str, mark: str): Keys needs { blast.mac.base.Cf, Pb } {
+    fn allowed() -> bool { true }
+    fn code_of(_letter: u8) -> Option<u16> { .None }
+    fn press(p: Press) fails { Trouble } {
+        if !p.down || p.code != USUAL_C || p.flags != COMMAND || selected.is_empty() { return }
+        put_on(b, blast.clips.Copied.of(selected).pieces, if mark.is_empty() { [] } else { [mark.clone()] })?
+    }
+}
+
+/// Borrows the clipboard as the inbox does, with the watcher looking before and after.
+priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let app = blast.clips.App { id: "com.example.source", name: "Source" }
+    let own: Vec<Vec<blast.clips.Part>> = [[part(.Text, "mine"), part(.Rtf, "{\\rtf1 mine}")], [part(.Text, "and more")]]
+    // What the person had, what is selected and how it is marked, whether the watcher had seen the first yet, what comes of
+    // the borrow, and what the watcher makes of it all.
+    for (name, had, selected, mark, seen, want, news) in [
+        ("a selection", true, "theirs", "", true, "theirs", false)
+        ("a selection, just after a copy that nobody has seen yet", true, "theirs", "", false, "theirs", true)
+        ("nothing selected", true, "", "", true, "nothing", false)
+        ("a secret", true, "hunter2", "org.nspasteboard.ConcealedType", true, "withheld", false)
+        ("an empty clipboard", false, "theirs", "", true, "theirs", false)
+    ] {
+        let _ = Pb.clear(b.ref)
+        let w = Watch.new(b, [])
+        if had { put_on(b, own, []) catch { _ => { failed += 1 } } }
+        if seen { let _ = look_with(mut w, app) }
+        let lent = Lent {}
+        let from = std.sys.Clock.now()
+        let got: str = provide { Keys.Copying(b, selected.clone(), mark.clone()) } {
+            match try b.borrow_copy(USUAL_C, 1000, mut lent) { .Ok(.Text(t)) => t.clone(), .Ok(.Nothing) => "nothing", .Ok(.Withheld) => "withheld", .Err(why) => why.why() }
+        }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        let back = if had { alike(pieces_on(b), own) } else { pieces_on(b).is_empty() }
+        let told = look_with(mut w, app, lent)
+        let right = if news { told is .New(c) && alike(c.pieces, own) } else { !(told is .New(_)) }
+        let good = got == want && back && right
+        if !good { failed += 1 }
+        say("${if good { "ok  " } else { "FAIL" }} $name: got “$got” in $ms ms, ${if back { "the clipboard is as it was" } else { "the clipboard CHANGED" }}, ${if right { "the history is right" } else { "the history is WRONG" }}")?
+    }
+    // What an app marked as private cannot be put back, so nothing is pressed.
+    put_on(b, own, ["org.nspasteboard.ConcealedType"]) catch { _ => { failed += 1 } }
+    let (count, lent) = (b.count(), Lent {})
+    let refused = provide { Keys.Copying(b, "theirs", "") } { try b.borrow_copy(USUAL_C, 1000, mut lent) }
+    let good = refused is .Err(.Refused { .. }) && b.count() == count
+    say("${if good { "ok  " } else { "FAIL" }} a private copy stays untouched")?
+    if good { failed } else { failed + 1 }
 }
 
 /// The `n`th of a hundred copies, eight kinds in turn, each with text of its own.
