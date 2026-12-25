@@ -1,0 +1,246 @@
+/// Lines of a page that are more than plain words: headings, lists, code, quotes, and words that stand out in a line.
+/// How a line is set stands in the line itself, as signs that no text from outside can hold, since those are taken out
+/// of all of it. So a page is still one text with its lines, and whoever keeps, scrolls or cuts it needs to know nothing.
+namespace blast.mac.panel
+
+/// From here on the words are strong, are code, or are as usual again.
+pub const STRONG: str = "\u{1}"
+pub const MONO: str = "\u{2}"
+pub const USUAL: str = "\u{3}"
+
+/// How a whole line is set.
+@derive(Copy, Eq)
+pub enum LineKind {
+    Usual
+    /// A heading, and one below it.
+    Large, Small
+    /// One of a block of code.
+    Block
+    /// A line across, without words.
+    Rule
+    Quote
+    /// In a list, so many lists deep.
+    Item(u64)
+}
+
+priv const SIGN_LARGE: u8 = 4
+priv const SIGN_SMALL: u8 = 5
+priv const SIGN_BLOCK: u8 = 6
+priv const SIGN_RULE: u8 = 7
+priv const SIGN_QUOTE: u8 = 14
+priv const SIGN_ITEM: u8 = 15
+/// Between the mark of an item, such as `2.`, and its words.
+priv const SIGN_END: u8 = 16
+/// Deeper lists than this stand as deep as this.
+priv const DEEPEST: u64 = 6
+
+/// `words` as a line of its kind. `mark` is what stands before an item: a bullet, a number, or nothing on the lines
+/// that go on with it.
+pub fn marked_line(kind: LineKind, mark: str, words: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(words.len() + mark.len() + 4)
+    match kind {
+        .Usual => {}
+        .Large => b.push_byte(SIGN_LARGE)
+        .Small => b.push_byte(SIGN_SMALL)
+        .Block => b.push_byte(SIGN_BLOCK)
+        .Rule => b.push_byte(SIGN_RULE)
+        .Quote => b.push_byte(SIGN_QUOTE)
+        .Item(deep) => {
+            b.push_byte(SIGN_ITEM)
+            b.push_byte('0' + std.num.min(deep, DEEPEST).to_u8())
+            b.push_str(mark)
+            b.push_byte(SIGN_END)
+        }
+    }
+    b.push_str(words)
+    b.to_str() ?? words.clone()
+}
+
+/// The kind of `line`, its mark, and where its words begin.
+priv fn kind_of(line: str) -> (LineKind, str, u64) {
+    if line.is_empty() { return (.Usual, "", 0) }
+    match line.byte(0) {
+        SIGN_LARGE => (.Large, "", 1)
+        SIGN_SMALL => (.Small, "", 1)
+        SIGN_BLOCK => (.Block, "", 1)
+        SIGN_RULE => (.Rule, "", 1)
+        SIGN_QUOTE => (.Quote, "", 1)
+        SIGN_ITEM if line.len() > 2 => {
+            let end: u64 = 2
+            while end < line.len() && line.byte(end) != SIGN_END { end += 1 }
+            (.Item((line.byte(1) - '0').to_u64()), line[2..end].clone(), std.num.min(end + 1, line.len()))
+        }
+        _ => (.Usual, "", 0)
+    }
+}
+
+priv fn is_sign(b: u8) -> bool { b >= 1 && b <= 3 }
+
+/// Whether some of its words are set in another way than the rest.
+priv fn has_signs(words: str) -> bool { let b: [u8] = words; b.any({ x => is_sign(x) }) }
+
+/// A line as somebody would read it out: its mark and its words.
+pub fn bare(line: str) -> str {
+    let (_, mark, from) = kind_of(line)
+    let words: str = line[from..].clone()
+    let plain = if has_signs(words) { words.replace(STRONG, "").replace(MONO, "").replace(USUAL, "") } else { words }
+    if mark.is_empty() { plain } else { "$mark $plain" }
+}
+
+priv fn face_of(k: LineKind) -> Face { match k { .Large => .Title, .Small => .Strong, .Block => .Code, _ => .Note } }
+
+/// How far from the edge of the page its mark and its words begin.
+priv fn places_of(k: LineKind) -> (f64, f64) {
+    match k {
+        .Block => (0.0, BLOCK_ROOM)
+        .Quote => (0.0, QUOTE_ROOM)
+        .Item(deep) => (deep.to_f64() * ITEM_STEP, (deep + 1).to_f64() * ITEM_STEP)
+        _ => (0.0, 0.0)
+    }
+}
+
+// ---- words of several kinds in one line
+
+/// The text attributes for the words of one line.
+@derive(Copy)
+priv struct Looks { usual: blast.mac.base.Ref, strong: blast.mac.base.Ref, mono: blast.mac.base.Ref }
+
+/// `words` without their signs, as macOS takes them, each stretch in its own look.
+priv fn styled_words(words: str, k: Looks) -> blast.mac.base.Ref needs { Native } {
+    if !has_signs(words) { return pooled(Mac.styled(.None, ns(words), k.usual)) }
+    let all = pooled(Mac.mixed_new(.None, 0))
+    let (look, from, at): (blast.mac.base.Ref, u64, i64) = (k.usual, 0, 0)
+    for i in 0..=words.len() {
+        if i < words.len() && !is_sign(words.byte(i)) { continue }
+        if i > from {
+            let part: str = words[from..i].clone()
+            let text = ns(part)
+            let n = Mac.text_len(text)
+            Mac.mixed_text(all, Span { at, len: 0 }, text)
+            Mac.mixed_look(all, Span { at, len: n }, look, 1)
+            at += n
+        }
+        from = i + 1
+        if i < words.len() { look = match words.byte(i) { 1 => k.strong, 2 => k.mono, _ => k.usual } }
+    }
+    all
+}
+
+/// `words` on one line, cut where they are wider than `room`. Like every other line it is kept until a frame goes by
+/// without it.
+priv fn marked_words(mut s: Setter, words: str, face: Face, room: f64) -> Words needs { Native } {
+    if !has_signs(words) { return fitted(mut s, words, face, room) }
+    let (at, frame) = (slot_of(face), s.frame)
+    if s.lines[at].index_of_str_opt(words) is .Some(i) {
+        let kept = s.lines[at].values_view_mut()
+        kept[i].frame = frame
+        return kept[i].words
+    }
+    let usual = s.styles[at]
+    let line = Mac.line(styled_words(words, Looks { usual, strong: if face == .Note { s.styles[slot_of(.Strong)] } else { usual }, mono: s.styles[slot_of(.Code)] }))
+    let set = Words { line, width: Mac.line_w(line, .None, .None, .None) }
+    s.lines[at].insert(words.clone(), Kept { words: set, frame })
+    set
+}
+
+/// Draws one line of a page with its top at `y`. The ground of code is drawn before, for the whole block.
+fn Page.put_marked(mut p: Page, line: str, mut s: Setter, tint: Tint, y: f64, leading: f64) needs { Native } {
+    let (kind, mark, from) = kind_of(line)
+    let (middle, (marks, words)) = (y + leading / 2.0, places_of(kind))
+    match kind {
+        .Rule => { p.put_rule(PAPER.x, middle.floor(), PAPER.w); return }
+        .Quote => p.marks.push(.Box { at: rect(PAPER.x, y, QUOTE_LINE, leading), round: 0.0, tint: .Line })
+        _ => {}
+    }
+    if !mark.is_empty() {
+        let m = one_line(mut s, mark, .Note)
+        // A bullet stands nearer to its words than to the edge, and a number begins where the lines above do.
+        p.say(m, s, .Note, .Quiet, PAPER.x + marks + (if mark == BULLET { (words - marks - m.width) / 2.0 } else { 0.0 }), middle)
+        words = std.f64.max(words, marks + m.width + MARK_GAP)
+    }
+    if from == line.len() { return }
+    let said: str = line[from..].clone()
+    p.say(marked_words(mut s, said, face_of(kind), PAPER.w - words), s, face_of(kind), if kind == .Quote { .Quiet } else { tint }, PAPER.x + words, middle)
+}
+
+/// Before an item without a number.
+pub const BULLET: str = "•"
+
+/// The ground of the blocks of code among `lines`, the first of which has its top at `y`.
+fn Page.put_blocks(mut p: Page, lines: [str], y: f64, leading: f64) {
+    let from: Option<u64> = .None
+    for i in 0..=lines.len() {
+        let code = i < lines.len() && !lines[i].is_empty() && lines[i].byte(0) == SIGN_BLOCK
+        if code && from is .None { from = .Some(i) }
+        if code { continue }
+        if from is .Some(first) { p.marks.push(.Box { at: rect(PAPER.x, y + first.to_f64() * leading - BLOCK_OUT, PAPER.w, (i - first).to_f64() * leading + BLOCK_OUT * 2.0), round: ROUND_FIELD, tint: .Field }) }
+        from = .None
+    }
+}
+
+// ---- on a worker
+
+/// `text`, whose lines came from `marked_line`, with every line that is too wide broken into several, and where each
+/// of them begins and ends. Any thread may call it.
+pub fn fold_marked(text: str) -> (str, Vec<(u32, u32)>) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (note, strong, code, title) = (look_of(.Note), look_of(.Strong), look_of(.Code), look_of(.Title))
+    // In a font of many widths, a letter is seldom wider than two digits. A heading is larger.
+    let digit = Mac.line_w(pooled(Mac.line(pooled(Mac.styled(.None, ns("0"), title)))), .None, .None, .None)
+    let (out, places): (std.bytes.Bytes, Vec<(u32, u32)>) = (std.bytes.Bytes.with_capacity(text.len() + 64), [])
+    for line in text.split("\n") {
+        let (kind, mark, from) = kind_of(line)
+        let (_, words) = places_of(kind)
+        // A long number moves the words of its own line.
+        let room = PAPER.w - words - SLACK - (if mark.len() > 3 { ITEM_STEP } else { 0.0 })
+        if ((line.len() - from) * 2).to_f64() * digit <= room {
+            keep_line(mut out, mut places, line)
+            continue
+        }
+        let looks = match kind { .Large => Looks { usual: title, strong: title, mono: code }, .Small => Looks { usual: strong, strong, mono: code }, .Block => Looks { usual: code, strong: code, mono: code }, _ => Looks { usual: note, strong, mono: code } }
+        let said: str = line[from..].clone()
+        let parts = broken(said, looks, room)
+        for i in 0..parts.len() { keep_line(mut out, mut places, marked_line(kind, if i == 0 { mark } else { "" }, parts[i])) }
+    }
+    (out.to_str() ?? "", places)
+}
+
+priv fn keep_line(mut out: std.bytes.Bytes, mut places: Vec<(u32, u32)>, line: str) {
+    let from = out.len().to_u32()
+    out.push_str(line)
+    places.push((from, out.len().to_u32()))
+    out.push_byte('\n')
+}
+
+priv fn look_of(face: Face) -> blast.mac.base.Ref needs { Native } {
+    let look = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
+    Mac.put(look, font_of(style_of(face)), ns("NSFont"))
+    look
+}
+
+/// `words` in pieces that fit `room`. A piece that begins inside strong words or code says so again.
+priv fn broken(words: str, looks: Looks, room: f64) -> Vec<str> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let styled = styled_words(words, looks)
+    let setter = pooled(Mac.setter(styled))
+    let (out, at, len): (Vec<str>, i64, i64) = ([], 0, Mac.styled_len(styled))
+    // macOS counts in UTF-16, where a character takes one or two, and it knows nothing of the signs.
+    let (byte, units, now): (u64, i64, u8) = (0, 0, 3)
+    while at < len {
+        let to = at + std.num.max(Mac.set_break(setter, at, room), 1)
+        let piece = std.bytes.Bytes.new()
+        if now != 3 { piece.push_byte(now) }
+        while byte < words.len() && (units < to || is_sign(words.byte(byte))) {
+            let c = words.byte(byte)
+            if is_sign(c) { now = c } else if c < 128 || c >= 192 { units += if c >= 240 { 2 } else { 1 } }
+            let size: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+            for i in byte..std.num.min(byte + size, words.len()) { piece.push_byte(words.byte(i)) }
+            byte += size
+        }
+        out.push(piece.to_str() ?? "")
+        at = to
+    }
+    if out.is_empty() { [words.clone()] } else { out }
+}

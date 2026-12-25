@@ -15,36 +15,42 @@ priv struct Fitting { slots: Vec<Slot>, note: blast.mac.base.Rect, tall: f64, be
 priv fn fit_form(f: Form, mut s: Setter, text: f64, high: f64) -> Fitting needs { Native } {
     let label = 0.0
     for x in f.fields { if x.kind != .Check { label = std.f64.max(label, one_line(mut s, x.title, .Detail).width) } }
-    let beside = label <= LABEL_MOST
-    let left = if beside && label > 0.0 { SIDE + label.ceil() + LABEL_GAP } else { SIDE }
+    // One column for the labels of all forms, however short they are: then every form has its fields at the same place.
+    let beside = label <= FIELDS_AT - LABEL_GAP - SIDE
+    let left = if beside && label > 0.0 { FIELDS_AT } else { SIDE }
     let above = if beside { 0.0 } else { LABEL_ABOVE }
     let w = FORM.w - SIDE - left
     let out = Fitting { slots: [], note: rect(left, 0.0, w, NOTE), tall: 0.0, beside }
-    // Everything but the long texts, which share what is left.
-    let (fixed, areas): (f64, f64) = (FORM_ABOVE * 2.0 + text + (if f.note.is_empty() { 0.0 } else { NOTE + BETWEEN }), 0.0)
+    // Everything but the long texts, then how tall those want to be, and how many take whatever is left.
+    let (fixed, wanted, open): (f64, f64, f64) = (FORM_ABOVE * 2.0 + text + (if f.note.is_empty() { 0.0 } else { NOTE + BETWEEN }), 0.0, 0.0)
     let heights: Vec<f64> = []
     let chips: Vec<Vec<blast.mac.base.Rect>> = []
     for x in f.fields {
         let own = if x.kind == .Choice { chips_in(x, mut s, left, w) } else { [] }
         let h = match x.kind {
-            .Area => 0.0
-            .Choice => if own.is_empty() { CHIP } else { own[own.len() - 1].y + CHIP }
+            .Area => match x.lines { .Some(n) => n.to_f64() * FIELD_LEADING + AREA_ABOVE * 2.0, .None => 0.0 }
+            .Choice => if own.is_empty() { FIELD } else { own[own.len() - 1].y + FIELD }
+            .Check => TICK_ROW + (check_lines(x, mut s, w).len().to_f64() - 1.0) * TEXT_LEADING
             _ => FIELD
         }
-        if x.kind == .Area { areas += 1.0 }
-        fixed += h + (if x.kind == .Check { 0.0 } else { above })
+        if x.kind != .Area { fixed += h } else if x.lines is .None { open += 1.0 } else { wanted += h }
+        if x.kind != .Check { fixed += above }
         heights.push(h)
         chips.push(own)
     }
     fixed += std.num.max(f.fields.len(), 1).to_f64() * BETWEEN - BETWEEN
-    let room = ((high - fixed) / std.f64.max(areas, 1.0)).floor()
-    let area = if room >= AREA_SHORT { room } else { AREA }
+    let left_over = high - fixed
+    let share = ((left_over - wanted) / std.f64.max(open, 1.0)).floor()
+    let area = if share >= AREA_SHORT { share } else { AREA }
+    // What each gives up so that nothing has to scroll, unless that would leave too little of it.
+    let part = if open == 0.0 && wanted > left_over { left_over / wanted } else { 1.0 }
+    for i in 0..f.fields.len() { if f.fields[i].kind == .Area && heights[i] * part < AREA_SHORT { part = 1.0 } }
     let y = FORM_ABOVE + text
     for i in 0..f.fields.len() {
         let kind = f.fields[i].kind
-        let h = if kind == .Area { area } else { heights[i] }
+        let h = if kind != .Area { heights[i] } else if f.fields[i].lines is .None { area } else { (heights[i] * part).floor() }
         let head = if kind == .Check { 0.0 } else { above }
-        let label_at = if beside { rect(SIDE, y, label.ceil(), FIELD) } else { rect(SIDE, y, w, LABEL_ABOVE) }
+        let label_at = if beside { rect(SIDE, y, FIELDS_AT - LABEL_GAP - SIDE, FIELD) } else { rect(SIDE, y, w, LABEL_ABOVE) }
         y += head
         out.slots.push(Slot { label: label_at, at: rect(left, y, w, h), chips: [rect(c.x, c.y + y, c.w, c.h) for c in chips[i]] })
         y += h + BETWEEN
@@ -63,17 +69,26 @@ priv fn chips_in(x: Field, mut s: Setter, left: f64, w: f64) -> Vec<blast.mac.ba
     for o in x.options {
         let more = if o.detail.is_empty() { 0.0 } else { one_line(mut s, o.detail, .Detail).width.ceil() + DETAIL_GAP }
         let wide = std.f64.min(one_line(mut s, o.title, .Detail).width.ceil() + more + CHIP_ROOM * 2.0, w)
-        if at > left && at + wide > left + w { at = left; y += CHIP + CHIP_GAP }
-        out.push(rect(at, y, wide, CHIP))
+        if at > left && at + wide > left + w { at = left; y += FIELD + CHIP_GAP }
+        out.push(rect(at, y, wide, FIELD))
         at += wide + CHIP_GAP
     }
     out
 }
 
+/// The words beside a tick. They are never cut, as somebody may be asked for a yes to them: what does not fit on one line
+/// goes on below.
+priv fn check_lines(x: Field, mut s: Setter, w: f64) -> Vec<Words> needs { Native } {
+    let room = w - FORM_TICK - FIELD_INSET - (if x.side.is_empty() { 0.0 } else { one_line(mut s, x.side, .Detail).width + FIELD_INSET })
+    let title = one_line(mut s, x.title, .Name)
+    let more = if x.detail.is_empty() { 0.0 } else { one_line(mut s, x.detail, .Detail).width + DETAIL_GAP }
+    if title.width + more <= room { return [title] }
+    wrapped(mut s, if x.detail.is_empty() { x.title } else { "${x.title} ${x.detail}" }, .Name, room, TEXT_LINES)
+}
+
 /// Draws `f`. `typed` also draws what is in the text fields, for a picture that has none.
 fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: bool) needs { Native } {
-    p.put_crumb(s, fitted(mut s, f.title, .Crumb, WIDTH - SIDE * 2.0 - CRUMB_ROOM * 2.0), SIDE, HEAD_MIDDLE)
-    p.put_rule(0.0, HEAD - HAIR, WIDTH)
+    p.put_headline(f.title, mut s, WIDTH - SIDE)
     let lines = if f.text.is_empty() || f.paper is .Some(_) { [] } else { wrapped(mut s, f.text, .Note, WIDTH - SIDE * 2.0, TEXT_LINES) }
     let above = match f.paper { .Some(x) => std.num.min(x.of, FORM_LINES), .None => lines.len() }
     let text = if above == 0 { 0.0 } else { above.to_f64() * TEXT_LEADING + TEXT_UNDER }
@@ -104,8 +119,14 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
     }
     if !f.note.is_empty() {
         let at = rect(fit.note.x, fit.note.y + down, fit.note.w, fit.note.h)
-        p.say(fitted(mut s, f.note, .Detail, at.w), s, .Detail, .Quiet, at.x, at.y + NOTE / 2.0)
-        p.spots.push((at, .Note))
+        let (middle, end) = (at.y + NOTE / 2.0, at.x + at.w)
+        let button: Option<view Action> = match f.beside_note { .Some(i) => f.buttons.get_view(i), .None => .None }
+        let wide = match button { .Some(b) => button_wide(mut s, b.title, b.keys) + BUTTON_ROOM, .None => 0.0 }
+        let words = fitted(mut s, f.note, .Detail, at.w - wide)
+        p.say(words, s, .Detail, .Quiet, at.x, middle)
+        p.place(at, .Note, f.note)
+        // What changes the line stands beside it, and not among the buttons for the whole form.
+        if button is .Some(b) && f.busy.is_empty() { let _ = p.put_button(mut s, b.title, b.keys, .Button(f.beside_note ?? 0), std.f64.min(at.x + words.width + wide, end), middle) }
     }
     if p.reach > 0.0 {
         p.marks.push(.Unclip)
@@ -121,29 +142,44 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
 priv fn Page.put_field(mut p: Page, x: Field, mut s: Setter, slot: Slot, i: u64, focused: bool, beside: bool, typed: bool) needs { Native } {
     let at = slot.at
     if x.kind != .Check {
-        let middle = if beside { slot.label.y + FIELD / 2.0 - (if x.kind == .Choice { (FIELD - CHIP) / 2.0 } else { 0.0 }) } else { slot.label.y + LABEL_ABOVE_MIDDLE }
+        let middle = slot.label.y + (if beside { FIELD / 2.0 } else { LABEL_ABOVE_MIDDLE })
         p.say(fitted(mut s, x.title, .Detail, slot.label.w), s, .Detail, .Quiet, slot.label.x, middle)
     }
     match x.kind {
         .Text | .Area | .Secret => {
             p.marks.push(.Box { at, round: ROUND_FIELD, tint: .Field })
-            if focused { p.marks.push(.Ring { at, round: ROUND_FIELD, wide: FOCUS_LINE, tint: .Focus }) }
+            if focused { p.marks.push(.Ring { at, round: ROUND_FIELD, wide: FIELD_LINE, tint: .Focus }) }
+            // macOS's own text fields describe themselves.
             p.spots.push((at, .Field(i)))
             p.boxes.push((i, inside(x.kind, at)))
             p.put_typed(x, mut s, at, typed)
         }
         .Check => {
-            let (tick, middle): (f64, f64) = (FORM_TICK, at.y + at.h / 2.0)
+            let (tick, middle): (f64, f64) = (FORM_TICK, at.y + TICK_ROW / 2.0)
             let box = rect(at.x, middle - tick / 2.0, tick, tick)
             if focused { p.marks.push(.Ring { at: around(box, FOCUS_OUT), round: tick * TICK_CORNER + FOCUS_OUT, wide: FOCUS_LINE, tint: .Focus }) }
             p.put_tick(if x.value == "true" { .On } else { .Off }, box)
-            let words = fitted(mut s, x.title, .Name, at.w - tick - FIELD_INSET)
-            p.say(words, s, .Name, .Text, at.x + tick + FIELD_INSET, middle)
-            p.spots.push((rect(at.x, at.y, tick + FIELD_INSET + words.width + FIELD_INSET, at.h), .Field(i)))
+            let (lines, from) = (check_lines(x, mut s, at.w), at.x + tick + FIELD_INSET)
+            let wide = 0.0
+            for n in 0..lines.len() {
+                p.say(lines[n], s, .Name, .Text, from, middle + n.to_f64() * TEXT_LEADING)
+                wide = std.f64.max(wide, lines[n].width)
+            }
+            // The words that matter are the ones that stand out, and the rest of the sentence keeps back.
+            if lines.len() == 1 && !x.detail.is_empty() {
+                let more = one_line(mut s, x.detail, .Detail)
+                p.say(more, s, .Detail, .Quiet, from + wide + DETAIL_GAP, middle)
+                wide += DETAIL_GAP + more.width
+            }
+            if !x.side.is_empty() {
+                let side = one_line(mut s, x.side, .Detail)
+                p.say(side, s, .Detail, .Quiet, at.x + at.w - side.width, middle)
+            }
+            p.place(rect(at.x, at.y, tick + FIELD_INSET + wide + FIELD_INSET, at.h), .Field(i), ticked(x))
         }
         .Choice if x.is_fixed() => {
-            p.put_option(x.options[0], mut s, .Text, .Quiet, at.x, at.w, at.y + CHIP / 2.0)
-            p.spots.push((at, .Field(i)))
+            p.put_option(x.options[0], mut s, .Text, .Quiet, at.x, at.w, at.y + FIELD / 2.0)
+            p.place(at, .Field(i), "${x.title}: ${x.says()}")
         }
         .Choice => for o in 0..x.options.len() {
             let (c, chosen) = (slot.chips[o], x.options[o].value == x.value)
@@ -152,7 +188,7 @@ priv fn Page.put_field(mut p: Page, x: Field, mut s: Setter, slot: Slot, i: u64,
             if chosen { p.marks.push(.Ring { at: c, round: ROUND_LINE, wide: HAIR, tint: .ChosenEdge }) }
             if chosen && focused { p.marks.push(.Ring { at: around(c, FOCUS_OUT), round: ROUND_LINE + FOCUS_OUT, wide: FOCUS_LINE, tint: .Focus }) }
             p.put_option(x.options[o], mut s, if chosen { .OnChosen } else { .Quiet }, if chosen { .QuietChosen } else { .Hint }, c.x + CHIP_ROOM, c.w - CHIP_ROOM * 2.0, c.y + c.h / 2.0)
-            p.spots.push((c, .Option { field: i, at: o }))
+            p.place(c, .Option { field: i, at: o }, "${x.title}: ${x.options[o].title}${if chosen { ", chosen" } else { "" }}")
         }
     }
 }
@@ -191,7 +227,7 @@ priv fn Page.put_typed(mut p: Page, x: Field, mut s: Setter, at: blast.mac.base.
 priv fn Page.put_form_foot(mut p: Page, f: Form, mut s: Setter, below: u64) needs { Native } {
     let (middle, right) = (p.tall - FOOT_MIDDLE, WIDTH - FOOT_EDGE)
     p.put_rule(0.0, p.tall - FOOT, WIDTH)
-    if f.busy.is_empty() { for i in 0..f.buttons.len() { right = p.put_button(mut s, f.buttons[i].title, f.buttons[i].keys, .Button(i), right, middle) - BUTTON_GAP } }
+    if f.busy.is_empty() { for i in 0..f.buttons.len() { if f.beside_note == .Some(i) { continue }; right = p.put_button(mut s, f.buttons[i].title, f.buttons[i].keys, .Button(i), right, middle) - BUTTON_GAP } }
     right = p.put_button(mut s, "Cancel", "Esc", .Cancel, right, middle) - BUTTON_GAP
     let (words, tint): (str, Tint) = if !f.trouble.is_empty() { (f.trouble.clone(), .Danger) } else if !f.busy.is_empty() || below == 0 { (f.busy.clone(), .Quiet) } else { ("$below more below", .Quiet) }
     p.say(fitted(mut s, words, .Foot, right - SIDE), s, .Foot, tint, SIDE, middle)
