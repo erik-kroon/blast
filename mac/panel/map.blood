@@ -83,20 +83,28 @@ fn Page.put_map(mut p: Page, mut s: Setter, size: str, note: str, parts: Vec<Plo
     p.marks.push(.Map { at: map, cells: move cells })
 }
 
-/// Draws the dots of `cells` on a canvas that is `h` pixels tall.
-priv fn paint_cells(canvas: blast.mac.base.Ref, cells: [Cell], ink: Color, h: f64, scale: f64) needs { Native } {
-    fill_with(canvas, ink)
-    let side = dot_side(MAP_DOT, scale)
+/// Draws the dots of `cells` on a canvas that is `tall` pixels high. There are thousands of them, and as rectangles they
+/// take ten times as long: one line of pixels says all about a row of dots, and is copied.
+priv fn paint_cells(canvas: blast.mac.base.Ref, cells: [Cell], ink: Color, tall: u64, scale: f64) needs { Native } {
+    let .Some(memory) = Mac.pixels_of(canvas) else { return }
+    let (stride, side) = (Mac.stride_of(canvas), dot_side(MAP_DOT, scale).to_u64())
     // On a sharp display each dot stands by itself.
-    let dot = if side > 3.0 { side - 1.0 } else { side }
-    for c in cells {
-        let all: Vec<blast.mac.base.Rect> = []
-        for j in c.y..c.y + c.h {
-            for i in c.x..c.x + c.w {
-                if i < c.x + c.name_w && j < c.y + c.name_h { continue }
-                if c.tone > ordered(i, j) { all.push(rect(i.to_f64() * side, h - (j + 1).to_f64() * side, dot, dot)) }
+    let dot = if side > 3 { side - 1 } else { side }
+    // As `PIXELS` has it: blue first, and the color multiplied by its opacity.
+    let color: [u8; 4] = [byte_of(ink.b * ink.a), byte_of(ink.g * ink.a), byte_of(ink.r * ink.a), byte_of(ink.a)]
+    let (all, blank): (std.bytes.Bytes, Vec<u8>) = (std.bytes.Bytes.with_capacity(stride * tall), Vec.filled(stride, 0))
+    for j in 0..tall / side {
+        let line = blank.clone()
+        for c in cells {
+            if j < c.y || j >= c.y + c.h { continue }
+            for i in (if j < c.y + c.name_h { c.x + c.name_w } else { c.x })..c.x + c.w {
+                if c.tone <= ordered(i, j) { continue }
+                for at in i * side * 4..(i * side + dot) * 4 { line[at] = color[at % 4] }
             }
         }
-        if !all.is_empty() { Mac.fill_rects(canvas, all, all.len()) }
+        for k in 0..side { all.push_bytes(if k < dot { line } else { blank }) }
     }
+    let _ = blast.mac.base.Cf.put(memory, all)
 }
+
+priv fn byte_of(part: f64) -> u8 { (part * 255.0 + 0.5).to_u8() }

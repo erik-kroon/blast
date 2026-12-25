@@ -183,8 +183,8 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
         .Sort(k) => {
             for p in t.clearing.all { if p.sort == k && sought.is_in("${spot_name(p)} ${p.path}") && lines.len() < s.most { lines.push(s.place_line(p, t)) } }
             let used = t.clearing.used.get_cloned(sort_place(k)) ?? 0
-            let title = "${size_text(t.clearing.free.get_cloned(sort_place(k)) ?? 0)} come free with all of them"
-            if used > 0 { title = "$title. ${times(used, "more is", "more are")} open now" }
+            let title = "${size_text(t.clearing.free.get_cloned(sort_place(k)) ?? 0)} in all"
+            if used > 0 { title = "$title, ${times(used, "more is", "more are")} open now" }
             if !lines.is_empty() { out.sections.push(Section { title, lines: move lines }) }
         }
         .First | .Folder(_) => {
@@ -361,7 +361,7 @@ pub fn Blast.ask_disk(b: Blast, key: str) -> str {
     let size = size_text(b.space.weight_of(paths, t))
     let what: str = match sort_of(key) {
         .Some(k) if b.space.ticked.is_empty() => "${sort_words(k).0} from ${times(paths.len(), "place", "places")} ($size)"
-        _ => "${some_of(paths)} ($size) in ${from_home(around(paths), t.home)}"
+        _ => "${some_of(paths)} ($size) in ${if around(paths) == t.home { "your home folder" } else { from_home(around(paths), t.home) }}"
     }
     "Move $what to the Trash? The space comes back once you empty it."
 }
@@ -485,13 +485,14 @@ pub fn Blast.space_emptied(mut b: Blast) {
 pub fn Blast.beside_disk(b: Blast, line: Line) -> blast.mac.panel.Preview {
     let .Some(k) = sort_of(line.row.key) else { return b.peek.seen.preview.clone() }
     let .Some(t) = b.space.told else { return blast.mac.panel.Preview {} }
-    let (parts, n, full): (Vec<blast.mac.panel.Plot>, u64, u64) = ([], 0, 0)
+    let (parts, n, full, rest): (Vec<blast.mac.panel.Plot>, u64, u64, u64) = ([], 0, 0, 0)
     for p in t.clearing.all {
         if p.sort != k { continue }
         n += 1
         full += p.full
-        if parts.len() < MAP_PARTS { parts.push(blast.mac.panel.Plot { title: spot_name(p), side: size_text(p.free), weight: std.num.max(p.free, 1).to_f64() }) }
+        if parts.len() < MAP_PARTS { parts.push(blast.mac.panel.Plot { title: spot_name(p), side: size_text(p.free), weight: std.num.max(p.free, 1).to_f64() }) } else { rest += p.free }
     }
+    if rest > 0 { parts.push(the_rest(rest)) }
     let free = t.clearing.free.get_cloned(sort_place(k)) ?? 0
     let facts: Vec<blast.mac.panel.Fact> = []
     if is_shared(free, full) { facts.push(blast.mac.panel.Fact { name: "In Finder", value: "${size_text(full)}, as it counts copies whole" }) }
@@ -505,6 +506,8 @@ priv fn is_shared(bytes: u64, full: u64) -> bool { full > 10_000_000 && full / 5
 
 /// So many parts a map has, and one more for the rest.
 priv const MAP_PARTS: u64 = 14
+
+priv fn the_rest(bytes: u64) -> blast.mac.panel.Plot { blast.mac.panel.Plot { title: "The rest", side: size_text(bytes), weight: bytes.to_f64() } }
 
 // ---- the surveyor
 
@@ -527,7 +530,12 @@ pub fn serve_space(jobs: std.sync.Channel<SpaceJob>, done: std.sync.Sink<Done>, 
         if job is .None && jobs.is_closed() { return }
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
-        if job is .Some(.Close) { open = false; continue }
+        if job is .Some(.Close) {
+            open = false
+            if std.mem.take(mut looker) is .Some(l) { l.rest(); looker = .Some(move l) }
+            let _ = std.mem.trim_heap()
+            continue
+        }
         if job is .Some(.Open) {
             open = true
             asked = false
@@ -587,7 +595,7 @@ priv fn map_of(mut l: blast.space.Looker, key: str, path: str, home: str) -> Pee
     let (i, name, today) = (l.inside(path, MAP_PARTS, false), std.path.file_name(path) ?? path.clone(), Today.now())
     let (parts, free, n): (Vec<blast.mac.panel.Plot>, u64, u64) = ([], 0, 0)
     for x in i.items { if x.weight is .Some(w) && w.bytes > 0 { parts.push(blast.mac.panel.Plot { title: x.name.clone(), side: size_text(w.bytes), weight: w.bytes.to_f64() }) } }
-    if i.left_bytes > 0 { parts.push(blast.mac.panel.Plot { title: "", side: "", weight: i.left_bytes.to_f64() }) }
+    if i.left_bytes > 0 { parts.push(the_rest(i.left_bytes)) }
     for p in l.survey.clearing().all { if blast.space.is_in(p.path, path) { free += p.free; n += 1 } }
     let facts: Vec<blast.mac.panel.Fact> = [blast.mac.panel.Fact { name: "Where", value: from_home(std.path.parent(path) ?? "/", home) }]
     if i.whole.time > 0 { facts.push(blast.mac.panel.Fact { name: "Changed", value: today.moment(i.whole.time.to_i64() * 1_000_000_000) }) }

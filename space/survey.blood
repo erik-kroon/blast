@@ -248,7 +248,7 @@ pub fn Survey.take_in(mut s: Survey, e: Errand, move l: Listing) {
     // What can go is read before the rest, as people come here for that.
     for id in later { s.lanes[e.lane].push(id) }
     s.add_up(e.node, l.bytes, l.full, l.files, l.time, queued)
-    if s.live > s.tidy_at { s.tidy() }
+    if s.live > s.tidy_at { s.tidy(MOST_KEPT / 2) }
 }
 
 priv const MOST_NAMED: u64 = 40
@@ -292,30 +292,43 @@ priv fn Survey.finish(mut s: Survey, id: u32) {
     if !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(id) }
 }
 
-/// Forgets the smallest folders, until few enough are left.
-priv fn Survey.tidy(mut s: Survey) {
+/// Forgets the smallest folders, until at most `most` are left.
+fn Survey.tidy(mut s: Survey, most: u64) {
     loop {
         let whole: u64 = 0
         for n in s.nodes { if n.there && n.open == 0 { whole += 1 } }
-        if whole <= MOST_KEPT / 2 { break }
+        if whole <= most || s.small > 1 << 50 { break }
         s.small = std.num.max(s.small * 2, 4096)
         // Whatever is in a small folder is small too, so nobody is left without the folder around it.
         for i in 0..s.nodes.len() { if s.nodes[i].there && s.nodes[i].open == 0 && !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(i.to_u32()) } }
-        if s.small > 1 << 50 { break }
     }
     s.tidy_at = std.num.max(MOST_KEPT, s.live * 2)
 }
 
-/// Gives back the room that only reading needed, once everything has been read.
+/// Gives back the room that is no longer needed. Nobody may be reading meanwhile.
 pub fn Survey.pack(mut s: Survey) {
-    if !s.is_done() { return }
-    s.tidy()
     let (to, kept): (Vec<u32>, Vec<Node>) = (Vec.filled(s.nodes.len(), NONE), Vec.with_capacity(s.live))
     for i in 0..s.nodes.len() { if s.nodes[i].there { to[i] = kept.len().to_u32(); kept.push(std.mem.replace(mut s.nodes[i], Node { name: "", up: NONE, there: false })) } }
-    for n in mut kept { if n.up != NONE { n.up = to[n.up.to_u64()] }; n.project = NONE }
+    for n in mut kept {
+        if n.up != NONE { n.up = to[n.up.to_u64()] }
+        if n.project != NONE { n.project = to[n.project.to_u64()] }
+    }
+    for p in mut s.places { if p.project != NONE { p.project = to[p.project.to_u64()] } }
     s.nodes = move kept
     s.free = []
-    s.lanes = []
+    s.lanes = [[to[n.to_u64()] for n in l] for l in s.lanes if !l.is_empty()]
+    s.turn = 0
+}
+
+/// How many folders are kept while nobody looks.
+priv const MOST_RESTING: u64 = 6000
+
+/// Keeps what matters most in a megabyte or two, for whoever comes back soon. What was not read yet can be read from there.
+pub fn Survey.rest(mut s: Survey) {
+    s.tidy(MOST_RESTING)
+    s.shares.thin(MOST_GROUPS / 8, MOST_COPIES / 8)
+    s.uses = Uses {}
+    s.pack()
 }
 
 // ---- what is known
