@@ -100,11 +100,10 @@ priv const AWAY: f64 = -20000.0
 pub fn Window.open(stage: Stage) -> Window needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
+    reach_all_with_tab()
     let app = Run.app(Run.c_app())
     // blast has no Dock icon, and neither has this.
     let _ = Ui.policy(app, 1)
-    // Tab goes to every control, whatever System Settings says: this window is all controls.
-    let _ = Ui.class_yes(Run.c_app(), Run.selector(c"isFullKeyboardAccessEnabled"), Ui.yes_work(), c"B@:")
     Ui.launched(app)
     let hand = new_hand()
     let class = made_class(Ui.c_window(), c"BlastSettings")
@@ -148,6 +147,12 @@ pub fn Window.open(stage: Stage) -> Window needs { Native } {
     Ui.add(all, side)
     if stage == .Desktop { Ui.main_menu(app, new_menu()) }
     Window { app, window, side, scroll, sheet, hand, stage }
+}
+
+/// Tab goes to every control, whatever System Settings says: this window is all controls. AppKit otherwise leaves
+/// out all but text boxes unless the person has turned on Keyboard Navigation. This holds in this process alone.
+priv fn reach_all_with_tab() needs { Native } {
+    for class in [Ui.c_button(), Ui.c_switch(), Ui.c_choice(), Ui.c_segments(), Ui.c_slider()] { let _ = Ui.class_yes(class, Run.selector(c"canBecomeKeyView"), Ui.yes_work(), c"B@:") }
 }
 
 /// Never shown, since blast has no menu bar, but it gives ⌘C, ⌘V, ⌘Z, ⌘W and ⌘Q their meaning.
@@ -259,10 +264,11 @@ priv fn Window.draw_tabs(mut w: Window, view: View) needs { Native } {
             blast.mac.base.Cf.release(picture)
         }
         style_title(b, t.name, 13.0, if i == view.at { 0.23 } else { 0.0 }, ink(if last { .Quiet } else { .Text }, .Side, view.dark), false, 0.0)
-        Ui.role(b, ns("AXRadioButton"))
-        Ui.worth(b, Ui.whole(Ui.c_number(), if i == view.at { 1 } else { 0 }))
+        let heard = spoken(b)
+        Ui.role(heard, ns("AXRadioButton"))
+        Ui.worth(heard, Ui.whole(Ui.c_number(), if i == view.at { 1 } else { 0 }))
         let says = if t.dot { "${t.name}, needs your attention" } else { t.name.clone() }
-        Ui.says(b, ns(says))
+        Ui.says(heard, ns(says))
         let part = w.hook(b, "tab:$i")
         w.tabs.push(move part)
         Ui.add(row, b)
@@ -512,7 +518,7 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, view: View
     }
     let part = w.hook(ref, c.id())
     b.parts.push(move part)
-    if !says.is_empty() { Ui.says(ref, ns(says)) }
+    if !says.is_empty() { Ui.says(spoken(ref), ns(says)) }
     let fit = seen_size(ref)
     let size: Size = match c {
         .Switch { .. } => Size { w: SWITCH, h: fit.h }
@@ -526,6 +532,12 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, view: View
 
 /// How wide a small switch is.
 priv const SWITCH: f64 = 36.0
+
+/// What VoiceOver reads of a control. Of most, macOS shows it the cell and passes over the view, so a name that
+/// is given to the view is never heard.
+priv fn spoken(c: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native } {
+    if Ui.is_spoken(c) == 0 && Ui.is_view(c, Run.selector(c"cell")) != 0 { Ui.cell(c) } else { c }
+}
 
 /// How large a control looks. Its frame can be larger, for a shadow or a ring.
 priv fn seen_size(c: blast.mac.base.Ref) -> Size needs { Native } {
@@ -582,7 +594,7 @@ priv fn Window.bring_up_to_date(w: Window, mut b: Built, g: Group) needs { Nativ
 // ---- the keyboard
 
 /// The control with the keyboard. A text box lends it to its editor.
-priv fn Window.focused_id(w: Window) -> str needs { Native } {
+pub fn Window.focused_id(w: Window) -> str needs { Native } {
     let .Some(now) = Ui.focused(w.window) else { return "" }
     for p in w.tabs { if p.ref == now { return p.id.clone() } }
     for b in w.built { for p in b.parts { if p.ref == now || Ui.is_view(now, Run.selector(c"isDescendantOf:")) != 0 && Ui.inside(now, p.ref) != 0 { return p.id.clone() } } }
