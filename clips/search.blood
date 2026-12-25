@@ -1,7 +1,7 @@
 /// Finding items by what they say, what they are and where they came from.
 namespace blast.clips
 
-/// The items' texts in lowercase, one after the other, and what a search checks first about each. A search
+/// The items' texts as `blast.find` compares them, one after the other, and what a search checks first about each. A search
 /// reads this from end to end and leaves the items alone, which is several times faster.
 ///
 /// It holds one line for each item, in the same order.
@@ -13,7 +13,7 @@ priv struct Line {
     len: u32
     kind: Kind
     pinned: bool
-    /// The letters it holds, as `blast.find.letters_of` gives them.
+    /// The letters it holds, as `blast.find.push_folded` gives them.
     mask: u64
 }
 
@@ -21,9 +21,9 @@ priv fn no_index() -> Index { Index { text: std.bytes.Bytes.new(), lines: [] } }
 
 /// Adds the line for the item at the end.
 priv fn index_item(mut x: Index, item: Item, text: str) {
-    let lower = std.text.lower(text)
-    x.lines.push(Line { from: x.text.len(), len: lower.len().to_u32(), kind: item.kind, pinned: item.pinned, mask: blast.find.letters_of(lower) })
-    x.text.push_str(lower)
+    let from = x.text.len()
+    let mask = blast.find.push_folded(mut x.text, text)
+    x.lines.push(Line { from, len: (x.text.len() - from).to_u32(), kind: item.kind, pinned: item.pinned, mask })
 }
 
 /// Adds a copy of another index's line at the end.
@@ -61,40 +61,87 @@ pub struct Ask {
     pub most: u64 = 500
 }
 
-/// The matches, pinned ones first and then the latest first. `Hit.at` is a place in `Store.items`, good
-/// until the store changes.
+/// The matches, best first: by how well the words fit (`blast.find.Fit`), pinned ones before others that fit as well, and
+/// then the latest first. With no words that is the pinned ones and then the latest. `Hit.at` is a place in
+/// `Store.items`, good until the store changes, and `Hit.score` is the rank of its fit.
 ///
-/// Text matches only on whole runs of letters, because letters spread over a paragraph would match almost
-/// anything. The names of files and links match the way every other name in blast does.
+/// Letters spread over a paragraph would match almost anything, so they count only in the names of files and links,
+/// and after every item that holds the words.
 pub fn Store.search(s: Store, ask: Ask) -> Vec<blast.core.Hit> {
-    let out: Vec<blast.core.Hit> = []
-    let lower = std.text.lower(ask.text)
-    let words = std.text.words_views(lower)
-    let query = blast.find.Query.new(ask.text.trim())
-    let need: u64 = 0
-    for w in words { need |= blast.find.letters_of(w) }
+    let sought = blast.find.Sought.new(ask.text)
     let (lines, text) = (s.index.lines.view_of(), s.index.text.view_of())
-    for pinned in [true, false] {
-        let i = lines.len()
-        while i > 0 && out.len() < ask.most {
-            i -= 1
-            let line = lines[i]
-            if line.pinned != pinned || line.mask & need != need || !ask.takes(line.kind) { continue }
-            let held = true
-            let to = line.from + line.len.to_u64()
-            for w in words { if std.bytes.find(text, line.from, to, w) == to { held = false; break } }
-            if !held && !(line.kind is .Files | .Link) { continue }
-            if !ask.app.is_empty() && !ask.is_from(s.items[i].app) { continue }
-            let ranked = !words.is_empty() && (!held || out.len() < RANKED)
-            let score: u32 = if ranked { blast.find.score(s.items[i].title, query) } else { 0 }
-            if !held && score == 0 { continue }
-            out.push(blast.core.Hit { kind: .Clip, at: i.to_u32(), score: std.num.max(score, 1) })
+    let found: Vec<Tier> = [Tier {} for _ in 0u64..8]
+    // Another item that fits no better than this comes after enough others, all of them newer.
+    let floor: blast.find.Fit = .Nowhere
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i]
+        if !line.pinned && floor == .Whole || line.mask & sought.mask != sought.mask || !ask.takes(line.kind) { continue }
+        let least: blast.find.Fit = if line.pinned { .Nowhere } else { floor }
+        let fit = s.fit_of(i, sought, text[line.from..line.from + line.len.to_u64()], least)
+        if fit <= least || !ask.app.is_empty() && !ask.is_from(s.items[i].app) { continue }
+        if line.pinned { found[fit.rank()].pinned.push(i.to_u32()); continue }
+        found[fit.rank()].others.push(i.to_u32())
+        let better: u64 = 0
+        for f in BEST_FIRST {
+            better += found[f.rank()].others.len()
+            if better >= ask.most { floor = f; break }
+        }
+    }
+    let out: Vec<blast.core.Hit> = []
+    for f in BEST_FIRST {
+        for all in [found[f.rank()].pinned.view_of(), found[f.rank()].others.view_of()] {
+            for at in all { if out.len() < ask.most { out.push(blast.core.Hit { kind: .Clip, at, score: f.rank() }) } }
         }
     }
     out
 }
-/// Only the first matches get a real score. The rest score 1, which keeps a one-letter search fast.
-priv const RANKED: u64 = 200
+
+/// The items that fit equally well, the latest first.
+priv struct Tier { pinned: Vec<u32> = [], others: Vec<u32> = [] }
+
+priv const BEST_FIRST: [blast.find.Fit; 7] = [.Whole, .Front, .Phrase, .Words, .Starts, .Inside, .Scattered]
+
+/// How well the item at `i`, whose `text` is folded, answers `sought`.
+priv fn Store.fit_of(s: Store, i: u64, sought: blast.find.Sought, text: [u8], floor: blast.find.Fit) -> blast.find.Fit {
+    let (kind, title): (Kind, view str) = (s.items[i].kind, s.items[i].title)
+    // Files are known by their names, and the folders above them only help to find them.
+    if kind is .Files && !sought.is_empty() {
+        let by_name = sought.name_fit(title)
+        return if by_name >= blast.find.Fit.Inside { by_name } else { std.num.max(by_name, std.num.min(sought.fit(text), .Inside)) }
+    }
+    let fit = sought.fit(text, floor)
+    if fit == .Nowhere && floor == .Nowhere && kind is .Link && blast.find.score(title, sought.query) > 0 { .Scattered } else { fit }
+}
+
+/// What people call the kinds of what they copied, for whoever types one in place of a word that is in it.
+priv const CALLED: [(str, Kind); 14] = [
+    ("text", .Text), ("links", .Link), ("urls", .Link), ("address", .Link), ("images", .Image), ("pictures", .Image), ("photos", .Image), ("screenshots", .Image)
+    ("files", .Files), ("documents", .Files), ("folders", .Files), ("colors", .Color), ("colours", .Color), ("hex", .Color)
+]
+
+/// The kind that `word` names, from its third letter on: "image", "pic".
+pub fn kind_called(word: str) -> Option<Kind> {
+    let low = std.text.lower(word)
+    if low.len() < 3 { return .None }
+    match CALLED.find_index({ c => c.0.starts_with(low) }) { .Some(i) => .Some(CALLED[i].1), .None => .None }
+}
+
+/// What `search` finds. When nothing holds the words and one of them names a kind, then the items of that kind which hold
+/// the rest, and which kind it was: "image" finds the pictures, and "link github" the links to it.
+pub fn Store.look(s: Store, ask: Ask) -> (Vec<blast.core.Hit>, Option<Kind>) {
+    let hits = s.search(ask)
+    if ask.kind is .Some(_) || !hits.is_empty() && hits[0].score > blast.find.Fit.Scattered.rank() { return (hits, .None) }
+    let words = std.text.split_whitespace(ask.text)
+    for i in 0..words.len() {
+        let .Some(kind) = kind_called(words[i]) else { continue }
+        let rest = [words[j].clone() for j in 0..words.len() if j != i]
+        let named = s.search(Ask { text: std.text.join(rest, " "), kind: .Some(kind), app: ask.app.clone(), most: ask.most })
+        if !named.is_empty() { return (named, .Some(kind)) }
+    }
+    (hits, .None)
+}
 
 priv fn Ask.takes(a: Ask, kind: Kind) -> bool {
     match a.kind { .Some(k) => kind == k || (k == .Text && kind == .Rich), .None => true }

@@ -64,17 +64,18 @@ priv fn Reader.part(mut r: Reader, now: Prior, text: [u8]) -> Part {
 priv fn Reader.wide(mut r: Reader, text: [u8]) -> Glyph {
     let d = std.bytes.decode_utf8_at(text, r.at) catch { std.Malformed { .. } => std.text.Decoded { c: std.text.Char(0xfffd), len: 1 } }
     r.at += d.len
-    let c: u32 = d.c
-    if is_silent(c) { return Glyph { bytes: 0, count: 0, part: .Silent } }
+    if is_silent(d.c) { return Glyph { bytes: 0, count: 0, part: .Silent } }
+    let whole = std.text.Char(r.composed(d.c, text))
+    let c: u32 = whole
     // Full-width forms of ASCII.
     if c >= 0xff01 && c <= 0xff5e {
         let narrow = (c - 0xfee0).to_u8()
         let now: Prior = if is_small(narrow) { .Small } else if is_small(fold(narrow)) { .Capital } else if is_letter(narrow) { .Digit } else { .Gap }
         return Glyph { bytes: fold(narrow).to_u32(), count: 1, part: r.part(now, text) }
     }
-    let small = std.text.lower_char(d.c)
-    if !std.text.is_alphanumeric(d.c) { return encoded(small, r.part(.Gap, text)) }
-    let part = r.part(if small != d.c { .Capital } else { .Small }, text)
+    let small = std.text.lower_char(whole)
+    if !std.text.is_alphanumeric(whole) { return encoded(small, r.part(.Gap, text)) }
+    let part = r.part(if small != whole { .Capital } else { .Small }, text)
     match small {
         0xdf => Glyph { bytes: 0x7373, count: 2, part }
         0xe6 => Glyph { bytes: 0x6561, count: 2, part }
@@ -83,6 +84,41 @@ priv fn Reader.wide(mut r: Reader, text: [u8]) -> Glyph {
         // Where words are written without spaces, any character may start one.
         w => encoded(without_accent(w), if w >= 0x2e80 { .Start } else { part })
     }
+}
+
+/// `c` with what follows it, where Korean and Japanese write one letter as several. Files that came from a Mac are often
+/// called like that, and nobody types it. Accents need none of this, because they are left out.
+priv fn Reader.composed(mut r: Reader, c: u32, text: [u8]) -> u32 {
+    if c >= 0x1100 && c <= 0x1112 {
+        let vowel = peek(r, text)
+        if vowel < 0x1161 || vowel > 0x1175 { return c }
+        r.at += 3
+        let (block, tail) = (0xac00 + ((c - 0x1100) * 21 + vowel - 0x1161) * 28, peek(r, text))
+        if tail < 0x11a8 || tail > 0x11c2 { return block }
+        r.at += 3
+        return block + tail - 0x11a7
+    }
+    if c < 0x3041 || c > 0x30fe { return c }
+    let mark = peek(r, text)
+    if mark != VOICED && mark != HALF_VOICED { return c }
+    r.at += 3
+    // Both kana are laid out alike.
+    let k = if c >= 0x30a1 { c - 0x60 } else { c }
+    let takes_both = k >= 0x306f && k <= 0x307b && k % 3 == 0
+    if mark == HALF_VOICED { return if takes_both { c + 2 } else { c } }
+    if k == 0x3046 { return c + 0x4e }
+    if takes_both || k >= 0x304b && k <= 0x3061 && k % 2 == 1 || k >= 0x3064 && k <= 0x3068 && k % 2 == 0 { c + 1 } else { c }
+}
+
+/// The marks that follow a kana.
+priv const VOICED: u32 = 0x3099
+priv const HALF_VOICED: u32 = 0x309a
+
+/// The next character, or 0 when there is none that can be read.
+priv fn peek(r: Reader, text: [u8]) -> u32 {
+    if r.at >= text.len() { return 0 }
+    let d = std.bytes.decode_utf8_at(text, r.at) catch { std.Malformed { .. } => return 0 }
+    d.c
 }
 
 priv fn encoded(c: u32, part: Part) -> Glyph {
@@ -96,7 +132,7 @@ priv fn encoded(c: u32, part: Part) -> Glyph {
 }
 
 priv fn is_silent(c: u32) -> bool {
-    c >= 0x300 && c <= 0x36f || c == 0xad || c == 0xfeff || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2064 || c >= 0xfe00 && c <= 0xfe0f
+    c >= 0x300 && c <= 0x36f || c == VOICED || c == HALF_VOICED || c == 0xad || c == 0xfeff || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2064 || c >= 0xfe00 && c <= 0xfe0f
 }
 
 priv fn without_accent(c: u32) -> u32 {
@@ -133,9 +169,11 @@ pub fn mask_of(text: [u8]) -> u64 {
     m
 }
 
-/// Which characters `text` has, wherever they are. For those who look for text inside text: `mask_of` also
-/// asks where words start, and would turn away a match in the middle of one.
-pub fn letters_of(text: [u8]) -> u64 { mask_of(text) & (1u64 << 44) - 1 }
+/// The part of a mask that says which characters there are, wherever they are. The rest says which of them start words, and
+/// would turn away a match in the middle of one.
+priv const LETTERS: u64 = (1 << 44) - 1
+
+pub fn letters_of(text: [u8]) -> u64 { mask_of(text) & LETTERS }
 
 /// What was typed, read once and then compared with many names.
 pub struct Query {

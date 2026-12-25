@@ -14,13 +14,25 @@ priv fn holding(copies: Vec<Copied>) -> Store needs { std.sys.Fs, std.sys.Random
     s
 }
 
-test "a search finds words in any order, in any case, the latest first" {
+test "a search finds words in any order, in any case, the best first and then the latest" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let s = holding([Copied.of("Invoice for Källa"), Copied.of("nothing here"), Copied.of("källa\nsecond invoice"), Copied.of("invoices")])?
         assert found(s, Ask {}) == "invoices | källa | nothing here | Invoice for Källa"
-        assert found(s, Ask { text: "invoice" }) == "invoices | källa | Invoice for Källa"
+        // Two begin with it, and one has it as a word further on.
+        assert found(s, Ask { text: "invoice" }) == "invoices | Invoice for Källa | källa"
         assert found(s, Ask { text: " KÄLLA  inv " }) == "källa | Invoice for Källa"
         assert found(s, Ask { text: "invoice nothing" }) == ""
+    }
+}
+
+test "a real word comes before a part of one, however old it is, and scattered letters come last" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let link = Copied.of("https://example.com/p/lots-of/art")
+        let s = holding([Copied.of("the part we need"), Copied.of("part"), Copied.of("Parts list"), Copied.of("a party"), Copied.of("apartment"), link, Copied.of("one part\nof two")])?
+        assert found(s, Ask { text: "part" }) == "part | Parts list | one part | the part we need | a party | apartment | https://example.com/p/lots-of/art"
+        // However few are wanted, they are the best ones.
+        for most in 1..8u64 { assert s.search(Ask { text: "part", most }) == s.search(Ask { text: "part" }).slice(0, most) }
+        assert found(s, Ask { text: "part need" }) == "the part we need"
     }
 }
 
@@ -30,8 +42,10 @@ test "letters spread over a text are no match, but a file's name matches like ot
         let s = holding([Copied.of("all new reports"), report.clone()])?
         assert found(s, Ask { text: "anrep" }) == "annual-report.pdf"
         assert found(s, Ask { text: "report" }) == "annual-report.pdf | all new reports"
-        // Its folder finds it as well.
+        // Its folder finds it as well, after what has the word itself.
         assert found(s, Ask { text: "work annual" }) == "annual-report.pdf"
+        let _ = put(mut s, Copied.of("off to work"), 0)?
+        assert found(s, Ask { text: "work" }) == "off to work | annual-report.pdf"
     }
 }
 
@@ -50,11 +64,29 @@ test "a search can ask for one kind and one app" {
     }
 }
 
-test "pinned items come first, and every match has a score" {
+/// What `look` finds, and the kind it went by.
+priv fn looked(s: Store, text: str) -> str {
+    let (hits, kind) = s.look(Ask { text: text.clone() })
+    let titles = [s.items[h.at.to_u64()].title.clone() for h in hits]
+    "${std.text.join(titles, " | ")}${match kind { .Some(k) => " by ${k.name()}", .None => "" }}"
+}
+
+test "a kind that is named finds its items when nothing holds the word" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
-        let s = holding([Copied.of("old a"), Copied.of("mid a"), Copied.of("new a")])?
+        let s = holding([image(1, 10), Copied.of("https://github.com/a"), Copied.of("https://example.com/b"), Copied.of("#ff0000")])?
+        for (text, want) in [("image", "Image 640 × 480 by image"), ("pic", "Image 640 × 480 by image"), ("Color", "#ff0000 by color"), ("link github", "https://github.com/a by link"), ("im", ""), ("text", ""), ("zebra", "")] { assert "$text: ${looked(s, text)}" == "$text: $want" }
+        // Whoever copied the word itself is looking for that.
+        let _ = put(mut s, Copied.of("the image we need"), 9)?
+        assert looked(s, "image") == "the image we need"
+    }
+}
+
+test "pinned items come before others that fit as well, and every match has a score" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = holding([Copied.of("old a"), Copied.of("mid a"), Copied.of("new a"), Copied.of("a new one")])?
         s.pin(1, true)?
-        assert found(s, Ask { text: "a" }) == "old a | new a | mid a"
+        assert found(s, Ask { text: "a" }) == "a new one | old a | new a | mid a"
+        assert found(s, Ask { text: "a", most: 2 }) == "a new one | old a" && found(s, Ask { most: 2 }) == "old a | a new one"
         for h in s.search(Ask { text: "a" }) { assert h.kind == blast.core.Kind.Clip && h.score > 0 }
     }
 }
@@ -88,23 +120,28 @@ test "the quick search agrees with a slow one" (seed: u64) {
     let letters: Vec<str> = ["a", "b", "ä", "B", " ", "1", "-"]
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let s = open("/h", Limits {}, 0)?
-        let texts: Vec<str> = []
         for i in 0..40i64 {
             let t = "x"
             for _ in 0..r.below(12) { t.push(letters[r.below(7)]) }
-            if put(mut s, Copied.of(t), i)? > 0 { texts.push(t.clone()) }
+            let _ = put(mut s, Copied.of(t), i)?
         }
+        for _ in 0..3u64 { s.pin(1 + r.below(30), true)? }
         for _ in 0..40u64 {
             let q = ""
             for _ in 0..1 + r.below(4) { q.push(letters[r.below(7)]) }
+            let sought = blast.find.Sought.new(q)
             let want: Vec<str> = []
-            for back in 0..s.items.len() {
-                let t = std.text.lower(s.text(s.items.len() - 1 - back)?)
-                let all = true
-                for w in std.text.lower(q).split(" ") { if !w.is_empty() && !t.contains(w) { all = false } }
-                if all { want.push(s.items[s.items.len() - 1 - back].title.clone()) }
+            for f in BEST_FIRST {
+                for pinned in [true, false] {
+                    for back in 0..s.items.len() {
+                        let item = s.items[s.items.len() - 1 - back]
+                        if item.pinned == pinned && sought.fit(blast.find.folded(item.title)) == f { want.push(item.title.clone()) }
+                    }
+                }
             }
-            assert found(s, Ask { text: q.clone() }) == std.text.join(want, " | ")
+            let most = 1 + r.below(50)
+            want.truncate(most)
+            assert found(s, Ask { text: q.clone(), most }) == std.text.join(want, " | ")
         }
     }
 }

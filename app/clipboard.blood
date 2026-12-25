@@ -4,7 +4,13 @@
 namespace blast
 
 @derive(Eq)
-pub struct ClipAsk { pub turn: u64, pub query: str, pub most: u64 }
+pub struct ClipAsk {
+    pub turn: u64
+    pub query: str
+    pub most: u64
+    /// Only items of this kind.
+    pub only: Option<blast.clips.Kind> = .None
+}
 
 /// For the keeper. `key` is the row it is for.
 pub enum ClipJob {
@@ -73,7 +79,17 @@ pub struct Clips {
     priv more: bool = false
     priv most: u64 = CLIPS_ASKED
     priv formatting: Option<Formatting> = .None
+    /// The one kind that shows, until the screen goes.
+    priv only: Option<blast.clips.Kind> = .None
 }
+
+/// The kinds that Tab goes through, after everything: what the screen is called then, and what its text box asks for.
+priv const ONE_KIND: [(blast.clips.Kind, str, str); 5] = [
+    (.Text, "Copied Text", "Search copied text"), (.Link, "Copied Links", "Search copied links"), (.Image, "Copied Pictures", "Search copied pictures")
+    (.Files, "Copied Files", "Search copied files"), (.Color, "Copied Colors", "Search copied colors")
+]
+
+priv fn place_of_kind(kind: Option<blast.clips.Kind>) -> Option<u64> { match kind { .Some(k) => ONE_KIND.find_index({ o => o.0 == k }), .None => .None } }
 
 pub fn Clips.new() -> Clips { Clips {} }
 
@@ -99,7 +115,7 @@ pub fn Blast.fill_clips(mut b: Blast, query: str) -> Page {
     b.clips_page(query)
 }
 
-priv fn Blast.ask_clips(mut b: Blast, query: str) { b.jobs.push(.Clips(.Find(ClipAsk { turn: b.state.turn, query: query.clone(), most: b.clips.most }))) }
+priv fn Blast.ask_clips(mut b: Blast, query: str) { b.jobs.push(.Clips(.Find(ClipAsk { turn: b.state.turn, query: query.clone(), most: b.clips.most, only: b.clips.only }))) }
 
 pub fn Blast.clips_page(b: Blast, query: str) -> Page {
     let out = Page { crumb: "Clipboard", hint: "Search what you copied", beside: b.settings.preview_clips }
@@ -116,10 +132,13 @@ pub fn Blast.clips_page(b: Blast, query: str) -> Page {
         out.sections.push(Section { title: "Your history can’t be opened", lines: [Line { note: why.clone(), ..choice(OPEN_CLIPS, "Open it again", why, .Restart, "Try Again") }] })
         return out
     }
+    if place_of_kind(b.clips.only) is .Some(i) { out.crumb = ONE_KIND[i].1.clone(); out.hint = ONE_KIND[i].2.clone() }
+    out.count = "Tab shows one kind"
+    if b.clips.only is .Some(_) { out.count = "Tab shows the next kind" }
     out.sections = b.clips.sections.clone()
     if b.clips.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show older items", "", .More, "Show More")] }) }
     if b.awaits is .None {
-        if query.trim_view().is_empty() { out.empty = "Nothing copied yet"; out.more = "What you copy from now on shows here." } else { out.empty = "Nothing you copied matches “$query”" }
+        if b.clips.only is .Some(_) { out.empty = if query.trim_view().is_empty() { "None of what you copied is of this kind" } else { "Nothing of this kind matches “$query”" }; out.more = "Escape shows everything." } else if query.trim_view().is_empty() { out.empty = "Nothing copied yet"; out.more = "What you copy from now on shows here." } else { out.empty = "Nothing you copied matches “$query”" }
         if !b.settings.clips { out.sections.push(Section { title: "Turned off", lines: [choice(CLIPS_OFF, "Keep clipboard history", "New copies aren’t kept", .Allow, "Open Settings")] }) } else if b.clips.is_shut() { out.sections.push(Section { title: "Not set up yet", lines: [access_line()] }) }
     }
     out
@@ -199,9 +218,36 @@ pub fn Blast.do_clip(mut b: Blast, verb: blast.core.Verb, line: Line) {
 
 priv fn Line.is_pinned(l: Line) -> bool { !l.called.is_empty() }
 
-/// Escape on an empty text box goes from the formats back to the item.
+/// Tab goes through the kinds, and ⇧Tab the other way. It works without a row, for whoever comes to a kind that has none.
+pub fn Blast.take_clip_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
+    if b.clips.formatting is .Some(_) || !(input is .Key(.Tab | .BackTab)) { return false }
+    let (kinds, now) = (ONE_KIND.len() + 1, match place_of_kind(b.clips.only) { .Some(i) => i + 1, .None => 0 })
+    let next = (now + (if input is .Key(.Tab) { 1 } else { kinds - 1 })) % kinds
+    b.said = ""
+    b.show_kind(if next == 0 { .None } else { .Some(ONE_KIND[next - 1].0) }, query)
+    true
+}
+
+priv fn Blast.show_kind(mut b: Blast, only: Option<blast.clips.Kind>, query: str) {
+    b.clips.only = only
+    b.apply(.Typed { text: query.clone() })
+}
+
+/// Lets go of what showed, when the screen goes.
+pub fn Clips.leave(mut c: Clips) {
+    c.formatting = .None
+    c.sections = []
+    c.only = .None
+}
+
+/// Escape on an empty text box goes from the formats back to the item, and from one kind back to everything.
 pub fn Blast.step_back_clips(mut b: Blast) -> bool {
-    let .Some(f) = std.mem.replace(mut b.clips.formatting, .None) else { return false }
+    let .Some(f) = std.mem.replace(mut b.clips.formatting, .None) else {
+        if b.clips.only is .None { return false }
+        b.show_kind(.None, "")
+        return true
+    }
     b.back_to = .Some(f.key.clone())
     b.apply(.Typed { text: f.query.clone() })
     true
@@ -326,14 +372,18 @@ priv fn clip_text(s: blast.clips.Store, key: str) -> Option<str> needs { std.sys
     read
 }
 
-/// The rows for `ask`, the pinned ones first and then by day.
+/// What stands over the items of a kind that was named in place of a word: see `blast.clips.Store.look`.
+priv fn over(kind: blast.clips.Kind) -> str { match kind { .Text | .Rich => "Text", .Link => "Links", .Color => "Colors", .Image => "Pictures", .Files => "Files" } }
+
+/// The rows for `ask`: the pinned ones first and then by day, or the best first when something was typed.
 priv fn found_clips(s: blast.clips.Store, ask: ClipAsk) -> ClipDone needs { std.sys.Clock } {
-    let hits = s.search(blast.clips.Ask { text: ask.query.clone(), most: ask.most })
+    let (hits, named) = s.look(blast.clips.Ask { text: ask.query.clone(), kind: ask.only, most: ask.most })
+    let typed = !ask.query.trim_view().is_empty()
     let today = Today.now()
     let out: Vec<Section> = []
     for h in hits {
         let item = s.items[h.at.to_u64()]
-        let title: str = if item.pinned { PINNED } else { match today.days_since(item.at * 1_000_000) { 0 => "Today", 1 => "Yesterday", _ => "Earlier" } }
+        let title: str = if named is .Some(k) { over(k) } else if typed { "Results" } else if item.pinned { PINNED } else { match today.days_since(item.at * 1_000_000) { 0 => "Today", 1 => "Yesterday", _ => "Earlier" } }
         let last = out.len()
         if last == 0 || out[last - 1].title != title { out.push(Section { title, lines: [] }); last += 1 }
         out[last - 1].lines.push(clip_line(item, today))

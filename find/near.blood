@@ -1,0 +1,88 @@
+/// Names that are one typing mistake away: "safair", "chorme". Asked for only when nothing answers what was typed as it
+/// stands, so a real match never has to stand beside a guess, and a key that finds something pays nothing.
+namespace blast.find
+
+/// Fewer letters than this are close to nearly everything.
+priv const LEAST: u64 = 4
+
+/// The cost of a guess, more than that of any match: at the front of a name, at a later word, and in the other words.
+priv const NEAR_FRONT: u8 = 27
+priv const NEAR_LATER: u8 = 28
+priv const NEAR_OTHER: u8 = 29
+
+/// The entries that `query` means if one letter of it is wrong, missing, too many, or changed places with the next.
+/// Best first, and `limit` at most.
+pub fn Index.near(x: Index, query: Query, now: u64, limit: u64) -> Vec<blast.core.Hit> {
+    let typed: Vec<u32> = []
+    push_letters(mut typed, query.text)
+    // A sum or an address is no misspelled name.
+    if typed.len() < LEAST || typed.any({ c => c != ' ' && !is_alphabetic(c) }) { return [] }
+    let hits: Vec<blast.core.Hit> = []
+    let name: Vec<u32> = []
+    for shelf in x.shelves {
+        for at in 0..shelf.items.len() {
+            let item = shelf.items[at]
+            if item.order.is_empty() { continue }
+            name.clear()
+            push_letters(mut name, item.order)
+            let cost = match slip_at(typed, name) { .Some(0) => NEAR_FRONT, .Some(_) => NEAR_LATER, .None => {
+                if item.entry.words.is_empty() { continue }
+                name.clear()
+                push_letters(mut name, folded(item.entry.words))
+                if slip_at(typed, name) is .None { continue }
+                NEAR_OTHER
+            } }
+            let score = score_of(Rank { cost, named: cost != NEAR_OTHER, kind: x.place_of(shelf.kind), len: item.entry.title.len() })
+            hits.push(blast.core.Hit { kind: shelf.kind, at: at.to_u32(), score: x.history.raise(query, item.entry.key, score, now) })
+        }
+    }
+    x.sort_hits(mut hits)
+    hits.truncate(limit)
+    hits
+}
+
+priv fn push_letters(mut out: Vec<u32>, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] < 128 { out.push(text[at].to_u32()); at += 1; continue }
+        let d = std.bytes.decode_utf8_at(text, at) catch { std.Malformed { .. } => std.text.Decoded { c: std.text.Char(0xfffd), len: 1 } }
+        let c: u32 = d.c
+        out.push(c)
+        at += d.len
+    }
+}
+
+@inline priv fn is_alphabetic(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 128 }
+
+/// The word of `name`, counted from 0, that `typed` begins with one mistake.
+priv fn slip_at(typed: [u32], name: [u32]) -> Option<u64> {
+    let nth: u64 = 0
+    for from in 0..name.len() {
+        let starts = from == 0 || !(is_alphabetic(name[from - 1]) || name[from - 1] >= '0' && name[from - 1] <= '9')
+        if !starts { continue }
+        if is_slip(typed, name[from..]) { return .Some(nth) }
+        nth += 1
+    }
+    .None
+}
+
+/// Whether `name` begins with `typed` but for one mistake. The first letter is right, or changed places with the second:
+/// nobody goes on typing after a wrong first letter.
+priv fn is_slip(typed: [u32], name: [u32]) -> bool {
+    let (i, n): (u64, u64) = (0, typed.len())
+    while i < n && i < name.len() && typed[i] == name[i] { i += 1 }
+    if i == n { return true }
+    let swapped = i + 1 < n && i + 1 < name.len() && typed[i] == name[i + 1] && typed[i + 1] == name[i] && goes_on(name, i + 2, typed, i + 2)
+    if swapped { return true }
+    // With only the last letter wrong, the ones before it have to say enough.
+    if i == 0 || i + 1 == n && n <= LEAST { return false }
+    goes_on(name, i, typed, i + 1) || goes_on(name, i + 1, typed, i + 1) || goes_on(name, i + 1, typed, i)
+}
+
+/// Whether `name`, from `at` on, begins with what is left of `typed` after `from`.
+priv fn goes_on(name: [u32], at: u64, typed: [u32], from: u64) -> bool {
+    let left = typed.len() - from
+    if at + left > name.len() { return false }
+    for i in 0..left { if name[at + i] != typed[from + i] { return false } }
+    true
+}
