@@ -23,7 +23,25 @@ pub struct Stand {
     pub refuse: Option<str> = .None
     /// Answers wait in `late` while this is on.
     pub slow: bool = false
+    /// A home folder that was made for the test. What only touches files in there is really done.
+    pub own: Option<str> = .None
+    /// Processes that the test started. Only these are really ended.
+    pub pids: Vec<u32> = []
+    /// The test's own clipboard. A sandbox allows none.
+    pub board: Option<blast.mac.clipboard.Board> = .None
     priv late: Vec<Done> = []
+}
+
+/// Whether `act` only touches files and processes of the test itself.
+pub fn Stand.may_do(s: Stand, act: Act) -> bool {
+    let own = s.own ?? "/nowhere"
+    match act {
+        .Trash(paths) => paths.all({ p => p.starts_with("$own/") })
+        .Uninstall { paths, .. } => paths.all({ p => p.starts_with("$own/") })
+        .PutBack(moved) => moved.all({ m => m.from.starts_with("$own/") })
+        .End { targets, .. } => targets.all({ t => s.pids.contains(t.pid) })
+        _ => false
+    }
 }
 
 pub fn Stand.new() -> Stand { Stand {} }
@@ -39,10 +57,16 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
     match job {
         .Do { act, key } => {
             s.log.push(act.words())
+            if act is .Uninstall { paths, .. } {
+                let kept: Vec<blast.mac.trash.Moved> = [blast.mac.trash.Moved { from: p.clone(), to: "/Trash/${std.path.file_name(p) ?? ""}" } for p in paths]
+                return .Remove(.Moved(match std.mem.take(mut s.refuse) { .Some(why) => .Err(Trouble { text: sentence(why) }), .None => .Ok(blast.mac.trash.Outcome { moved: kept }) }))
+            }
             if std.mem.take(mut s.refuse) is .Some(why) { return .Did { key: key.clone(), said: .Err(Trouble { text: sentence(why) }) } }
             if !s.allowed && act is .Place { .. } { return .Did { key: key.clone(), said: .Err(NOT_ALLOWED) } }
             if act is .Paste(_) { return .Ready { key: key.clone() } }
             if act is .Copy(text) { s.clipboard = text.clone() }
+            if act is .Trash(paths) { return .Binned { key: key.clone(), out: blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: p.clone(), to: "/Trash/${std.path.file_name(p) ?? ""}" } for p in paths] } } }
+            if act is .PutBack(moved) { return .Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: m.to.clone(), to: m.from.clone() } for m in moved] }) }
             .Did { key: key.clone(), said: .Ok(if act is .System(id) { "Done: $id" } else { "" }) }
         }
         .Look { opening } => {
@@ -67,6 +91,8 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
         .Fetch => { s.log.push("download the rates"); .NotFetched }
         .Snippets(what) => .Snippets(s.answer_snippet(what))
         .Menus(what) => .Menus(s.answer_menu(what))
+        .Remove(.List { app, .. }) => .Remove(.Listed { key: app.key.clone(), found: .Err("This test has no home folder of its own."), running: false })
+        .Files(.Find(ask)) => .Files(.Found { turn: ask.turn, lines: [], more: false })
         // The rest is not reaching out, and a worker does it.
         _ => .Moved
     }
@@ -151,6 +177,12 @@ pub fn Act.words(a: Act) -> str {
         .Copy(text) => "copy “$text”"
         .Paste(text) => "paste “$text”"
         .AllowWindows => "ask about Accessibility"
+        .OpenWith { app, path } => "open $path with $app"
+        .QuickLook(path) => "quick look at $path"
+        .Trash(paths) => "trash ${std.text.join(paths, ", ")}"
+        .Uninstall { app, paths, quits } => "uninstall ${app.name}, ${paths.len()} of its files${if quits { ", and have it quit" } else { "" }}"
+        .End { name, targets, force } => "${if force { "end" } else { "quit" }} $name, ${targets.len()} of them"
+        .PutBack(moved) => "put back ${std.text.join([m.from.clone() for m in moved], ", ")}"
     }
 }
 
@@ -178,6 +210,9 @@ pub const HELP_STEPS: str = """
   tabs N                  How many made-up tabs Ardia has
   no-tabs NotAsked|Slow   Why its tabs cannot be read
   refuse TEXT             The next thing to do fails, and says this
+  copy TEXT               What another app copies, to the test's own clipboard
+  board                   Print the text on that clipboard
+  mine PID                A process that the test started and may really end
   forbid, allow           Whether Accessibility is granted
   slow, late              Hold every answer back, and hand them over
   crash                   Crash a worker
@@ -191,7 +226,7 @@ pub const HELP_STEPS: str = """
 """
 
 /// Takes steps until the input ends.
-pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // Until the lists are in, a search would find nothing.
     load_all(mut r, lanes)
     while next_line() is .Some(line) {
@@ -224,7 +259,7 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Does one step, and answers what it prints.
-priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, std.tasks.Tasks, std.sys.Fs } {
+priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let (word, rest): (str, str) = match (try line.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (line.clone(), "") }
     let .Some(s) = std.mem.take(mut r.stand) else { return "" }
     let out = ""
@@ -236,6 +271,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "icons" => s.icons = rest.split(", ")
         "tabs" => { s.tabs = made_up_tabs(std.num.parse_u64(rest) ?? 0); s.no_tabs = .None }
         "no-tabs" => s.no_tabs = .Some(if rest == "Slow" { .Slow } else { .NotAsked })
+        "mine" => s.pids.push((std.num.parse_u64(rest) ?? 0).to_u32())
         "refuse" => s.refuse = .Some(rest.clone())
         "forbid" => s.allowed = false
         "allow" => s.allowed = true
@@ -244,6 +280,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "did" => out = std.text.join(std.mem.take(mut s.log), "\n")
         _ => {}
     }
+    let board = s.board
     r.stand = .Some(s)
     let v = r.blast.view()
     match word {
@@ -274,11 +311,10 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "dark" => r.panel.wear(blast.mac.panel.DARK)
         "compact" => r.blast.settings.rows = .Compact
         "roomy" => r.blast.settings.rows = .Roomy
-        "wait" => {
-            let end = std.perf.now_ns() + ((std.num.parse_f64(rest) ?? 0.0) * 1e9).to_u64()
-            while std.perf.now_ns() < end { let _ = r.panel.next(.Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
-        }
-        "in" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
+        "copy" => if board is .Some(b) { copy_as_app(b, rest) } else { out = "no clipboard to copy to" }
+        "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
+        "in" | "mine" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out
@@ -294,9 +330,27 @@ priv fn form_text(v: blast.mac.panel.View) -> str {
     std.text.join(out, "\n")
 }
 
+/// Puts `text` on `board` without blast's own mark, so that the watcher takes it for another app's.
+priv fn copy_as_app(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let item = blast.mac.clipboard.Pb.new(blast.mac.clipboard.Pb.item_class())
+    defer blast.mac.base.Cf.release(item)
+    let data = blast.mac.clipboard.Pb.new_data(.None, text.replace("\\n", "\n"))
+    defer blast.mac.base.Cf.release(data)
+    if blast.mac.base.string("public.utf8-plain-text") is .Some(kind) {
+        let _ = blast.mac.clipboard.Pb.set_data(item, data, kind)
+        blast.mac.base.Cf.release(kind)
+    }
+    let list = blast.mac.clipboard.Pb.array(blast.mac.clipboard.Pb.array_class())
+    blast.mac.clipboard.Pb.add(list, item)
+    let _ = blast.mac.clipboard.Pb.clear(board.ref)
+    let _ = blast.mac.clipboard.Pb.write(board.ref, list)
+}
+
 /// Every row under its heading, with the picked one marked.
 priv fn rows_text(v: blast.mac.panel.View) -> str {
-    if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${v.empty}${grouped(v)}" }
+    if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${if v.len() == 0 { v.empty.clone() } else { "" }}\n${grouped(v)}" }
     grouped(v)
 }
 

@@ -20,7 +20,11 @@ pub linear struct Lanes {
     priv menus: std.sync.Sink<Errand>
     priv hands: std.sync.Sink<Errand>
     priv net: std.sync.Sink<Errand>
+    priv peek: std.sync.Sink<Errand>
     priv tabs: std.sync.Sink<blast.mac.browser.Job>
+    priv finder: std.sync.Sink<FileJob>
+    priv clips: std.sync.Sink<ClipJob>
+    priv gauge: std.sync.Sink<ProcJob>
     pub done: std.sync.Channel<Done>
 }
 
@@ -53,6 +57,7 @@ pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { 
         let used = r.blast.hear(input)
         if input is .Chord(_) && !used { r.panel.pass() }
     }
+    r.wait_for_rows(lanes)
     let landed: u64 = 0
     while lanes.done.try_recv() is .Ok(done) {
         r.blast.land(move done)
@@ -76,14 +81,17 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
 }
 
 /// Gives every job to its worker. The window is as it should be by now.
-priv fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
+pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
     for job in move std.mem.take(mut r.blast.jobs) {
-        if r.stand is .Some(_) && job.reaches_out() { r.stand_in(move job, lanes) } else { lanes.send(move job) }
+        if r.stands_in_for(job) { r.stand_in(move job, lanes) } else { lanes.send(move job) }
     }
     let .Some(key) = std.mem.take(mut r.blast.pasting) else { return }
-    if r.stand is .Some(_) { return }
-    // Only the main thread may ask which key types a v.
     let back = std.mem.replace(mut r.blast.step_back, 0)
+    if r.stand is .Some(s) {
+        s.log.push("press ⌘V")
+        return
+    }
+    // Only the main thread may ask which key types a v.
     let pressed = try paste_and_step(back)
     let said: Result<str, Trouble> = match pressed { .Ok(_) => .Ok(""), .Err(why) => .Err(Trouble { text: why.why(), fix: if why is .NoAccess { .AllowWindows } else { .Again } }) }
     lanes.answer(.Did { key, said })
@@ -95,22 +103,37 @@ priv fn paste_and_step(back: u64) needs { blast.mac.clipboard.Keys } fails { bla
     go_back(back)?
 }
 
+/// Whether the test's stand-in answers `job`, and nothing is really done.
+pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
+    let .Some(s) = r.stand else { return false }
+    if job is .Do { act, .. } && s.refuse is .None && s.may_do(act) { return false }
+    // The person's own files are no test's business.
+    job.reaches_out() || job is .Files(_) | .Remove(_) && s.own is .None
+}
+
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
 pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch }
 
 /// Every channel is unbounded, so handing out a job never waits.
-priv fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
-    if job is .Tabs(what) { let _ = l.tabs.try_send(what.clone()); return }
-    // AppKit keeps the displays on this thread.
-    if job is .Menus(.Icons { turn, .. }) { job = .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }) }
-    if job is .Menus(.Press { choice, .. }) { job = .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }) }
-    let lane = job.lane()
-    let displays: Vec<blast.windows.Display> = if lane is .Windows { blast.mac.access.Access.displays() } else { [] }
-    let _ = l.of(lane).try_send(Errand { job: move job, displays: move displays })
+pub fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
+    match move job {
+        .Tabs(what) => { let _ = l.tabs.try_send(move what) }
+        .Files(what) => { let _ = l.finder.try_send(move what) }
+        .Clips(what) => { let _ = l.clips.try_send(move what) }
+        .Procs(what) => { let _ = l.gauge.try_send(move what) }
+        // AppKit keeps the displays on this thread.
+        .Menus(.Icons { turn, .. }) => { let _ = l.menus.try_send(Errand { job: .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
+        .Menus(.Press { choice, .. }) => { let _ = l.hands.try_send(Errand { job: .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
+        other => {
+            let lane = other.lane()
+            let displays: Vec<blast.windows.Display> = if lane is .Windows { blast.mac.access.Access.displays() } else { [] }
+            let _ = l.of(lane).try_send(Errand { job: move other, displays: move displays })
+        }
+    }
 }
 
-priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Sink<Errand> {
-    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Menus => l.menus, .Hands => l.hands, .Net => l.net }
+pub fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Sink<Errand> {
+    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Menus => l.menus, .Hands => l.hands, .Net => l.net, .Peek => l.peek }
 }
 
 /// Puts an answer in the queue as a worker would.
@@ -126,7 +149,7 @@ pub fn hand_back(to: std.sync.Sink<Done>, move done: Done) needs { blast.mac.pan
 }
 
 /// Tells every worker to stop once it has done what it was given.
-priv fn Lanes.close(l: Lanes) {
+pub fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.files)
     std.sync.Sink.close(l.icons)
     std.sync.Sink.close(l.eyes)
@@ -134,11 +157,15 @@ priv fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.menus)
     std.sync.Sink.close(l.hands)
     std.sync.Sink.close(l.net)
+    std.sync.Sink.close(l.peek)
     std.sync.Sink.close(l.tabs)
+    std.sync.Sink.close(l.finder)
+    std.sync.Sink.close(l.clips)
+    std.sync.Sink.close(l.gauge)
 }
 
-priv fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, menus, hands, net, tabs, done } = move l
+pub fn Lanes.release(move l: Lanes) {
+    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, finder, clips, gauge, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
@@ -146,14 +173,18 @@ priv fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move menus)
     std.sync.Sink.release(move hands)
     std.sync.Sink.release(move net)
+    std.sync.Sink.release(move peek)
     std.sync.Sink.release(move tabs)
+    std.sync.Sink.release(move finder)
+    std.sync.Sink.release(move clips)
+    std.sync.Sink.release(move gauge)
     std.sync.Channel.release(move done)
 }
 
 /// A worker: does each errand and hands back what came of it, until its lane closes.
-priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, home: str, folder: str, gap: f64)
+priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, home: str, folder: str, gap: f64, program: str)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let desk = Desk.new(home, folder, gap)
+    let desk = Desk { program: program.clone(), ..Desk.new(home, folder, gap) }
     loop {
         let e = try { errands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let pool = blast.mac.base.Cf.push()
@@ -183,9 +214,10 @@ pub enum Part {
     BenchScreens(str)
     BenchShow
     BenchReplay
+    BenchTool(Tool)
 }
 
-priv fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
+pub fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
     needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     match part {
         .Serve => { serve_person(mut r, lanes); true }
@@ -195,12 +227,13 @@ priv fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
         .BenchScreens(only) => bench_screens(mut r, lanes, only)
         .BenchShow => bench_show(mut r, lanes)
         .BenchReplay => replay(mut r, lanes)
+        .BenchTool(what) => bench_tool(mut r, lanes, what)
     }
 }
 
 /// Plays `part` with every worker at its place, and stops them after it. Answers whether it went well.
 pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let files: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let icons: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let eyes: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
@@ -208,28 +241,31 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let menus: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let hands: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let net: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
+    let peeks: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let tabs: std.sync.Channel<blast.mac.browser.Job> = std.sync.Channel.unbounded()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), tabs: tabs.sink(), done: std.sync.Channel.unbounded() }
+    let keepers = Keepers.new()
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
     let gap = r.blast.settings.gap
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }
     // The workers read these, so they have to outlive all of them.
-    let (home, folder) = (at.home.clone(), at.folder.clone())
+    let (home, folder, program) = (at.home.clone(), at.folder.clone(), std.sys.Process.self_path() ?? "")
     let good = false
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        all.push_linear(fork { serve(files, done, home, folder, gap) })
-        all.push_linear(fork { serve(icons, done, home, folder, gap) })
-        all.push_linear(fork { serve(eyes, done, home, folder, gap) })
-        all.push_linear(fork { serve(windows, done, home, folder, gap) })
-        all.push_linear(fork { serve(menus, done, home, folder, gap) })
-        all.push_linear(fork { serve(net, done, home, folder, gap) })
-        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap) }) }
+        all.push_linear(fork { serve(files, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(icons, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(eyes, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(windows, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(menus, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(net, done, home, folder, gap, program) })
+        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap, program) }) }
+        all.push_linear(fork { serve(peeks, done, home, folder, gap, program) })
         all.push_linear(fork { serve_tabs(tabs, done) })
         if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done) }) }
         r.hand_out(lanes)
-        good = play(part, mut r, lanes)
+        good = play_with_keepers(part, mut r, lanes, move keepers, done, at)
         lanes.close()
         if watch is .Ok(w) { blast.mac.apps.stop_watch(w) }
         all.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -243,6 +279,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     std.sync.Channel.release(move menus)
     std.sync.Channel.release(move hands)
     std.sync.Channel.release(move net)
+    std.sync.Channel.release(move peeks)
     std.sync.Channel.release(move tabs)
     good
 }
@@ -256,8 +293,11 @@ pub fn folder_in(home: str) -> str { std.path.join(home, "Library/Application Su
 /// `blast start --alone`: shows on the desktop until the person quits it. With `trial`, a folder, it stays off
 /// every display, keeps its files there, does nothing to this Mac, and takes its steps from standard input.
 pub fn start(home: str, trial: Option<str>) -> u8
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
-    let at = Place { home: home.clone(), folder: match trial { .Some(folder) => folder.clone(), .None => folder_in(home) } }
+    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    // A home folder inside the test's own folder was made for it. As macOS spells it, or its files would seem to
+    // be somebody else's.
+    let own: Option<str> = if trial is .Some(folder) && home.starts_with("$folder/") { .Some(std.sys.Fs.resolve(home)?) } else { .None }
+    let at = Place { home: match own { .Some(real) => real.clone(), .None => home.clone() }, folder: match trial { .Some(folder) => folder.clone(), .None => folder_in(home) } }
     make_folder(at.folder)?
     let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(at.folder, "lock")), .ReadWriteCreateNoFollow, 0o600)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -265,7 +305,7 @@ pub fn start(home: str, trial: Option<str>) -> u8
         std.sys.Stdio.eprintln("blast: it is running already. Press its hotkey to open it.")
         return ALREADY
     }
-    let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand.new()) } else { .None })
+    let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand { own }) } else { .None })
     if trial is .None && !bind_all(mut r) { return NO_HOTKEY }
     let _ = with_workers(mut r, at, if trial is .Some(_) { .Rehearse } else { .Serve })
     0
