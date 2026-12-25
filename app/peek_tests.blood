@@ -1,0 +1,35 @@
+/// What a worker sees of a file, in a folder made for the test.
+namespace blast
+
+priv fn note_of(p: blast.mac.panel.Preview) -> str { if p.body is .About { note, .. } { note.clone() } else { "" } }
+priv fn text_of_body(p: blast.mac.panel.Preview) -> str { if p.body is .Text(text) { text.clone() } else { "" } }
+
+test "a preview says what a file is and shows what can be read of it" {
+    provide { blast.mac.panel.Native, blast.mac.apps.IconSys, Pixels, blast.files.Mac, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.make_dir_all("$home/folder/.hidden")?
+        std.sys.write_text("$home/folder/a", "x")?
+        std.sys.write_text("$home/notes.md", "# Hello\n\tthere")?
+        std.sys.write_text("$home/blank.txt", " \n")?
+        std.sys.write_text("$home/long.txt", std.text.join(["é" for _ in 0..4000u64], ""))?
+        std.sys.Fs.write("$home/raw.bin", [0, 159, 146, 150])?
+        std.sys.write_text("$home/bad.png", "no picture")?
+        std.sys.Fs.symlink("$home/notes.md", "$home/link")?
+        for (name, wants) in [("folder", "Folder, 1 item"), ("blank.txt", "Empty"), ("raw.bin", ""), ("gone", "It isn’t there any more."), ("link", "A link to ~/notes.md")] {
+            let (p, picture) = peek_file("$home/$name", home)
+            assert "$name: ${note_of(p)}" == "$name: $wants"
+            assert p.facts[0].value == "~"
+            if picture is .Some(ref) { blast.mac.base.Cf.release(ref) }
+        }
+        let (text, _) = peek_file("$home/notes.md", home)
+        assert text_of_body(text) == "# Hello\n  there" && text.facts[2].value == "14 bytes" && text.facts[1].value.starts_with("Today, ")
+        // A letter that the end cuts in half is left out, and does not make it something else than text.
+        let (long, _) = peek_file("$home/long.txt", home)
+        assert text_of_body(long).len() == 3000
+        let (bad, _) = peek_file("$home/bad.png", home)
+        assert text_of_body(bad) == "no picture"
+        assert !is_in_cloud("$home/notes.md") && !is_in_cloud("$home/gone")
+    }
+}

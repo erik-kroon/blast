@@ -1,0 +1,520 @@
+/// File search. The index lives with a worker, the finder, which answers each key press: its pages come from
+/// the disk, and the main thread must never wait for one. Beside it the follower has the index made and hears
+/// from macOS what changed.
+///
+///     main  -> finder    Find, Rest
+///     finder -> main     Found, Listing, Ready, Failed, Changed
+///     finder -> follower Build, Follow, List
+///     follower -> finder Built, Take
+namespace blast
+
+/// One question about files. `turn` is the one in `blast.core.State`.
+@derive(Eq)
+pub struct FileAsk {
+    pub turn: u64
+    pub query: str
+    /// Only the files with this name, and `query` picks among their folders.
+    pub named: Option<str> = .None
+    /// Where the person was when they opened blast.
+    pub folder: Option<str> = .None
+    pub most: u64
+}
+
+/// For the finder.
+pub enum FileJob {
+    /// Open the index if there is one. blast starts with this, so that the first question finds it open.
+    Wake
+    /// The first one ever has the index made.
+    Find(FileAsk)
+    /// The window went: give back the memory that searching keeps.
+    Rest
+    Built(Result<ListedFiles, str>)
+    Take(Vec<blast.files.Listing>)
+}
+
+/// For the follower.
+pub enum FollowJob { Build, Follow(blast.files.Mark), List(Vec<str>) }
+
+/// What came of listing the home folder.
+@derive(Eq)
+pub struct ListedFiles {
+    /// Folders that macOS did not let blast look in: how many, and those right in the home folder by name.
+    pub closed: u64 = 0
+    pub names: Vec<str> = []
+}
+
+pub enum FileDone {
+    Found { turn: u64, lines: Vec<Line>, more: bool }
+    /// There is no index yet, and one is being made.
+    Listing
+    /// The index is open. `how` is there when it was only just made.
+    Ready { count: u64, how: Option<ListedFiles> }
+    Failed(str)
+    /// Files came, went or changed.
+    Changed
+    /// The apps that can open the file at `path`.
+    Openers { path: str, lines: Vec<Line> }
+}
+
+@derive(Eq)
+priv enum FileState { Asleep, Listing, Ready { count: u64 }, Failed(str) }
+
+/// A step into something, and where it was taken from.
+@derive(Eq)
+priv enum FileStep {
+    /// Every file with one name.
+    Named(str)
+    /// The apps to open a file with. Without `apps`, they are still being looked up.
+    With { path: str, title: str, apps: Option<Vec<Line>> }
+}
+
+@derive(Eq)
+priv struct Stepped { step: FileStep, query: str, key: str }
+
+/// What the main thread knows of files.
+pub struct Files {
+    priv state: FileState = .Asleep
+    priv steps: Vec<Stepped> = []
+    /// The last answer.
+    priv lines: Vec<Line> = []
+    priv more: bool = false
+    priv most: u64 = FILES_ASKED
+    priv closed: ListedFiles = ListedFiles {}
+    /// What went to the Trash and may still be in the index.
+    priv gone: Set<str>
+}
+
+pub fn Files.new() -> Files { Files { gone: [] } }
+
+pub fn Files.last(f: Files) -> Option<view Stepped> { if f.steps.is_empty() { .None } else { f.steps.get_view(f.steps.len() - 1) } }
+
+/// The name whose files are shown, one step in.
+priv fn Files.named(f: Files) -> Option<str> { if f.steps.get_view(0) is .Some(s) && s.step is .Named(name) { .Some(name.clone()) } else { .None } }
+
+priv fn Files.is_opening(f: Files) -> bool { f.last() is .Some(s) && s.step is .With { .. } }
+
+/// How many files one answer has. The list asks for more when the pick comes near its end.
+priv const FILES_ASKED: u64 = 60
+priv const MOST_FILES: u64 = 2000
+/// How near.
+priv const NEAR_END: u64 = 12
+
+pub const COPIES: str = "copies/"
+pub const OPEN_WITH: str = "with/"
+pub const LIST_FILES: str = "list-files"
+pub const CLOSED_FOLDERS: str = "closed-folders"
+pub const PUT_BACK: str = "put-back"
+/// The last row of a list that goes on, for whoever scrolls to it and moves no pick.
+pub const MORE: str = "more"
+
+/// Where the person gives an app Full Disk Access.
+pub const DISK_ACCESS: str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
+
+pub fn choice(id: str, title: str, detail: str, tile: Tile, called: str) -> Line {
+    Line {
+        row: blast.core.Row { kind: .Choice, key: blast.core.key_of(.Choice, id), title: title.clone(), detail: detail.clone() }
+        art: .Drawn(tile.icon()), learned: false, called: [(blast.core.Verb.Choose, called.clone())]
+    }
+}
+
+pub fn Blast.fill_files(mut b: Blast, query: str) -> Page {
+    if b.files.is_opening() { return b.files_page(query) }
+    let named = b.files.named()
+    if b.files.state is .Listing | .Failed(_) || named is .None && query.trim_view().is_empty() {
+        // Nothing to ask, but the index may as well open.
+        if b.files.state is .Asleep { b.ask_files(query, .None) }
+        b.files.lines = []
+        b.files.more = false
+        return b.files_page(query)
+    }
+    b.files.most = FILES_ASKED
+    b.ask_files(query, named)
+    b.awaits = .Some(b.state.turn)
+    b.files_page(query)
+}
+
+pub fn Blast.ask_files(mut b: Blast, query: str, named: Option<str>) {
+    let folder: Option<str> = match b.seen { .Some(s) => s.context.folder.clone(), .None => .None }
+    b.jobs.push(.Files(.Find(FileAsk { turn: b.state.turn, query: query.clone(), named: named.clone(), folder, most: b.files.most })))
+}
+
+/// The page for what is known now.
+pub fn Blast.files_page(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Files", hint: "Name or folder", beside: true }
+    if b.files.last() is .Some(s) && s.step is .With { title, apps, .. } {
+        out.crumb = "Open $title"
+        out.hint = "App"
+        let .Some(all) = apps else { out.empty = "Looking for apps that open it…"; return out }
+        let lines = matching(all, query)
+        out.empty = if all.is_empty() { "No app on this Mac says that it opens this." } else { "No such app opens this." }
+        if !lines.is_empty() { out.sections.push(Section { title: "Open with", lines }) }
+        return out
+    }
+    match b.files.state {
+        .Listing => { out.empty = "Listing your files for the first time. It takes a few seconds."; return out }
+        .Failed(why) => {
+            out.sections.push(Section { title: "Your files couldn’t be listed", lines: [Line { note: why.clone(), ..choice(LIST_FILES, "List them again", why, .Restart, "Try Again") }] })
+            return out
+        }
+        _ => {}
+    }
+    let named = b.files.named()
+    let title: str = match named { .Some(name) => "Every “$name”", .None => "Files" }
+    if named is .Some(_) { out.hint = "Folder" }
+    if named is .None && query.trim_view().is_empty() {
+        out.empty = if b.files.state is .Ready { count } { "Type part of a name to search ${counted_text(count)} files and folders." } else { "Type part of a name." }
+        if b.binned is .Some(bin) { out.sections.push(Section { title: "In the Trash", lines: [choice(PUT_BACK, "Put back ${bin.what}", "It goes where it was", .Restart, "Put Back")] }) }
+    } else if b.files.lines.is_empty() {
+        // Said only once it is certain.
+        if b.awaits is .None { out.empty = if named is .Some(_) { "No folder with one matches “$query”." } else { "Nothing is called “$query”." } }
+    } else {
+        out.sections.push(Section { title, lines: b.files.lines.clone() })
+        if b.files.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show more files", "", .More, "Show More")] }) }
+    }
+    if b.files.closed.closed > 0 && b.awaits is .None { out.sections.push(Section { title: "Not searched", lines: [closed_line(b.files.closed)] }) }
+    out
+}
+
+/// The row that says which folders macOS kept shut.
+priv fn closed_line(c: ListedFiles) -> Line {
+    let title: str = match c.names.len() {
+        0 => if c.closed == 1 { "1 folder" } else { "${counted_text(c.closed)} folders" }
+        1 => c.names[0].clone()
+        2 => "${c.names[0]} and ${c.names[1]}"
+        n => "${c.names[0]}, ${c.names[1]} and ${n - 2} more"
+    }
+    Line {
+        note: "macOS doesn’t let blast look in ${if c.names.is_empty() { "them" } else { std.text.join(c.names, ", ") }}. Give blast Full Disk Access to search there too."
+        ..choice(CLOSED_FOLDERS, title, "macOS doesn’t let blast look there", .Lock, "Open Settings")
+    }
+}
+
+/// The lines whose name or detail has every word of `query`.
+pub fn matching(lines: [Line], query: str) -> Vec<Line> {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let out: Vec<Line> = []
+    for l in lines {
+        let text = std.text.lower("${l.row.title} ${l.row.detail}")
+        if words.all({ w => text.contains(w) }) { out.push(l.clone()) }
+    }
+    out
+}
+
+/// Asks for a longer list when the pick comes near the end of this one.
+pub fn Blast.want_more_files(mut b: Blast, picked: u64) {
+    if !b.files.more || b.files.most >= MOST_FILES || picked + NEAR_END < b.files.lines.len() { return }
+    b.files.more = false
+    b.files.most = std.num.min(b.files.most * 3, MOST_FILES)
+    b.ask_files_again()
+}
+
+/// The same question once more. The answer brings the list up to date and leaves the pick on its row.
+pub fn Blast.ask_files_again(mut b: Blast) {
+    // Under a question too: the person is deciding about a row that may be gone.
+    let (.Shown { screen: .Files, query, .. } | .Asking { screen: .Files, query, .. }) = b.state.phase.clone() else { return }
+    let named = b.files.named()
+    if b.files.is_opening() || named is .None && query.trim_view().is_empty() { return }
+    b.ask_files(query, named)
+}
+
+pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
+    match move done {
+        .Found { turn, lines, more } => {
+            if turn != b.state.turn || !b.on(.Files) || b.files.state is .Listing | .Failed(_) { return }
+            b.files.lines = [l.clone() for l in lines if !b.files.gone.contains(l.row.key)]
+            b.files.more = more
+            b.answered()
+        }
+        .Listing => {
+            b.files.state = .Listing
+            b.answered()
+        }
+        .Ready { count, how } => {
+            b.files.state = .Ready { count }
+            if how is .Some(h) { b.files.closed = h.clone(); b.files.gone = [] }
+            if !b.on(.Files) { return }
+            let turn = b.state.turn
+            if b.query_now() is .Some(query) && !query.trim_view().is_empty() {
+                // The question that waited for the index.
+                b.awaits = .Some(turn)
+                b.ask_files_again()
+                b.page = b.files_page(query)
+            } else { b.answered() }
+        }
+        .Failed(why) => {
+            b.files.state = .Failed(why)
+            b.answered()
+        }
+        .Changed => if b.on(.Files) && b.awaits is .None { b.ask_files_again() }
+        .Openers { path, lines } => {
+            let last = b.files.steps.len()
+            if last == 0 { return }
+            if b.files.steps[last - 1].step is .With { path: wanted, title, .. } && wanted == path {
+                b.files.steps[last - 1].step = .With { path: path.clone(), title: title.clone(), apps: .Some(lines) }
+                b.answered()
+            }
+        }
+    }
+}
+
+pub fn Blast.do_file(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let path = id_of(line.row.key)
+    match verb {
+        .Reveal => b.start(.Reveal(path), verb, line)
+        .CopyPath => b.start(.Copy(path), verb, line)
+        // blast stays until the preview has the keyboard, and goes when it does.
+        .QuickLook => b.start_here(.QuickLook(path), verb, line)
+        .OpenWith => {
+            b.jobs.push(.Openers(path.clone()))
+            b.step_into(.With { path, title: line.row.title.clone(), apps: .None }, line.row.key)
+        }
+        .Trash => b.start_here(.Trash([path]), verb, line)
+        _ => b.start(.Open(path), verb, line)
+    }
+}
+
+pub fn Blast.step_into(mut b: Blast, move step: FileStep, key: str) {
+    b.files.steps.push(Stepped { step: move step, query: b.query_now() ?? "", key: key.clone() })
+    b.apply(.Typed { text: "" })
+}
+
+/// Escape on an empty text box goes back to where the step was taken.
+pub fn Blast.step_back_files(mut b: Blast) -> bool {
+    let from = b.files.steps.pop() ?? return false
+    b.back_to = .Some(from.key.clone())
+    b.apply(.Typed { text: from.query.clone() })
+    true
+}
+
+/// Takes files that went to the Trash off the list, so that they are gone before macOS says so.
+pub fn Blast.files_went(mut b: Blast, paths: [str]) {
+    for p in paths { let _ = b.files.gone.insert(blast.core.key_of(.File, p)) }
+    let gone: view Set<str> = b.files.gone
+    let kept = [l.clone() for l in b.files.lines if !gone.contains(l.row.key)]
+    b.files.lines = move kept
+}
+
+pub fn Blast.files_back(mut b: Blast, paths: [str]) { for p in paths { let _ = b.files.gone.remove(blast.core.key_of(.File, p)) } }
+
+// The finder.
+
+priv fn index_path(folder: str) -> str { std.path.join(folder, "files.index") }
+
+/// Answers questions about files until its lane closes.
+pub fn serve_finder(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, folder: str)
+    needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let path = index_path(folder)
+    // As macOS spells it, which is how the index does.
+    let home = scope.roots.get_cloned(0) ?? ""
+    let .Some(ix) = first_index(jobs, follower, done, scope, path) else { return }
+    find_in(mut ix, jobs, follower, done, scope, path, home)
+    blast.files.Index.close(move ix)
+}
+
+/// Waits until there is an index. The first question has one made when there is none.
+priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, path: str) -> Option<blast.files.Index>
+    needs { blast.mac.panel.Native, std.sys.Fs } {
+    let making = false
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+        let (asked, how): (bool, Option<ListedFiles>) = match move job {
+            .Wake => (false, .None)
+            .Find(_) => (true, .None)
+            .Built(what) => {
+                making = false
+                match move what {
+                    .Ok(how) => (false, .Some(how))
+                    .Err(why) => { hand_back(done, .Files(.Failed(why))); continue }
+                }
+            }
+            .Rest | .Take(_) => continue
+        }
+        if making { continue }
+        match move (try blast.files.Index.open(path, scope)) {
+            .Ok(ix) => {
+                hand_back(done, .Files(.Ready { count: ix.len(), how }))
+                return .Some(move ix)
+            }
+            .Err(_) => {
+                if how is .Some(_) { hand_back(done, .Files(.Failed("The list that was made can’t be read."))); continue }
+                if !asked { continue }
+                making = true
+                hand_back(done, .Files(.Listing))
+                let _ = follower.try_send(.Build)
+            }
+        }
+    }
+}
+
+priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, path: str, home: str)
+    needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let making = false
+    let _ = follower.try_send(.Follow(ix.mark()))
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .Wake => {}
+            .Find(ask) => hand_back(done, .Files(found(mut ix, ask, home)))
+            .Rest => ix.rest()
+            .Take(news) => {
+                let _ = follower.try_send(.List(ix.take(move news)))
+                hand_back(done, .Files(.Changed))
+                if ix.is_worn() && !making { making = true; let _ = follower.try_send(.Build) }
+            }
+            .Built(what) => {
+                making = false
+                // Without a new list the old one still answers.
+                let .Ok(how) = move what else { continue }
+                if (try ix.reopen(path, scope)) is .Ok(_) {
+                    let _ = follower.try_send(.Follow(ix.mark()))
+                    hand_back(done, .Files(.Ready { count: ix.len(), how: .Some(how) }))
+                }
+            }
+        }
+    }
+}
+
+/// The rows for `ask`.
+priv fn found(mut ix: blast.files.Index, ask: FileAsk, home: str) -> FileDone needs { std.sys.Clock, std.tasks.Tasks } {
+    let today = Today.now()
+    let here = blast.files.Here { folder: ask.folder.clone(), now: std.num.max(today.ns, 0).to_u64() / 1_000_000_000 }
+    let hits = match ask.named { .Some(name) => ix.copies_of(name, here, MOST_FILES), .None => ix.search(ask.query, here, ask.most) }
+    let lines: Vec<Line> = Vec.with_capacity(hits.len())
+    for h in hits { if file_line(ix, h, home, today) is .Some(l) { lines.push(l.clone()) } }
+    if ask.named is .Some(_) { return .Found { turn: ask.turn, lines: matching(lines, ask.query), more: false } }
+    // The index counts every file of a name, and those that have a row of their own are not other ones.
+    for i in 0..lines.len() {
+        if lines[i].row.kind != .Choice { continue }
+        let (name, shown) = (id_of(lines[i].row.key)[COPIES.len()..].clone(), 0u64)
+        for l in lines { if l.row.kind == .File && l.row.title == name { shown += 1 } }
+        let all = std.num.parse_u64(lines[i].row.side) ?? 0
+        lines[i].row.side = ""
+        lines[i].row.title = "$name in ${counted_text(all - std.num.min(shown, all))} other folders"
+    }
+    .Found { turn: ask.turn, more: hits.len() >= ask.most, lines: move lines }
+}
+
+/// One hit as a row. A row that stands for the rest of a name's files has their number at its edge, for
+/// `found` to take away.
+priv fn file_line(ix: blast.files.Index, h: blast.core.Hit, home: str, today: Today) -> Option<Line> needs { std.sys.Clock } {
+    let .Some(row) = ix.row(h, home) else { return .None }
+    let .Some((time, folder)) = ix.about(h) else {
+        let name: str = match blast.files.picked(id_of(row.key)) { .Copies(name) => name.clone(), .Path(path) => path.clone() }
+        let count: str = row.detail.split(" ")[0].clone()
+        let one = Line { note: "Every file with this name. They stay in one row until you open it.", ..choice("$COPIES$name", name, "Older copies, grouped", .More, "Show All") }
+        one.row.side = count
+        return .Some(one)
+    }
+    .Some(Line { art: .Of(icon_place(id_of(row.key), folder)), row: blast.core.Row { side: today.day(time.to_i64() * 1_000_000_000), ..row }, learned: false })
+}
+
+/// Where the icon for a file comes from: apps have their own, and the rest share one for each ending, so
+/// that a list needs few and looking for one touches no file.
+pub fn icon_place(path: str, folder: bool) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    let ending: str = if dot == 0 { "" } else { std.text.lower(name[dot..]) }
+    if folder { if ending == ".app" { path.clone() } else { FOLDER_ICON } } else if ending.is_empty() { ".txt" } else { ending }
+}
+
+/// The icon of any folder.
+pub const FOLDER_ICON: str = "folder"
+
+/// The apps that can open `path`, as rows.
+pub fn openers_of(path: str) -> Vec<Line> needs { Hands, blast.mac.base.Cf } {
+    let out: Vec<Line> = []
+    for app in blast.mac.apps.openers(path) {
+        let name = std.path.file_name(app) ?? app.clone()
+        if name.ends_with(".app") { name = name[..name.len() - 4].clone() }
+        // The first is what Return on the file itself would use.
+        let detail: str = if out.is_empty() { "Opens it unless you say otherwise" } else { std.path.parent(app) ?? "" }
+        out.push(Line { art: .Of(app.clone()), ..choice("$OPEN_WITH$app", name, detail, .More, "Open") })
+    }
+    out
+}
+
+// The follower.
+
+/// How long to wait for macOS to report a change before looking at the lane again.
+priv const FOLLOW_MS: u64 = 1000
+
+/// Has the index made, and passes on what changes, until its lane closes.
+/// The ignore files need the variables of this program, and only the main thread may read those: `vars` has them.
+pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope, vars: std.sys.EnvMap, helper: str, home: str, folder: str)
+    needs { Hands, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = index_path(folder)
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let build = match job {
+            .Build => true
+            .Follow(mark) => provide { std.sys.Env.Fixed(vars.clone()) } { follow(mark, jobs, finder, scope) }
+            .List(_) => false
+        }
+        if build { let _ = finder.try_send(.Built(list_files(helper, scope, path, home))) }
+    }
+}
+
+/// Passes on every change since `mark`. Answers whether a new index has to be made to go on: macOS no
+/// longer knows what changed, or the finder asked for one.
+priv fn follow(mark: blast.files.Mark, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope) -> bool needs { Hands, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let opened = try blast.files.Live.open(scope, mark)
+    let live = match move opened { .Ok(l) => l, .Err(why) => return why is .Lost }
+    defer blast.files.Live.close(move live)
+    loop {
+        while jobs.try_recv() is .Ok(job) { if job is .Build { return true } }
+        if jobs.is_closed() { return false }
+        match move live.next(FOLLOW_MS) {
+            .Quiet => {}
+            .Lost => return true
+            .Folders(news) => {
+                let _ = finder.try_send(.Take(move news))
+                // The finder says which of them are new to it, and those are listed whole.
+                for _ in 0..16u64 {
+                    let .Ok(reply) = jobs.recv_timeout(10_000_000_000) else { break }
+                    if reply is .Build { return true }
+                    let .List(folders) = reply else { continue }
+                    if folders.is_empty() { break }
+                    let whole: Vec<blast.files.Listing> = []
+                    for f in folders { whole.append_move(live.list_under(f)) }
+                    let _ = finder.try_send(.Take(move whole))
+                }
+            }
+        }
+    }
+}
+
+/// Where `blast-index` is: beside blast itself.
+pub fn index_helper() -> str needs { std.sys.Process } { std.path.join(std.path.parent(std.sys.Process.self_path() ?? "/blast") ?? "/", "blast-index") }
+
+/// Runs `blast-index` and tells what macOS kept from it.
+priv fn list_files(helper: str, scope: blast.files.Scope, path: str, home: str) -> Result<ListedFiles, str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(helper) ?? false) { return .Err("A part of blast is missing: there is no blast-index beside it. Install blast again.") }
+    if scope.roots.is_empty() { return .Err("Your home folder isn’t there.") }
+    let cmd = std.sys.command(helper)
+    for a in scope.args(path) { std.sys.arg(mut cmd, a) }
+    let said = try { std.sys.Process.run(cmd)?.stdout.clone() } catch {
+        std.sys.Nonzero { .. } => return .Err("blast-index couldn’t write the list. The disk may be full.")
+        std.sys.IoError { .. } => return .Err("macOS wouldn’t run blast-index.")
+    }
+    .Ok(ListedFiles { closed: closed_in(said), names: shut_folders(home) })
+}
+
+/// The number before `closed` in what `blast-index` prints.
+priv fn closed_in(said: str) -> u64 {
+    for part in said.split(",") {
+        let words = std.text.split_whitespace(part)
+        if words.len() == 2 && words[1] == "closed" { return std.num.parse_u64(words[0]) ?? 0 }
+    }
+    0
+}
+
+/// The folders right in the home folder that macOS keeps from blast, the ones a person would miss.
+priv fn shut_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(home) ?? [] {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "Library" { continue }
+        if (try std.sys.Fs.list("$home/${e.name}")) is .Err(_) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}

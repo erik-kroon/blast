@@ -24,6 +24,8 @@ pub struct State {
     pub rows: Vec<Row> = []
     /// Counts questions asked. An answer that carries an older number is dropped.
     pub turn: u64 = 0
+    /// The question has rows of its own by now. Later ones for it bring them up to date.
+    pub answered: bool = false
 }
 
 pub enum Event {
@@ -70,14 +72,33 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
         .Return => if s.phase is .Asking { .. } { s.agree() } else { s.choose() }
         .Escape => s.back()
         .Landed { turn, rows } => {
-            if turn == s.turn && !(s.phase is .Hidden) { s.rows = move rows }
+            if turn == s.turn && !(s.phase is .Hidden) { s.take_rows(move rows) }
             []
         }
     }
 }
 
+/// The first rows for a question start at the top. After that the pick stays on its row wherever that goes, so
+/// that Return still does what it was about to do, or on the row that took its place.
+priv fn State.take_rows(mut s: State, move rows: Vec<Row>) {
+    let old = std.mem.replace(mut s.rows, move rows)
+    let first = !std.mem.replace(mut s.answered, true)
+    let (.Shown { picked: at, .. } | .Asking { picked: at, .. }) = s.phase.clone() else { return }
+    if first { return }
+    let same: Option<u64> = match old.get_view(at) { .Some(r) => s.rows.find_index({ n => n.key == r.key }), .None => .None }
+    let to = same ?? std.num.min(at, s.rows.len() - std.num.min(s.rows.len(), 1))
+    s.phase = match s.phase.clone() {
+        .Shown { screen, query, menu, .. } => .Shown { screen, query, picked: to, menu }
+        // What it asks about has gone, and the question must not go on to name the row that took its place.
+        .Asking { screen, query, key, .. } if same is .None && old.get_view(at) is .Some(r) && r.key == key => .Shown { screen, query, picked: to, menu: .None }
+        .Asking { screen, query, verb, key, .. } => .Asking { screen, query, picked: to, verb, key }
+        .Hidden => .Hidden
+    }
+}
+
 priv fn State.ask(mut s: State, screen: Screen, query: str) -> Vec<Effect> {
     s.turn += 1
+    s.answered = false
     s.phase = .Shown { screen, query: query.clone(), picked: 0, menu: .None }
     [.Load { screen, query: query.clone(), turn: s.turn }]
 }
@@ -139,9 +160,9 @@ priv fn State.choose(mut s: State) -> Vec<Effect> {
 }
 
 /// Whether the person must agree before `verb` is done to `key`. Only `update` decides this, so no screen
-/// can forget to.
+/// can forget to. `.Uninstall` only shows what an app leaves behind, and what moves it from there asks.
 pub fn asks_first(kind: Kind, verb: Verb, key: str) -> bool {
-    if kind != .Command { return verb == .Uninstall || verb == .Trash }
+    if kind != .Command { return verb is .Trash | .TrashTicked | .Delete }
     match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false }
 }
 

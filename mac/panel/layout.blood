@@ -31,7 +31,10 @@ priv enum Mark {
 /// What a click lands on.
 @derive(Copy, Eq)
 pub enum Spot {
-    Item(u64), Action(u64), Menu, Agree, Cancel
+    Item(u64)
+    /// The box to tick in that item.
+    Tick(u64)
+    Action(u64), Menu, Agree, Cancel
     /// In a form: a button, a field, and one of a field's options.
     Button(u64), Field(u64), Option { field: u64, at: u64 }
 }
@@ -151,12 +154,15 @@ fn Page.put_crumb(mut p: Page, s: Setter, words: Words, x: f64, middle: f64) -> 
     w
 }
 
+/// How much of the bar something to say may take from the text box.
+priv const MOST_TOLD: f64 = 380.0
+
 priv fn Page.put_bar(mut p: Page, v: View, mut s: Setter, split: bool, typed: bool) needs { Native } {
     let middle = if split { 27.0 } else { 26.5 }
     let (x, right): (f64, f64) = (18.0, WIDTH - 18.0)
     if v.crumb.len() > 0 { x += p.put_crumb(s, one_line(mut s, v.crumb, .Crumb), x, middle) + 10.0 }
-    if split && v.count.len() > 0 && (v.says || v.groups.any({ g => g.items.any({ i => i.tick is .Some(_) }) })) {
-        let words = one_line(mut s, v.count, .Crumb)
+    if split && v.count.len() > 0 && (v.telling || v.groups.any({ g => g.items.any({ i => i.tick is .Some(_) }) })) {
+        let words = fitted(mut s, v.count, .Crumb, MOST_TOLD)
         right -= words.width + 16.0
         p.put_crumb(s, words, right, middle)
         right -= 10.0
@@ -228,6 +234,8 @@ priv fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast
     if item.tick is .Some(tick) {
         p.put_tick(tick, rect(x, middle - r.tick / 2.0, r.tick, r.tick))
         x += r.tick + r.gap
+        // From the row's edge to halfway to the icon, as the box alone is hard to hit.
+        p.spots.push((rect(row.x, row.y, x - r.gap / 2.0 - row.x, row.h), .Tick(at)))
     }
     p.put_icon(item.icon, mut s, rect(x, middle - r.icon / 2.0, r.icon, r.icon), 0.62)
     x += r.icon + r.gap
@@ -293,7 +301,7 @@ fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
         right = p.put_button(mut s, first.title, first.keys, .Action(0), right, middle) - 8.0
     }
     // The name of what is picked, which nothing else on a grid says.
-    let named = if v.layout is .Grid && !v.says && v.item(v.picked) is .Some(i) { i.row.title.clone() } else { "" }
+    let named = if v.layout is .Grid && !v.telling && v.item(v.picked) is .Some(i) { i.row.title.clone() } else { "" }
     let (words, face, tint): (str, Face, Tint) = if named.is_empty() { (v.count.clone(), .Foot, if v.failed { .Danger } else { .Quiet }) } else { (named, .FootAction, .Text) }
     p.say(fitted(mut s, words, face, right - 18.0), s, face, tint, 18.0, middle)
 }
@@ -365,6 +373,9 @@ fn Page.put_menu(mut p: Page, v: View, mut s: Setter, picked: u64) needs { Nativ
     }
 }
 
+/// How many actions stand under a preview until the person opens the menu, which lists them all there.
+priv const ACTIONS_SHOWN: u64 = 4
+
 /// The preview, the facts and the actions, from the bottom up: the preview gets what is left.
 priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) needs { Native } {
     let (x, right, y, bottom): (f64, f64, f64, f64) = (282.0, WIDTH - 10.0, 54.0, HEIGHT - 10.0)
@@ -373,10 +384,11 @@ priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) 
     // Nothing in it reaches its round corners, and a round clip would cost 0.07 ms.
     p.marks.push(.Clip { at: rect(x, y, w, bottom - y), round: 0.0 })
     let end = bottom
-    if v.actions.len() > 0 {
-        end -= v.actions.len().to_f64() * 29.0 + 13.0
+    let shown = if v.menu is .Some(_) { v.actions.len() } else { std.num.min(v.actions.len(), ACTIONS_SHOWN) }
+    if shown > 0 {
+        end -= shown.to_f64() * 29.0 + 13.0
         p.marks.push(.Box { at: rect(x, end, w, 1.0), round: 0.0, tint: .Line })
-        for i in 0..v.actions.len() {
+        for i in 0..shown {
             let picked = i == (v.menu ?? 0)
             p.put_action(mut s, v.actions[i], i, rect(x + 6.0, end + 7.0 + i.to_f64() * 29.0, w - 12.0, 29.0), if i == 0 { .FirstAct } else { .Act }, 10.0, picked)
         }

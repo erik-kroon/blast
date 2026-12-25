@@ -1,0 +1,95 @@
+/// The workers of the tool screens: one that finds files and one that follows their changes, one that keeps the
+/// clipboard's history, one that watches for copies, and one that reads the processes. They have lanes of their own, because each holds
+/// something between its jobs.
+namespace blast
+
+pub linear struct Keepers {
+    pub finds: std.sync.Channel<FileJob>
+    priv follows: std.sync.Channel<FollowJob>
+    pub copies: std.sync.Channel<ClipJob>
+    pub gauges: std.sync.Channel<ProcJob>
+    /// Closed when the watcher is to stop.
+    priv stop: std.sync.Channel<u8>
+    // These hand work to each other too.
+    priv finder: std.sync.Sink<FileJob>
+    priv follower: std.sync.Sink<FollowJob>
+    priv keeper: std.sync.Sink<ClipJob>
+}
+
+pub fn Keepers.new() -> Keepers {
+    let finds: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
+    let follows: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
+    let copies: std.sync.Channel<ClipJob> = std.sync.Channel.unbounded()
+    Keepers { finder: finds.sink(), follower: follows.sink(), keeper: copies.sink(), gauges: std.sync.Channel.unbounded(), stop: std.sync.Channel.unbounded(), finds: move finds, follows: move follows, copies: move copies }
+}
+
+/// The clipboard that blast watches and pastes from, or none when macOS keeps it out of reach. A test has one
+/// of its own, and never touches the person's.
+priv fn Running.own_board(mut r: Running) -> Vec<blast.mac.clipboard.Board> needs { blast.mac.clipboard.Pb } {
+    let .Some(s) = std.mem.take(mut r.stand) else { return [blast.mac.clipboard.Board.general()] }
+    s.board = blast.mac.clipboard.Board.unique()
+    let out: Vec<blast.mac.clipboard.Board> = match s.board { .Some(b) => [b], .None => [] }
+    r.stand = .Some(move s)
+    out
+}
+
+/// Plays `part` with these workers at their places, and stops them after it.
+pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepers, done: std.sync.Sink<Done>, at: Place) -> bool
+    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let Keepers { finds, follows, copies, gauges, stop, finder, follower, keeper } = move k
+    let boards = r.own_board()
+    let from: Option<str> = match r.stand { .Some(s) => .Some(s.app.clone()), .None => .None }
+    let (home, folder) = (at.home.clone(), at.folder.clone())
+    let (scope, vars, helper) = (blast.files.Scope.of([home.clone()]), std.sys.Env.snapshot(), index_helper())
+    let good = false
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        all.push_linear(fork { serve_finder(finds, follower, done, scope, folder) })
+        all.push_linear(fork { serve_follower(follows, finder, scope, vars, helper, home, folder) })
+        all.push_linear(fork { serve_clips(copies, done, boards, folder) })
+        all.push_linear(fork { serve_copies(stop, boards, from, keeper, done, folder) })
+        all.push_linear(fork { serve_procs(gauges, done, home) })
+        good = play(part, mut r, lanes)
+        // Closed, each stops once it has done what it was given.
+        std.sync.Sink.close(finder)
+        std.sync.Sink.close(follower)
+        std.sync.Sink.close(keeper)
+        std.sync.Channel.close(stop)
+        std.sync.Channel.close(gauges)
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    if r.stand is .Some(_) { for b in boards { b.discard() } }
+    std.sync.Sink.release(move finder)
+    std.sync.Sink.release(move follower)
+    std.sync.Sink.release(move keeper)
+    std.sync.Channel.release(move finds)
+    std.sync.Channel.release(move follows)
+    std.sync.Channel.release(move copies)
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move gauges)
+    good
+}
+
+/// How long a frame may wait for the rows that belong in it. An answer takes about a millisecond, and so does a
+/// frame. One that takes longer than this is drawn when it comes, and the letters do not wait for it.
+priv const ROWS_NS: u64 = 4_000_000
+
+/// Has a tool's question answered before the window is drawn, so that a letter and its rows come in one frame.
+/// Without this each key would be drawn twice.
+pub fn Running.wait_for_rows(mut r: Running, lanes: Lanes) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
+    if !r.blast.expects_rows() { return }
+    let rest: Vec<Job> = []
+    // Only questions go ahead of the window. Whatever acts still waits until it is as it should be.
+    for job in move std.mem.take(mut r.blast.jobs) { if job.only_asks() && !r.stands_in_for(job) { lanes.send(move job) } else { rest.push(move job) } }
+    rest.append_move(std.mem.take(mut r.blast.jobs))
+    r.blast.jobs = move rest
+    let end = std.perf.now_ns() + ROWS_NS
+    while r.blast.expects_rows() {
+        let now = std.perf.now_ns()
+        if now >= end { return }
+        let .Ok(done) = move lanes.done.recv_timeout(end - now) else { return }
+        r.blast.land(move done)
+    }
+}
+
+priv fn Job.only_asks(j: Job) -> bool { j is .Files(.Find(_)) | .Clips(.Find(_)) | .Procs(.Open) }

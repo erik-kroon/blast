@@ -1,0 +1,178 @@
+/// The preview beside a list. One row is looked at, at a time and on a worker, so that a slow disk or a big
+/// picture never holds up a key. What showed before stays until the next is here.
+namespace blast
+
+/// What a worker is to look at. `key` is the row it is for.
+pub enum PeekJob {
+    /// A file or folder.
+    File { key: str, path: str }
+    /// The icon of a place, as `Art.Of` has it, large.
+    Icon { key: str, place: str }
+    /// A picture's bytes, to go in `preview`.
+    Picture { key: str, preview: blast.mac.panel.Preview, bytes: Vec<u8> }
+}
+
+/// What it saw. The main thread owns `picture`, which `preview` shows, from then on.
+pub struct Peeked { pub key: str, pub preview: blast.mac.panel.Preview, pub picture: Option<blast.mac.base.Ref> = .None }
+
+/// The preview on the screen, and the one that is on its way.
+pub struct Peek {
+    priv seen: Peeked
+    priv asked: Option<str> = .None
+}
+
+pub fn Peek.new() -> Peek { Peek { seen: Peeked { key: "", preview: blast.mac.panel.Preview {} } } }
+
+/// Asks for the preview of the picked row, unless it is here or another is still on its way: whoever holds an
+/// arrow key down gets the one they stop at.
+pub fn Blast.want_peek(mut b: Blast) {
+    if !b.page.beside || b.peek.asked is .Some(_) || b.awaits is .Some(_) { return }
+    let .Some(line) = b.picked() else { return }
+    let key = line.row.key.clone()
+    if key == b.peek.seen.key { return }
+    let job: Job = match line.row.kind {
+        .File if b.on(.Files) => .Peek(.File { key: key.clone(), path: id_of(key) })
+        .Clip => .Clips(.Peek { key: key.clone() })
+        // All that is missing of the others is a large icon: see `Blast.beside`.
+        _ => match line.art { .Of(place) if !place.starts_with(THUMB_OF) => .Peek(.Icon { key: key.clone(), place: place.clone() }), _ => return }
+    }
+    b.peek.asked = .Some(key)
+    b.jobs.push(move job)
+}
+
+/// Takes in what a worker saw, and asks for the next if the pick has moved on.
+pub fn Blast.land_peek(mut b: Blast, move new: Peeked) {
+    b.peek.asked = .None
+    if b.is_open() { b.show_peek(move new) } else if new.picture is .Some(p) { b.pictures.gone.push(p) }
+    b.want_peek()
+}
+
+priv fn Blast.show_peek(mut b: Blast, move new: Peeked) {
+    if b.peek.seen.picture is .Some(old) { b.pictures.gone.push(old) }
+    b.peek.seen = move new
+}
+
+/// Has the picked row looked at again, for when it changed. What shows stays until then.
+pub fn Blast.doubt_peek(mut b: Blast) { b.peek.seen.key = "" }
+
+/// Lets go of the preview when its screen goes.
+pub fn Blast.drop_peek(mut b: Blast) { b.show_peek(Peeked { key: "", preview: blast.mac.panel.Preview {} }) }
+
+/// What stands beside the list for its picked row.
+pub fn Blast.beside(b: Blast, line: Line) -> blast.mac.panel.Preview {
+    let icon: blast.mac.panel.Icon = if b.peek.seen.key == line.row.key && b.peek.seen.picture is .Some(large) { .Picture(large) } else { b.icon_of(line.art) }
+    match line.row.kind {
+        .File if b.on(.Files) => b.peek.seen.preview.clone()
+        .Clip => b.peek.seen.preview.clone()
+        .Leftover => b.beside_leftover(line, icon)
+        .Answer => blast.mac.panel.Preview { body: .Text(excerpt(line.gives)) }
+        _ => blast.mac.panel.Preview { body: .About { icon, title: line.row.title.clone(), note: if line.note.is_empty() { line.row.detail.clone() } else { line.note.clone() } } }
+    }
+}
+
+/// The most of a text that a preview is given. Far more fits nowhere, and wrapping it takes time.
+priv const EXCERPT: u64 = 3000
+
+/// The start of `text`, as much as a preview can show.
+pub fn excerpt(text: str) -> str {
+    let start = text[..text.floor_char_boundary(std.num.min(text.len(), EXCERPT))].clone()
+    start.replace("\t", "  ")
+}
+
+/// How wide a preview's picture and its icon are, in points and in pixels of a 2x display.
+priv const PICTURE_POINTS: f64 = 250.0
+pub const BIG_ICON: u32 = 152
+
+/// What a peek asks of macOS.
+pub bundle Peeking = { Pixels, blast.mac.apps.IconSys, blast.files.Policy, std.os.Libc }
+
+pub fn peek(move job: PeekJob, home: str) -> Peeked needs { Peeking, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+    match move job {
+        .File { key, path } => {
+            let (preview, picture) = peek_file(path, home)
+            Peeked { key, preview, picture }
+        }
+        .Icon { key, place } => Peeked { key, preview: blast.mac.panel.Preview {}, picture: match blast.mac.apps.draw_icon(icon_of(place), BIG_ICON) { .Some(icon) => picture_of(icon), .None => .None } }
+        .Picture { key, preview, bytes } => match blast.mac.panel.picture(bytes, PICTURE_POINTS) {
+            .Some(p) => Peeked { key, preview: blast.mac.panel.Preview { body: .Picture(p), facts: preview.facts.clone() }, picture: .Some(p) }
+            .None => Peeked { key, preview }
+        }
+    }
+}
+
+/// A bigger file than this is not read to be drawn small.
+priv const MOST_PICTURE: u64 = 60_000_000
+
+/// Reads what `path` is, and as much of it as shows. Nothing is fetched from a cloud: macOS is told to fail
+/// such a read, and a file whose contents are elsewhere is not opened at all.
+priv fn peek_file(path: str, home: str) -> (blast.mac.panel.Preview, Option<blast.mac.base.Ref>) needs { Peeking, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+    let _ = blast.files.never_download(.Thread)
+    let title = std.path.file_name(path) ?? path.clone()
+    let where_ = blast.mac.panel.Fact { name: "Where", value: from_home(std.path.parent(path) ?? "/", home) }
+    let st = std.sys.Fs.lstat(path) ?? {
+        return about_file(path, title, if std.sys.Fs.exists(path) ?? true { "macOS doesn’t let blast look at this one." } else { "It isn’t there any more." }, [where_])
+    }
+    let facts: Vec<blast.mac.panel.Fact> = [where_, blast.mac.panel.Fact { name: "Changed", value: Today.now().moment(st.modified.ns) }]
+    let away = is_in_cloud(path)
+    if st.kind is .Dir {
+        if away { return about_file(path, title, "This folder is only in the cloud.", facts) }
+        let inside: Option<u64> = match (try std.sys.Fs.list(path)) { .Ok(all) => .Some(all.filter({ e => !e.name.starts_with(".") }).len()), .Err(_) => .None }
+        let what: str = if path.ends_with(".app") { "" } else {
+            match inside { .Some(1) => "Folder, 1 item", .Some(n) => "Folder, ${counted_text(n)} items", .None => "macOS doesn’t let blast look in this folder." }
+        }
+        return about_file(path, title, what, facts)
+    }
+    if st.kind is .Symlink { return about_file(path, title, "A link to ${from_home(std.sys.Fs.read_link(path) ?? "somewhere else", home)}", facts) }
+    facts.push(blast.mac.panel.Fact { name: "Size", value: size_text(st.len) })
+    if away { return about_file(path, title, "Only in the cloud. Opening it downloads it.", facts) }
+    if !(st.kind is .File) { return about_file(path, title, "", facts) }
+    if is_picture(title) && st.len <= MOST_PICTURE {
+        let bytes: Option<std.bytes.Bytes> = (try std.sys.Fs.read_regular_bounded(path, MOST_PICTURE)).ok()
+        if bytes is .Some(raw) && blast.mac.panel.picture(raw, PICTURE_POINTS) is .Some(p) { return (blast.mac.panel.Preview { body: .Picture(p), facts }, .Some(p)) }
+    }
+    match first_bytes(path) {
+        .Some(raw) => if text_in(raw) is .Some(text) {
+            return if text.trim_view().is_empty() { about_file(path, title, "Empty", facts) } else { (blast.mac.panel.Preview { body: .Text(excerpt(text)), facts }, .None) }
+        }
+        .None => return about_file(path, title, "macOS doesn’t let blast read this one.", facts)
+    }
+    about_file(path, title, "", facts)
+}
+
+/// The file's icon, large, over its name.
+priv fn about_file(path: str, title: str, note: str, facts: Vec<blast.mac.panel.Fact>) -> (blast.mac.panel.Preview, Option<blast.mac.base.Ref>) needs { Pixels, blast.mac.apps.IconSys, blast.mac.base.Cf } {
+    let picture: Option<blast.mac.base.Ref> = match blast.mac.apps.draw_icon(.File(path.clone()), BIG_ICON) { .Some(icon) => picture_of(icon), .None => .None }
+    let icon: blast.mac.panel.Icon = match picture { .Some(p) => .Picture(p), .None => Tile.Text.icon() }
+    (blast.mac.panel.Preview { body: .About { icon, title: title.clone(), note: note.clone() }, facts: facts.clone() }, picture)
+}
+
+/// Whether only the name of what is at `path` is on this Mac. Asking downloads nothing.
+pub fn is_in_cloud(path: str) -> bool needs { std.os.Libc } {
+    // `st_flags` on 64-bit macOS.
+    match (try std.os.lstat(path)) { .Ok(st) => (st.words[14].to_u64() >> 32).to_u32() & blast.files.IN_CLOUD != 0, .Err(_) => false }
+}
+
+priv fn is_picture(name: str) -> bool {
+    let ending = std.text.lower(name[(std.bytes.rfind_byte(name, '.') ?? name.len())..])
+    ending is ".png" | ".jpg" | ".jpeg" | ".heic" | ".gif" | ".tif" | ".tiff" | ".webp" | ".bmp" | ".pdf" | ".icns" | ".ico"
+}
+
+/// The first bytes of a file, or nothing when it can't be read.
+priv fn first_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, EXCERPT + 4, mut out)?
+        Option.Some(out.into_vec())
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// `raw` as text, when it is text. Its last letter may have been cut in half.
+priv fn text_in(raw: [u8]) -> Option<str> {
+    if raw.any({ c => c == 0 }) { return .None }
+    for cut in 0..std.num.min(raw.len() + 1, 4) {
+        if (try std.text.from_utf8_slice(raw[..raw.len() - cut])) is .Ok(text) { return .Some(text) }
+    }
+    .None
+}
