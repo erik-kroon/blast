@@ -31,9 +31,9 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 
 | Tool | What you get |
 | --- | --- |
-| **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up. |
-| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Press Tab to take a search into files, or type a path such as `~/Doc` and press Tab for the rest. |
-| **Clipboard history** | Text, links, colors, images and files from the last 30 days. Pin what you need. Copies that an app marks as a password are never kept. |
+| **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up, and one typing mistake such as `safair` still gets you there. |
+| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Words can come in any order and name its folders too, and with nothing typed you see the files you used last. Press Tab to take a search into files, or type a path such as `~/Doc` and press Tab for the rest. |
+| **Clipboard history** | Text, links, colors, images and files from the last 30 days. Tab shows one kind at a time, and so does a word such as `image`. Pin what you need. Copies that an app marks as a password are never kept. |
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
 | **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
 | **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` to find what is holding that port, and `quit safari` to quit an app. |
@@ -41,7 +41,8 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | **Calculator** | Math, units, currencies, dates and time zones, answered as you type and written the way your Mac writes numbers. |
 | **The web and words** | `github.com` and `localhost:3000` open in your browser, `define zest` asks your Mac’s dictionary, and what blast doesn’t find you can search the web for. Nothing is sent before you press Return. |
 | **Snippets** | Text you use often, with places to fill in. Type a keyword such as `;sig` in any app to expand it, once you turn that on. |
-| **Notes** | Markdown files in a folder of yours. `note buy milk` adds a line without opening anything. |
+| **Inbox** | Select text in any app and press a hotkey, or Shift twice, and it is kept for later without leaving the app. Paste it back, tick it off, sort it into sections, or hand it to an agent. `note buy milk` adds a line too. It is one Markdown file of yours. |
+| **Notes** | Markdown files in a folder of yours, such as an Obsidian vault. Search finds them by name and by what is in them. |
 | **Emoji and symbols** | Find them by name or by feeling. |
 | **Text formats** | Pretty JSON, change case, Base64, URL encoding, a new UUID. |
 | **Your Mac** | Lock, sleep, restart, dark mode, volume, Wi-Fi, Bluetooth, keep awake, pick a color, eject disks, empty the Trash. |
@@ -79,6 +80,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do. Type to find one |
 | <kbd>⌘</kbd> <kbd>1</kbd> to <kbd>9</kbd> | do the main thing with that row. Hold <kbd>⌘</kbd> to see the numbers |
 | <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd>, <kbd>⌥</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | go to the last or the first row, and to the next group or the one before |
+| <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | read on in a long text beside the list, or go back. The wheel does it too |
 | <kbd>Esc</kbd> | go one step back |
 | <kbd>⌘</kbd> <kbd>W</kbd> | close blast |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
@@ -261,6 +263,7 @@ Your coding agent can set blast up for you. `blast skill` prints a guide that te
 - There is no account, no telemetry and no sync.
 - blast itself uses the network for one thing: a public table of exchange rates. It downloads that once a day at most, and only after you type an amount of money.
 - The folder and the selected text of the window in front are used once, when you open blast, and never saved. You can turn that off.
+- If you turn on Shift Shift for the inbox, blast hears when you press Shift. It hears no other key for that, and nothing in password fields.
 - Clipboard history stays on your Mac. You choose how long it is kept, and which apps it ignores.
 - Files that you remove with blast go to the Trash, so you can put them back.
 - Other programs can only reach blast as you, on your Mac, and they cannot read the clipboard through it unless you allow it.

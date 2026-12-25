@@ -49,10 +49,10 @@ pub struct Blast {
     pub glyphs_asked: Option<blast.texts.Tone> = .None
     pub glyphs_for: blast.mac.panel.Density = .Roomy
     pub snippets: Option<Result<blast.texts.Snippets, str>> = .None
-    /// Read when their screen opens, and dropped when blast closes. `notes_asked` is the opening they were asked for.
-    pub notes: Option<Result<NoteList, str>> = .None
-    pub notes_asked: u64 = 0
-    pub titles: Titles = Titles {}
+    pub noted: KnownNotes = KnownNotes {}
+    pub inbox: InboxDesk = InboxDesk {}
+    /// What was done, while the notice says it.
+    pub noticed: Option<Noticed> = .None
     pub menus: MenuDesk = MenuDesk {}
     pub extras: Extras = Extras {}
 
@@ -106,6 +106,8 @@ pub struct Blast {
     priv marked: bool = false
     /// The text box says what was typed the last time, and all of it is to be selected.
     pub select_text: bool = false
+    /// How many pages to go on in the text beside the list. Only the window knows how long a page is.
+    pub pages: i64 = 0
     /// Shown at the bottom until the next key: what a command had to say.
     priv said: str = ""
     /// What the window waits for, and since when, in nanoseconds since 1970: see `note_wait`.
@@ -160,7 +162,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
     b.list_commands()
     b.list_settings()
     b.page = b.fill(.Search, "")
-    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), .Notes(.Names), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
+    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), b.note_names(), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
     b
 }
 
@@ -207,8 +209,11 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
             b.held_down = false
             return used
         }
-        // What edits the text goes on for as long as it is held. Anything else is done once.
-        .ChordAgain(name) => return !(b.whose(name, false) is .Text)
+        // What edits the text goes on for as long as it is held, and so does reading. Anything else is done once.
+        .ChordAgain(name) => {
+            let who = b.whose(name, false)
+            return if who is .Window(w) && w is .ReadOn | .ReadBack { b.grant(w) } else { !(who is .Text) }
+        }
         .Chord(_) => b.held_since = .None
         .Mode(_) | .Woken => return true
         .Front(app) => { b.hear_front(app); return true }
@@ -363,15 +368,15 @@ priv fn Blast.opened(mut b: Blast) {
     b.held = ""
     b.held_since = .None
     let opening = b.opening
-    if b.settings.pins_note() { b.notes_asked = opening; b.jobs.push(.Notes(.Read { opening })) }
     if b.settings.context { b.jobs.push(.Look { opening }) }
     b.jobs.push(.Front { opening })
     // The person may have allowed it since.
-    if b.permits.allowed.expand && !b.listens() { b.jobs.push(.Settings(.Facts)) }
+    if (b.permits.allowed.expand || b.permits.allowed.shift) && !b.listens() { b.jobs.push(.Settings(.Facts)) }
     if b.settings.find_tabs { b.jobs.push(.Tabs(.List { turn: opening })) }
     // Someone may have changed one in an editor.
     b.jobs.push(.Snippets(.Read))
-    b.jobs.push(.Notes(.Names))
+    b.jobs.push(b.note_names())
+    b.jobs.push(.Inbox(.Read { opening }))
     b.open_extras()
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
@@ -394,7 +399,8 @@ priv fn Blast.closed(mut b: Blast) {
     b.told = .None
     b.close_forms()
     b.close_extras()
-    b.notes = .None
+    b.noted.leave()
+    b.drop_inbox()
     b.procs = Procs.new()
     b.words = Words {}
     b.drop_beside()
@@ -507,9 +513,11 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
             b.switch_used(key)
             if b.answer_cli(key, said) { return }
+            let pasted = doing is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item
+            if pasted { b.pasted_items(said is .Ok(_)) }
             if key.starts_with("proc:") && b.on(.Search) { b.jobs.push(.Procs(.Look)) }
             match said {
-                .Ok(words) => if b.is_open() { b.said = words.clone() }
+                .Ok(words) => b.say(if words.is_empty() && doing is .Some(d) { word_after(d.verb, d.line, 1) } else { words })
                 .Err(why) => b.tell(why, doing)
             }
         }
@@ -524,6 +532,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Emoji(what) => b.land_emoji(move what)
         .Snippets(what) => b.land_snippets(move what)
         .Notes(what) => b.land_notes(move what)
+        .Inbox(what) => b.land_inbox(move what)
         .Menus(what) => b.land_menus(move what)
         .Extra(what) => b.land_extra(move what)
         .Rested => {}
@@ -630,7 +639,7 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
                 b.put_tabs(move left)
                 b.answer_again()
             }
-            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else if b.is_open() { b.said = "Closed" }
+            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else { b.say("Closed") }
         }
         .Address { at, address } => match address {
             .Ok(text) => b.jobs.push(.Do { act: .Copy(text.clone()), key: at.key() })
@@ -681,7 +690,7 @@ pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
 pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
     let .Some(d) = move doing else { b.report(trouble.text); return }
     if !b.is_open() {
-        if b.now - d.at > SOON { b.report(trouble.text); return }
+        if b.now - d.at > SOON { b.report(trouble.text); b.warn(trouble.text); return }
         b.apply(.Hotkey)
     }
     b.told = .Some(Told { trouble: trouble.clone(), verb: d.verb, line: d.line.clone() })
@@ -750,6 +759,9 @@ pub fn Blast.forget_all(mut b: Blast) {
     b.save()
     b.answer_again()
 }
+
+/// Whether something was learned about `line` that moves it for what is typed now.
+pub fn Blast.can_forget(b: Blast, line: Line) -> bool { b.on(.Search) && b.is_learned(blast.find.Query.new(b.query_now() ?? ""), line.row.key) }
 
 /// Whether anything that was picked moves `key` for `query`.
 pub fn Blast.is_learned(b: Blast, query: blast.find.Query, key: str) -> bool {

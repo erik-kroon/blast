@@ -1,14 +1,19 @@
 /// Notes: Markdown files that any editor can open. blast finds them, shows them, and has a small editor for a
 /// quick thought. Another program may write in the same file meanwhile, and then both versions are kept.
+///
+/// One worker has what the notes say, in its `Desk`, and answers both the notes screen and the main search. The main
+/// thread knows only what they are called.
 namespace blast
 
 pub enum NoteJob {
-    /// Which notes there are, for the main search. Nothing in them is read.
-    Names
-    /// `opening` counts how often blast has opened.
-    Read { opening: u64 }
-    /// `note buy milk`: one more line in the inbox.
-    Add { line: str, key: str }
+    /// Which notes there are, for the main search, and the rows of those that are pinned. Nothing else of them is read.
+    Names { pinned: Vec<str> }
+    /// For the notes screen.
+    List(NoteAsk)
+    /// For the main search: notes that have the words in them and not in their name.
+    Find(NoteAsk)
+    /// What stands beside the row with `key`.
+    Peek { key: str }
     /// Read one note again, to change it or to copy all of it.
     Fetch { id: str, key: str, copy: bool }
     Create { title: str, text: str, form: str }
@@ -16,58 +21,101 @@ pub enum NoteJob {
     Trash { id: str, key: str }
 }
 
+/// One question about notes. `from` is where it goes on, when an answer said that there is more to look through.
+@derive(Eq)
+pub struct NoteAsk { pub turn: u64, pub query: str, pub from: Option<u64> = .None }
+
 pub enum NoteDone {
-    Named(Titles)
-    Listed { opening: u64, all: Result<NoteList, str> }
-    Added { key: str, trouble: Option<Trouble> }
+    Named { titles: Titles, pinned: Vec<Line> }
+    /// `count` is how many answered, also those without a row.
+    Listed { turn: u64, lines: Vec<Line>, count: u64, next: Option<u64> }
+    /// Their folder can't be read, and why.
+    Unread { turn: u64, why: str }
+    Found { turn: u64, lines: Vec<Line>, next: Option<u64> }
     Fetched { key: str, copy: bool, note: Result<blast.texts.Note, Trouble> }
     /// `beside` is set when another program had changed the file, and this version went beside it.
-    Saved { form: str, all: NoteList, id: str, beside: bool }
+    Saved { form: str, titles: Titles, id: str, beside: bool }
     NotSaved { form: str, why: str }
-    Trashed { key: str, left: Result<NoteList, Trouble> }
+    Trashed { key: str, left: Result<Titles, Trouble> }
 }
 
-/// The notes, and when each last changed, in the same order.
-pub struct NoteList { pub notes: blast.texts.Notes, pub whens: Vec<When> }
-
-/// Which notes there are, newest change first, by their files in `folder`. Known from the start, as apps are: what is in
-/// them is read once their screen opens, and forgotten when blast closes.
+/// Which notes there are, by their files in `folder`, by the alphabet. Known from the start, as apps are.
 @derive(Eq)
 pub struct Titles { pub folder: str = "", pub files: Vec<str> = [] }
 
-/// The row that makes a new one, and the one that adds a line to the inbox.
+/// What the main thread knows of the notes.
+pub struct KnownNotes {
+    pub titles: Titles = Titles {}
+    /// The rows of those that are pinned.
+    pub pinned: Vec<Line> = []
+    /// The last answer for the notes screen, and whether the worker goes on looking.
+    priv lines: Vec<Line> = []
+    priv count: u64 = 0
+    priv looking: bool = false
+    priv trouble: str = ""
+    /// There was an answer since the screen opened.
+    priv known: bool = false
+}
+
+/// Lets go of what showed, when the screen goes.
+pub fn KnownNotes.leave(mut n: KnownNotes) {
+    n.lines = []
+    n.count = 0
+    n.looking = false
+    n.trouble = ""
+    n.known = false
+}
+
+/// The row that makes a new one.
 pub const NEW_NOTE: str = "note.new"
-pub const ADD_NOTE: str = "note.add"
 
 /// As many rows as anyone scrolls through. The rest are found by typing.
 priv const MOST_NOTES: u64 = 200
 
-priv fn list_notes(folder: str) -> NoteList needs { std.sys.Fs, std.sys.Clock } {
-    let notes = blast.texts.Notes.open(folder)
+// The worker.
+
+/// Where the notes are: the folder that the person chose, or the one in blast's own.
+pub fn Desk.notes_folder(d: Desk) -> str { if d.notes_at.is_empty() { notes_in(d.folder) } else { blast.extend.at_home(d.notes_at, d.home) } }
+
+priv fn Desk.titles(d: Desk) -> Titles { Titles { folder: d.notes.folder.clone(), files: d.notes.files() } }
+
+/// The notes at `hits`, as rows. Not learned: a title is the person's own words.
+priv fn Desk.note_lines(d: Desk, hits: [blast.core.Hit], sought: blast.find.Sought) -> Vec<Line> needs { std.sys.Fs, std.sys.Clock } {
     let today = Today.now()
-    let whens: Vec<When> = []
-    for i in 0..notes.len() {
-        let at = notes.modified(i.to_u32())
-        whens.push(When { day: today.day(at), full: today.moment(at) })
-    }
-    NoteList { notes, whens }
+    [Line { row: blast.core.Row { side: today.day(d.notes.modified(h.at)), ..d.notes.row(h.at, sought) }, art: .Drawn(Tile.Note.icon()), learned: false } for h in hits]
 }
 
-/// Does `job` on a worker.
-pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
-    let folder = notes_in(desk.folder)
+/// Does `job` on a worker, the same one each time, so that it reads only what has changed.
+pub fn work_notes(job: NoteJob, mut desk: Desk) -> NoteDone needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
+    let folder = desk.notes_folder()
+    // Whoever only asks goes by the last look, which was when blast opened.
+    if !(job is .List(_) | .Find(_) | .Peek { .. }) || desk.notes.folder != folder { desk.notes.look(folder) }
     match job {
-        .Names => .Named(Titles { files: blast.texts.note_files(folder), folder })
-        .Read { opening } => .Listed { opening, all: match unread(folder) { .Some(why) => .Err(why), .None => .Ok(list_notes(folder)) } }
-        .Add { line, key } => {
-            let notes = blast.texts.Notes.open(folder)
-            let done = try notes.append(blast.texts.INBOX, line)
-            .Added { key: key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(Trouble { text: "“$line” isn’t in your notes. ${disk_says(why.kind)}" }) } }
+        .Names { pinned } => {
+            let hits: Vec<blast.core.Hit> = []
+            for id in pinned { if desk.notes.find(id) is .Some(at) { hits.push(blast.core.Hit { kind: .Note, at, score: 1 }) } }
+            .Named { titles: desk.titles(), pinned: desk.note_lines(hits, blast.find.Sought.new("")) }
         }
+        .List(ask) => {
+            if unread(folder) is .Some(why) { return .Unread { turn: ask.turn, why } }
+            let sought = blast.find.Sought.new(ask.query)
+            let (hits, next) = match ask.from { .Some(from) => desk.notes.look_on(sought, from), .None => { let all = desk.notes.search(sought); (all, if sought.is_empty() { Option<u64>.None } else { desk.notes.rest() }) } }
+            .Listed { turn: ask.turn, count: hits.len(), lines: desk.note_lines(hits[..std.num.min(hits.len(), MOST_NOTES)], sought), next }
+        }
+        .Find(ask) => {
+            let sought = blast.find.Sought.new(ask.query)
+            let (hits, next) = match ask.from { .Some(from) => desk.notes.look_on(sought, from), .None => { let all = desk.notes.search(sought); (all, desk.notes.rest()) } }
+            // Among results of every kind a part of a word says too little, and what has it in its name shows there already.
+            // The inbox is a note too, and what is in it shows there entry by entry.
+            hits.retain { h => h.score >= blast.find.Fit.Starts.rank() && h.score < blast.find.BY_NAME && !blast.texts.is_inbox(desk.notes.file(h.at)) }
+            hits.truncate(MOST_NOTED)
+            .Found { turn: ask.turn, lines: desk.note_lines(hits, sought), next }
+        }
+        // `peek_note` does this one, whose answer is a preview.
+        .Peek { .. } => .Named { titles: desk.titles(), pinned: [] }
         .Fetch { id, key, copy } => {
-            let notes = blast.texts.Notes.open(folder)
-            let note: Result<blast.texts.Note, Trouble> = match notes.find(id) {
-                .Some(at) => try { .Ok(notes.read(at)?) } catch {
+            let note: Result<blast.texts.Note, Trouble> = match desk.notes.find(id) {
+                .Some(at) => try { .Ok(desk.notes.read(at)?) } catch {
                     std.sys.IoError { kind, .. } => .Err(Trouble { text: "That note can’t be read. ${disk_says(kind)}" })
                     std.Malformed { .. } => .Err(Trouble { text: "That note holds something that isn’t text, so blast leaves it alone." })
                 }
@@ -76,32 +124,68 @@ pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.
             .Fetched { key: key.clone(), copy, note }
         }
         .Create { title, text, form } => {
-            let notes = blast.texts.Notes.open(folder)
-            try { let made = notes.create(title, text)?; .Saved { form: form.clone(), all: list_notes(folder), id: std.path.file_name(made.path) ?? "", beside: false } } catch {
+            try { let made = desk.notes.create(title, text)?; .Saved { form: form.clone(), titles: desk.titles(), id: under(folder, made.path), beside: false } } catch {
                 std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
             }
         }
         .Save { note, text, form } => {
             let now = note.clone()
-            try { let moved = now.save(text)?; .Saved { form: form.clone(), all: list_notes(folder), id: std.path.file_name(now.path) ?? "", beside: moved is .Some(_) } } catch {
+            try { let moved = now.save(text)?; desk.notes.refresh(); .Saved { form: form.clone(), titles: desk.titles(), id: under(folder, now.path), beside: moved is .Some(_) } } catch {
                 std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
             }
         }
-        .Trash { id, key } => .Trashed { key: key.clone(), left: try { throw_away(desk, std.path.join(folder, id))?; .Ok(list_notes(folder)) } catch { why => .Err(why) } }
+        .Trash { id, key } => .Trashed { key: key.clone(), left: try { throw_away(desk, std.path.join(folder, id))?; desk.notes.refresh(); .Ok(desk.titles()) } catch { why => .Err(why) } }
     }
+}
+
+/// The path of a note inside its folder, which is what its key has. A file that is a link was saved where it leads.
+priv fn under(folder: str, path: str) -> str { if path.starts_with("$folder/") { path[folder.len() + 1..].clone() } else { std.path.file_name(path) ?? "" } }
+
+/// The start of the note with `key`, and when it changed.
+pub fn peek_note(key: str, mut desk: Desk) -> Peeked needs { std.sys.Fs, std.sys.Clock } {
+    let id = id_of(key)
+    let .Some(at) = desk.notes.find(id) else { return Peeked { key: key.clone(), preview: blast.mac.panel.Preview {} } }
+    let text = desk.notes.start(at, PREVIEW)
+    let facts: Vec<blast.mac.panel.Fact> = [blast.mac.panel.Fact { name: "Changed", value: Today.now().moment(desk.notes.modified(at)) }, blast.mac.panel.Fact { name: "File", value: id }]
+    Peeked { key: key.clone(), preview: blast.mac.panel.Preview { body: .Text(if text.trim_view().is_empty() { "Nothing in it yet" } else { text }), facts } }
+}
+
+/// As much of a note as a preview can show.
+priv const PREVIEW: u64 = 1500
+
+// The main thread.
+
+/// The question that brings the names up to date, and what is pinned.
+pub fn Blast.note_names(b: Blast) -> Job {
+    let shows = b.settings.shows.contains(.Pinned)
+    .Notes(.Names { pinned: [id_of(p) for p in b.settings.pins if shows && p.starts_with("note:")] })
 }
 
 pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
     match move done {
-        .Named(titles) => b.put_titles(titles)
-        .Listed { opening, all } => {
-            if all is .Ok(l) { b.put_titles(titles_of(l)) }
-            if opening == b.opening && b.is_open() { b.put_notes(all) }
+        .Named { titles, pinned } => {
+            let news = pinned != b.noted.pinned
+            b.noted.pinned = pinned.clone()
+            if !b.put_titles(titles) && news { b.catch_up() }
         }
-        .Added { key, trouble } => {
-            let doing = b.done_with(key)
-            match trouble { .Some(why) => b.tell(why, doing), .None => b.jobs.push(.Notes(.Names)) }
+        .Listed { turn, lines, count, next } => {
+            if turn != b.state.turn || !b.on(.Notes) { return }
+            if b.awaits is .Some(_) { b.noted.lines = []; b.noted.count = 0 }
+            b.noted.count += count
+            for l in lines { if b.noted.lines.len() < MOST_NOTES { b.noted.lines.push(l.clone()) } }
+            b.noted.trouble = ""
+            b.noted.known = true
+            b.noted.looking = next is .Some(_) && b.noted.lines.len() < MOST_NOTES
+            if b.noted.looking { b.jobs.push(.Notes(.List(NoteAsk { turn, query: b.query_now() ?? "", from: next }))) }
+            b.answered()
         }
+        .Unread { turn, why } => {
+            if turn != b.state.turn || !b.on(.Notes) { return }
+            b.noted.leave()
+            b.noted.trouble = why
+            b.answered()
+        }
+        .Found { turn, lines, next } => b.take_noted(turn, lines, next)
         .Fetched { key, copy, note } => {
             let doing = b.done_with(key)
             match note {
@@ -111,13 +195,12 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
                 } else if b.is_open() { b.open_form(note_form(key, n)) }
             }
         }
-        .Saved { form, all, id, beside } => {
+        .Saved { form, titles, id, beside } => {
             b.form_done(form)
-            b.put_titles(titles_of(all))
-            if !b.is_open() { return }
-            b.put_notes(.Ok(all))
+            let _ = b.put_titles(titles)
+            if !b.is_open() { b.say("Saved"); return }
             let key = blast.core.key_of(.Note, id)
-            b.pick(key)
+            b.list_notes_again(key)
             if !beside { b.said = "Saved"; return }
             let line = b.line_for(key)
             b.told = .Some(Told { trouble: Trouble { text: "Another program changed this note while you wrote. Both are kept, and yours is now “${line.row.title}”.", fix: .Open }, verb: .Open, line })
@@ -127,11 +210,11 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
             let doing = b.done_with(key)
             if left is .Ok(_) { b.drafts.retain { d => d.form.id != key } }
             match left {
-                .Ok(all) => {
-                    b.put_titles(titles_of(all))
-                    if !b.is_open() { return }
-                    b.put_notes(.Ok(all))
+                .Ok(titles) => {
+                    let _ = b.put_titles(titles)
+                    if !b.is_open() { b.say("Moved to the Trash"); return }
                     // Rows only ever join while one looks, but this one the person took away.
+                    b.noted.lines.retain { l => l.row.key != key }
                     b.answer_again()
                     b.said = "Moved to the Trash"
                 }
@@ -141,82 +224,70 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
     }
 }
 
-priv fn Blast.put_notes(mut b: Blast, move all: Result<NoteList, str>) {
-    b.notes = .Some(all)
-    if b.state.phase is .Shown { screen: .Notes, .. } { b.answer_again() } else if b.settings.pins_note() { b.catch_up() }
+/// Asks for the list on the screen once more after a note was written, and picks that one when it comes.
+priv fn Blast.list_notes_again(mut b: Blast, key: str) {
+    if !b.on(.Notes) { return }
+    b.doubt_peek()
+    b.back_to = .Some(key.clone())
+    b.ask_notes(b.query_now() ?? "")
 }
 
-priv fn titles_of(l: NoteList) -> Titles { Titles { folder: l.notes.folder.clone(), files: l.notes.files() } }
-
-/// Takes in which notes there are now. Asked again at every opening, and mostly the same.
-pub fn Blast.put_titles(mut b: Blast, move titles: Titles) {
-    if titles == b.titles { return }
-    b.titles = move titles
+/// Takes in which notes there are now. Asked again at every opening, and mostly the same. False when nothing changed.
+pub fn Blast.put_titles(mut b: Blast, move titles: Titles) -> bool {
+    if titles == b.noted.titles { return false }
+    b.noted.titles = move titles
     b.index_notes()
     b.catch_up()
+    true
 }
 
 /// Puts their names where the main search finds them. No history keeps which was picked: a title is the person's own words.
 pub fn Blast.index_notes(mut b: Blast) {
     let entries: Vec<blast.find.Entry> = []
-    if b.settings.find_notes { for file in b.titles.files { entries.push(b.entry(blast.core.key_of(.Note, file), blast.texts.note_name(file), "")) } }
+    if b.settings.find_notes { for file in b.noted.titles.files {
+        // The inbox has a screen of its own under the same name. Its place stays, since a hit is a place in this list.
+        let title: str = if blast.texts.is_inbox(file) { "" } else { blast.texts.note_name(file) }
+        entries.push(b.entry(blast.core.key_of(.Note, file), title, ""))
+    } }
     b.find.put(.Note, move entries, .Private)
 }
 
-/// A note among results of every kind, by its file.
+/// A note among results of every kind, by its file. Two in different folders can have the same name.
 pub fn Blast.titled_note(b: Blast, file: str) -> Line {
     let key = blast.core.key_of(.Note, file)
     let keys = b.settings.keys_of(key)
-    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Note, title: blast.texts.note_name(file), side: if keys.is_empty() { "Note" } else { keys }, key }, art: .Drawn(Tile.Note.icon()), learned: false }
+    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Note, title: blast.texts.note_name(file), detail: blast.texts.note_folder(file), side: if keys.is_empty() { "Note" } else { keys }, key }, art: .Drawn(Tile.Note.icon()), learned: false }
+}
+
+priv fn Blast.ask_notes(mut b: Blast, query: str) {
+    b.jobs.push(.Notes(.List(NoteAsk { turn: b.state.turn, query: query.clone() })))
+    b.awaits = .Some(b.state.turn)
 }
 
 pub fn Blast.fill_notes(mut b: Blast, query: str) -> Page {
-    let out = Page { crumb: "Notes", hint: "Title or words in it", split: true }
-    if b.notes is .None && b.notes_asked != b.opening {
-        b.notes_asked = b.opening
-        b.jobs.push(.Notes(.Read { opening: b.opening }))
-    }
-    if b.notes is .None { out.empty = "Reading your notes…" }
-    if b.notes is .Some(.Err(why)) { out.empty = why.clone() }
-    let .Some(.Ok(l)) = b.notes else { return out }
-    let (lines, hits): (Vec<Line>, Vec<blast.core.Hit>) = ([], l.notes.search(query))
-    for hit in hits[..std.num.min(hits.len(), MOST_NOTES)] { lines.push(b.with_unsaved(note_line(l, hit.at, query))) }
-    let title: str = if hits.len() > MOST_NOTES { "Newest $MOST_NOTES of ${hits.len()}" } else if !lines.is_empty() { "Notes" } else if query.trim_view().is_empty() { "No notes yet" } else { "Nothing has “${query.trim()}” in it" }
+    b.ask_notes(query)
+    b.notes_page(query)
+}
+
+pub fn Blast.notes_page(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Notes", hint: "Title or words in it", beside: true }
+    let n: view KnownNotes = b.noted
+    if !n.trouble.is_empty() { out.empty = n.trouble.clone(); return out }
+    if !n.known { out.empty = "Reading your notes…"; return out }
+    let lines = [b.with_unsaved(l) for l in n.lines]
+    let typed = !query.trim_view().is_empty()
+    let title: str = if n.count > MOST_NOTES { "${if typed { "Best" } else { "Newest" }} $MOST_NOTES of ${n.count}" } else if !lines.is_empty() { "Notes" } else if b.awaits is .Some(_) { "Add" } else if !typed { "No notes yet" } else if n.looking { "Looking through older notes…" } else { "Nothing has “${query.trim()}” in it" }
     let add: str = if lines.is_empty() { title.clone() } else { "Add" }
-    if !lines.is_empty() { out.sections.push(Section { title, lines: move lines }) }
+    if !lines.is_empty() { out.sections.push(Section { title, lines }) }
     out.sections.push(Section { title: add, lines: [b.with_unsaved(new_line(NEW_NOTE, "New Note", query, .Note))] })
     out
 }
 
-/// The note with a key, and when it changed.
-pub fn Blast.note_preview(b: Blast, key: str) -> blast.mac.panel.Preview {
-    let .Some(.Ok(l)) = b.notes else { return blast.mac.panel.Preview {} }
-    let .Some(at) = l.notes.find(id_of(key)) else { return blast.mac.panel.Preview {} }
-    let text = start_of(l.notes.text(at))
-    let facts: Vec<blast.mac.panel.Fact> = [blast.mac.panel.Fact { name: "Changed", value: l.whens[at].full.clone() }, blast.mac.panel.Fact { name: "File", value: id_of(key) }]
-    blast.mac.panel.Preview { body: .Text(if text.trim_view().is_empty() { "Nothing in it yet" } else { text }), facts }
-}
-
-/// Not learned: a title is the person's own words.
-priv fn note_line(l: NoteList, at: u32, query: str) -> Line {
-    Line { row: blast.core.Row { side: l.whens[at].day.clone(), ..l.notes.row(at, query) }, art: .Drawn(Tile.Note.icon()), learned: false }
-}
-
+/// The row of the note with `key`, as much as is known of it.
 pub fn Blast.note_line_for(b: Blast, key: str) -> Option<Line> {
+    for all in [b.noted.lines.view_of(), b.noted.pinned.view_of()] { for l in all { if l.row.key == key { return .Some(l.clone()) } } }
     let file = id_of(key)
-    if b.notes is .Some(.Ok(l)) && l.notes.find(file) is .Some(at) { return .Some(note_line(l, at, "")) }
-    if b.titles.files.contains(file) { .Some(b.titled_note(file)) } else { .None }
-}
-
-/// `note buy milk` as a row that adds the line.
-pub fn note_adding(line: str) -> Line {
-    Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ADD_NOTE), title: "Add “$line”", detail: "to the note ${blast.texts.INBOX}", side: "Note" }, art: .Drawn(Tile.Note.icon()), gives: line.clone(), learned: false }
-}
-
-pub fn Blast.add_note(mut b: Blast, line: Line) {
-    if b.is_open() { b.apply(.Hotkey) }
-    b.expect(.Run, line)
-    b.jobs.push(.Notes(.Add { line: line.gives.clone(), key: line.row.key.clone() }))
+    if b.noted.titles.files.contains(file) { .Some(b.titled_note(file)) } else { .None }
 }
 
 pub fn Blast.do_note(mut b: Blast, verb: blast.core.Verb, line: Line) {
@@ -237,7 +308,7 @@ pub fn Blast.do_note(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.expect(verb, line)
             b.jobs.push(.Notes(.Trash { id, key }))
         }
-        _ => if b.titles.files.contains(id) { b.start(.Open(std.path.join(b.titles.folder, id)), verb, line) } else {
+        _ => if b.noted.titles.files.contains(id) { b.start(.Open(std.path.join(b.noted.titles.folder, id)), verb, line) } else {
             b.tell(Trouble { text: "That note isn’t there any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
         }
     }

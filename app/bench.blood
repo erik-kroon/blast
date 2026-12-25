@@ -2,7 +2,7 @@
 /// every display, refuses the keyboard, and gets its keys from this program alone.
 namespace blast
 
-priv const BENCH_USAGE: str = "usage: blast bench keys|menus|show|replay|screens [emoji|snippets|notes]|files|clipboard|processes|uninstall|memory|extras [--with SETTINGS.toml]"
+priv const BENCH_USAGE: str = "usage: blast bench keys|menus|show|replay|screens [emoji|snippets|notes|inbox]|files|clipboard|notes|processes|uninstall|memory|extras [--with SETTINGS.toml]"
 priv const WORDS: [str; 6] = ["readme", "schema", "settings", "package", "12*4+3", "window"]
 priv const TABS: u64 = 200
 
@@ -20,11 +20,12 @@ pub fn bench(given: [str], home: str) -> u8
     needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, blast.mac.settings.Keychain, std.sys.Unix, std.tasks.Tasks, Ticks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let args = given.to_vec()
     if args.len() == 3 && args[0] == "made-up" { write_tools(args[1], args[2])?; return 0 }
+    if args.len() == 2 && args[0] == "made-up-notes" { write_vault(args[1])?; return 0 }
     // How a person has it, in place of how blast comes.
     let own_way: Option<str> = .None
     if args.len() == 3 && args[1] == "--with" { own_way = .Some(std.sys.Fs.read_text(args[2]) ?? { std.sys.Stdio.eprintln("blast: ${args[2]} can't be read."); return 2 }); args.truncate(1) }
     let what: str = if args.len() == 1 || args.len() == 2 && args[0] == "screens" { args[0].clone() } else { "" }
-    if !(what is "keys" | "menus" | "screens" | "show" | "replay" | "files" | "clipboard" | "processes" | "uninstall" | "memory" | "extras") {
+    if !(what is "keys" | "menus" | "screens" | "show" | "replay" | "files" | "clipboard" | "notes" | "processes" | "uninstall" | "memory" | "extras") {
         std.sys.Stdio.eprintln(BENCH_USAGE)
         return 2
     }
@@ -32,7 +33,7 @@ pub fn bench(given: [str], home: str) -> u8
     defer std.r#test.TempDir.close_quiet(move temp)
     let at = Place { home: home.clone(), folder: temp.path().clone(), root: "${temp.path()}/config", plugins: own_plugins(), apart: true, environment: test_environment(temp.path()) }
     let own: Option<str> = .None
-    let tool: Option<Tool> = match what { "files" => .Some(.One(.Files)), "clipboard" => .Some(.One(.Clipboard)), "processes" => .Some(.One(.Processes)), "uninstall" => .Some(.One(.Uninstall)), "memory" => .Some(.Memory), _ => .None }
+    let tool: Option<Tool> = match what { "files" => .Some(.One(.Files)), "clipboard" => .Some(.One(.Clipboard)), "processes" => .Some(.One(.Processes)), "uninstall" => .Some(.One(.Uninstall)), "memory" => .Some(.Memory), "notes" => .Some(.Notes), _ => .None }
     if own_way is .Some(text) {
         std.sys.Fs.make_dir_all(at.root)?
         std.sys.write_text(settings_path(at.root), text)?
@@ -45,10 +46,12 @@ pub fn bench(given: [str], home: str) -> u8
         own = .Some(at.home.clone())
         // Made by another process, so that none of the work for it counts as blast's memory.
         let cmd = std.sys.command(std.sys.Process.self_path()?)
-        for a in ["bench", "made-up", at.folder.clone(), at.home.clone()] { std.sys.arg(mut cmd, a) }
+        let made: Vec<str> = if what == "notes" { ["bench", "made-up-notes", at.folder.clone()] } else { ["bench", "made-up", at.folder.clone(), at.home.clone()] }
+        for a in made { std.sys.arg(mut cmd, a) }
         if !((std.sys.Process.run_status(cmd)?).status is .Code(0)) { return 1 }
     }
     if what == "screens" { write_texts(at.folder)? }
+    if what == "screens" || what == "keys" { write_things(at.folder)? }
     if what == "extras" { write_extras(at.folder)? }
     let r = open(.Away, .Some(Stand { tabs: made_up_tabs(TABS), own }))
     let good = with_workers(mut r, at, match tool { .Some(t) => .BenchTool(t), .None => match what { "keys" => .BenchKeys, "menus" => .BenchMenus, "screens" => .BenchScreens(if args.len() > 1 { args[1].clone() } else { "" }), "show" => .BenchShow, "extras" => .BenchExtras, _ => .BenchReplay } })
@@ -124,7 +127,7 @@ priv fn bench_keys(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel
     let good = true
     load_all(mut r, lanes)
     if r.blast.settings.files_among > 0 { say("up to ${r.blast.settings.files_among} files among the results, of ${r.blast.files.count() ?? 0}") }
-    say("${r.blast.apps.len()} apps, ${r.blast.panes.len()} settings pages and places, ${r.blast.commands.len()} commands, $TABS made-up tabs, and the calculator")
+    say("${r.blast.apps.len()} apps, ${r.blast.panes.len()} settings pages and places, ${r.blast.commands.len()} commands, $TABS made-up tabs, $THINGS_KEPT things in the inbox, and the calculator")
     for gap in [0.016f64, 0.0] {
         let _ = r.panel.replay(.Hotkey(1))
         idle(mut r, lanes, 0.3)
@@ -197,12 +200,21 @@ priv fn write_texts(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     for i in 0..200u64 { std.sys.write_text(std.path.join(snippets, "reply $i.txt"), "---\nname: ${words[i % 8]} reply $i\nkeyword: ;r$i\n---\nHi {argument name=\"Who\"},\nabout the ${words[i % 8]}: {clipboard}\n{date}\n")? }
 }
 
-/// Typing on the screens of emoji, snippets and notes, and walking over the emoji, all of them showing.
+/// More in the inbox than anybody has, and the words that `bench_keys` types are in all of it.
+priv fn write_things(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for i in 0..THINGS_KEPT { text.push("- [${if i % 4 == 0 { "x" } else { " " }}] ${WORDS[i % 4]} $i: say what the window of the package does\n  and write the readme of its schema\n") }
+    std.sys.Fs.make_dir_all(notes_in(folder))?
+    std.sys.write_text("${notes_in(folder)}/Inbox.md", text)?
+}
+priv const THINGS_KEPT: u64 = 400
+
+/// Typing on the screens of emoji, snippets, notes and the inbox, and walking over the emoji, all of them showing.
 /// `only` names one of them.
 priv fn bench_screens(mut r: Running, lanes: Lanes, only: str) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
     load_all(mut r, lanes)
     let good = true
-    for (screen, name, words) in [(blast.core.Screen.Emoji, "every emoji", ["heart", "hand", "cat", "flag"]), (.Snippets, "200 snippets", ["reply", "budget", "idea", "r12"]), (.Notes, "500 notes of 3 KB", ["garden", "week", "line", "travel"])] {
+    for (screen, name, words) in [(blast.core.Screen.Emoji, "every emoji", ["heart", "hand", "cat", "flag"]), (.Snippets, "200 snippets", ["reply", "budget", "idea", "r12"]), (.Notes, "500 notes of 3 KB", ["garden", "week", "line", "travel"]), (.Inbox, "the inbox", ["readme", "schema 1", "window", "xyz"])] {
         if !only.is_empty() && !name.contains(only) { continue }
         r.blast.apply(.Go { screen })
         // The first turn hands the work out, and the rest wait for it.

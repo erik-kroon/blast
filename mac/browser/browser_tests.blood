@@ -375,3 +375,33 @@ test "200 tabs take as many questions as 2" {
     }
     assert counts == [8, 8]
 }
+
+test "the page in front is known only when it is free to know, and never from a private window" {
+    let front = Pane { id: "f", private: .Flag(false), pages: [page("x", "Other", "https://other.example/"), Page { selected: true, ..page("y", "Mine", "https://mine.example/a") }] }
+    for (first, want) in [(front.clone(), Option<str>.Some("https://mine.example/a")), (Pane { private: .Flag(true), ..front.clone() }, .None), (Pane { private: .Other, ..front.clone() }, .None), (Pane { pages: [Page { selected: true, ..page("z", "New", "ardia://newtab") }], ..front.clone() }, .None)] {
+        let f = usual()
+        let panes: Vec<Pane> = [first.clone()]
+        for p in f.panes { panes.push(p.clone()) }
+        f.panes = move panes
+        let fake = made(move f)
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            assert front_address() == want
+            // Of a window that is private, or may be, nothing more is asked.
+            if !(first.private is .Flag(false)) { assert asked(fake).len() == 2 }
+        }
+    }
+    // Nobody is asked for a permission, nor kept waiting.
+    for (may, wait_ns, running) in [(Permission.NotAsked, 0u64, true), (.Refused, 0, true), (.Allowed, 100_000_000, true), (.Allowed, 0, false)] {
+        let f = usual()
+        f.may = may
+        f.wait_ns = wait_ns
+        f.running = running
+        let fake = made(move f)
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Clock.Test, Ardia.Made(fake) } {
+            let from = std.sys.Clock.now()
+            assert front_address() is .None && person_asked(fake) == 0 && std.sys.Clock.now() - from <= 2 * FRONT_NS
+        }
+    }
+}

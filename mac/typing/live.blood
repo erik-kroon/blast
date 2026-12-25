@@ -18,6 +18,7 @@ pub shareable extern service Mac {
     fn set_field(event: blast.mac.base.Ref, name: u32, n: i64) = "CGEventSetIntegerValueField"
     fn flags(event: blast.mac.base.Ref) -> u64 = "CGEventGetFlags"
     fn set_flags(event: blast.mac.base.Ref, flags: u64) = "CGEventSetFlags"
+    fn count_of(state: i32, kind: u32) -> u32 = "CGEventSourceCounterForEventType"
     fn new_source(state: i32) -> Option<blast.mac.base.Ref> = "CGEventSourceCreate"
     fn set_suppression(source: blast.mac.base.Ref, seconds: f64) = "CGEventSourceSetLocalEventsSuppressionInterval"
     fn new_key(source: Option<blast.mac.base.Ref>, code: u16, down: u8) -> Option<blast.mac.base.Ref> = "CGEventCreateKeyboardEvent"
@@ -105,8 +106,14 @@ const KEY_DOWN: u32 = 10
 const KEY_UP: u32 = 11
 const OFF_BY_TIMEOUT: u32 = 0xffff_fffe
 const OFF_BY_INPUT: u32 = 0xffff_ffff
+const LEFT_DOWN: u32 = 1
+const RIGHT_DOWN: u32 = 3
+const OTHER_DOWN: u32 = 25
+const HELD_CHANGED: u32 = 12
 /// Key presses and releases, and the left, right and other mouse buttons going down. blast's marks are releases.
 const EVENTS: u64 = 1 << 10 | 1 << 11 | 1 << 1 | 1 << 3 | 1 << 25
+/// Modifier keys going down and up, and no other key.
+const HELD_EVENTS: u64 = 1 << 12
 /// `CGEventField`.
 const AGAIN: u32 = 8
 const CODE: u32 = 9
@@ -127,6 +134,7 @@ pub layer Permit.Live: Permit needs { blast.mac.base.Cf, Mac } {
 
 pub layer Keyboard.Live(ear: Ear): Keyboard needs { blast.mac.base.Cf, Mac, std.sys.Clock } {
     fn start() -> bool { live_start(ear) }
+    fn hear(what: Hears) -> bool { live_hear(ear.box, what) }
     fn stop() { live_stop(ear.box) }
     fn wake() { let _ = ear.tell(WAKE, 0) }
     fn next(until: Option<u64>) -> Note { live_next(ear, until) }
@@ -168,13 +176,23 @@ priv fn live_start(ear: Ear) -> bool needs { blast.mac.base.Cf, Mac } {
     put(b, IMPORTANCE, if before == 0 { ORDINARY.to_u64() } else { before.to_u64() })
     let _ = Mac.set_importance(FIRST, 0)
     put_ref(b, KEYS_FROM, key_source())
+    hear_line(ear)
+}
+
+/// Opens a tap for exactly what is wanted, in place of the one before. What nobody wants, macOS does not send.
+priv fn live_hear(b: blast.mac.base.Ref, what: Hears) -> bool needs { blast.mac.base.Cf, Mac } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    close_tap(b, TAP, TAP_SOURCE)
+    let events = (if what.keys { EVENTS } else { 0 }) | (if what.held { HELD_EVENTS } else { 0 })
+    if events == 0 { return true }
     // It only listens (1), behind all others (1), so macOS sends it a copy and never waits for it.
-    let .Some(tap) = Mac.new_tap(ADDRESSED, 1, 1, EVENTS, Mac.heard_work(), b) else { return false }
+    let .Some(tap) = Mac.new_tap(ADDRESSED, 1, 1, events, Mac.heard_work(), b) else { return false }
     put_ref(b, TAP, .Some(tap))
     put_ref(b, TAP_SOURCE, Mac.port_source(.None, tap, 0))
     let .Some(source) = ref_at(b, TAP_SOURCE) else { return false }
     Mac.add_source(Mac.loop_here(), source, mode())
-    hear_line(ear) && sees_keys()
+    gets(events)
 }
 
 /// Has this thread's loop wake up for what other threads send.
@@ -190,10 +208,7 @@ fn hear_line(ear: Ear) -> bool needs { blast.mac.base.Cf, Mac } {
 }
 
 /// macOS makes a tap without the keys when it does not allow them, and says so only in its list.
-priv fn sees_keys() -> bool needs { Mac } {
-    for t in tap_list() { if t.owner == Mac.own_pid() && t.events & (1 << KEY_DOWN.to_u64()) != 0 { return true } }
-    false
-}
+priv fn gets(events: u64) -> bool needs { Mac } { tap_list().any({ t => t.owner == Mac.own_pid() && t.events & events == events }) }
 
 /// One of the event taps on this Mac. The times are in microseconds.
 @derive(Copy)
@@ -280,6 +295,7 @@ priv fn note_of(m: Message) -> Note needs { blast.mac.base.Cf, Mac } {
         UNSEEN => .Unseen(m.a.to_i32())
         SECRET => .Secret
         CLICK => .Click
+        HELD => .Held { flags: m.a, presses: m.b }
         MOVED => .Moved
         FRONT => .Front(m.a.to_i32())
         LAYOUT => .Layout(opened(m.a))

@@ -1,27 +1,47 @@
-/// Notes: Markdown files in one folder, which any editor can open and change at the same time.
+/// Notes: Markdown files in one folder and the folders in it, which any editor can open and change at the same time. A vault
+/// of Obsidian is one.
 namespace blast.texts
-
-/// The note that `note buy milk` adds its line to.
-pub const INBOX: str = "Inbox"
 
 priv const NOTE_ENDINGS: [str; 2] = [".md", ".markdown"]
 
 /// A longer note is found by its name alone, so one huge file can't fill the memory.
 priv const LONGEST_SEARCHED: u64 = 1 << 20
 
+/// How much of what notes say is kept in memory, in bytes: that of the notes which changed last. The others are read again
+/// each time somebody looks for words in them, by `look_on`.
+pub const KEPT_TEXT: u64 = 2 << 20
+
+/// How many notes `look_on` reads before it answers, so that whoever has typed on by then does not wait.
+priv const AT_ONCE: u64 = 400
+
 /// The notes in a folder, as last looked at. Newest change first.
 pub struct Notes {
     pub folder: str
     priv all: Vec<Kept>
+    /// Whether what they say has been read since then, and of how many from the front it is kept.
+    priv is_read: bool = false
+    priv kept: u64 = 0
+    /// `KEPT_TEXT`, but for a test.
+    priv room: u64 = KEPT_TEXT
 }
 
 struct Kept {
+    /// Its path inside the folder.
     file: str
-    name: str
     stamp: Stamp
-    text: str
-    /// `text` lowercased, for searching.
-    low: str
+    /// The letters in its name. Most notes lack one that was typed, and need no other look.
+    mask: u64
+    /// Nothing when it has not been read, or is not kept. In a box, because most of a large vault is not.
+    said: Option<Box<Said>>
+}
+
+/// What a note says.
+struct Said {
+    /// As `blast.find` compares it, and the letters in it.
+    low: Vec<u8>
+    mask: u64
+    /// The first line that says anything, for a row.
+    first: str
 }
 
 /// A note as it was read, to edit and save.
@@ -32,95 +52,153 @@ pub struct Note {
     pub text: str
 }
 
+pub fn Notes.new() -> Notes { Notes { folder: "", all: [] } }
+
 /// The notes in `folder`. A folder that isn't there has none, and is made for the first note.
 pub fn Notes.open(folder: str) -> Notes needs { std.sys.Fs } {
-    let n = Notes { folder: folder.clone(), all: [] }
-    n.refresh()
+    let n = Notes.new()
+    n.look(folder)
     n
 }
 
-/// Looks at the folder again, and reads only the files that changed.
-pub fn Notes.refresh(mut n: Notes) needs { std.sys.Fs } {
-    let old: Map<str, Kept> = Map.new()
-    for k in move std.mem.replace(mut n.all, []) { old.insert(k.file.clone(), k) }
-    for f in listed(n.folder, NOTE_ENDINGS) {
-        if old.remove(f.file) is .Some(k) && k.stamp == f.stamp {
-            n.all.push(k)
-            continue
+/// Looks which notes there are in `folder` now. Nothing in them is read, and what was read before stays for those that did
+/// not change.
+pub fn Notes.look(mut n: Notes, folder: str) needs { std.sys.Fs } {
+    let (before, now) = (std.mem.replace(mut n.all, []), listed(folder, NOTE_ENDINGS, true))
+    if n.folder != folder { n.folder = folder.clone(); before = [] }
+    // Both go from the end of the alphabet to its start, so one pass finds what stayed, and a vault needs no map each time.
+    before.sort_by { a, b => a.file.cmp(b.file) }
+    now.sort_by { a, b => b.file.cmp(a.file) }
+    n.all = Vec.with_capacity(now.len())
+    for f in move now {
+        while before.len() > 0 && before[before.len() - 1].file > f.file { before.truncate(before.len() - 1) }
+        let stayed = before.len() > 0 && before[before.len() - 1].file == f.file && before[before.len() - 1].stamp == f.stamp
+        if stayed { if (try before.pop()).ok() is .Some(k) { n.all.push(k) } } else { n.all.push(Kept { mask: blast.find.letters_of(note_name(f.file)), file: f.file.clone(), stamp: f.stamp, said: .None }) }
+    }
+    n.all.sort_by { a, b => if a.stamp.modified != b.stamp.modified { b.stamp.modified.cmp(a.stamp.modified) } else { a.file.cmp(b.file) } }
+    n.is_read = false
+}
+
+pub fn Notes.refresh(mut n: Notes) needs { std.sys.Fs } { let folder = n.folder.clone(); n.look(folder) }
+
+/// Reads what the notes say, those that changed last first and as much as there is room for. Only what is new is read.
+priv fn Notes.read_texts(mut n: Notes) needs { std.sys.Fs } {
+    if n.is_read { return }
+    n.is_read = true
+    let (sum, i): (u64, u64) = (0, 0)
+    while i < n.all.len() {
+        if n.all[i].said is .None {
+            let (text, low) = (n.text_of(i), std.bytes.Bytes.new())
+            let mask = blast.find.push_folded(mut low, text)
+            n.all[i].said = .Some(Box.new(Said { mask, first: first_line_of(text, note_name(n.all[i].file)), low: low.view_of().to_vec() }))
         }
-        let text = if f.stamp.len > LONGEST_SEARCHED { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(n.folder, f.file)) ?? []) }
-        n.all.push(Kept { file: f.file.clone(), name: name_parts(f.file).0, stamp: f.stamp, low: std.text.lower(text), text })
+        if n.all[i].said is .Some(s) { sum += s.view().low.len() }
+        if sum > n.room { break }
+        i += 1
     }
-    n.all.sort_by { a, b => b.stamp.modified.cmp(a.stamp.modified) }
+    n.kept = i
+    for k in i..n.all.len() { n.all[k].said = .None }
 }
 
-/// The notes in `folder` by their files alone, newest change first. Nothing in them is read, so it is quick however much
-/// they hold.
-pub fn note_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    let all = listed(folder, NOTE_ENDINGS)
-    all.sort_by { a, b => b.stamp.modified.cmp(a.stamp.modified) }
-    [f.file.clone() for f in all]
+/// What the note says now, or nothing when it is too long or can't be read.
+priv fn Notes.text_of(n: Notes, at: u64) -> str needs { std.sys.Fs } {
+    if n.all[at].stamp.len > LONGEST_SEARCHED { return "" }
+    std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(n.folder, n.all[at].file)) ?? [])
 }
 
-/// What a note in `file` is called.
+/// How many notes there are in `folder`.
+pub fn count_notes(folder: str) -> u64 needs { std.sys.Fs } { listed(folder, NOTE_ENDINGS, true).len() }
+
+/// What a note in `file` is called, and the folder that it is in, inside that of the notes.
 pub fn note_name(file: str) -> str { name_parts(file).0 }
+pub fn note_folder(file: str) -> str { match (try file.rsplit_once("/")) { .Ok(cut) => cut.before.clone(), .Err(_) => "" } }
 
-pub fn Notes.files(n: Notes) -> Vec<str> { [k.file.clone() for k in n.all] }
+/// Their files, by the alphabet. So the list stays the same when one is only changed.
+pub fn Notes.file(n: Notes, at: u32) -> view str { n.all[at].file }
 
-pub fn Notes.len(n: Notes) -> u64 { n.all.len() }
-
-/// The notes that answer `query`, best first: by name, then those that hold all its words. Every note
-/// for an empty query.
-pub fn Notes.search(n: Notes, query: str) -> Vec<blast.core.Hit> {
-    let q = blast.find.Query.new(query.trim())
-    let words = std.text.split_whitespace(std.text.lower(query))
-    let out: Vec<blast.core.Hit> = []
-    for i in 0..n.all.len() {
-        let named = if q.text.is_empty() { 1 } else { blast.find.score(n.all[i].name, q) }
-        if named > 0 || holds_all(n.all[i].low, words) { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: std.num.max(named, 1) }) }
-    }
-    out.sort_by { a, b => b.score.cmp(a.score) }
+pub fn Notes.files(n: Notes) -> Vec<str> {
+    let out = [k.file.clone() for k in n.all]
+    out.sort()
     out
 }
 
-fn holds_all(low: str, words: Vec<str>) -> bool {
-    for w in words { if !low.contains(w) { return false } }
-    true
+pub fn Notes.len(n: Notes) -> u64 { n.all.len() }
+
+/// The notes that answer `sought`, best first and then the newest: see `blast.find.rank_of`. Every note when nothing was
+/// typed. Of notes whose text is not kept only the name is looked at: `look_on` does the rest.
+pub fn Notes.search(mut n: Notes, sought: blast.find.Sought) -> Vec<blast.core.Hit> needs { std.sys.Fs } {
+    n.read_texts()
+    let out: Vec<blast.core.Hit> = []
+    for i in 0..n.all.len() {
+        let one: view Kept = n.all[i]
+        let score = if sought.is_empty() { 1 } else { blast.find.rank_of(one.name_fit(sought), match one.said { .Some(s) if s.view().mask & sought.mask == sought.mask => sought.fit(s.view().low), _ => .Nowhere }) }
+        if score > 0 { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score }) }
+    }
+    best_first(mut out)
+    out
 }
 
-/// A note as a row, with the first line that holds a word of `query` beside its name.
-pub fn Notes.row(n: Notes, at: u32, query: str) -> blast.core.Row {
-    let k = n.all[at]
-    blast.core.Row { kind: .Note, key: blast.core.key_of(.Note, k.file), title: k.name.clone(), detail: k.line_for(std.text.split_whitespace(std.text.lower(query))) }
+@inline priv fn Kept.name_fit(k: Kept, sought: blast.find.Sought) -> blast.find.Fit { if k.mask & sought.mask == sought.mask { sought.name_fit(note_name(k.file)) } else { .Nowhere } }
+
+priv fn best_first(mut hits: Vec<blast.core.Hit>) { hits.sort_by { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.at.cmp(b.at) } } }
+
+/// Where `look_on` has to begin after `search`, unless every text is kept.
+pub fn Notes.rest(n: Notes) -> Option<u64> { if n.is_read && n.kept < n.all.len() { .Some(n.kept) } else { .None } }
+
+/// Reads some notes from `from` on, whose text is not kept, and answers those that hold the words and were not found by
+/// their names, and where to go on, if there are more.
+pub fn Notes.look_on(n: Notes, sought: blast.find.Sought, from: u64) -> (Vec<blast.core.Hit>, Option<u64>) needs { std.sys.Fs } {
+    let (out, end): (Vec<blast.core.Hit>, u64) = ([], std.num.min(from + AT_ONCE, n.all.len()))
+    if sought.is_empty() { return (out, .None) }
+    for i in from..std.num.max(from, end) {
+        let fit = sought.fit(blast.find.folded(n.text_of(i)))
+        if fit != .Nowhere && n.all[i].name_fit(sought) == .Nowhere { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: blast.find.rank_of(.Nowhere, fit) }) }
+    }
+    best_first(mut out)
+    (out, if end < n.all.len() { .Some(end) } else { .None })
+}
+
+/// A note as a row, with the line that answers `sought` best beside its name.
+pub fn Notes.row(n: Notes, at: u32, sought: blast.find.Sought) -> blast.core.Row needs { std.sys.Fs } {
+    let k: view Kept = n.all[at]
+    let name = note_name(k.file)
+    // The file is read for the line only when one of the words is in it.
+    let known: Option<str> = .None
+    if k.said is .Some(s) { if sought.is_empty() || !sought.any_in(s.view().low) { known = .Some(s.view().first.clone()) } }
+    let detail: str = match known { .Some(first) => first.clone(), .None => line_for(n.text_of(at.to_u64()), name, sought) }
+    blast.core.Row { kind: .Note, key: blast.core.key_of(.Note, k.file), detail, title: name }
 }
 
 /// When the note last changed, in nanoseconds since 1970.
 pub fn Notes.modified(n: Notes, at: u32) -> i64 { n.all[at].stamp.modified }
 
-/// The first line with one of `words`, else the first line that says anything.
-priv fn Kept.line_for(k: Kept, words: Vec<str>) -> str {
-    let at = k.low.len()
-    for w in words { at = std.num.min(at, k.low.find(w) ?? at) }
-    // Lowercase letters can be longer or shorter, so lines are counted and not bytes.
-    let nth: u64 = 0
-    if at < k.low.len() { for b in std.bytes.of_str(k.low[..at]) { if b == '\n' { nth += 1 } } }
+/// The first line that says anything, no longer than a row has room for.
+priv fn first_line_of(text: str, name: str) -> str { line_for(text, name, blast.find.Sought.new("")) }
+
+/// The line that answers `sought` best, the first of several. Without one, the first that has any of its words, and
+/// without that the first that says anything.
+priv fn line_for(text: str, name: str, sought: blast.find.Sought) -> str {
+    let (first, some, best, fit): (str, str, str, blast.find.Fit) = ("", "", "", .Nowhere)
     let from: u64 = 0
-    while from < k.text.len() {
-        let end = k.text.find_from("\n", from) ?? k.text.len()
-        if nth > 0 { nth -= 1 } else {
-            let line = k.text[from..end].clone().trim()
-            // Many notes start with their own name as a heading, and the row has said that already.
-            let heading = line.starts_with("#") && line.replace("#", "").trim() == k.name
-            if !line.is_empty() && !heading { return line }
-        }
+    while from < text.len() {
+        let end = text.find_from("\n", from) ?? text.len()
+        let line = text[from..end].clone().trim()
         from = end + 1
+        // Many notes start with their own name as a heading, and the row has said that already.
+        if line.is_empty() || line.starts_with("#") && line.replace("#", "").trim() == name { continue }
+        if first.is_empty() { first = line.clone() }
+        if sought.is_empty() { break }
+        let low = blast.find.folded(line)
+        let one = sought.fit(low)
+        if one > fit { fit = one; best = line.clone() }
+        if fit >= blast.find.Fit.Words { break }
+        if some.is_empty() && sought.any_in(low) { some = line }
     }
-    ""
+    let out = if !best.is_empty() { best } else if !some.is_empty() { some } else { first }
+    out[..out.floor_char_boundary(std.num.min(out.len(), LINE))].clone()
 }
 
-/// What the note held when the folder was last looked at, for a preview. Empty when it is too long to keep:
-/// `read` has the whole of it.
-pub fn Notes.text(n: Notes, at: u32) -> view str { n.all[at].text }
+priv const LINE: u64 = 300
 
 /// The note a row's key names, after its `note:`.
 pub fn Notes.find(n: Notes, id: str) -> Option<u32> {
@@ -131,7 +209,14 @@ pub fn Notes.find(n: Notes, id: str) -> Option<u32> {
 /// Reads a note from its file, to edit it. One that isn't text fails as `Malformed`.
 pub fn Notes.read(n: Notes, at: u32) -> Note needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = std.path.join(n.folder, n.all[at].file)
-    Note { name: n.all[at].name.clone(), text: std.sys.Fs.read_text(path)?, path }
+    Note { name: note_name(n.all[at].file), text: std.sys.Fs.read_text(path)?, path }
+}
+
+/// The start of a note, for a preview, `most` bytes at most.
+pub fn Notes.start(n: Notes, at: u32, most: u64) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(std.path.join(n.folder, n.all[at].file)) ?? []
+    let text = std.text.from_utf8_lossy(raw.view_of()[..std.num.min(raw.len(), most + 4)])
+    text[..text.floor_char_boundary(std.num.min(text.len(), most))].clone()
 }
 
 /// Makes a new note. A name that is taken gets a number after it.
@@ -139,16 +224,7 @@ pub fn Notes.create(mut n: Notes, title: str, text: str) -> Note needs { std.sys
     std.sys.Fs.make_dir_all(n.folder)?
     let path = save_new(n.folder, file_stem(title), ".md", text)?
     n.refresh()
-    Note { name: name_parts(path).0, path, text: text.clone() }
-}
-
-/// Adds a line to the note called `name`, such as `INBOX`, and makes it if there is none.
-pub fn Notes.append(mut n: Notes, name: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(n.folder)?
-    let file = "${file_stem(name)}.md"
-    for k in n.all { if std.text.eq_fold(k.name, name.trim()) { file = k.file.clone() } }
-    append_line(std.path.join(n.folder, file), line)?
-    n.refresh()
+    Note { name: note_name(path), path, text: text.clone() }
 }
 
 /// Saves the note as `text`. When another program changed the file since it was read, both versions

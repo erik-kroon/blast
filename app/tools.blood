@@ -33,11 +33,12 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
     b.browsing = false
     b.drop_peek()
     match left {
-        .Files => { b.files.steps = []; b.files.lines = []; b.files.by_path = false; b.jobs.push(.Files(.Rest)) }
-        .Clipboard => { b.clips.formatting = .None; b.clips.sections = [] }
+        .Files => { b.files.leave(); b.jobs.push(.Files(.Rest)) }
+        .Clipboard => b.clips.leave()
         // Nothing is read while nobody looks, and the next look starts afresh.
         .Processes => { b.procs = Procs.new(); b.jobs.push(.Procs(.Close)) }
         .Uninstall => b.removal = Removal.new()
+        .Notes => b.noted.leave()
         _ => {}
     }
     match screen {
@@ -54,6 +55,7 @@ pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Optio
         .Clipboard => .Some(b.clips_page(query))
         .Processes => .Some(b.procs_page(query))
         .Uninstall => .Some(b.removal_page(query))
+        .Notes => .Some(b.notes_page(query))
         _ => .None
     }
 }
@@ -102,7 +104,8 @@ pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
     match input {
         .Key(key) => key != .Escape
         .Click { .. } | .RightClick(_) => true
-        // The text box needs no rows for these.
+        // The text box needs no rows for these, and neither does a new note.
+        .Chord(name) if b.whose(name, false) is .Window(.New) | .Row(.New) => false
         .Chord(name) => match kept(name) { .Some(k) if k.by.is_everywhere() => k.lent && b.is_rows(name, false), _ => true }
         _ => false
     }
@@ -112,6 +115,7 @@ pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
 pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     if b.on(.Processes) && b.take_process_key(input) { return true }
     if b.on(.Uninstall) && b.take_removal_key(input) { return true }
+    if b.on(.Clipboard) && b.take_clip_key(input) { return true }
     if input is .Click { .. } | .RightClick(_) { b.browsing = true }
     // What is pressed in the menu is about the menu, and what is typed there is not the query.
     let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
@@ -129,6 +133,7 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
             }
             b.browsing = false
             if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
+            b.settle_item_undo()
         }
         _ => {}
     }
@@ -138,13 +143,19 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
 /// Whether ⌘Z is about files that have just gone to the Trash from here, until something is typed.
 pub fn Blast.just_binned(b: Blast) -> bool { b.binned is .Some(bin) && bin.fresh && (b.on(.Files) || b.on(.Uninstall) || bin.main && b.on(.Search)) }
 
-/// What the space bar does to the picked row once it is free: a tick, or a Quick Look, as in Finder. ⌘Y looks always.
+/// What the space bar does to the picked row once it is free: a tick, a Quick Look, as in Finder, or marking it done. ⌘Y looks
+/// always.
 priv fn Blast.verb_on_space(b: Blast) -> Option<blast.core.Verb> {
     let .Some(line) = b.picked() else { return .None }
-    let all = b.can_do(line.to_owned())
-    for verb in [blast.core.Verb.Tick, .QuickLook] { if all.any({ c => c.verb == verb }) { return .Some(verb) } }
-    .None
+    match b.can_do(line.to_owned()).find({ c => b.is_on_space(c.verb) }) { .Some(c) => .Some(c.verb), .None => .None }
 }
+
+/// Whether the space bar can do `verb`. Marking something as done takes that the person has gone to the list: a space before
+/// the first word must change nothing.
+pub fn Blast.is_on_space(b: Blast, verb: blast.core.Verb) -> bool { verb is .Tick | .QuickLook || verb == .Finish && b.browsing }
+
+/// Whether ⌘Z puts something back now: files from the Trash, or the inbox as it was.
+pub fn Blast.can_put_back(b: Blast) -> bool { b.just_binned() || b.can_undo_item() }
 
 /// Escape with nothing typed: out of a step within the tool, before out of the tool.
 priv fn Blast.step_back(mut b: Blast) -> bool {
@@ -152,6 +163,7 @@ priv fn Blast.step_back(mut b: Blast) -> bool {
         .Files => b.step_back_files()
         .Clipboard => b.step_back_clips()
         .Uninstall => b.step_back_removal()
+        .Inbox => b.step_back_inbox()
         _ => false
     }
 }
@@ -172,6 +184,7 @@ pub fn Blast.drag(mut b: Blast, at: u64) {
 pub fn Blast.choose(mut b: Blast, line: Line) {
     let id = id_of(line.row.key)
     let verb: blast.core.Verb = .Choose
+    if id.starts_with(INBOX_ROW) { b.choose_in_inbox(id[INBOX_ROW.len()..].clone(), line); return }
     if id.starts_with(COPIES) { b.step_into(.Named(id[COPIES.len()..].clone()), line.row.key); return }
     if id.starts_with(OPEN_WITH) {
         if b.files.last() is .Some(s) && s.step is .With { path, .. } {
@@ -196,7 +209,7 @@ pub fn Blast.choose(mut b: Blast, line: Line) {
     if id == CLIPS_OFF { b.open_settings("clipboard") }
     if id == LIST_FILES {
         b.files.state = .Listing
-        b.ask_files("", .None)
+        b.jobs.push(.Files(.Rebuild))
         b.answered()
     }
 }
@@ -220,9 +233,10 @@ pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
         let went = [m.from.clone() for m in out.moved]
         b.files_went(went)
         b.binned = .Some(Bin { moved: out.moved.clone(), what: what.clone(), many: out.moved.len() > 1, main: b.on(.Search) })
+        b.settle_item_undo()
         b.answered()
         b.renew_beside()
-        if b.is_open() { b.said = "$what is in the Trash. ⌘Z puts it back" }
+        b.say(if b.is_open() { "$what is in the Trash. ⌘Z puts it back" } else { "$what is in the Trash" })
     }
     if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }, doing) }
 }
@@ -240,5 +254,5 @@ pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
     if b.on(.Uninstall) && left_none { b.removal_undone() }
     b.answered()
     b.renew_beside()
-    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else if b.is_open() { b.said = if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" } }
+    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else { b.say(if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" }) }
 }

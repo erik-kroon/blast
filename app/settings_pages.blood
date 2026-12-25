@@ -5,9 +5,9 @@
 namespace blast
 
 @derive(Copy, Eq)
-pub enum SettingsPage { General, Appearance, Hotkeys, Search, Files, Clipboard, Windows, Snippets, Extensions, Permissions }
+pub enum SettingsPage { General, Appearance, Hotkeys, Search, Files, Clipboard, Inbox, Windows, Snippets, Extensions, Permissions }
 
-pub const PAGES: [SettingsPage; 10] = [.General, .Appearance, .Hotkeys, .Search, .Files, .Clipboard, .Windows, .Snippets, .Extensions, .Permissions]
+pub const PAGES: [SettingsPage; 11] = [.General, .Appearance, .Hotkeys, .Search, .Files, .Clipboard, .Inbox, .Windows, .Snippets, .Extensions, .Permissions]
 
 pub fn SettingsPage.name(p: SettingsPage) -> str {
     match p {
@@ -17,6 +17,7 @@ pub fn SettingsPage.name(p: SettingsPage) -> str {
         .Search => "Search"
         .Files => "Files"
         .Clipboard => "Clipboard"
+        .Inbox => "Inbox"
         .Windows => "Windows"
         .Snippets => "Snippets"
         .Extensions => "Extensions"
@@ -32,6 +33,7 @@ priv fn SettingsPage.tile(p: SettingsPage) -> (str, str, u32) {
         .Hotkeys => ("M5.500 6h13a2.500 2.500 0 0 1 2.500 2.500v7a2.500 2.500 0 0 1-2.500 2.500h-13a2.500 2.500 0 0 1-2.500-2.500v-7a2.500 2.500 0 0 1 2.500-2.500zM7 10h.01M11 10h.01M15 10h.01M8 14h8", "", 0x4f5a66)
         .Search => ("M4.500 10.500a6 6 0 0 1 12 0a6 6 0 0 1-12 0zM15 15l5 5", "", 0x3a72b8)
         .Files => ("M3 7a2 2 0 0 1 2-2h4l2 2.500h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "", 0x2b8fc4)
+        .Inbox => ("M4 13.5l2.6-7.200a2 2 0 0 1 1.9-1.300h7a2 2 0 0 1 1.9 1.300L20 13.5V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 13.5h4.500l1.300 2.200h4.400l1.300-2.200H20", "", 0x2f7f86)
         .Clipboard => ("M7.500 4h9a2.500 2.500 0 0 1 2.500 2.500v12a2.500 2.500 0 0 1-2.500 2.500h-9a2.500 2.500 0 0 1-2.500-2.500v-12a2.500 2.500 0 0 1 2.500-2.500zM9 4.500V3h6v1.500M9 11h6M9 15h4", "", 0xc7772e)
         .Windows => ("M5.500 5h13a2.500 2.500 0 0 1 2.500 2.500v9a2.500 2.500 0 0 1-2.500 2.500h-13a2.500 2.500 0 0 1-2.500-2.500v-9a2.500 2.500 0 0 1 2.500-2.500z", "M4 6h8v12H4z", 0x2f7f86)
         .Snippets => ("M5 6h14M5 10.500h14M5 15h9", "", 0x7a6248)
@@ -70,6 +72,7 @@ priv fn SettingsPage.lead(p: SettingsPage) -> str {
         .Hotkeys => "Any command, app, script or snippet can have one."
         .Files => "Press Tab in search to look for files by name."
         .Permissions => "blast works without these. Each one turns on the features listed under it."
+        .Inbox => "Things you come across and want to come back to."
         .General | .Appearance | .Search | .Clipboard | .Windows | .Snippets | .Extensions => ""
     }
 }
@@ -84,6 +87,7 @@ pub fn Blast.page_groups(b: Blast, p: SettingsPage, mode: blast.mac.panel.Mode, 
         .Search => b.search_settings(all)
         .Files => b.files_settings()
         .Clipboard => b.clipboard_settings()
+        .Inbox => b.inbox_settings()
         .Windows => b.windows_settings()
         .Snippets => b.snippets_settings()
         .Extensions => b.extensions_settings()
@@ -133,7 +137,7 @@ pub fn Blast.offered(b: Blast, s: Setting, d: Definition) -> (Vec<(blast.toml.Va
         .Money(_, _) => b.currencies()
         .Link(_, _) => b.engines()
         // These have other controls.
-        .Flag(_, _) | .Asks(_) | .Whole { .. } | .Texts(_, _) | .Order(_, _, _) | .Rows(_, _) | .Keys(_) => []
+        .Flag(_, _) | .Asks(_) | .Whole { .. } | .Folder(_, _) | .Texts(_, _) | .Order(_, _, _) | .Rows(_, _) | .Keys(_) => []
     }
     // As one thinks of them, from short to tall.
     if s == .Height { out.swap(0, 1) }
@@ -226,6 +230,7 @@ priv fn Blast.general_settings(b: Blast, all: bool) -> Vec<blast.mac.settings.Gr
             b.keys_row(OPEN, "Open blast", "Click, then press the keys you want.", false)
             row_of("Open at login", detail, [.Switch { id: "login", on: login is .On | .NeedsPerson, says: "Open at login" }])
             b.flag(.MenuBar, "Show in the menu bar", "")
+            b.flag(.Notices, "Say what was done", "A small notice such as “Copied”, once blast has closed.")
             b.choice(.OpensOn, "Opens on", "", false)
         ])
         b.opening_group()
@@ -239,17 +244,17 @@ priv const MOST_HOTKEYS: u64 = 120
 priv fn Blast.hotkeys_settings(b: Blast, all: bool) -> Vec<blast.mac.settings.Group> {
     let more: Vec<blast.mac.settings.Group> = [b.resting_group(), tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])]
     if all { return more }
-    let wanted = std.text.lower(b.room.filter.trim())
+    let wanted = blast.find.Sought.new(b.room.filter)
     let (first, rest): (Vec<blast.mac.settings.Row>, Vec<blast.mac.settings.Row>) = ([], [])
     let shelved: Vec<(Shelf, blast.mac.settings.Row)> = []
     let seen: Set<str> = []
     for h in b.settings.hotkeys {
         let title = b.line_for(h.key).row.title
-        if std.text.lower(title).contains(wanted) { first.push(b.keys_row(h.key, if h.key == OPEN { "Open blast" } else { title }, "", true)) }
+        if wanted.is_in(title) { first.push(b.keys_row(h.key, if h.key == OPEN { "Open blast" } else { title }, "", true)) }
         let _ = seen.insert(h.key.clone())
     }
     for (key, title) in b.nameable(!wanted.is_empty()) {
-        if seen.contains(key) || !std.text.lower(title).contains(wanted) || first.len() + rest.len() + shelved.len() >= MOST_HOTKEYS { continue }
+        if seen.contains(key) || !wanted.is_in(title) || first.len() + rest.len() + shelved.len() >= MOST_HOTKEYS { continue }
         let on: Option<Shelf> = match blast.core.command(id_of(key)) { .Some(c) if key.starts_with("cmd:") => shelf_of(c), _ => .None }
         if on is .Some(s) { shelved.push((s, b.keys_row(key, title, "", true))) } else { rest.push(b.keys_row(key, title, "", true)) }
     }
@@ -319,7 +324,17 @@ priv fn Blast.files_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         }
         .None => ("Not built yet", "blast builds it when you first search for files.")
     }
-    [group("", [b.return_row(.File, "Return")]), tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])])]
+    [group("", [b.return_row(.File, "Return")]), tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])]), b.notes_group()]
+}
+
+/// Where the notes are. blast's own folder is one that Finder hides, so there is a way to see it.
+priv fn Blast.notes_group(b: Blast) -> blast.mac.settings.Group {
+    let (at, left) = (b.settings.notes_folder.clone(), b.room.facts.own_notes)
+    let controls: Vec<blast.mac.settings.Control> = [press("reveal:notes", "Show in Finder"), .Browse { id: "notes-add", title: "Choose…", apps: false }]
+    if !at.is_empty() { controls.push(quiet("notes-own", "Use blast’s Own", "Keep notes in blast’s own folder again")) }
+    let rows: Vec<blast.mac.settings.Row> = [row_of(if at.is_empty() { "blast’s own folder" } else { folder_name(at) }, "Markdown files, with the folders in it. An Obsidian vault works too.", move controls)]
+    if !at.is_empty() && left > 0 { rows.push(row_of(if left == 1 { "1 note is still in blast’s own folder" } else { "${counted_text(left)} notes are still in blast’s own folder" }, "blast leaves them there. Move them in Finder if you want them with the others.", [press("reveal:own-notes", "Show in Finder")])) }
+    group("Notes", move rows)
 }
 
 priv fn written_ago(now: u64, at: u64) -> str {
@@ -350,6 +365,30 @@ priv fn Blast.clipboard_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         ])
     ]
 }
+
+/// What the person agrees to with this switch, and all that blast sees then.
+priv const SHIFT_SAYS: str = "Press ⇧ twice. For that, blast has to see when you press Shift in any app. It sees no other key, and nothing in password fields."
+
+priv fn Blast.inbox_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let on = b.permits.allowed.shift
+    let shift = row_of("Catch it with Shift Shift", SHIFT_SAYS, [.Switch { id: "shift", on, says: "Catch text with Shift Shift" }])
+    if on && !b.room.facts.accessibility { shift.say = .Some(waits_for_access()) }
+    [
+        group("What you select in any app", [
+            b.keys_row("cmd:$CATCH", "Add it to the inbox with", "Nothing opens. With nothing selected, the inbox does.", true)
+            move shift
+        ])
+        group("", [
+            b.keys_row("cmd:open.inbox", "Open the inbox with", "", true)
+            b.return_row(.Item, "Return")
+            b.flag(.InboxDone, "Mark as done what you paste", "")
+        ])
+        blast.mac.settings.Group { bare: true, rows: [blast.mac.settings.Row { title: "It is the note “${blast.texts.INBOX}”, a Markdown file with a line for each thing.", quiet: true }] }
+    ]
+}
+
+/// Said under a switch that is on and does nothing yet.
+priv fn waits_for_access() -> blast.mac.settings.Say { blast.mac.settings.Say { text: "It waits for the Accessibility permission.", button: .Some(blast.mac.settings.Button { id: "open:Accessibility", title: "Allow…" }) } }
 
 /// What a layout holds, in a few words: `Zed, Ghostty and Ardia`.
 priv fn layout_says(l: blast.windows.Layout) -> str {
@@ -394,7 +433,7 @@ priv fn Blast.snippets_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     own.append_move(b.form_or(.Snippet, adds("New snippet", press("form:Snippet", "Add…"))))
     let on = b.permits.allowed.expand
     let r = row_of("Expand keywords as you type", EXPAND_SAYS, [.Switch { id: "expand", on, says: "Expand keywords as you type" }])
-    if on && !b.room.facts.accessibility { r.say = .Some(blast.mac.settings.Say { text: "It waits for the Accessibility permission.", button: .Some(blast.mac.settings.Button { id: "open:Accessibility", title: "Allow…" }) }) }
+    if on && !b.room.facts.accessibility { r.say = .Some(waits_for_access()) }
     [group("", [b.return_row(.Snippet, "Return"), move r]), tight("Your snippets", move own)]
 }
 

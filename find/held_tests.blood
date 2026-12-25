@@ -1,0 +1,104 @@
+/// Text inside text, and names with one mistake in them.
+namespace blast.find
+
+priv fn fit_in(text: str, typed: str) -> Fit { Sought.new(typed).fit(folded(text)) }
+
+test "a real word comes before a part of one, and the start of the text before both" {
+    let tried: [(str, str, Fit); 16] = [
+        ("Invoice", "invoice", .Whole), ("  Invoice\n", "INVOICE", .Whole), ("invoices for May", "invoice", .Front), ("the invoice, paid", "invoice", .Words)
+        ("two invoices", "invoice", .Starts), ("reinvoiced", "invoice", .Inside), ("in the voice", "invoice", .Nowhere), ("a\ninvoice", "invoice", .Words)
+        ("with kind regards", "kind regards", .Phrase), ("regards, kind ones", "kind regards", .Words), ("regarding kindness", "kind regard", .Starts), ("unkind regards", "kind regards", .Inside)
+        ("kind", "kind regards", .Nowhere), ("anything", "", .Whole), ("a#fff b", "#fff", .Words), ("", "a", .Nowhere)
+    ]
+    for (text, typed, want) in tried { assert "$text / $typed: ${fit_in(text, typed)}" == "$text / $typed: $want" }
+}
+
+test "whoever has enough asks only for better ones, and those come out the same" {
+    let texts = ["plan", "plan b", "the plan", "a planet", "explain", "plan the plan", "x"]
+    for typed in ["plan", "p", "plan the", "the plan"] {
+        let s = Sought.new(typed)
+        for text in texts {
+            let whole = s.fit(folded(text))
+            for floor in [Fit.Scattered, .Inside, .Starts, .Words, .Phrase, .Front] {
+                let quick = s.fit(folded(text), floor)
+                assert if whole > floor { quick == whole } else { quick <= floor }
+            }
+        }
+    }
+}
+
+test "a text has every letter of whatever it holds" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let parts = ["a", "b", "é", "e\u{301}", "ß", " ", "-", "7", "Q", "ガ", "カ\u{3099}", "각", "\u{1100}\u{1161}\u{11a8}"]
+    for _ in 0..200u64 {
+        let (text, typed) = ("", "")
+        for _ in 0..r.below(9) { text.push(parts[r.below(13)]) }
+        for _ in 0..1 + r.below(3) { typed.push(parts[r.below(13)]) }
+        let (s, out) = (Sought.new(typed), std.bytes.Bytes.new())
+        let mask = push_folded(mut out, text)
+        assert out.view_of().to_vec() == folded(text)
+        if s.fit(out) != .Nowhere { assert mask & s.mask == s.mask }
+    }
+}
+
+test "a letter in one piece and the same one in two are the same" {
+    // One piece, and then the pieces that a Mac stores.
+    let pairs: [(str, str); 9] = [
+        ("Café", "Cafe\u{301}"), ("Årsredovisning", "A\u{30a}rsredovisning"), ("Việt", "Vie\u{323}\u{302}t"), ("Йод", "И\u{306}од")
+        ("한글", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"), ("가나", "\u{1100}\u{1161}\u{1102}\u{1161}"), ("ガイド", "カ\u{3099}イト\u{3099}"), ("ぱぴぷ", "は\u{309a}ひ\u{309a}ふ\u{309a}"), ("ヴ", "ウ\u{3099}")
+    ]
+    for (one, two) in pairs {
+        assert folded(one) == folded(two)
+        assert mask_of(one) == mask_of(two)
+        assert Query.new(one).text == Query.new(two).text
+        for (name, typed) in [(one.clone(), two.clone()), (two.clone(), one.clone())] {
+            // The last eight bits are how long the name is, in bytes.
+            assert score(name, Query.new(typed)) >> 8 == score(one, Query.new(one)) >> 8
+            assert fit_in("x $name y", typed) == Fit.Words
+        }
+    }
+    // A mark that belongs to nothing is not there, and が is not か.
+    assert folded("x\u{3099}") == folded("x") && folded("が") != folded("か") && folded("か\u{309a}") == folded("か")
+}
+
+test "names come before texts, and only scattered letters after both" {
+    let s = Sought.new("plan")
+    let (name, text) = (rank_of(s.name_fit("My planet"), .Nowhere), rank_of(s.name_fit("Garden"), s.fit(folded("water the plan"))))
+    assert name > text && text > rank_of(s.name_fit("Pipeline and notes"), .Nowhere)
+    assert s.name_fit("Pull a new") == .Scattered && rank_of(.Scattered, .Nowhere) > 0 && rank_of(.Nowhere, .Nowhere) == 0
+    // The text counts when the name has only the letters.
+    assert rank_of(.Scattered, .Words) == rank_of(.Nowhere, .Words)
+}
+
+priv fn near_to(names: [str], typed: str) -> Vec<str> {
+    let x = Index.new()
+    x.put(.App, [Entry { key: "app:$n", title: n.clone() } for n in names])
+    [(match x.row(h) { .Some(r) => r.title.clone(), .None => "?" }) for h in x.near(Query.new(typed), 0, 9)]
+}
+
+test "one mistake still leads to the app: letters swapped, wrong, missing or too many" {
+    let apps = ["Safari", "Google Chrome", "Calculator", "System Settings", "Mail", "Visual Studio Code"]
+    let tried: [(str, str); 13] = [
+        ("safair", "Safari"), ("asfari", "Safari"), ("sfari", "Safari"), ("safarri", "Safari"), ("satari", "Safari"), ("chorme", "Google Chrome"), ("chrme", "Google Chrome")
+        ("calcualtor", "Calculator"), ("calcu;", ""), ("setings", "System Settings"), ("visual stduio", "Visual Studio Code"), ("mial", "Mail"), ("safarix", "Safari")
+    ]
+    for (typed, want) in tried { assert "$typed: ${std.text.join(near_to(apps, typed), ", ")}" == "$typed: $want" }
+}
+
+test "two mistakes, a short word, a wrong first letter and a sum are left alone" {
+    let apps = ["Safari", "Google Chrome", "Mail", "Zoom", "12345"]
+    for typed in ["sfaair", "sfr", "mal", "tafari", "bail", "maix", "1234", "12*45", "mail.com", "", "zzzz"] { assert "$typed: ${std.text.join(near_to(apps, typed), ", ")}" == "$typed: " }
+}
+
+test "a guess knows other words too, and what is used most goes first" {
+    let x = Index.new()
+    x.put(.Command, [Entry { key: "cmd:log", title: "Log Out", words: "sign leave" }, Entry { key: "cmd:a", title: "Sender" }, Entry { key: "cmd:b", title: "Sended" }])
+    assert x.near(Query.new("laeve"), 0, 9).len() == 1
+    assert [h.at for h in x.near(Query.new("sedne"), 100, 9)] == [2u32, 1]
+    x.history.learn("send", "cmd:a", 90)
+    let both = x.near(Query.new("sedne"), 100, 9)
+    assert [h.at for h in both] == [1u32, 2]
+    // It never scores as high as anything that matches.
+    let real = x.search(Query.new("s"), 100, 9)
+    assert both[0].score < real[real.len() - 1].score
+}
