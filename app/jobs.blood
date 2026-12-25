@@ -24,6 +24,7 @@ pub enum Job {
     WindowOf { app: blast.mac.apps.App, key: str }
     Tabs(blast.mac.browser.Job)
     Emoji(EmojiJob)
+    Snippets(SnippetJob)
     /// The one that changes something. It only ever comes from an `Effect.Do`. `key` is the row it was for.
     Do { act: Act, key: str }
 }
@@ -66,6 +67,7 @@ pub enum Done {
     WindowOf { key: str, app: str, window: Result<blast.windows.WindowId, Trouble> }
     Tabs(blast.mac.browser.Done)
     Emoji(EmojiDone)
+    Snippets(SnippetDone)
     /// What there is to say of it, or why it did not happen.
     Did { key: str, said: Result<str, Trouble> }
     /// The text is on the clipboard, and ⌘V can be pressed.
@@ -77,7 +79,11 @@ pub enum Done {
 pub struct Trouble { pub text: str, pub fix: Fix = .Again }
 
 @derive(Copy, Eq, Show)
-pub enum Fix { Again, AllowWindows, Automation, Clipboard }
+pub enum Fix {
+    Again, AllowWindows, Automation, Clipboard
+    /// It went well, only not where the person expects it. This shows them.
+    Open
+}
 
 /// Which worker does a job. Jobs of one lane are done in order, so each has the company it can wait behind.
 @derive(Copy, Eq)
@@ -98,6 +104,8 @@ pub fn Job.lane(j: Job) -> Lane {
     match j {
         .List | .Recall | .Save(_) | .Reckon => .Files
         .Emoji(what) => if what is .Draw { .. } { .Icons } else { .Files }
+        // One that reads the clipboard waits for the app that made the copy.
+        .Snippets(what) => if what is .Write { .. } | .Wait { .. } { .Hands } else { .Files }
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
@@ -113,14 +121,16 @@ pub struct Desk {
     pub folder: str
     pub gap: f64
     pub memory: blast.windows.Memory
+    /// Where things go in place of the person's Trash. Only blast's real folder has none.
+    pub bin: Option<str>
 }
 
-pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), gap, memory: blast.windows.Memory.new() } }
+pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), gap, memory: blast.windows.Memory.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
-    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc
+    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, blast.mac.trash.Bin, Pixels, std.os.Libc
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
@@ -155,6 +165,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         // `blast.mac.browser.work` does these, on a worker of its own.
         .Tabs(_) => .Tabs(.Permission(blast.mac.browser.permission()))
         .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
+        .Snippets(what) => .Snippets(work_snippets(what, desk))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
             if act is .Paste(_) && said is .Ok(_) {

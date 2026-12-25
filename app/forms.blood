@@ -1,0 +1,180 @@
+/// Forms over a screen: the small editor for snippets, and the blanks of a snippet. While one is
+/// open it hears every key first. What was typed in a form that was left is there again when it opens the
+/// next time, until blast hides.
+namespace blast
+
+/// What a form is for, and so what becomes of what is typed in it.
+pub enum Purpose {
+    NewSnippet
+    /// `from` is the folder as it was when the form opened. A save compares it with the disk, and finds what
+    /// another program did since.
+    ChangeSnippet { from: blast.texts.Snippets, id: str }
+    /// What a snippet asks for before it can be written. `text` is the snippet's.
+    Blanks { line: Line, text: str }
+}
+
+pub struct Filling {
+    pub purpose: Purpose
+    pub form: blast.mac.panel.Form
+    /// The fields that can't stay empty, by their place.
+    pub needed: Vec<u64> = []
+}
+
+/// What a form wants done after it heard something.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    Stay
+    /// Escape. What was typed is kept.
+    Leave
+    /// The person went elsewhere.
+    Hide
+    /// A button, by its place.
+    Press(u64)
+    /// Nothing to do with the form: the text field may have it, as with ⌘V.
+    Pass
+}
+
+pub fn Filling.value(f: Filling, at: u64) -> str { f.form.fields[at].value.clone() }
+
+pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
+    match input {
+        .Filled { at, text } => if at < f.form.fields.len() {
+            f.form.fields[at].value = text.clone()
+            f.form.trouble = ""
+        }
+        .Key(key) => match key {
+            .Escape => return .Leave
+            .Tab | .Down => f.go(1)
+            .BackTab | .Up => f.go(-1)
+            // On the way through the fields Return only goes on.
+            .Return => return f.finish(0, true)
+            .Space => f.turn(1, true)
+            .Right => f.turn(1, false)
+            .Left => f.turn(-1, false)
+            .PageUp | .PageDown => {}
+        }
+        .Click { on, .. } => match on {
+            .Cancel => return .Leave
+            .Button(at) => return f.finish(at, false)
+            .Field(at) => {
+                f.form.focus = at
+                if f.form.fields[at].kind == .Check { f.turn(1, true) }
+            }
+            .Option { field, at } => {
+                f.form.focus = field
+                f.form.fields[field].value = f.form.fields[field].options[at].clone()
+            }
+            _ => {}
+        }
+        .Chord(name) => {
+            if name == "⌘↵" { return f.finish(0, false) }
+            return match f.form.buttons.find_index({ b => b.keys == name }) { .Some(at) => f.finish(at, false), .None => .Pass }
+        }
+        .Left => return .Hide
+        _ => {}
+    }
+    .Stay
+}
+
+/// The blanks that were filled in. One left empty stands for what the snippet itself says it should be then.
+priv fn Filling.given(f: Filling) -> Vec<(str, str)> { [(x.id.clone(), x.value.clone()) for x in f.form.fields if !x.value.is_empty()] }
+
+/// The next field, and after the last the first.
+priv fn Filling.go(mut f: Filling, by: i64) {
+    let n = f.form.fields.len().to_i64()
+    if n > 0 { f.form.focus = std.i64.rem_floor(f.form.focus.to_i64() + by, n).to_u64() }
+}
+
+/// Changes a tick or a choice. A tick has no left and right.
+priv fn Filling.turn(mut f: Filling, by: i64, ticks: bool) {
+    let at = f.form.focus
+    if at >= f.form.fields.len() { return }
+    let kind = f.form.fields[at].kind
+    if kind == .Check && ticks { f.form.fields[at].value = if f.form.fields[at].value == "true" { "" } else { "true" } }
+    let n = f.form.fields[at].options.len()
+    if kind != .Choice || n == 0 { return }
+    let now = f.form.fields[at].options.find_index({ o => o == f.form.fields[at].value }) ?? 0
+    f.form.fields[at].value = f.form.fields[at].options[std.i64.rem_floor(now.to_i64() + by, n.to_i64()).to_u64()].clone()
+}
+
+/// Presses a button, unless something is still missing. Then the keyboard goes there instead, and once it is
+/// there already, or was sent there by a button, the form says what is missing.
+priv fn Filling.finish(mut f: Filling, at: u64, quietly: bool) -> Next {
+    if !f.form.busy.is_empty() { return .Stay }
+    for i in f.needed {
+        if !f.form.fields[i].value.trim_view().is_empty() { continue }
+        if !quietly || f.form.focus == i { f.form.trouble = "Fill in “${f.form.fields[i].title}” first." }
+        f.form.focus = i
+        return .Stay
+    }
+    .Press(at)
+}
+
+/// Opens `f`, or the one with its name that was left earlier, as it was left.
+pub fn Blast.open_form(mut b: Blast, move f: Filling) {
+    let kept = b.drafts.find_index({ d => d.form.id == f.form.id })
+    b.said = ""
+    b.told = .None
+    b.form = .Some(match kept { .Some(i) => match move (try b.drafts.swap_remove(i)) { .Ok(d) => d, .Err(_) => f }, .None => f })
+}
+
+/// Whether a form called `id` was left with something in it.
+pub fn Blast.has_draft(b: Blast, id: str) -> bool { b.drafts.any({ d => d.form.id == id }) }
+
+/// Puts the open form away, and keeps what is in it.
+pub fn Blast.leave_form(mut b: Blast) {
+    let .Some(f) = std.mem.take(mut b.form) else { return }
+    f.form.trouble = ""
+    f.form.busy = ""
+    b.drafts.retain { d => d.form.id != f.form.id }
+    b.drafts.push(f)
+}
+
+/// Lets the open form hear `input`. False when the text field should have it.
+pub fn Blast.hear_form(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    let .Some(f) = std.mem.take(mut b.form) else { return false }
+    let next = f.hear(input)
+    if f.purpose is .Blanks { text, .. } { f.form.text = written_so_far(text, f.given(), b.now) }
+    b.form = .Some(f)
+    match next {
+        .Stay => {}
+        .Pass => return false
+        .Leave => b.leave_form()
+        .Hide => b.apply(.Hotkey)
+        .Press(at) => b.submit(at)
+    }
+    true
+}
+
+/// Hands what was typed to a worker. The form stays as it is until that has worked.
+priv fn Blast.submit(mut b: Blast, button: u64) {
+    let .Some(f) = std.mem.take(mut b.form) else { return }
+    let id = f.form.id.clone()
+    f.form.trouble = ""
+    f.form.busy = if f.purpose is .Blanks { .. } { "Filling it in…" } else { "Saving…" }
+    match f.purpose {
+        .NewSnippet => b.jobs.push(.Snippets(.Add { name: f.value(0), keyword: f.value(1), text: f.value(2), form: id }))
+        .ChangeSnippet { from, id: file } => b.jobs.push(.Snippets(.Change { from: from.clone(), id: file.clone(), name: f.value(0), keyword: f.value(1), text: f.value(2), form: id }))
+        .Blanks { line, .. } => {
+            let verb: blast.core.Verb = if f.form.buttons[button].title == "Copy" { .Copy } else { .Paste }
+            b.write_snippet(verb, line, f.given(), id)
+        }
+    }
+    b.form = .Some(f)
+}
+
+/// The form `id` did what it was for, so nothing of it is kept.
+pub fn Blast.form_done(mut b: Blast, id: str) {
+    b.drafts.retain { d => d.form.id != id }
+    if b.form is .Some(f) && f.form.id == id { b.form = .None }
+}
+
+/// The form `id` could not do it. It says why, with everything that was typed still in it.
+pub fn Blast.form_failed(mut b: Blast, id: str, why: str) {
+    let .Some(f) = std.mem.take(mut b.form) else { b.report(why); return }
+    if f.form.id == id {
+        f.form.trouble = why.clone()
+        f.form.busy = ""
+    } else { b.report(why) }
+    b.form = .Some(f)
+}

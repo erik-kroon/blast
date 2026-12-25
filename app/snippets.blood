@@ -1,0 +1,267 @@
+/// Snippets: saved text, pasted by name. What stands in braces is filled in on the way: the date, the
+/// clipboard, what was selected, and blanks that the person is asked for.
+namespace blast
+
+pub enum SnippetJob {
+    Read
+    Add { name: str, keyword: str, text: str, form: str }
+    /// `from` is what the form was filled from.
+    Change { from: blast.texts.Snippets, id: str, name: str, keyword: str, text: str, form: str }
+    Trash { id: str, key: str }
+    /// Fills in `text` and puts it on the clipboard. `form` asked for the blanks, if there were any.
+    Write { text: str, selection: str, given: Vec<(str, str)>, paste: bool, key: str, form: str }
+    /// Gives the app below a moment to have the keyboard back.
+    Wait { key: str }
+}
+
+pub enum SnippetDone {
+    Listed(Result<blast.texts.Snippets, str>)
+    /// `beside` is set when another program had changed the file, and this version went beside it.
+    Saved { form: str, all: blast.texts.Snippets, id: str, beside: bool }
+    NotSaved { form: str, why: str }
+    Trashed { key: str, left: Result<blast.texts.Snippets, Trouble> }
+    /// It is on the clipboard. The caret goes `back` that many characters once it is pasted.
+    Written { key: str, form: str, back: u64, paste: bool }
+    NotWritten { key: str, form: str, trouble: Trouble }
+    /// The app below has the keyboard again.
+    Waited { key: str }
+}
+
+/// The row that makes a new one.
+pub const NEW_SNIPPET: str = "snippet.new"
+
+/// Does `job` on a worker. Only `.Write` has anything to do with the person's clipboard.
+pub fn work_snippets(job: SnippetJob, desk: Desk) -> SnippetDone needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.clipboard.Pb, blast.mac.base.Cf } {
+    let folder = snippets_in(desk.folder)
+    match job {
+        .Read => .Listed(match unread(folder) { .Some(why) => .Err(why), .None => .Ok(blast.texts.Snippets.open(folder)) })
+        .Add { name, keyword, text, form } => {
+            let all = blast.texts.Snippets.open(folder)
+            try { let at = all.add(name, keyword, text)?; saved(form, all, at, "") } catch {
+                blast.texts.BadSnippet { why } => .NotSaved { form: form.clone(), why }
+                std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
+            }
+        }
+        .Change { from, id, name, keyword, text, form } => {
+            let .Some(at) = from.find(id) else { return .NotSaved { form: form.clone(), why: "That snippet isn’t there any more." } }
+            let all = from.clone()
+            try { let now = all.change(at, name, keyword, text)?; saved(form, all, now, id) } catch {
+                blast.texts.BadSnippet { why } => .NotSaved { form: form.clone(), why }
+                std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
+            }
+        }
+        .Trash { id, key } => .Trashed { key: key.clone(), left: try { throw_away(desk, std.path.join(folder, id))?; .Ok(blast.texts.Snippets.open(folder)) } catch { why => .Err(why) } }
+        .Write { text, selection, given, paste, key, form } => try { .Written { key: key.clone(), form: form.clone(), back: write_out(text, selection, given, blast.mac.clipboard.Board.general())?, paste } } catch { why => .NotWritten { key: key.clone(), form: form.clone(), trouble: why } }
+        .Wait { key } => {
+            std.sys.Clock.sleep(std.time.millis(40))
+            .Waited { key: key.clone() }
+        }
+    }
+}
+
+/// Fills in `text` and puts it on `board`, which is read only when the text asks for what is there. Answers how
+/// far the caret goes back from the end.
+pub fn write_out(text: str, selection: str, given: Vec<(str, str)>, board: blast.mac.clipboard.Board) -> u64 needs { std.sys.Clock, blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
+    let clipboard: str = if blast.texts.wants(text).clipboard { copied(board)? } else { "" }
+    let now = std.time.local(std.sys.Clock.wall()) ?? std.time.utc(std.sys.Clock.wall())
+    let made = blast.texts.expand(text, blast.texts.Values { now, clipboard, selection: selection.clone(), arguments: given.clone() })
+    put(board, made.text)?
+    made.back ?? 0
+}
+
+/// `was` is the file it had before, if there was one.
+priv fn saved(form: str, all: blast.texts.Snippets, at: u32, was: str) -> SnippetDone {
+    let id = id_of(all.row(at).key)
+    .Saved { form: form.clone(), beside: !was.is_empty() && id != was, id, all: all.clone() }
+}
+
+pub fn Blast.land_snippets(mut b: Blast, move done: SnippetDone) {
+    match move done {
+        .Listed(all) => b.put_snippets(all)
+        .Saved { form, all, id, beside } => {
+            b.form_done(form)
+            b.put_snippets(.Ok(all))
+            let key = blast.core.key_of(.Snippet, id)
+            b.pick(key)
+            if !b.is_open() { return }
+            if !beside { b.said = "Saved"; return }
+            let line = b.line_for(key)
+            b.told = .Some(Told { trouble: Trouble { text: "Another program changed this snippet while you did. Both are kept, and yours is now “${line.row.title}” in a file of its own.", fix: .Open }, verb: .Edit, line })
+        }
+        .NotSaved { form, why } => b.form_failed(form, why)
+        .Trashed { key, left } => {
+            let doing = b.done_with(key)
+            match left {
+                .Ok(all) => {
+                    b.put_snippets(.Ok(all))
+                    if b.is_open() { b.said = "Moved to the Trash" }
+                }
+                .Err(why) => b.tell(why, doing)
+            }
+        }
+        .Written { key, form, back, paste } => {
+            b.form_done(form)
+            if b.is_open() { b.apply(.Hotkey) }
+            if !paste { let _ = b.done_with(key); return }
+            b.step_back = back
+            b.jobs.push(.Snippets(.Wait { key }))
+        }
+        .NotWritten { key, form, trouble } => {
+            let doing = b.done_with(key)
+            if form.is_empty() { b.tell(trouble, doing) } else { b.form_failed(form, trouble.text) }
+        }
+        .Waited { key } => b.pasting = .Some(key)
+    }
+}
+
+/// Takes in the snippets as they are now. Their names are found in the main search too.
+priv fn Blast.put_snippets(mut b: Blast, move all: Result<blast.texts.Snippets, str>) {
+    // Read again at every opening, and mostly the same.
+    if b.snippets is .Some(.Ok(old)) && all is .Ok(new) && same_snippets(old, new) { return }
+    let entries: Vec<blast.find.Entry> = []
+    if all is .Ok(s) {
+        for i in 0..s.all.len() {
+            let key = s.row(i.to_u32()).key
+            entries.push(blast.find.Entry { title: s.all[i].name.clone(), words: s.all[i].keyword.clone(), alias: b.settings.alias_of(key), key })
+        }
+    }
+    b.find.put(.Snippet, move entries)
+    b.snippets = .Some(all)
+    if b.state.phase is .Shown { screen: .Snippets, .. } { b.answer_again() } else { b.catch_up() }
+}
+
+priv fn same_snippets(a: blast.texts.Snippets, b: blast.texts.Snippets) -> bool {
+    if a.all.len() != b.all.len() { return false }
+    for i in 0..a.all.len() { if a.all[i].file != b.all[i].file || a.all[i].source != b.all[i].source { return false } }
+    true
+}
+
+pub fn Blast.fill_snippets(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Snippets", hint: "Name, keyword or words in it", split: true }
+    if b.snippets is .None { out.empty = "Reading your snippets…" }
+    if b.snippets is .Some(.Err(why)) { out.empty = why.clone() }
+    let .Some(.Ok(s)) = b.snippets else { return out }
+    let lines: Vec<Line> = []
+    for hit in s.search(query) {
+        lines.push(snippet_line(s, hit.at))
+        out.previews.push(snippet_preview(s.all[hit.at]))
+    }
+    let title: str = if !lines.is_empty() { "Snippets" } else if query.trim_view().is_empty() { "No snippets yet" } else { "Nothing has “${query.trim()}” in it" }
+    out.sections.push(Section { title, lines: move lines })
+    out.sections.push(Section { title: "Add", lines: [new_line(NEW_SNIPPET, "New Snippet", query, .Text)] })
+    out.previews.push(blast.mac.panel.Preview { body: .About { icon: Tile.Text.icon(), title: "New Snippet", note: "Text you use again and again. It can hold the date, the clipboard, and blanks that blast asks for." } })
+    out
+}
+
+/// The row that makes something new, called what was typed.
+pub fn new_line(id: str, what: str, query: str, tile: Tile) -> Line {
+    let name = query.trim()
+    Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, id), title: if name.is_empty() { what.clone() } else { "$what “$name”" }, detail: if name.is_empty() { "Write it here" } else { "Write it here, with this name" } }, art: .Drawn(tile.icon()), gives: name, learned: false }
+}
+
+pub fn snippet_line(s: blast.texts.Snippets, at: u32) -> Line { Line { row: s.row(at), art: .Drawn(Tile.Text.icon()) } }
+
+/// A snippet among results of every kind, where a keyword alone would not say what it is.
+pub fn Blast.found_snippet(b: Blast, s: blast.texts.Snippets, at: u32) -> Line {
+    let l = snippet_line(s, at)
+    let keys = b.settings.keys_of(l.row.key)
+    Line { keys: !keys.is_empty(), row: blast.core.Row { side: if keys.is_empty() { "Snippet" } else { keys }, ..l.row }, ..l }
+}
+
+/// The snippet with a key, as it was last read.
+pub fn Blast.snippet_line_for(b: Blast, key: str) -> Option<Line> {
+    let .Some(.Ok(s)) = b.snippets else { return .None }
+    match s.find(id_of(key)) { .Some(at) => .Some(snippet_line(s, at)), .None => .None }
+}
+
+/// The text as it is written, with its placeholders, and below it what they are.
+priv fn snippet_preview(k: blast.texts.Snippet) -> blast.mac.panel.Preview {
+    let facts: Vec<blast.mac.panel.Fact> = []
+    if !k.keyword.is_empty() { facts.push(blast.mac.panel.Fact { name: "Keyword", value: k.keyword.clone() }) }
+    let wants = blast.texts.wants(k.text)
+    let uses: Vec<str> = []
+    if wants.clipboard { uses.push("the clipboard") }
+    if wants.selection { uses.push("the selected text") }
+    if !uses.is_empty() { facts.push(blast.mac.panel.Fact { name: "Takes in", value: std.text.join(uses, ", ") }) }
+    if !wants.arguments.is_empty() { facts.push(blast.mac.panel.Fact { name: "Asks for", value: std.text.join([a.name.clone() for a in wants.arguments], ", ") }) }
+    blast.mac.panel.Preview { body: .Text(start_of(k.text)), facts }
+}
+
+pub fn Blast.do_snippet(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let gone = Trouble { text: "“${line.row.title}” isn’t there any more." }
+    let doing = Doing { verb, line: line.clone(), at: b.now }
+    let .Some(.Ok(s)) = b.snippets.clone() else { b.tell(gone, .Some(doing)); return }
+    let id = id_of(line.row.key)
+    let .Some(at) = s.find(id) else { b.tell(gone, .Some(doing)); return }
+    match verb {
+        .Edit => b.open_form(snippet_form("snippet:$id", "Edit Snippet", [s.all[at].name.clone(), s.all[at].keyword.clone(), s.all[at].text.clone()], .ChangeSnippet { from: s.clone(), id }))
+        .New => b.new_snippet("")
+        .Trash => {
+            b.expect(verb, line)
+            b.jobs.push(.Snippets(.Trash { id, key: line.row.key.clone() }))
+        }
+        _ => {
+            let asked = blast.texts.wants(s.all[at].text).arguments
+            if !asked.is_empty() { b.open_form(blanks_form(verb, line, s.all[at], asked, b.now)); return }
+            // Read before blast closes and forgets it.
+            b.write_snippet(verb, line, [], "")
+            if b.is_open() { b.apply(.Hotkey) }
+        }
+    }
+}
+
+pub fn Blast.new_snippet(mut b: Blast, name: str) { b.open_form(snippet_form("snippet.new", "New Snippet", [name.clone(), "", ""], .NewSnippet)) }
+
+/// `values` are its name, its keyword and its text.
+priv fn snippet_form(id: str, title: str, values: [str; 3], move purpose: Purpose) -> Filling {
+    let fields: Vec<blast.mac.panel.Field> = [
+        blast.mac.panel.Field { id: "name", title: "Name", value: values[0].clone(), hint: "What you will look for" }
+        blast.mac.panel.Field { id: "keyword", title: "Keyword", value: values[1].clone(), hint: "Optional, such as ;sig" }
+        blast.mac.panel.Field { id: "text", title: "Text", kind: .Area, value: values[2].clone(), hint: "{date}, {clipboard}, {cursor} and {argument name=\"To\"} are filled in" }
+    ]
+    // With a name already there, the text is what is left to write.
+    Filling { purpose: move purpose, form: blast.mac.panel.Form { id: id.clone(), title: title.clone(), fields: move fields, focus: if values[0].is_empty() { 0 } else { 2 }, buttons: [blast.mac.panel.Action { title: "Save", keys: "⌘↵" }] }, needed: [0, 2] }
+}
+
+/// Asks for the blanks alone, under the first lines of the text they go in.
+priv fn blanks_form(verb: blast.core.Verb, line: Line, k: blast.texts.Snippet, asked: Vec<blast.texts.Asked>, now: i64) -> Filling {
+    let (fields, needed): (Vec<blast.mac.panel.Field>, Vec<u64>) = ([], [])
+    for a in asked {
+        if a.options.is_empty() {
+            if a.fallback is .None { needed.push(fields.len()) }
+            fields.push(blast.mac.panel.Field { id: a.name.clone(), title: a.name.clone(), hint: a.fallback.clone() ?? "" })
+            continue
+        }
+        let first = a.options[0].clone()
+        fields.push(blast.mac.panel.Field { id: a.name.clone(), title: a.name.clone(), kind: .Choice, options: a.options.clone(), value: if a.fallback is .Some(f) && a.options.contains(f) { f.clone() } else { first } })
+    }
+    let (paste, copy) = (blast.mac.panel.Action { title: "Paste", keys: "↵" }, blast.mac.panel.Action { title: "Copy", keys: "↵" })
+    let buttons: Vec<blast.mac.panel.Action> = if verb == .Copy { [copy, blast.mac.panel.Action { keys: "⌘⇧V", ..paste }] } else { [paste, blast.mac.panel.Action { keys: "⌘⇧C", ..copy }] }
+    let given: Vec<(str, str)> = [(x.id.clone(), x.value.clone()) for x in fields if !x.value.is_empty()]
+    Filling { purpose: .Blanks { line: line.clone(), text: k.text.clone() }, form: blast.mac.panel.Form { id: "blanks:${line.row.key}", title: k.name.clone(), text: written_so_far(k.text, given, now), fields: move fields, buttons }, needed: move needed }
+}
+
+/// The first lines as they will be pasted. What is still open stands between marks, by its name.
+pub fn written_so_far(text: str, given: Vec<(str, str)>, now: i64) -> str {
+    let arguments = given.clone()
+    for a in blast.texts.wants(text).arguments { if a.fallback is .None && !arguments.any({ g => g.0 == a.name }) { arguments.push((a.name.clone(), "‹${a.name}›")) } }
+    let made = blast.texts.expand(text, blast.texts.Values { now: std.time.utc(std.time.Timestamp { ns: now }), clipboard: "‹clipboard›", selection: "‹selected text›", arguments })
+    let lines = made.text.trim().lines()
+    std.text.join(lines.slice(0, std.num.min(lines.len(), 4)), "\n")
+}
+
+/// Has a worker fill in the snippet of `line` and put it on the clipboard. blast is closed for the paste once
+/// that has worked, or at once when no form has to stay for it.
+pub fn Blast.write_snippet(mut b: Blast, verb: blast.core.Verb, line: Line, given: Vec<(str, str)>, form: str) {
+    let .Some(.Ok(s)) = b.snippets else { return }
+    let .Some(at) = s.find(id_of(line.row.key)) else { return }
+    let text = s.all[at].text.clone()
+    let selection: str = match b.seen { .Some(seen) => seen.context.selection.clone() ?? "", .None => "" }
+    b.expect(verb, line)
+    b.jobs.push(.Snippets(.Write { text, selection, given: given.clone(), paste: verb != .Copy, key: line.row.key.clone(), form: form.clone() }))
+}
+
+/// Presses the left arrow `n` times, to where a snippet wants the caret.
+pub fn go_back(n: u64) needs { blast.mac.clipboard.Keys } fails { blast.mac.clipboard.Trouble } {
+    for _ in 0..n { for down in [true, false] { blast.mac.clipboard.Keys.press(blast.mac.clipboard.Press { code: 123, down, flags: 0 })? } }
+}

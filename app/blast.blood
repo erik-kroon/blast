@@ -17,9 +17,14 @@ pub struct Blast {
     /// The person wants blast to end. It does once nothing is left to save.
     pub quitting: bool = false
     pub saving: u64 = 0
-    /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press.
+    /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press, and how
+    /// far the caret goes back after it.
     pub pasting: Option<str> = .None
+    pub step_back: u64 = 0
 
+    /// The form that is open, and those that were left with something in them.
+    pub form: Option<Filling> = .None
+    pub drafts: Vec<Filling> = []
     pub emoji: Option<blast.texts.Emojis> = .None
     pub emoji_asked: bool = false
     /// The pictures of the emoji, while their screen shows, the skin tone they were asked for in, and the rows
@@ -27,6 +32,7 @@ pub struct Blast {
     pub glyphs: Map<str, Option<blast.mac.base.Ref>>
     pub glyphs_asked: Option<blast.texts.Tone> = .None
     pub glyphs_for: blast.mac.panel.Density = .Roomy
+    pub snippets: Option<Result<blast.texts.Snippets, str>> = .None
 
     priv apps: Vec<blast.mac.apps.App> = []
     priv panes: Vec<blast.mac.apps.Pane> = []
@@ -92,7 +98,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.Recall, .List, .Reckon]
+    b.jobs = [.Recall, .List, .Reckon, .Snippets(.Read)]
     b
 }
 
@@ -114,6 +120,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         _ => {}
     }
     if b.told is .Some(_) && b.answer_trouble(input) { return true }
+    if b.form is .Some(_) { return b.hear_form(input) }
     if b.step_in_grid(input) is .Some(by) {
         b.said = ""
         b.apply(.Move { by })
@@ -177,6 +184,7 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
             .Show => b.opened()
             .Hide => b.closed()
             .Load { screen, query, turn } => {
+                b.leave_form()
                 b.page = b.fill(screen, query)
                 b.show_rows(turn)
             }
@@ -217,6 +225,8 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(.Look { opening })
     b.jobs.push(.Front { opening })
     b.jobs.push(.Tabs(.List { turn: opening }))
+    // Someone may have changed one in an editor.
+    b.jobs.push(.Snippets(.Read))
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
     if !b.news.is_empty() {
@@ -234,6 +244,8 @@ priv fn Blast.closed(mut b: Blast) {
     b.held = ""
     b.said = ""
     b.told = .None
+    b.form = .None
+    b.drafts = []
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
     b.tabs = []
     b.find.put(.Tab, [], .Private)
@@ -324,6 +336,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         }
         .Ready { key } => b.pasting = .Some(key)
         .Emoji(what) => b.land_emoji(move what)
+        .Snippets(what) => b.land_snippets(move what)
     }
 }
 
@@ -432,6 +445,12 @@ pub fn Blast.answer_again(mut b: Blast) {
     if b.state.phase is .Shown { picked, .. } && picked >= rows { b.apply(.Move { by: -1 }) }
 }
 
+/// Moves the pick to the row with `key`, if it shows.
+pub fn Blast.pick(mut b: Blast, key: str) {
+    let .Shown { picked, menu: .None, .. } = b.state.phase else { return }
+    if b.state.rows.find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() - picked.to_i64() }) }
+}
+
 /// Takes back that a worker was asked to do something to `key`.
 pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
     let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
@@ -454,7 +473,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
         .Key(.Return) | .Click { on: .Agree, .. } => {
             let .Some(told) = std.mem.take(mut b.told) else { return true }
             let line = match told.trouble.fix {
-                .Again => { b.press(told.line, told.verb); return true }
+                .Again | .Open => { b.press(told.line, told.verb); return true }
                 .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
                 .Automation => b.line_for(AUTOMATION)
                 .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
