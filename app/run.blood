@@ -302,13 +302,14 @@ priv fn serve_tabs(jobs: std.sync.Channel<blast.mac.browser.Job>, done: std.sync
     blast.mac.browser.work(jobs) { move d => hand_back(done, .Tabs(move d)) }
 }
 
-/// Tells the main thread each time the app folders change, until the watch ends,
-/// and when a new blast is among them.
-priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>, own: Option<Program>) needs { blast.mac.panel.Native, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Tells the main thread each time the apps are not as they were, until the watch ends, and when a new blast is among them.
+priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>, at: Place) needs { blast.mac.panel.Native, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let last = w.print
     while blast.mac.apps.next_change(w) is .Some(change) {
         if !(change is .Folders) { continue }
-        hand_back(done, .Moved)
-        if own is .Some(o) && was_replaced(o) { hand_back(done, .Replaced) }
+        let now = blast.mac.apps.folders_print(at.home)
+        if now != last { last = now; hand_back(done, .Moved) }
+        if at.own is .Some(o) && was_replaced(o) { hand_back(done, .Replaced) }
     }
 }
 
@@ -406,7 +407,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
         all.push_linear(fork { serve_hook(hooks, done, at) })
         all.push_linear(fork { serve_asked(files, done, at.folder) })
         all.push_linear(fork { serve_config(files, done, at.root) })
-        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done, at.own) }) }
+        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done, at) }) }
         r.hand_out(lanes)
         good = play_with_keepers(part, mut r, lanes, move keepers, done, at)
         lanes.close()

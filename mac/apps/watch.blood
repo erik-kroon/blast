@@ -13,7 +13,14 @@ pub enum Change {
 
 /// A watch that is running. Give it back to `stop_watch`.
 @derive(Copy)
-pub struct Watch { priv pipe: Pipe, priv stream: blast.mac.base.Ref, priv queue: blast.mac.base.Ref, priv observer: blast.mac.base.Ref }
+pub struct Watch {
+    priv pipe: Pipe
+    priv stream: blast.mac.base.Ref
+    priv queue: blast.mac.base.Ref
+    priv observer: blast.mac.base.Ref
+    /// The `folders_print` when the watch began.
+    pub print: u64 = 0
+}
 
 /// `FSEventStreamContext`
 @derive(Copy) @repr(C)
@@ -50,9 +57,37 @@ priv const ENDED: u32 = 3
 
 /// Starts watching the folders that `apps` and `panes` read, and the apps that come and go. Main
 /// thread: macOS reports apps there, while blast's event loop runs.
-pub fn start_watch(home: str) -> Watch needs { blast.mac.base.Cf, PlistSys, IconSys, WatchSys, std.os.Libc } fails { Refused } {
-    // What is in `/System` changes only with a restart.
-    watch_folders(["/Applications", "$home/Applications", "/Library/PreferencePanes", "$home/Library/PreferencePanes"])?
+pub fn start_watch(home: str) -> Watch needs { blast.mac.base.Cf, PlistSys, IconSys, WatchSys, std.os.Libc, std.sys.Fs } fails { Refused } {
+    let w = watch_folders(watched_folders(home))?
+    Watch { print: folders_print(home), ..w }
+}
+
+/// What is in `/System` changes only with a restart.
+priv fn watched_folders(home: str) -> Vec<str> { ["/Applications", "$home/Applications", "/Library/PreferencePanes", "$home/Library/PreferencePanes"] }
+
+/// One number for all that decides what `apps` and `panes` find in the watched folders. macOS reports a folder too when a
+/// program touched nothing but its attributes. On one Mac that was five times a minute, all day, and to list every app and draw
+/// its icon again takes 170 ms.
+pub fn folders_print(home: str) -> u64 needs { std.sys.Fs } { print_of(watched_folders(home), true) }
+
+priv fn print_of(folders: [str], deeper: bool) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    for folder in folders {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if e.name.starts_with(".") || !(e.kind is .Dir | .Symlink) { continue }
+            let path = "$folder/${e.name}"
+            if !e.name.ends_with(".app") && !e.name.ends_with(".prefPane") {
+                if deeper { all ^= print_of([path], false) }
+                continue
+            }
+            // Its own folder, what lies beside its description, and that.
+            for part in ["", "/Contents", "/Contents/Info.plist"] {
+                let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path$part")) else { continue }
+                all ^= std.hash.xxh64("$path$part ${s.inode} ${s.modified.ns} ${s.len}", 0)
+            }
+        }
+    }
+    all
 }
 
 priv fn watch_folders(folders: [str]) -> Watch needs { blast.mac.base.Cf, PlistSys, IconSys, WatchSys, std.os.Libc } fails { Refused } {
