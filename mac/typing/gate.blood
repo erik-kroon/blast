@@ -1,0 +1,77 @@
+/// The rule that keeps a replacement in order. Listening alone cannot do that, since a key that the person
+/// presses could fall between two of blast's. So for the few milliseconds of a replacement blast puts a gate
+/// into the keyboard's stream, at the point where macOS has already decided which app each key goes to. Three
+/// things follow each other through it:
+///
+/// 1. A fence. It passes the gate and reaches the listener, which has then heard every key before it and
+///    knows exactly what is in the text.
+/// 2. Keys of the person, if any. They pass, and the gate counts them.
+/// 3. The word to go. If the count is still 0 and it is on its way to the same app, the text is as the
+///    listener knows it. Every later key waits behind this one, so blast hands its own keys to that app first,
+///    and they arrive as one piece. If not, blast sends a new fence.
+///
+/// The gate drops no key of the person. The live gate and the stand-in in the tests both use this rule.
+namespace blast.mac.typing
+
+/// What comes through the gate.
+@derive(Copy, Eq)
+pub enum Sign {
+    Fence(u64)
+    Go(u64)
+    /// Something else that blast typed.
+    Own
+    /// A press of a key or a mouse button.
+    Person
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Pass
+    /// Hand over what is planned, and drop the word to go.
+    Type
+    /// Only drop the word to go.
+    Refuse
+}
+
+@derive(Copy, Eq)
+pub struct Gate {
+    /// The last fence that passed, and what the person pressed since.
+    pub fenced: u64 = 0
+    pub since: u64 = 0
+    /// The fence after which the plan was made, and the app it is for. 0 when there is none.
+    pub planned: u64 = 0
+    pub to: i32 = 0
+}
+
+/// `pid` is the app that macOS sends it to.
+pub fn Gate.step(mut g: Gate, sign: Sign, pid: i32) -> Act {
+    match sign {
+        .Fence(n) => { g.fenced = n; g.since = 0; .Pass }
+        .Person => { g.since += 1; .Pass }
+        .Own => .Pass
+        .Go(n) => {
+            let right = g.planned == n && g.fenced == n && g.since == 0 && g.to == pid
+            g.planned = 0
+            if right { .Type } else { .Refuse }
+        }
+    }
+}
+
+/// blast marks its own events with this in the field that macOS leaves to whoever makes one.
+priv const MARK: u64 = 0x424c_5354 << 32
+/// Which mark it is, above its number.
+priv const FENCE: u64 = 1
+priv const GO: u64 = 2
+priv const OWN: u64 = 3
+priv const NUMBER: u64 = (1 << 28) - 1
+
+fn mark_of(s: Sign) -> i64 {
+    let mark = match s { .Fence(n) => MARK | FENCE << 28 | n & NUMBER, .Go(n) => MARK | GO << 28 | n & NUMBER, .Own => MARK | OWN << 28, .Person => 0u64 }
+    mark.to_i64()
+}
+
+fn sign_of(mark: i64) -> Sign {
+    let m = mark.to_u64()
+    if m >> 32 != MARK >> 32 { return .Person }
+    match m >> 28 & 3 { FENCE => .Fence(m & NUMBER), GO => .Go(m & NUMBER), _ => .Own }
+}

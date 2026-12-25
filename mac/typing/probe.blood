@@ -1,0 +1,407 @@
+/// Checks this package against the real macOS:
+///
+///     blood build blast.mac.typing.probe.main -o build/typing-probe
+///     build/typing-probe          real layouts, events and callbacks inside this one program. It listens to no
+///                                 key, presses none, and needs no permission.
+///     build/typing-probe try      one minute of the real thing: type ;blast in any app. Only for the person at
+///     build/typing-probe paste    the Mac, since it hears keys as the finished blast will. It prints no key.
+///     build/typing-probe flow     how long a key takes to its app with blast listening, with blast stopped, and
+///                                 with neither. It sends 900 marks that apps ignore.
+///     build/typing-probe stuck    the worst case: blast hangs in the middle of a replacement. It holds the
+///                                 keyboard up for as long as macOS lets it, and at most three seconds.
+///
+/// All but the first need the Accessibility permission for the terminal, and never ask for it.
+namespace blast.mac.typing.probe
+
+@target(os: "macos")
+shareable extern service Stage {
+    fn sources(which: Option<blast.mac.base.Ref>, all: u8) -> Option<blast.mac.base.Ref> = "TISCreateInputSourceList"
+    @objc("count") fn count(list: blast.mac.base.Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
+    fn kind(event: blast.mac.base.Ref) -> u32 = "CGEventGetType"
+    fn units(event: blast.mac.base.Ref, most: u64, mut count: u64, @ptr mut out: [u16]) = "CGEventKeyboardGetUnicodeString"
+    fn clock(which: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+@derive(Copy) struct Report { failed: u64 = 0 }
+
+fn Report.check(mut r: Report, name: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    if !ok { r.failed += 1 }
+    say("${if ok { "PASS" } else { "FAIL" }}  $name${if detail == "" { "" } else { ": $detail" }}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")?; true } catch { std.sys.IoError { .. } => false } }
+
+fn figures(taken: Vec<u64>) -> str {
+    let times = taken.clone()
+    times.sort()
+    let n = times.len()
+    if n == 0 { return "none" }
+    fn_us(times[n / 2], times[n * 99 / 100], times[n - 1], n)
+}
+fn fn_us(median: u64, p99: u64, longest: u64, n: u64) -> str { "$n runs, median ${us(median)} µs, p99 ${us(p99)} µs, longest ${us(longest)} µs" }
+fn us(ns: u64) -> f64 { (ns / 10).to_f64() / 100.0 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let args = std.os.args()
+    let mode: str = if args.len() > 0 { args[0].clone() } else { "own" }
+    provide { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Permit.Live, Stage, std.tasks.PoolTasks } {
+        if mode == "own" { return own() }
+        if blast.mac.typing.ready() == .NotAllowed {
+            say("Not checked. Give this terminal the permission in System Settings, Privacy & Security, Accessibility, and run this again.")
+            return 1
+        }
+        match mode {
+            "try" => real(false)
+            "paste" => real(true)
+            "flow" => flow()
+            "stuck" => stuck()
+            "ear" => { serve(false, 60); 0 }
+            "gate" => hang()
+            _ => { say("typing-probe [own | try | paste | flow | stuck]"); 2 }
+        }
+    }
+}
+
+/// An installed layout by its ID. Nothing is picked or turned on.
+fn layout(id: str) -> blast.mac.typing.Layout needs { blast.mac.base.Cf, blast.mac.typing.Mac, Stage } {
+    let .Some(made) = Stage.sources(.None, 1) else { return blast.mac.typing.Layout {} }
+    let list = blast.mac.typing.Mac.autorelease(made)
+    for i in 0..Stage.count(list) {
+        let s = Stage.at(list, i)
+        if blast.mac.base.text_of(blast.mac.typing.Mac.property(s, blast.mac.typing.pooled("TISPropertyInputSourceID"))) == .Some(id.clone()) {
+            return blast.mac.typing.Layout { composes: false, table: blast.mac.typing.table_of(s) }
+        }
+    }
+    blast.mac.typing.Layout {}
+}
+
+/// What the keys with these codes type one after the other. 1000 and more is with ⇧, 2000 and more with ⌥.
+fn typed(l: blast.mac.typing.Layout, codes: str) -> str needs { blast.mac.typing.Keyboard } {
+    let (out, dead): (str, u32) = ("", 0)
+    for code in codes.split(" ") {
+        let c = std.num.parse_u64(code) ?? 0
+        let flags = (if c / 1000 & 1 != 0 { blast.mac.typing.SHIFT } else { 0 }) | (if c / 1000 & 2 != 0 { blast.mac.typing.OPTION } else { 0 })
+        let (text, now) = blast.mac.typing.Keyboard.letters(l, blast.mac.typing.Stroke { code: (c % 1000).to_u16(), flags, keyboard: 40, pid: 0 }, dead)
+        out.push(text)
+        dead = now
+    }
+    if dead != 0 { out.push("…") }
+    out
+}
+
+fn layouts(mut r: Report) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Stdio } {
+    for (id, codes, want) in [
+        // `;sig` where each layout has it.
+        ("US", "41 1 34 5", ";sig"), ("German", "1043 1 34 5", ";sig"), ("French", "43 1 34 5", ";sig"), ("Dvorak", "6 41 5 32", ";sig")
+        ("RussianWin", "1021 5 45 1", ";пты"), ("Greek", "12 1 34 5", ";σιγ")
+        // A dead key and a letter are one character. With a letter that takes no accent they are two.
+        ("German", "24 14 24 7", "é´x"), ("French", "33 14 33 49", "ê^"), ("Spanish-ISO", "39 0 1039 32", "áü"), ("USInternational-PC", "39 14 1039 34", "éï")
+        ("US", "2014 14 2045 45", "éñ"), ("German", "24 0 24", "á…")
+    ] {
+        let got = typed(layout("com.apple.keylayout.$id"), codes)
+        r.check("$id types $want", got == want, if got == want { "" } else { "it gave $got" })
+    }
+    for (id, want) in [("US", 9u16), ("German", 9), ("Dvorak", 47), ("DVORAK-QWERTYCMD", 9), ("French", 9), ("RussianWin", 9)] {
+        let got = blast.mac.typing.code_for("v", layout("com.apple.keylayout.$id")) ?? 999
+        r.check("⌘V has its key on $id", got == want, "$got")
+    }
+}
+
+/// Every layout on this Mac: whether reading its keys ever goes wrong, and how many have a ⌘V.
+fn every_layout(mut r: Report) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Stdio } {
+    let .Some(made) = Stage.sources(.None, 1) else { return }
+    let list = blast.mac.typing.Mac.autorelease(made)
+    let (seen, letters, still, paste): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..Stage.count(list) {
+        let l = blast.mac.typing.Layout { composes: false, table: blast.mac.typing.table_of(Stage.at(list, i)) }
+        if l.table.is_empty() { continue }
+        seen += 1
+        if typed(l, "0 1 2 3 34 1000 2000 3000").len() >= 5 { letters += 1 }
+        // The arrows, Home, End, both page keys, forward delete and F1: they end a keyword because they type
+        // nothing that can be seen.
+        let shown = false
+        for c in typed(l, "123 124 125 126 115 119 116 121 117 122").chars() { if c >= 0x20 && c != 0x7f { shown = true } }
+        if !shown { still += 1 }
+        if blast.mac.typing.code_for("v", l) is .Some(_) { paste += 1 }
+    }
+    r.check("every installed layout types letters", seen > 100 && letters == seen, "$letters of $seen, and $paste have a key for ⌘V")
+    r.check("no arrow or function key counts as text on any of them", still == seen, "$still of $seen")
+}
+
+/// The events that blast would post, read back. None is posted.
+fn events(mut r: Report) needs { blast.mac.base.Cf, blast.mac.typing.Mac, Stage, std.sys.Stdio } {
+    let source = blast.mac.typing.key_source()
+    let made = blast.mac.typing.events_for(source, [.Key { code: blast.mac.typing.DELETE, flags: 0 }, .Text("Grüße, 日本 😀"), .Key { code: 9, flags: blast.mac.typing.COMMAND }])
+    let read: Vec<str> = []
+    for e in made {
+        let (units, count) = ([0u16; 32], 0u64)
+        Stage.units(e, 32, mut count, mut units[0..32])
+        let text = std.utf16.utf16_to_utf8_lossy(units[0..count])
+        let own = blast.mac.typing.sign_of(blast.mac.typing.Mac.field(e, blast.mac.typing.USER_DATA)) == .Own
+        read.push("${Stage.kind(e)} ${blast.mac.typing.Mac.field(e, blast.mac.typing.CODE)} ${blast.mac.typing.Mac.flags(e) & blast.mac.typing.COMMAND != 0} $own${if text.len() > 1 { " $text" } else { "" }}")
+        blast.mac.base.Cf.release(e)
+    }
+    if source is .Some(s) { blast.mac.base.Cf.release(s) }
+    let want: Vec<str> = ["10 51 false true", "11 51 false true", "10 0 false true Grüße, 日本 😀", "11 0 false true Grüße, 日本 😀", "10 9 true true", "11 9 true true"]
+    r.check("events carry the key, the text and blast's mark", read == want, if read == want { "" } else { std.text.join(read, "; ") })
+}
+
+/// The callbacks, called the way macOS does, with events that go nowhere.
+fn callbacks(mut r: Report, ear: blast.mac.typing.Ear) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Stdio } {
+    let b = ear.box
+    let .Some(key) = blast.mac.typing.Mac.new_key(.None, 1, 1) else { return }
+    let (.Some(mark), .Some(go)) = (blast.mac.typing.new_mark(.Fence(5)), blast.mac.typing.new_mark(.Go(5))) else { return }
+    blast.mac.typing.Mac.set_flags(key, 0)
+    blast.mac.typing.put(b, blast.mac.typing.IN_FRONT, 77)
+    blast.mac.typing.heard(10, .Some(key), b)
+    r.check("a key for an app that may not be read is only counted", blast.mac.typing.Keyboard.next(.Some(0)) is .Unseen(77), "")
+    blast.mac.typing.Keyboard.look(77)
+    blast.mac.typing.heard(10, .Some(key), b)
+    r.check("a key for the app that may be read is read", blast.mac.typing.Keyboard.next(.Some(0)) is .Key(k) && k.code == 1 && k.pid == 77 && !k.again, "")
+    blast.mac.typing.heard(11, .Some(key), b)
+    blast.mac.typing.heard(1, .Some(key), b)
+    r.check("a release is nothing, and a click is a click", blast.mac.typing.Keyboard.next(.Some(0)) is .Click && blast.mac.typing.Keyboard.next(.Some(0)) is .Quiet, "")
+    blast.mac.typing.heard(blast.mac.typing.OFF_BY_TIMEOUT, .None, b)
+    r.check("being turned off is told", blast.mac.typing.Keyboard.next(.Some(0)) is .Lost, "")
+    // A fence, a key of the person, and the word to go. Nothing is planned, so nothing can be typed.
+    let passed = blast.mac.typing.lets_through(11, mark, b)
+    blast.mac.typing.heard(11, .Some(mark), b)
+    r.check("a fence passes the gate and is heard", passed && blast.mac.typing.Keyboard.next(.Some(0)) is .Fence { n: 5, pid: 77 }, "")
+    r.check("a key passes the gate", blast.mac.typing.lets_through(10, key, b), "")
+    let dropped = !blast.mac.typing.lets_through(11, go, b)
+    r.check("and the word to go behind it is dropped and refused", dropped && blast.mac.typing.Keyboard.next(.Some(0)) is .Crossed(5), "")
+    for _ in 0..80u64 { blast.mac.typing.heard(1, .Some(key), b) }
+    let clicks: u64 = 0
+    while blast.mac.typing.Keyboard.next(.Some(0)) is .Click { clicks += 1 }
+    r.check("when there is no more room, that is told too", clicks == 64, "")
+
+    // One key from macOS's call to the end of blast's work on it, with 500 keywords.
+    let many: Vec<str> = [";word$n" for n in 0..500u64]
+    let words = blast.mac.typing.Words.new(many)
+    let l = layout("com.apple.keylayout.US")
+    let (wall, work, callback): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let right: u64 = 0
+    for _ in 0..20_000u64 {
+        let (from, own) = (Stage.clock(8), Stage.clock(16))
+        blast.mac.typing.heard(10, .Some(key), b)
+        callback.push(Stage.clock(16) - own)
+        if blast.mac.typing.Keyboard.next(.Some(0)) is .Key(k) {
+            for c in blast.mac.typing.Keyboard.letters(l, k, 0).0.chars() { if c == 's' { right += 1 }; let _ = words.typed(c) }
+        }
+        work.push(Stage.clock(16) - own)
+        wall.push(Stage.clock(8) - from)
+    }
+    r.check("20,000 keys are each heard and read", right == 20_000, "")
+    say("      blast's own work for a key, on its own thread: ${figures(work)}; of that the callback: ${figures(callback)}")
+    say("      the same with waiting for a processor: ${figures(wall)}")
+    blast.mac.typing.put(b, blast.mac.typing.SINCE, 0)
+    let gate: Vec<u64> = []
+    for _ in 0..1_000u64 {
+        let own = Stage.clock(16)
+        for _ in 0..100u64 { let _ = blast.mac.typing.lets_through(10, key, b) }
+        gate.push((Stage.clock(16) - own) / 100)
+    }
+    r.check("the gate counted every key", blast.mac.typing.at(b, blast.mac.typing.SINCE) == 100_000, "")
+    say("      the gate's work for a key, while it is up: ${figures(gate)}, each the mean of 100 keys")
+    // What a replacement of 200 characters needs between the fence and the word to go.
+    let presses: Vec<blast.mac.typing.Press> = [.Text("twenty characters ab") for _ in 0..10u64]
+    let source = blast.mac.typing.key_source()
+    let plan: Vec<u64> = []
+    for _ in 0..2_000u64 {
+        let from = Stage.clock(16)
+        for e in blast.mac.typing.events_for(source, presses) { blast.mac.base.Cf.release(e) }
+        plan.push(Stage.clock(16) - from)
+    }
+    if source is .Some(s) { blast.mac.base.Cf.release(s) }
+    say("      making the events for 200 characters: ${figures(plan)}")
+    blast.mac.typing.Keyboard.look(0)
+    blast.mac.typing.put(b, blast.mac.typing.SINCE, 0)
+    blast.mac.typing.put(b, blast.mac.typing.FENCED, 0)
+    blast.mac.base.Cf.release(key)
+    blast.mac.base.Cf.release(mark)
+    blast.mac.base.Cf.release(go)
+}
+
+/// What comes down the line from the main thread, and from others.
+fn line(mut r: Report, ear: blast.mac.typing.Ear) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    r.check("the loop hears the line", blast.mac.typing.hear_line(ear), "")
+    let (layouts, fronts): (u64, u64) = (0, 0)
+    for _ in 0..2u64 {
+        match blast.mac.typing.Keyboard.next(.Some(std.sys.Clock.now() + 1_000_000_000)) {
+            .Layout(l) => if l == blast.mac.typing.current_layout() { layouts += 1 }
+            .Front(_) => fronts += 1
+            _ => {}
+        }
+    }
+    r.check("the layout in use arrives whole", layouts == 1, if fronts == 0 { "a sandbox hides which app is in front" } else { "" })
+    let times: Vec<u64> = []
+    let good = true
+    for _ in 0..200u64 {
+        let sent = std.sync.Atomic.new(0u64)
+        scope {
+            let other = fork {
+                let until = Stage.clock(8) + 1_000_000
+                while Stage.clock(8) < until {}
+                sent.store(Stage.clock(8), .Release)
+                blast.mac.typing.Keyboard.wake()
+            }
+            if !(blast.mac.typing.Keyboard.next(.Some(std.sys.Clock.now() + 1_000_000_000)) is .Woken) { good = false }
+            times.push(Stage.clock(8) - std.num.min(sent.load(.Acquire), Stage.clock(8)))
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+    r.check("another thread wakes it", good, figures(times))
+}
+
+fn own() -> u8 needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Permit, Stage, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let r = Report {}
+    say(blast.mac.typing.ready().says())
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Ok(ear) = (try blast.mac.typing.Ear.open()) else { say("FAIL  the listener's line could not be opened"); return 1 }
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        layouts(mut r)
+        every_layout(mut r)
+        events(mut r)
+        line(mut r, ear)
+        callbacks(mut r, ear)
+        blast.mac.typing.Keyboard.stop()
+    }
+    ear.close()
+    let mine: u64 = 0
+    for t in blast.mac.typing.tap_list() { if t.owner == blast.mac.typing.Mac.own_pid() { mine += 1 } }
+    r.check("this program made no event tap", mine == 0, "")
+    say(if r.failed == 0 { "all passed" } else { "${r.failed} failed" })
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+const TEXT: str = "Kind regards from blast"
+
+fn listen_for(jobs: std.sync.Channel<blast.mac.typing.Job>, ear: blast.mac.typing.Ear, paste: bool, told: std.sync.Channel<str>) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Permit, std.sys.Clock } {
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        blast.mac.typing.send(jobs, .Words([";blast"]))
+        let asked: u64 = 0
+        try {
+            blast.mac.typing.listen(jobs) { move h => match h {
+                .Typed { id, .. } => {
+                    asked = std.sys.Clock.now()
+                    blast.mac.typing.send(jobs, .Replace { id, with: if paste { .Paste } else { .Text(TEXT) }, back: 0 })
+                }
+                .Replaced { .. } => { let _ = told.try_send("PASS  replaced after ${us(std.sys.Clock.now() - asked)} µs") }
+                .Left { why, .. } => { let _ = told.try_send("      left alone: ${std.text.show(why)}") }
+            } }?
+        } catch { blast.mac.typing.NotAllowed {} => { let _ = told.try_send("FAIL  macOS does not let this program see keys") } }
+    }
+}
+
+/// Listens for `seconds` with a worker, while this thread does what blast's main thread does.
+fn serve(paste: bool, seconds: u64) needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Permit, Stage, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let .Ok(ear) = (try blast.mac.typing.Ear.open()) else { say("FAIL  the listener's line could not be opened"); return }
+    let jobs: std.sync.Channel<blast.mac.typing.Job> = std.sync.Channel.unbounded()
+    let told: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    scope {
+        let worker = fork { listen_for(jobs, ear, paste, told) }
+        let until = std.sys.Clock.now() + seconds * 1_000_000_000
+        while std.sys.Clock.now() < until {
+            let pool = blast.mac.base.Cf.push()
+            let _ = blast.mac.typing.Mac.run(blast.mac.typing.pooled("kCFRunLoopDefaultMode"), 0.1, 0)
+            blast.mac.base.Cf.pop(pool)
+            while told.try_recv() is .Ok(line) { say(line) }
+        }
+        for t in blast.mac.typing.tap_list() { if t.owner == blast.mac.typing.Mac.own_pid() { say("      macOS on blast's tap: it ${if t.options == 1 { "only listens" } else { "CAN HOLD KEYS" }}, usual delay ${t.usual} µs, longest ${t.longest} µs") } }
+        std.sync.Channel.close(jobs)
+        provide { blast.mac.typing.Keyboard.Live(ear) } { blast.mac.typing.Keyboard.wake() }
+        std.tasks.Task.join_ok(move worker)
+    }
+    ear.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move told)
+}
+
+fn real(paste: bool) -> u8 needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Permit, Stage, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    say(if paste { "Copy something first. Then type ;blast in any app: what you copied takes its place." } else { "Type ;blast in any app: \"$TEXT\" takes its place." })
+    say("Go on typing right behind it, click elsewhere right after it, and try a password field. One minute.")
+    serve(paste, 60)
+    0
+}
+
+/// How long marks take from the point where keys come in to a tap behind all others.
+fn transit(times: u64) -> Vec<u64> needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Clock } {
+    let out: Vec<u64> = []
+    for n in 1..times + 1 {
+        let from = Stage.clock(8)
+        if !blast.mac.typing.send_mark(.Fence(n)) { break }
+        while true {
+            match blast.mac.typing.Keyboard.next(.Some(std.sys.Clock.now() + 3_000_000_000)) {
+                .Fence { n: came, .. } => if came == n { out.push(Stage.clock(8) - from); break }
+                .Quiet => { out.push(Stage.clock(8) - from); break }
+                _ => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    out
+}
+
+fn flow() -> u8 needs { blast.mac.base.Cf, blast.mac.typing.Mac, Stage, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let .Ok(ear) = (try blast.mac.typing.Ear.open()) else { say("FAIL  the listener's line could not be opened"); return 1 }
+    defer ear.close()
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        if !blast.mac.typing.Keyboard.start() { say("FAIL  macOS does not let this program see keys"); return 1 }
+        defer blast.mac.typing.Keyboard.stop()
+        try { compare()? } catch { std.sys.IoError { .. } => { say("FAIL  the second program could not be started"); return 1 } }
+    }
+    0
+}
+
+/// The listener runs in a second program, so that only macOS stands between it and the marks.
+fn compare() needs { blast.mac.base.Cf, blast.mac.typing.Mac, blast.mac.typing.Keyboard, Stage, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let (without, with, stopped): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for _ in 0..3u64 {
+        without.append_move(transit(100))
+        let child = std.sys.spawn_io(std.sys.Command { args: ["ear"], ..std.sys.command(std.sys.Process.self_path()?) }, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        with.append_move(transit(100))
+        // `SIGSTOP`, to its own child: a program that is stuck.
+        if (try std.sys.Process.kill(child.pid().to_u64(), 17)).is_err() { say("FAIL  the second program could not be stopped"); return }
+        stopped.append_move(transit(100))
+    }
+    say("      without blast:       ${figures(without)}")
+    say("      with blast:          ${figures(with)}")
+    say("      with blast stopped:  ${figures(stopped)}")
+    without.sort()
+    with.sort()
+    let added = with[with.len() * 99 / 100].to_i64() - without[without.len() * 99 / 100].to_i64()
+    say("${if added < 100_000 { "PASS" } else { "FAIL" }}  added at the 99th percentile: ${added / 1000} µs, and the limit is 100 µs")
+}
+
+/// Raises the gate and then never looks at it again.
+fn hang() -> u8 needs { blast.mac.base.Cf, blast.mac.typing.Mac, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let .Ok(ear) = (try blast.mac.typing.Ear.open()) else { return 1 }
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        if !blast.mac.typing.Keyboard.start() || !blast.mac.typing.Keyboard.fence(1) { return 1 }
+        say("up")
+        std.sys.Clock.sleep(std.time.Duration { ns: 3_000_000_000 })
+    }
+    0
+}
+
+fn stuck() -> u8 needs { blast.mac.base.Cf, blast.mac.typing.Mac, Stage, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let .Ok(ear) = (try blast.mac.typing.Ear.open()) else { say("FAIL  the listener's line could not be opened"); return 1 }
+    defer ear.close()
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        if !blast.mac.typing.Keyboard.start() { say("FAIL  macOS does not let this program see keys"); return 1 }
+        defer blast.mac.typing.Keyboard.stop()
+        try {
+            let child = std.sys.spawn_io(std.sys.Command { args: ["gate"], ..std.sys.command(std.sys.Process.self_path()?) }, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move child)
+            let heard = std.bytes.Bytes.new()
+            let _ = child.read_stdout_within(mut heard, 5_000_000_000)?
+            let waits = transit(5)
+            say("      with blast stuck behind its own gate, the first key waits ${waits[0] / 1_000_000} ms, and the next four ${figures(waits.slice(1, waits.len()))}")
+        } catch { std.sys.IoError { .. } => { say("FAIL  the second program could not be started"); return 1 } }
+    }
+    0
+}

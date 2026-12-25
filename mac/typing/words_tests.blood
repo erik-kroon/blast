@@ -1,0 +1,110 @@
+namespace blast.mac.typing
+
+/// Types `text` and answers every keyword that was noticed, with where: `sig@4`. `<` is Delete, `|` is a
+/// moment without typing, and `^` is anything that makes blast forget.
+fn noticed(keywords: Vec<str>, text: str) -> str {
+    let w = Words.new(keywords)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for c in text.chars() {
+        at += 1
+        let got: Option<Match> = match c { '<' => { w.deleted(); .None }, '|' => w.quiet(), '^' => { w.forget(); .None }, _ => w.typed(c) }
+        if got is .Some(m) {
+            let after = w.last(m.after)
+            out.push("${keywords[m.word.to_u64()]}@$at${if after.is_empty() { "" } else { "+$after" }}")
+            w.forget()
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "a keyword is noticed as its last letter is typed, wherever it stands" {
+    assert noticed([";sig"], ";sig") == ";sig@4"
+    assert noticed([";sig"], "Dear all;sig") == ";sig@12"
+    assert noticed([";sig"], ";;sig ;sig") == ";sig@5 ;sig@10"
+    assert noticed([";sig"], ";si g ;SIG sig") == ""
+    assert noticed(["ß→é"], "ß→é") == "ß→é@3"
+    assert noticed([], "anything") == ""
+    assert noticed([""], "anything") == ""
+}
+
+test "a keyword of letters has to begin a word" {
+    assert noticed(["sig"], "design sig") == "sig@10"
+    assert noticed(["sig"], "sig") == "sig@3"
+    assert noticed(["sig"], "3sig ésig (sig") == "sig@14"
+    // Also when the letter before it is no longer kept.
+    assert noticed(["sig", "x"], "aaaaaasig") == ""
+}
+
+test "the longest keyword wins, and a shorter one waits for it" {
+    let both: Vec<str> = [";sig", ";sign"]
+    assert noticed(both, ";sign") == ";sign@5"
+    // Another letter, or a pause, says that the shorter one was meant. What came after it is told too.
+    assert noticed(both, ";sig ") == ";sig@5+ "
+    assert noticed(both, ";sig|") == ";sig@5"
+    assert noticed(both, ";sig^|") == ""
+    assert noticed([";s", ";sixty"], ";sixt!") == ";s@6+ixt!"
+    assert noticed([";s", ";sixty"], ";sixt|") == ";s@6+ixt"
+    assert noticed([";s", ";sixty"], ";sixty") == ";sixty@6"
+    // The end of one can be the start of another.
+    assert noticed([";ab", "b;c"], ";ab;c") == ";ab@3"
+    assert noticed(["b;c", ";c"], "b;c") == "b;c@3"
+}
+
+test "Delete takes back a letter, and a mended keyword is noticed" {
+    assert noticed([";sig"], ";sog<<ig") == ";sig@8"
+    assert noticed([";sig"], ";s<<<;sig") == ";sig@9"
+    // It is there again, but nobody typed its last letter just now.
+    assert noticed([";sig", ";signature"], ";signa<<|") == ";sig@9"
+    assert noticed([";sig", ";signature"], ";sig<|g") == ""
+}
+
+test "what is forgotten does not count" {
+    assert noticed([";sig"], ";si^g") == ""
+    assert noticed(["sig"], "de^sig") == "sig@6"
+}
+
+test "no more is kept than the longest keyword has, and it is written over" {
+    let w = Words.new(["ab", ";sig"])
+    for c in "a long secret text".chars() { let _ = w.typed(c) }
+    assert w.kept.len() == 4 && w.last(4) == "text" && w.last(99) == "text"
+    w.deleted()
+    assert w.last(99) == "tex" && w.kept[3] == 0
+    w.forget()
+    assert w.is_empty() && w.last(9) == "" && w.kept.len() == 4
+    for c in w.kept { assert c == 0 }
+}
+
+test "a keyword that Delete could not take away again is not used" {
+    for good in [";sig", "ö", "a", "日本", "😀"] { assert usable(good) }
+    for bad in ["", "two words", "tab\t", "line\n", "e\u{301}", "👩‍👩‍👧", "नि"] { assert !usable(bad) }
+    assert noticed(["e\u{301}", ";ok"], "e\u{301};ok") == ";ok@5"
+}
+
+/// Every text of up to seven letters over a small alphabet, against the rule said plainly: for each keyword
+/// typed to its end at a place where it may stand, the first is noticed.
+test "a single keyword is noticed exactly where it ends, for every short text" {
+    let letters: [std.text.Char; 3] = [';', 'a', 'b']
+    let texts: u64 = 0
+    for size in 1..8u64 {
+        let all: u64 = 1
+        for _ in 0..size { all *= 3 }
+        for n in 0..all {
+            let (text, left) = ("", n)
+            for _ in 0..size { std.text.push_scalar(mut text, letters[left % 3]); left = left / 3 }
+            texts += 1
+            for word in [";a", "ab", "a;a"] {
+                let w = Words.new([word.clone()])
+                let got: Option<u64> = .None
+                for i in 0..size { if got is .None && w.typed(std.text.Char(text.byte(i).to_u32())) is .Some(_) { got = .Some(i + 1) } }
+                let want: Option<u64> = .None
+                for end in word.len()..size + 1 {
+                    let from = end - word.len()
+                    if want is .None && text[from..end] == word && (word.starts_with(";") || from == 0 || text.byte(from - 1) == ';') { want = .Some(end) }
+                }
+                assert (text.clone(), word.clone(), got) == (text.clone(), word.clone(), want)
+            }
+        }
+    }
+    assert texts == 3_279
+}

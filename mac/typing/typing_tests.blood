@@ -1,0 +1,221 @@
+/// Noticing and replacing keywords, with a person who types, clicks and leaves at the worst moments.
+namespace blast.mac.typing
+
+fn after_typing(text: str) -> (str, Vec<str>) needs { Permit, Keyboard, Desk, std.sys.Clock } {
+    let m = run(mac(text), [";sig"], 0)
+    (m.apps[0].text.clone(), m.told.clone())
+}
+
+test "a keyword becomes its text, in the middle of typing" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        assert after_typing(";sig") == ("Kind regards", ["typed ;sig", "replaced"])
+        assert after_typing("Hi. ;sig, Ann") == ("Hi. Kind regards, Ann", ["typed ;sig", "replaced"])
+        assert after_typing(";sig ;sig") == ("Kind regards Kind regards", ["typed ;sig", "replaced", "typed ;sig", "replaced"])
+        assert after_typing(";sog<<ig") == ("Kind regards", ["typed ;sig", "replaced"])
+    }
+}
+
+test "what is typed before the text is there comes after it, in order" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        // The owner takes 250 ms and the person goes on at once: with letters, a mistake, and an accent.
+        for (more, want) in [("ab", "Kind regardsab"), ("ab<c", "Kind regardsac"), ("`e", "Kind regardsé"), ("`x", "Kind regards´x")] {
+            let m = run(mac(";sig$more"), [";sig", "longer"], 250 * MS)
+            assert (m.apps[0].text.clone(), m.told.clone()) == (want.clone(), ["typed ;sig", "replaced"])
+        }
+        // An accent that still waits for its letter cannot be moved, so everything stays as it is.
+        let m = run(mac(";sigx`e"), [";sig", "longer"], 250 * MS)
+        assert m.apps[0].text == ";sigxé" && m.told == ["typed ;sig", "left Why.Moved"]
+        // Neither can more letters than blast keeps.
+        let m = run(mac(";sigabcdefgh"), [";sig"], 700 * MS)
+        assert m.apps[0].text == ";sigabcdefgh" && m.told == ["typed ;sig", "left Why.Moved"]
+    }
+}
+
+test "the caret goes back into the text, and typing goes on there" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = run(FakeMac { back: 3, with: .Some(.Text("<b></b>!")), ..mac(";sigx") }, [";sig", "longer"], 150 * MS)
+        assert m.apps[0].text == "<b></xb>!" && m.told == ["typed ;sig", "replaced"]
+    }
+}
+
+test "a long or many-lined text is pasted, with the key that this keyboard has for it" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let text = "Kind regards,\nAnn\tBell"
+        let m = run(FakeMac { clipboard: text.clone(), with: .Some(.Paste), ..mac(";sigx") }, [";sig", "longer"], 150 * MS)
+        assert m.apps[0].text == "${text}x" && m.told == ["typed ;sig", "replaced"]
+        let m = run(FakeMac { with: .Some(.Text(text.clone())), ..mac(";sig") }, [";sig"], 0)
+        assert m.apps[0].text == ";sig" && m.told == ["typed ;sig", "left Why.Unfit"]
+        assert !can_type("a\nb") && !can_type("a\tb") && can_type("Grüße, 日本 😀") && can_type("") && !can_type(std.text.join(Vec.filled(201, "a"), ""))
+    }
+}
+
+test "a keyword is forgotten with everything that is not typing on" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        // Return, Tab, Escape, an arrow, a shortcut, a click, another app and back, another control, a pause.
+        for between in ["\n", "\t", "^", "{", "*", "@", "21", "}", "%"] {
+            let m = run(mac(";si${between}g"), [";sig"], 0)
+            assert (between.clone(), m.told.clone()) == (between.clone(), [])
+        }
+        // A key that is held can mean a list of accents.
+        let held = mac(";sig")
+        held.plan = [(500 * MS, Do.Letter(chr(";"))), (600 * MS, .Letter(chr("s"))), (700 * MS, .Letter(chr("i"))), (1_200 * MS, .Held(chr("i"))), (1_300 * MS, .Letter(chr("g")))]
+        assert run(held, [";sig"], 0).told == []
+    }
+}
+
+test "nothing is done when the app or its control changed before the text was ready" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        for (then, name) in [("2", "app"), ("}", "control"), ("~", "control, and it does not say so"), ("@", "click"), ("{", "arrow"), ("\n", "return"), ("*", "shortcut"), ("<<", "delete")] {
+            let m = run(mac("Hi ;sig$then"), [";sig"], 450 * MS)
+            let same = mac("")
+            same.apps[0].text = "Hi ;sig"
+            same.apps[0].caret = 7
+            for x in typed(then, 1) { same.act(x.1) }
+            assert (name.clone(), m.apps[0].all(), m.apps[1].all()) == (name.clone(), same.apps[0].all(), "")
+            assert m.told == ["typed ;sig", "left Why.Moved"]
+        }
+    }
+}
+
+test "no key is read in a password field, by any of the three ways to know one" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        // macOS keeps the keys to itself.
+        let m = mac(";sig;sig")
+        m.apps[0].password = true
+        let m = run(m, [";sig"], 0)
+        assert m.told == [] && m.apps[0].read == 0 && m.apps[0].text == ";sig;sig"
+        // An app that forgets to ask for that: its control says what it is.
+        let m = mac(";sig;sig")
+        m.apps[0].password = true
+        m.apps[0].careful = false
+        let m = run(m, [";sig"], 0)
+        assert m.told == [] && m.apps[0].read == 0 && m.apps[0].text == ";sig;sig"
+        // An app that does not say: blast does not guess.
+        let m = mac(";sig;sig")
+        m.apps[0].slow = 5_000 * MS
+        let m = run(m, [";sig"], 0)
+        assert m.told == [] && m.apps[0].read == 0
+    }
+}
+
+test "an app that hangs is asked at most once a second" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = mac(std.text.join(Vec.filled(100, "a"), ""))
+        m.apps[0].slow = 5_000 * MS
+        let m = run(m, [";sig"], 0)
+        // 100 keys in ten seconds.
+        assert m.apps[0].read == 0 && m.apps[0].asked >= 5 && m.apps[0].asked <= 13
+    }
+}
+
+test "keys are read again after a password field" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = mac("2;sig1;sig")
+        m.apps[1].password = true
+        let m = run(m, [";sig"], 0)
+        assert m.apps[1].read == 0 && m.apps[1].text == ";sig"
+        assert m.apps[0].text == "Kind regards" && m.told == ["typed ;sig", "replaced"]
+    }
+}
+
+test "text that an input method composes is left alone" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = run(FakeMac { composes: true, ..mac(";sig") }, [";sig"], 0)
+        assert m.told == [] && m.apps[0].read == 0 && m.apps[0].asked == 0
+        // Picking one in the middle of a keyword, and going back to letters.
+        let m = mac("")
+        m.plan = typed(";si", 100 * MS)
+        m.plan.push((1_000 * MS, .Composes(true)))
+        for x in typed("g;sig", 100 * MS) { m.plan.push((x.0 + 1_000 * MS, x.1)) }
+        m.plan.push((3_000 * MS, .Composes(false)))
+        for x in typed(";sig", 100 * MS) { m.plan.push((x.0 + 3_000 * MS, x.1)) }
+        let m = run(m, [";sig"], 0)
+        assert m.apps[0].text == ";sig;sigKind regards" && m.apps[0].read == 7
+        assert m.told == ["typed ;sig", "replaced"]
+    }
+}
+
+test "accents and other letters count as the character they become" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = run(mac("caf`e "), ["café"], 0)
+        assert m.apps[0].text == "Kind regards " && m.told == ["typed café", "replaced"]
+        let m = run(mac("б;подпись"), [";подпись"], 0)
+        assert m.apps[0].text == "бKind regards" && m.told == ["typed ;подпись", "replaced"]
+        // Delete takes back the accent and not the letter before it.
+        let m = run(mac(";s`<ig"), [";sig"], 0)
+        assert m.apps[0].text == "Kind regards"
+    }
+}
+
+test "of two keywords that begin alike the longer can be typed, and the shorter needs a moment" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let both: Vec<str> = [";sig", ";sign"]
+        assert run(mac(";sign"), both, 0).told == ["typed ;sign", "replaced"]
+        let m = run(mac(";sig"), both, 0)
+        assert m.told == ["typed ;sig", "replaced"] && m.apps[0].text == "Kind regards"
+        let m = run(mac(";sig!"), both, 0)
+        assert m.told == ["typed ;sig", "replaced"] && m.apps[0].text == "Kind regards!"
+    }
+}
+
+test "without the permission nothing starts, and only ask makes macOS ask" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        Desk.change { m => m = FakeMac { allowed: false, ..mac(";sig") } }
+        assert ready() == .NotAllowed
+        let ended = false
+        Desk.with_jobs { jobs => ended = try { listen(jobs) { move _ => () }?; false } catch { NotAllowed {} => true } }
+        assert ended
+        Desk.change { m => assert !m.started && m.prompts == 0 && m.heard.is_empty() }
+        ask()
+        Desk.change { m => assert m.prompts == 1; m.allowed = true }
+        assert ready() == .Yes
+        Desk.change { m => m.apps[0].password = true }
+        assert ready() == .SecureInput
+        // Closing the jobs ends it, and it was allowed to begin.
+        Desk.with_jobs { jobs =>
+            std.sync.Channel.close(jobs)
+            ended = try { listen(jobs) { move _ => () }?; false } catch { NotAllowed {} => true }
+        }
+        assert !ended
+        Desk.change { m => assert !m.started }
+    }
+}
+
+test "after macOS dropped keys, what was typed before does not count" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = mac("")
+        m.plan = typed(";si", 100 * MS)
+        m.plan.push((790 * MS, .Drop))
+        for x in typed("g;sig", 100 * MS) { m.plan.push((x.0 + 400 * MS, x.1)) }
+        let m = run(m, [";sig"], 0)
+        assert m.told == ["typed ;sig", "replaced"] && m.apps[0].text == ";sigKind regards"
+    }
+}

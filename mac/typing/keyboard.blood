@@ -1,0 +1,109 @@
+/// What this package asks macOS for, as two services. `Permit.Live` and `Keyboard.Live` are the real things.
+/// The tests stand in for them with a keyboard, a person who types at any moment, and apps with text fields.
+namespace blast.mac.typing
+
+/// One key going down in another app.
+@derive(Copy, Eq)
+pub struct Stroke {
+    /// Where the key sits, not its letter.
+    pub code: u16
+    /// `CGEventFlags`: what is held with it.
+    pub flags: u64 = 0
+    /// It is held down and repeats.
+    pub again: bool = false
+    /// `LMGetKbdType` of the keyboard it is on.
+    pub keyboard: u32 = 0
+    pub pid: i32
+}
+
+/// A keyboard layout.
+@derive(Eq)
+pub struct Layout {
+    /// An input method, such as Japanese or Chinese, makes text out of the keys. Then no key is read.
+    pub composes: bool = true
+    /// macOS's own table of what each key types.
+    pub table: Vec<u8> = []
+}
+
+/// The next thing that happened, in the order in which it did.
+pub enum Note {
+    /// Nothing did until the time was up.
+    Quiet
+    Key(Stroke)
+    /// A key went to the app with this process number, and was not read: `look` did not allow it.
+    Unseen(i32)
+    /// A key was pressed while an app had secure input on. It was not read.
+    Secret
+    Click
+    /// The app says that another control has the keyboard now.
+    Moved
+    /// The app with this process number came to the front.
+    Front(i32)
+    Layout(Layout)
+    /// `wake` was called.
+    Woken
+    /// The fence with this number came through, on its way to the app with this process number.
+    Fence { n: u64, pid: i32 }
+    /// Everything given to `go` was typed at once, right after the fence.
+    Went(u64)
+    /// The person pressed something between the fence and `go`, or another app has the keys now, so nothing
+    /// was typed.
+    Crossed(u64)
+    /// macOS turned the listening off for a while, so something may be missing before this.
+    Lost
+}
+
+/// Something for blast to press.
+@derive(Eq, Show)
+pub enum Press {
+    /// A key by its place, down and up, and what is held with it.
+    Key { code: u16, flags: u64 }
+    /// Up to 20 UTF-16 units that one key press types.
+    Text(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Focus {
+    /// Keys go to an ordinary control, or the app does not say which.
+    Open
+    /// They go to a password field, or to blast itself.
+    Closed
+    /// The app did not answer in time.
+    Silent
+}
+
+/// Any thread.
+pub shareable service Permit {
+    /// Whether macOS lets blast see and press keys. Never asks for it.
+    fn allowed() -> bool
+    /// Has macOS show its own question about it. Only for when the person asks for it.
+    fn ask()
+    /// Whether some app has secure input on, as every password field does. Nobody sees keys then.
+    fn secure() -> bool
+}
+
+/// All of it belongs to the one worker that runs `listen`, except `wake`. Every `wait` is in nanoseconds.
+pub shareable service Keyboard {
+    /// Begins to listen. False when macOS does not let blast see keys.
+    fn start() -> bool
+    fn stop()
+    /// Ends the wait in `next`. Any thread.
+    fn wake()
+    /// Waits for the next thing, until this time on the clock at most.
+    fn next(until: Option<u64>) -> Note
+    /// Lets `next` read the keys that go to this app, and no others. 0 is for none.
+    fn look(pid: i32)
+    /// Where that app's keys go, which `same` remembers.
+    fn focus(pid: i32, wait: u64) -> Focus
+    /// Whether they still go to the control of the last `focus`, and that one is open.
+    fn same(pid: i32, wait: u64) -> bool
+    /// What a key types after the dead key `dead`, and the dead key that is waiting now. 0 is for none.
+    fn letters(layout: Layout, key: Stroke, dead: u32) -> (str, u32)
+    /// Sends a mark through the keyboard's stream, behind every key pressed so far.
+    fn fence(n: u64) -> bool
+    /// Types all of `presses` in the app `pid`, at one point of the stream, if nothing was pressed since fence
+    /// `n` and the keys still go there.
+    fn go(n: u64, pid: i32, presses: [Press]) -> bool
+    /// Ends what `fence` began. After this, nothing given to `go` can still be typed.
+    fn lower()
+}

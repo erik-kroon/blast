@@ -1,0 +1,152 @@
+/// Noticing that a keyword was typed. Pure: it knows the last few characters and nothing about macOS.
+///
+/// It keeps as many characters as the longest keyword has, and writes over them when it forgets. Three rules:
+///
+/// - A keyword that begins with a letter or a digit has to begin a word, so `sig` stays quiet in `design`.
+///   One such as `;sig` works anywhere.
+/// - The longest keyword that fits wins.
+/// - While a longer keyword can still come of it, as `;sign` of `;sig`, the shorter one waits: for a letter
+///   that does not fit, or for a moment without typing.
+namespace blast.mac.typing
+
+/// What a forgotten character is written over with.
+priv const BLANK: std.text.Char = 0
+
+pub struct Words {
+    /// In the caller's order. One that cannot be used is empty and never matches.
+    priv words: Vec<Vec<std.text.Char>> = []
+    priv longest: u64 = 0
+    /// What was typed last is the first `count` of these. There are `longest`, and the others are blank.
+    priv kept: Vec<std.text.Char> = []
+    priv count: u64 = 0
+    /// Whether the character before `kept` was a letter or digit. The character itself is not kept.
+    priv inside: bool = false
+    priv waiting: Option<Match> = .None
+}
+
+/// A keyword that was typed.
+@derive(Copy, Eq)
+pub struct Match {
+    /// Its place in the list that `Words.new` got.
+    pub word: u32
+    pub letters: u64
+    /// How many of the characters that are kept were typed after it.
+    pub after: u64
+}
+
+/// Whether `keyword` can be noticed: one word, of characters that Delete takes away one by one.
+pub fn usable(keyword: str) -> bool {
+    let count: u64 = 0
+    for c in keyword.chars() {
+        if c <= 0x20 || c == 0x7f || c == 0xa0 { return false }
+        count += 1
+    }
+    // An accent of its own goes together with its letter, so one Delete too many would be pressed.
+    count > 0 && std.text.grapheme_count(keyword) == count
+}
+
+pub fn Words.new(keywords: [str]) -> Words {
+    let w = Words {}
+    for k in keywords {
+        let letters: Vec<std.text.Char> = []
+        if usable(k) { for c in k.chars() { letters.push(c) } }
+        w.longest = std.num.max(w.longest, letters.len())
+        w.words.push(move letters)
+    }
+    w.kept = Vec.filled(w.longest, BLANK)
+    w
+}
+
+/// One more character. Answers a keyword that it completed, or one that waited and cannot grow any more.
+pub fn Words.typed(mut w: Words, c: std.text.Char) -> Option<Match> {
+    if w.longest == 0 { return .None }
+    if w.count == w.longest {
+        w.inside = std.text.is_alphanumeric(w.kept[0])
+        for i in 1..w.count { w.kept[i - 1] = w.kept[i] }
+        w.count -= 1
+    }
+    w.kept[w.count] = c
+    w.count += 1
+    if w.waiting is .Some(m) { w.waiting = .Some(Match { after: m.after + 1, ..m }) }
+    let held: u64 = if w.waiting is .Some(m) { m.letters + m.after } else { 0 }
+    let best: Option<Match> = .None
+    // The longest start of a longer keyword that the text now ends with.
+    let open: u64 = 0
+    for i in 0..w.words.len() {
+        let word = w.words[i].view_of()
+        let least = if best is .Some(m) { m.letters + 1 } else { 1 }
+        if word.len() >= least && w.ends_with(word) { best = .Some(Match { word: i.to_u32(), letters: word.len(), after: 0 }) }
+        let n = std.num.min(w.count, word.len())
+        while n > open {
+            if n < word.len() && w.ends_with(word[..n]) { open = n; break }
+            n -= 1
+        }
+    }
+    // One that began before the waiting one ended, and covers it, takes its place.
+    if best is .Some(m) && m.letters >= held {
+        w.waiting = .None
+        if open < m.letters { return best }
+        w.waiting = best
+        return .None
+    }
+    if w.waiting is .Some(m) && open < held {
+        w.waiting = .None
+        return .Some(m)
+    }
+    if w.waiting is .None { best } else { .None }
+}
+
+/// One more character after a keyword that was noticed. It is only kept. False when there is no room.
+pub fn Words.add(mut w: Words, c: std.text.Char) -> bool {
+    if w.count == w.longest { return false }
+    w.kept[w.count] = c
+    w.count += 1
+    true
+}
+
+/// Forgets all but the last `count` characters.
+pub fn Words.keep_last(mut w: Words, count: u64) {
+    let from = w.count - std.num.min(count, w.count)
+    for i in 0..w.count { w.kept[i] = if from + i < w.count { w.kept[from + i] } else { BLANK } }
+    w.count -= from
+    w.inside = false
+    w.waiting = .None
+}
+
+/// Delete was pressed. What it leaves never counts as typed just now.
+pub fn Words.deleted(mut w: Words) {
+    if w.count == 0 { w.inside = false; return }
+    w.count -= 1
+    w.kept[w.count] = BLANK
+    w.waiting = if w.waiting is .Some(m) && m.after > 0 { .Some(Match { after: m.after - 1, ..m }) } else { .None }
+}
+
+/// Nothing was typed for a moment, so a keyword that waits is what was meant.
+pub fn Words.quiet(mut w: Words) -> Option<Match> { std.mem.replace(mut w.waiting, .None) }
+
+pub fn Words.is_waiting(w: Words) -> bool { w.waiting is .Some(_) }
+
+/// The last `count` characters that were typed.
+pub fn Words.last(w: Words, count: u64) -> str {
+    let out = ""
+    for c in w.kept.view_of()[w.count - std.num.min(count, w.count)..w.count] { std.text.push_scalar(mut out, c) }
+    out
+}
+
+pub fn Words.forget(mut w: Words) {
+    for i in 0..w.count { w.kept[i] = BLANK }
+    w.count = 0
+    w.inside = false
+    w.waiting = .None
+}
+
+pub fn Words.is_empty(w: Words) -> bool { w.count == 0 }
+
+/// Whether the text ends with `word`, and `word` begins where it may.
+priv fn Words.ends_with(w: Words, word: [std.text.Char]) -> bool {
+    if word.len() == 0 || word.len() > w.count { return false }
+    let from = w.count - word.len()
+    for i in 0..word.len() { if w.kept[from + i] != word[i] { return false } }
+    if !std.text.is_alphanumeric(word[0]) { return true }
+    if from == 0 { !w.inside } else { !std.text.is_alphanumeric(w.kept[from - 1]) }
+}

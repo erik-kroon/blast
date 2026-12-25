@@ -1,0 +1,66 @@
+namespace blast.mac.typing
+
+test "blast types only right behind its fence, in the app it meant" {
+    let ready = Gate { fenced: 7, since: 0, planned: 7, to: 5 }
+    for (g, n, pid, act) in [
+        (ready, 7u64, 5i32, Act.Type), (ready, 8, 5, .Refuse), (ready, 7, 6, .Refuse), (Gate { since: 1, ..ready }, 7, 5, .Refuse)
+        (Gate { fenced: 6, ..ready }, 7, 5, .Refuse), (Gate { planned: 0, ..ready }, 7, 5, .Refuse), (Gate {}, 7, 5, .Refuse)
+    ] { let own = g; assert own.step(.Go(n), pid) == act }
+    // The same word to go cannot come twice.
+    let g = ready
+    assert g.step(.Go(7), 5) == .Type && g.step(.Go(7), 5) == .Refuse
+}
+
+/// Every stream of up to six events, against the rule said plainly.
+test "no key of the person is ever dropped, or falls between the fence and what blast types" {
+    let signs: [Sign; 5] = [.Fence(1), .Fence(2), .Go(1), .Own, .Person]
+    let all: u64 = 5 * 5 * 5 * 5 * 5 * 5
+    let typed: u64 = 0
+    for n in 0..all {
+        let (g, left) = (Gate { planned: 1, to: 9 }, n)
+        // Whether nothing of the person came since fence 1, which must be the last fence.
+        let (clean, used) = (false, false)
+        for _ in 0..6u64 {
+            let sign = signs[left % 5]
+            left = left / 5
+            let act = g.step(sign, 9)
+            match sign {
+                .Fence(f) => clean = f == 1
+                .Person => { clean = false; assert act == .Pass }
+                .Own => assert act == .Pass
+                .Go(_) => { assert act == (if clean && !used { Act.Type } else { Act.Refuse }); used = true; if act == .Type { typed += 1 } }
+            }
+        }
+    }
+    assert typed > 1_000
+}
+
+test "a mark says what it is, and a real key has none" {
+    for s in [Sign.Fence(1), .Fence(268_435_455), .Go(1), .Go(77), .Own] { assert sign_of(mark_of(s)) == s }
+    for other in [0i64, 1, -1, 0x424c_5353_1000_0001] { assert sign_of(other) == .Person }
+}
+
+test "an input method composes, a layout and an input method's Latin mode do not" {
+    assert !composes("TISTypeKeyboardLayout", "")
+    assert !composes("TISTypeKeyboardInputMode", "com.apple.inputmethod.Roman")
+    for mode in ["com.apple.inputmethod.Japanese", "com.apple.inputmethod.SCIM.ITABC", "com.apple.inputmethod.Korean.2SetKorean", ""] { assert composes("TISTypeKeyboardInputMode", mode) }
+}
+
+test "keys mean what they do to the text" {
+    for (code, flags, again, want) in [
+        (0u16, 0u64, false, Meaning.Letters), (0, SHIFT | OPTION | CAPS, false, .Letters), (0, COMMAND, false, .Leave), (0, CONTROL, false, .Leave), (0, 0, true, .Break)
+        (DELETE, 0, false, .Delete), (DELETE, OPTION, false, .Break), (DELETE, COMMAND, false, .Leave), (DELETE, 0, true, .Break)
+        (RETURN, 0, false, .Leave), (ENTER, 0, false, .Leave), (TAB, SHIFT, false, .Leave), (ESCAPE, 0, false, .Leave)
+    ] { assert meaning(Stroke { code, flags, again, pid: 1 }) == want }
+}
+
+test "text is cut into key presses of 20 units, between characters" {
+    let whole = "0123456789012345678😀 then the rest, 日本語"
+    let parts = typing(whole)
+    let (joined, longest): (str, u64) = ("", 0)
+    for p in parts { if p is .Text(t) { joined.push(t); longest = std.num.max(longest, std.utf16.utf8_to_utf16(t).len()) } }
+    assert joined == whole && longest <= 20
+    // The emoji would have been cut in two.
+    assert parts[0] == .Text("0123456789012345678")
+    assert typing("") == []
+}

@@ -1,4 +1,333 @@
+/// Text expansion: noticing that a snippet's keyword was typed in any app, and putting the text in its place.
+///
+/// Nothing here runs until the person turns it on. Then:
+///
+/// 1. On the main thread, `Ear.open`. On a worker, `listen` with `Keyboard.Live(ear)`, which goes on until its
+///    `jobs` close or macOS takes the permission away. Each `listen` needs an `Ear` of its own.
+/// 2. `send` it the keywords. It tells `Heard.Typed` when one was typed.
+/// 3. Make the text, and `send` a `Job.Replace` with the same `id`. It tells `Replaced`, or `Left` when it
+///    changed nothing, because the person had gone on to something else.
+/// 4. Close `jobs`, `wake` it, and on the main thread `Ear.close` once `listen` has returned.
+///
+/// blast only listens, so it cannot hold up a key however slow it is. See `gate.blood` for the few
+/// milliseconds of a replacement, when it does more. It keeps the characters of the longest keyword and no
+/// others, in memory. It forgets them on a click, an arrow key, Return, Tab, Escape, a shortcut, a pause and a
+/// change of app or control. While an app has secure input on or a password field has the keyboard, it does
+/// not read which key was pressed. No failure here says what was typed.
+///
+/// The idea of a listening event tap is adapted from Blood Type (MIT, see `THIRD-PARTY.md`).
 namespace blast.mac.typing
 
-/// The unit of docs/plan.md that uses this package.
-pub const UNIT: str = "U18"
+pub enum Job {
+    /// The keywords to notice from now on, in place of the ones before. `usable` says which can be noticed.
+    Words(Vec<str>)
+    /// Puts something in the place of a keyword. `back` is how often to press the left arrow after it.
+    Replace { id: u64, with: With, back: u64 }
+}
+
+@derive(Eq)
+pub enum With {
+    /// Text to type. Only what `can_type` allows.
+    Text(str)
+    /// What the caller has put on the clipboard, pasted with ⌘V. The app may read it a moment after `Replaced`,
+    /// so it has to stay there a little longer.
+    Paste
+}
+
+@derive(Eq)
+pub enum Heard {
+    /// `keyword` was typed. `id` is for the `Job.Replace` that answers it.
+    Typed { id: u64, keyword: str }
+    Replaced { id: u64 }
+    /// Nothing was changed.
+    Left { id: u64, why: Why }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// The person typed on for long, clicked, moved, waited, or went to another app or control.
+    Moved
+    /// `can_type` does not allow the text.
+    Unfit
+    /// macOS did not take the keys.
+    Refused
+}
+
+/// Whether keywords can be noticed now.
+@derive(Copy, Eq, Show)
+pub enum Ready {
+    Yes
+    /// The person has not given blast the Accessibility permission. `ask` has macOS ask for it.
+    NotAllowed
+    /// Some app has secure input on, so macOS shows keys to nobody. A password field does this, and some
+    /// apps forget to turn it off.
+    SecureInput
+}
+
+pub fn Ready.says(r: Ready) -> str {
+    match r {
+        .Yes => "blast can expand keywords"
+        .NotAllowed => "To expand keywords, blast needs the Accessibility permission: System Settings, Privacy & Security, Accessibility"
+        .SecureInput => "An app has secure input on, for a password, so no other app can see keys right now"
+    }
+}
+
+/// Why listening ended, or did not begin.
+@derive(Copy, Eq, Show)
+pub struct NotAllowed {}
+
+/// Never asks for anything.
+pub fn ready() -> Ready needs { Permit } {
+    if !Permit.allowed() { .NotAllowed } else if Permit.secure() { .SecureInput } else { .Yes }
+}
+
+/// Has macOS ask the person for the permission. Nothing else in this package can.
+pub fn ask() needs { Permit } { Permit.ask() }
+
+/// The longest text to type key by key, in UTF-16 units.
+pub const TYPE_MOST: u64 = 200
+
+/// Whether `text` can be typed. A long one is better pasted, and Return and Tab do things in many apps, such
+/// as sending a message.
+pub fn can_type(text: str) -> bool {
+    for c in text.chars() { if c < 0x20 || c == 0x7f || c == 0x2028 || c == 0x2029 { return false } }
+    std.utf16.utf8_to_utf16(text).len() <= TYPE_MOST
+}
+
+/// Hands `listen` a job. Any thread. It never waits when `jobs` has no limit.
+pub fn send(jobs: std.sync.Channel<Job>, move job: Job) needs { Keyboard } {
+    let _ = jobs.try_send(move job)
+    Keyboard.wake()
+}
+
+/// How long a shorter keyword waits for the rest of a longer one.
+priv const SETTLE_NS: u64 = 600_000_000
+/// Typing with a longer pause than this is not one word.
+priv const PAUSE_NS: u64 = 5_000_000_000
+/// How long after a click or a key like Tab the keyboard has arrived where it goes.
+priv const SOON_NS: u64 = 30_000_000
+/// How long an app may take to say which control has the keyboard, and how long blast leaves one alone that
+/// did not say, or that said it is a password field.
+priv const ANSWER_NS: u64 = 100_000_000
+priv const LEAVE_NS: u64 = 1_000_000_000
+/// How long a replacement may take, and how often the person may type into it before blast lets it be.
+priv const SWAP_NS: u64 = 300_000_000
+priv const TRIES: u64 = 10
+
+/// A keyword that was noticed and not answered yet. What was typed after it is in `words`.
+@derive(Copy) priv struct Found { id: u64, letters: u64 }
+
+/// A replacement under way.
+priv struct Swap { n: u64, with: With, back: u64, tries: u64, until: u64 }
+
+priv struct Listener {
+    keywords: Vec<str> = []
+    words: Words = Words {}
+    layout: Layout = Layout {}
+    dead: u32 = 0
+    /// The app in front, and the one whose keys are read. 0 while there is none.
+    front: i32 = 0
+    open: i32 = 0
+    /// When to ask the front app which control has the keyboard.
+    check_at: Option<u64> = .None
+    /// Before this, a key that was not read is no reason to ask.
+    leave_until: u64 = 0
+    quiet_at: Option<u64> = .None
+    found: Option<Found> = .None
+    swap: Option<Swap> = .None
+    ids: u64 = 0
+    fences: u64 = 0
+    told: Vec<Heard> = []
+}
+
+/// Listens until `jobs` close. Give it a worker of its own.
+pub fn listen(jobs: std.sync.Channel<Job>, tell: (move Heard) -> () from { tell }) needs { Permit, Keyboard, std.sys.Clock } fails { NotAllowed } {
+    if !Permit.allowed() { fail NotAllowed {} }
+    defer Keyboard.stop()
+    if !Keyboard.start() { fail NotAllowed {} }
+    let l = Listener {}
+    loop {
+        while jobs.try_recv() is .Ok(job) { l.do_job(move job) }
+        for h in move std.mem.replace(mut l.told, []) { tell(move h) }
+        if jobs.is_closed() { l.forget(.Moved); break }
+        let note = Keyboard.next(l.until())
+        if note is .Lost && !Permit.allowed() { l.forget(.Refused); fail NotAllowed {} }
+        l.hear(move note)
+        l.keep_time()
+    }
+}
+
+/// When there is something to do even if nothing happens.
+priv fn Listener.until(l: Listener) -> Option<u64> {
+    let first: Option<u64> = .None
+    let swap_at: Option<u64> = if l.swap is .Some(s) { .Some(s.until) } else { .None }
+    for at in [l.check_at, l.quiet_at, swap_at] { if at is .Some(t) { first = .Some(std.num.min(t, first ?? t)) } }
+    first
+}
+
+priv fn Listener.do_job(mut l: Listener, move job: Job) needs { Keyboard, std.sys.Clock } {
+    match move job {
+        .Words(keywords) => {
+            l.forget(.Moved)
+            l.words = Words.new(keywords)
+            l.keywords = keywords
+        }
+        .Replace { id, with, back } => l.replace(id, move with, back)
+    }
+}
+
+/// Asks the app before the fence, where a slow answer holds up nobody.
+priv fn Listener.replace(mut l: Listener, id: u64, move with: With, back: u64) needs { Keyboard, std.sys.Clock } {
+    if !(l.found is .Some(f) && f.id == id) || l.swap is .Some(_) { l.told.push(.Left { id, why: .Moved }); return }
+    if with is .Text(t) && !can_type(t) {
+        l.told.push(.Left { id, why: .Unfit })
+        l.forget(.Unfit)
+        return
+    }
+    if !Keyboard.same(l.open, ANSWER_NS) {
+        l.told.push(.Left { id, why: .Moved })
+        l.forget(.Moved)
+        l.close(0)
+        return
+    }
+    l.fences += 1
+    l.swap = .Some(Swap { n: l.fences, with: move with, back, tries: 0, until: std.sys.Clock.now() + SWAP_NS })
+    if !Keyboard.fence(l.fences) { l.forget(.Refused) }
+}
+
+priv fn Listener.hear(mut l: Listener, move note: Note) needs { Keyboard, std.sys.Clock } {
+    match move note {
+        .Quiet | .Woken => {}
+        .Key(k) => l.key(k)
+        .Unseen(pid) => {
+            l.forget(.Moved)
+            l.front = pid
+            if l.check_at is .None && std.sys.Clock.now() >= l.leave_until { l.check() }
+        }
+        .Secret => { l.forget(.Moved); l.open = 0; Keyboard.look(0) }
+        .Click => { l.forget(.Moved); l.close(SOON_NS) }
+        // Keys wait for this thread during a replacement, and so nothing is asked of an app then.
+        .Moved => if l.open == 0 || l.swap is .Some(_) || !Keyboard.same(l.open, ANSWER_NS) { l.forget(.Moved); l.close(0) }
+        .Front(pid) => {
+            l.front = pid
+            if pid != l.open { l.forget(.Moved); l.close(SOON_NS) }
+        }
+        .Layout(layout) => {
+            l.forget(.Moved)
+            l.layout = layout
+            l.close(0)
+        }
+        .Lost => { l.forget(.Moved); l.close(0) }
+        .Fence { n, pid } => l.fenced(n, pid)
+        .Went(n) => if l.swap is .Some(s) && s.n == n {
+            Keyboard.lower()
+            l.swap = .None
+            if l.found is .Some(f) { l.told.push(.Replaced { id: f.id }) }
+            l.found = .None
+            l.forget(.Moved)
+        }
+        .Crossed(n) => l.crossed(n)
+    }
+}
+
+/// No key is read until the front app has said, `after` this long, that they go to an ordinary control.
+priv fn Listener.close(mut l: Listener, after: u64) needs { Keyboard, std.sys.Clock } {
+    l.open = 0
+    Keyboard.look(0)
+    l.leave_until = 0
+    l.check_at = if l.front == 0 || l.layout.composes { .None } else { .Some(std.sys.Clock.now() + after) }
+}
+
+priv fn Listener.check(mut l: Listener) needs { Keyboard, std.sys.Clock } {
+    l.check_at = .None
+    if l.front == 0 || l.layout.composes { return }
+    if Keyboard.focus(l.front, ANSWER_NS) == .Open {
+        l.open = l.front
+        Keyboard.look(l.open)
+    } else { l.leave_until = std.sys.Clock.now() + LEAVE_NS }
+}
+
+priv fn Listener.key(mut l: Listener, k: Stroke) needs { Keyboard, std.sys.Clock } {
+    match meaning(k) {
+        .Break => l.forget(.Moved)
+        .Leave => { l.forget(.Moved); l.close(SOON_NS) }
+        // Delete takes back a dead key that waits, and no letter.
+        .Delete => if l.dead != 0 { l.dead = 0 } else if l.found is .Some(_) && l.words.is_empty() { l.forget(.Moved) } else { l.words.deleted() }
+        .Letters => {
+            let (text, dead) = Keyboard.letters(l.layout, k, l.dead)
+            l.dead = dead
+            if text.is_empty() && dead == 0 { l.forget(.Moved) }
+            for c in text.chars() { if c < 0x20 || c == 0x7f { l.forget(.Moved) } else { l.letter(c) } }
+        }
+    }
+    let wait = if l.words.is_waiting() { SETTLE_NS } else { PAUSE_NS }
+    l.quiet_at = if l.words.is_empty() && l.found is .None && l.dead == 0 { .None } else { .Some(std.sys.Clock.now() + wait) }
+}
+
+priv fn Listener.letter(mut l: Listener, c: std.text.Char) needs { Keyboard } {
+    if l.found is .Some(_) {
+        // More than fits means that the person went on without the snippet.
+        if !l.words.add(c) { l.forget(.Moved) }
+    } else if l.words.typed(c) is .Some(m) { l.notice(m) }
+}
+
+priv fn Listener.notice(mut l: Listener, m: Match) {
+    l.ids += 1
+    l.found = .Some(Found { id: l.ids, letters: m.letters })
+    l.words.keep_last(m.after)
+    l.told.push(.Typed { id: l.ids, keyword: l.keywords[m.word.to_u64()].clone() })
+}
+
+/// What is due by now.
+priv fn Listener.keep_time(mut l: Listener) needs { Keyboard, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if l.swap is .Some(s) && now >= s.until { l.forget(.Refused) }
+    if l.check_at is .Some(t) && now >= t { l.check() }
+    if l.quiet_at is .Some(t) && now >= t {
+        if l.words.quiet() is .Some(m) {
+            l.notice(m)
+            l.quiet_at = .Some(now + PAUSE_NS)
+        } else { l.forget(.Moved) }
+    }
+}
+
+/// Drops everything that was typed. A replacement under way ends without changing anything, for this reason.
+priv fn Listener.forget(mut l: Listener, why: Why) needs { Keyboard } {
+    l.words.forget()
+    l.dead = 0
+    l.quiet_at = .None
+    if l.swap is .Some(_) {
+        Keyboard.lower()
+        if l.found is .Some(f) { l.told.push(.Left { id: f.id, why }) }
+    }
+    l.swap = .None
+    l.found = .None
+}
+
+/// The fence came through, so every key before it was heard, and `words` holds exactly what follows the
+/// keyword in the text.
+priv fn Listener.fenced(mut l: Listener, n: u64, pid: i32) needs { Keyboard } {
+    let (.Some(s), .Some(f)) = (l.swap.clone(), l.found) else { return }
+    if s.n != n { return }
+    // An accent that is not finished yet would end up on the wrong letter.
+    if pid != l.open || l.dead != 0 { l.forget(.Moved); return }
+    let after = l.words.last(l.words.longest)
+    let presses: Vec<Press> = [.Key { code: DELETE, flags: 0 } for _ in 0..f.letters + std.text.grapheme_count(after)]
+    match s.with {
+        .Text(t) => presses.append_move(typing(t))
+        .Paste => presses.push(.Key { code: code_for("v", l.layout) ?? USUAL_V, flags: COMMAND })
+    }
+    for _ in 0..s.back { presses.push(.Key { code: LEFT, flags: 0 }) }
+    presses.append_move(typing(after))
+    if !Keyboard.go(n, pid, presses) { l.forget(.Refused) }
+}
+
+/// The person pressed something meanwhile. By the next fence it is in `words` like any other key.
+priv fn Listener.crossed(mut l: Listener, n: u64) needs { Keyboard } {
+    let .Some(s) = l.swap.clone() else { return }
+    if s.n != n { return }
+    if s.tries + 1 == TRIES { l.forget(.Moved); return }
+    l.fences += 1
+    l.swap = .Some(Swap { n: l.fences, with: s.with.clone(), back: s.back, tries: s.tries + 1, until: s.until })
+    if !Keyboard.fence(l.fences) { l.forget(.Refused) }
+}
