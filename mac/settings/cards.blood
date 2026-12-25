@@ -12,6 +12,8 @@ priv struct Cut { across: u64, w: f64, h: f64, round: f64 }
 
 priv const THEMES: Cut = Cut { across: 3, w: 136.0, h: 92.0, round: 7.0 }
 priv const ICONS: Cut = Cut { across: 4, w: 60.0, h: 60.0, round: 16.0 }
+/// A row at its real size: a wide one made small would be too fine to tell the shapes apart.
+priv const STRIPS: Cut = Cut { across: 2, w: 216.0, h: 50.0, round: 9.0 }
 
 /// Between two cards, under a picture, and the height of a name.
 priv const APART: f64 = 8.0
@@ -24,7 +26,10 @@ priv fn place_in(id: str) -> Option<(str, u64)> {
     match at { .Some(n) => .Some((cut.before.clone(), n)), .None => .None }
 }
 
-priv fn cut_of(cards: [Card]) -> Cut { if cards.len() > 0 && cards[0].shows is .Icon(_) { ICONS } else { THEMES } }
+priv fn cut_of(cards: [Card]) -> Cut {
+    if cards.is_empty() { return THEMES }
+    match cards[0].shows { .Icon(_) => ICONS, .Row(_) => STRIPS, _ => THEMES }
+}
 
 /// A row that holds nothing but cards. Its detail goes under them.
 fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { Native } {
@@ -39,7 +44,6 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
     Ui.spoken(all, 1)
     Ui.says(all, ns(says))
     let class = Ui.find_class(c"BlastCard") ?? Ui.c_button()
-    let view = sample_view(sample)
     for i in 0..cards.len() {
         let c: view Card = cards[i]
         let place = rect((i % cut.across).to_f64() * (wide + APART), (i / cut.across).to_f64() * (tall + APART), wide, tall)
@@ -52,12 +56,7 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
         Ui.hugs(s, 1)
         // `NSLineBreakByTruncatingTail`.
         Ui.breaks(s, 4)
-        let made: Option<blast.mac.base.Ref> = match c.shows {
-            .Icon(name) => blast.mac.panel.bare_icon(blast.icon.named(name) ?? blast.icon.DEFAULT, (cut.w * 2.0).to_u32())
-            .Theme(theme) => blast.mac.panel.small_panel(view, theme, cut.w, cut.h)
-            .Mistake => blast.mac.panel.mistake_picture("Has a mistake", tint(.Warn, dark), tint(.Text, dark), cut.w, cut.h)
-        }
-        if made is .Some(picture) { b.pictures.push(CardPicture { id: "$id#$i", picture, round: cut.round, dark }) }
+        if picture_for(c, cut, sample, dark) is .Some(picture) { b.pictures.push(CardPicture { id: "$id#$i", picture, round: cut.round, dark }) }
         let heard = spoken(s)
         Ui.role(heard, ns("AXRadioButton"))
         Ui.says(heard, ns(if c.shows is .Mistake { "${c.name}, has a mistake" } else { c.name.clone() }))
@@ -100,17 +99,36 @@ priv fn chosen_color(dark: bool) -> blast.mac.panel.Color {
     t.focus ?? t.accent
 }
 
-/// Moves the check to the card at `at`, if it is not there.
-fn Window.choose_card(w: Window, b: Built, id: str, at: u64) needs { Native } {
-    for r in b.group.rows {
-        for c in r.controls {
-            let .Cards { id: own, cards, at: was, .. } = c else { continue }
-            if own != id || was == at { continue }
-            if was < cards.len() { show_card(b, id, was, cards[was].name, false, w.marked == "$id#$was") }
-            if at < cards.len() { show_card(b, id, at, cards[at].name, true, w.marked == "$id#$at") }
-            // Whoever comes back with the Tab key comes to the chosen one, unless they are among the cards now.
-            if !w.focused_id().starts_with("$id#") { w.stop_at("$id#$at") }
+/// Changes only the pictures that are other ones now, and moves the check to the card that is chosen now.
+fn Window.bring_cards_up_to_date(w: Window, mut b: Built, new: Control) needs { Native } {
+    let .Cards { id, cards, at, sample, .. } = new else { return }
+    let (was, shown, rows): (u64, Vec<Shows>, Sample) = match control_in(b.group, id) { .Some(.Cards { at: o, cards: c, sample: s, .. }) => (o, [x.shows.clone() for x in c], s.clone()), _ => return }
+    for i in 0..cards.len() {
+        let own = "$id#$i"
+        let other = shown[i] != cards[i].shows || rows != sample && cards[i].shows is .Theme(_) | .Row(_)
+        if other && b.pictures.find_index({ p => p.id == own }) is .Some(k) && picture_for(cards[i], cut_of(cards), sample, b.pictures[k].dark) is .Some(picture) {
+            blast.mac.base.Cf.release(b.pictures[k].picture)
+            b.pictures[k].picture = picture
         }
+        if other || (i == at) != (i == was) { show_card(b, id, i, cards[i].name, i == at, w.marked == own) }
+    }
+    // Whoever comes back with the Tab key comes to the chosen one, unless they are among the cards now.
+    if was != at && !w.focused_id().starts_with("$id#") { for p in b.parts { if p.id.starts_with("$id#") { Ui.refuse(p.ref, if p.id == "$id#$at" { 0 } else { 1 }) } } }
+}
+
+priv fn control_in(g: Group, id: str) -> Option<Control> {
+    for r in g.rows { for c in r.controls { if c.id() == id { return .Some(c.clone()) } } }
+    .None
+}
+
+/// The picture of a card without its frame and check. The caller releases it.
+priv fn picture_for(c: Card, cut: Cut, sample: Sample, dark: bool) -> Option<blast.mac.base.Ref> needs { Native } {
+    let view = sample_view(sample)
+    match c.shows {
+        .Icon(name) => blast.mac.panel.bare_icon(blast.icon.named(name) ?? blast.icon.DEFAULT, (cut.w * 2.0).to_u32())
+        .Theme(theme) => blast.mac.panel.small_panel(view, theme, cut.w, cut.h)
+        .Row(theme) => match view.item(0) { .Some(row) => blast.mac.panel.small_row(row, theme, cut.w, cut.h), .None => .None }
+        .Mistake => blast.mac.panel.mistake_picture("Has a mistake", tint(.Warn, dark), tint(.Text, dark), cut.w, cut.h)
     }
 }
 

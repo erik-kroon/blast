@@ -20,7 +20,8 @@ Erik settled these on 2026-12-25:
 - blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
 - blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
 - The settings window follows the agreed mockup, and rows start as Roomy.
-- blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Dots show only on the picked row: it is whole at its left and comes apart toward its right, at the same places in every row, whatever its width or words. One ink, dots of one size. There is no picture behind the rows. Red stands for blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
+- What a person may like differently is a setting, with a default that is good without it: the look first (the shape, strength and dots of the picked row, tiles, how much of the desktop shows), then what blast does (U26). Words stay readable whatever they choose.
+- blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Dots show only on the picked row: it is whole at its left and comes apart toward its right, at the same places in every row, whatever its width or words. One ink, dots of one size. The fade leans forward, as if the row moved. There is no picture behind the rows. Red stands for blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
 - Search includes the tabs open in Ardia.
 - T3 Code is built in as the first plugin: start agents, answer the ones that wait, and keep the Mac awake until they finish.
 - An agent can set up and extend blast through text files and the command line.
@@ -362,6 +363,22 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
 - [ ] Live: one of each, with the keyboard alone, with stand-ins
 - [ ] Perf: no key press waits for a script or a plugin
+
+### U26 Your own way
+
+- [ ] Needs: U24, U25
+- [ ] Edits: `app/`, `core/` for the order of actions
+- [ ] What Return does, for each kind: paste or only copy a clip, open a file or show it in Finder. The keys of the actions, like every other hotkey
+- [ ] What shows when blast opens: rows that are pinned to the top, how many suggestions, the selected text, waiting agents, each on or off and in the person's order
+- [ ] What search shows: which kinds, in which order, how many of each, and files among the results or only behind Tab
+- [ ] What comes when nothing is found: search the web with the engine they name, search files, or start an agent with the text
+- [ ] The window: how tall, where on the display, and the preview beside a list on or off for each screen
+- [ ] What asks first. What can be undone need not. What cannot always does
+- [ ] The commands of window positions and text formats that show: those with a hotkey or a past use, and the rest behind one row each, or all of them
+- [ ] Processes by CPU or by memory first. The person's own currency and units first in the calculator
+- [ ] Apps in which blast's hotkeys do nothing
+- [ ] Result: each has a default that nobody has to change, a row in Settings with a picture where one helps, a line in the settings file, and a place in `blast skill`. The pages stay short: what few people change is behind "More"
+- [ ] Unit: every setting changes what it says and nothing else, and a value that makes no sense is refused with its line
 
 ## Wave 3: the whole program
 

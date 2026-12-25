@@ -1,0 +1,72 @@
+/// What a person changes about a theme: that it does something, that nothing happens until it is set, and that
+/// every word can still be read.
+namespace blast
+
+priv const FLINT: str = "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#283457\"\nmuted = \"#7a83a8\"\nbackground = \"#1a1b26\"\nforeground = \"#c0caf5\"\n"
+
+priv fn all_themes() -> Vec<blast.mac.panel.Theme> {
+    [blast.mac.panel.DARK, blast.mac.panel.LIGHT, blast.mac.panel.PLAIN_DARK, blast.mac.panel.PLAIN_LIGHT, read_theme("flint.toml", FLINT).theme ?? blast.mac.panel.DARK]
+}
+
+test "until something is set, every theme stays as it is" {
+    for t in all_themes() { assert Taste {}.on(t) == t }
+}
+
+test "any theme can come apart in any shape, or in none" {
+    for t in all_themes() {
+        for (_, look, _) in ROWS {
+            let out = Taste { row: look }.on(t)
+            match look {
+                .Theme => assert out.burn == t.burn
+                .Flat => assert out.burn is .None && out.selection == t.selection
+                .Fades(fade) => assert out.burn is .Some(b) && b.fade == fade && (t.burn is .None || t.burn is .Some(c) && b.ink == c.ink)
+            }
+        }
+        assert Taste { tiles: .Colors }.on(t).plate is .None
+        assert Taste { row: .Fades(.Bow), dots: .Coarse }.on(t).burn is .Some(b) && b.dot == 4.0
+    }
+}
+
+test "stronger stands out more, and its words can be read" {
+    for t in all_themes() {
+        let ground = blast.mac.panel.Color { a: 1.0, ..t.background }
+        let last: f64 = 0.0
+        for (_, strength, _) in STRENGTHS {
+            let .Some(b) = Taste { row: .Fades(.Slant), strength }.on(t).burn else { assert false; return }
+            let ash = laid(b.ash, ground)
+            let ink = laid(b.ink, ash)
+            let clear = contrast(ink, ash)
+            assert clear >= last
+            last = clear
+            // A theme that is hard to read as it is gets no stronger, and Subtle leaves it alone.
+            if strength == .Subtle || b.ink == (match t.burn { .Some(own) => own.ink, .None => t.selection }) { continue }
+            for w in [t.foreground, t.selection_foreground ?? t.dark_foreground, t.red] { assert contrast(laid(w, ink), ink) >= 4.49 }
+        }
+    }
+}
+
+test "the desktop shows through more and more, but never so much that details can't be read" {
+    for t in all_themes() {
+        let last: f64 = 1.01
+        for glass in [Glass.Off, .Little, .Some, .Lots] {
+            let out = Taste { glass }.on(t)
+            assert out.background.a <= last && (glass != .Off || out.background.a == 1.0)
+            last = out.background.a
+        }
+    }
+    let lots = Taste { glass: .Lots }.on(blast.mac.panel.DARK)
+    for desk in [blast.mac.panel.rgb(0xffffff, 1.0), blast.mac.panel.rgb(0, 1.0)] { assert contrast(lots.dark_foreground, laid(lots.background, desk)) >= 4.5 }
+}
+
+test "the file, the window and blast agree on every look" {
+    let s = Settings.new()
+    for (name, words) in [("row", [w.0.clone() for w in ROWS]), ("row_strength", [w.0.clone() for w in STRENGTHS]), ("dots", [w.0.clone() for w in DOTS]), ("tiles", [w.0.clone() for w in TILES]), ("glass", [w.0.clone() for w in GLASSES])] {
+        assert s.get("look", name) == .Text(words[0].clone())
+        for w in words {
+            let (after, c) = read_all(Config { text: .Ok("[look]\n$name = \"$w\"\n"), themes: [] })
+            assert c.faults.is_empty() && after is .Some(q) && q.get("look", name) == .Text(w.clone())
+        }
+        let (_, bad) = read_all(Config { text: .Ok("[look]\n$name = \"sideways\"\n"), themes: [] })
+        assert bad.faults.len() == 1 && bad.faults[0].line == 2
+    }
+}
