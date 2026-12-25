@@ -61,7 +61,10 @@ priv fn host(f: blast.extend.Folders, helper: str) -> blast.extend.Host needs { 
 priv fn nowhere() -> blast.core.Context { blast.core.Context {} }
 
 priv fn go(mut h: blast.extend.Host, run: u64, id: str, name: str) -> Vec<blast.extend.PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    h.perform(.Run { run, plugin: id.clone(), name: name.clone(), input: blast.extend.Input {}, context: nowhere() })
+    let news = h.perform(.Run { run, plugin: id.clone(), name: name.clone(), input: blast.extend.Input {}, context: nowhere() })
+    // Nobody is here to say yes.
+    if news.any({ n => n is .Asks { .. } }) { news.append_move(h.perform(.Declined { plugin: id.clone() })) }
+    news
 }
 
 /// The news in a few words each, to compare.
@@ -82,6 +85,7 @@ priv fn brief(all: [blast.extend.PluginNews]) -> str {
             .Do { act, .. } => match act { .Open(t) => "open $t", .Copy(t) => "copy $t", .Paste(t) => "paste $t" }
             .On { title, awake, .. } => "on $title $awake"
             .Off { why, .. } => "off ${why ?? "-"}"
+            .Asks { permission, .. } => "asks $permission"
             .NotAllowed { permission, .. } => "not allowed $permission"
             .Refused { why, .. } => "refused $why"
             .Loaded { plugin } => "loaded ${plugin.id}"
@@ -139,7 +143,7 @@ priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Proce
     bad += expect("its commands are rows", blast.extend.plugin_rows(all)[0].0.row.key, "plugin:demo.list")
     bad += told("nothing is allowed at first", blast.extend.Grants.load(f, KEY).missing(all[0], []) == all[0].permissions, "")
     bad += expect("a list shows", brief(go(mut h, 1, "demo", "list")), "1 list 50 0")
-    bad += expect("a permission the person has not given is refused", brief(go(mut h, 2, "demo", "copy")), "not allowed copy; 2 failed Error: blast.copy is not allowed yet: allow \"copy\" for Demo in blast's settings\n    at <anonymous> (main.js:14:48)")
+    bad += expect("a permission the person has not given is refused", brief(go(mut h, 2, "demo", "copy")), "asks copy; not allowed copy; 2 failed Error: blast.copy is not allowed yet: allow \"copy\" for Demo in blast's settings\n    at <anonymous> (main.js:14:48)")
     allow(f, "demo")?
     let _ = h.perform(.Allowed { grants: blast.extend.Grants.load(f, KEY) })
     let asked = go(mut h, 3, "demo", "copy")
@@ -171,7 +175,7 @@ priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Proce
     let mine = "$root/echo"
     save_script(mine, "#!/bin/sh\necho mine\n", 493)?
     blast.extend.set_preference(f, "demo", "echo", mine)?
-    bad += told("another program is not started before the person allows it", brief(go(mut h, 18, "demo", "say")).starts_with("not allowed run:echo=$mine; 18 failed"), "")
+    bad += told("another program is not started before the person allows it", brief(go(mut h, 18, "demo", "say")).starts_with("asks run:echo=$mine; not allowed run:echo=$mine; 18 failed"), "")
     let asked_for = all[0].asks(blast.extend.read_preferences(f, all[0]))
     bad += expect("the settings window can say which one it is", blast.extend.permission_text(asked_for[2]), "Run the program $mine, which can do whatever you can do with it")
     allow(f, "demo")?
@@ -187,7 +191,7 @@ priv fn plugins(helper: str, root: str) -> u64 needs { std.sys.Fs, std.sys.Proce
     bad += expect("and runs", brief(go(mut h, 17, "demo", "list")), "17 list 3 0")
     std.sys.write_text("${f.plugins()}/demo/plugin.json", DEMO.replace("\"awake\"]", "\"awake\", \"paste\"]"))?
     let _ = h.perform(.Changed { plugin: "demo" })
-    bad += expect("a permission that is new is not covered", brief(h.perform(.Act { plugin: "demo", act: .Paste("x") })), "not allowed paste; refused this action is not allowed yet: allow \"paste\" for Demo in blast's settings")
+    bad += expect("a permission that is new is not covered", "${brief(h.perform(.Act { plugin: "demo", act: .Paste("x") }))}; ${brief(h.perform(.Declined { plugin: "demo" }))}", "asks paste; not allowed paste; refused this action is not allowed yet: allow \"paste\" for Demo in blast's settings")
 
     let _ = h.save()
 

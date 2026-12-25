@@ -144,12 +144,83 @@ test "a service without its permission is refused, and so is one that does not e
             let step = "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":1,\"service\":\"${c.0}\",\"args\":${c.1}}],\"done\":[],\"logs\":[]}}"
             let h = started(stand_in(t.path(), [READY, LOADED, step, "{\"Stepped\":{\"calls\":[],\"done\":[{\"run\":1,\"value\":null,\"error\":null}],\"logs\":[]}}"])?, Grants.none())
             let news = go_once(mut h)
+            assert news.any({ n => n is .Asks { .. } }) == c.2.ends_with("is not allowed yet")
+            if news.any({ n => n is .Asks { .. } }) { news = h.perform(.Declined { plugin: "demo" }) }
             assert !news.any({ n => n is .Do { .. } || n is .Start { .. } || n is .On { .. } })
             let said = answered(t.path())
             assert said.contains("\"ok\":false")
             assert said.contains(c.2)
             h.close()
         }
+    }
+}
+
+/// The helper's answer with these calls, and with what the run came to when it is over.
+priv fn stepped(calls: [(u64, str, str)], done: str = "") -> str {
+    let all: Vec<str> = []
+    for (id, service, args) in calls { all.push("{\"id\":$id,\"run\":1,\"service\":\"$service\",\"args\":$args}") }
+    "{\"Stepped\":{\"calls\":[${std.text.join(all, ",")}],\"done\":[${if done.is_empty() { "" } else { "{\"run\":1,\"value\":$done,\"error\":null}" }}],\"logs\":[]}}"
+}
+
+test "what the person has not allowed waits for their answer, and they are asked once for each run" {
+    provide { Real } {
+        for yes in [true, false] {
+            let t = std.test.TempDir.with_prefix("blast")?
+            defer std.test.TempDir.close_quiet(move t)
+            // Two things at once that are not allowed, and a third after the answer.
+            let both = stepped([(1u64, "paste", "[\"x\"]"), (2, "turnOn", "[{\"title\":\"T\",\"run\":\"go\"}]")])
+            let f = stand_in(t.path(), [READY, LOADED, both, stepped([]), stepped([(3u64, "paste", "[\"y\"]")]), stepped([], "null")])?
+            let h = started(f, Grants.none())
+            let news = go_once(mut h)
+            assert news.len() == 1 && news[0] is .Asks { run: 1, permission, all, .. } && permission == "paste"
+            assert news[0] is .Asks { all, .. } && all == [Permission { asks: "paste", text: permission_text("paste"), allowed: false }, Permission { asks: "background", text: permission_text("background"), allowed: false }]
+            assert h.wanted().is_empty() && h.tick_in_ms() is .None
+            // Settings that change for another plugin are no answer.
+            let other = Grants { given: [Grant { plugin: "other", permissions: ["copy"] }] }
+            assert h.perform(.Allowed { grants: other }).is_empty()
+            let after = if yes { h.perform(.Allowed { grants: Grants { given: [Grant { plugin: "demo", permissions: ["background"] }] } }) } else { h.perform(.Declined { plugin: "demo" }) }
+            assert after.any({ n => n is .On { .. } }) == yes
+            assert !after.any({ n => n is .Do { .. } || n is .Asks { .. } }) && after.any({ n => n is .NotAllowed { permission, .. } && permission == "paste" })
+            h.close()
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("${t.path()}/ask3")?).contains("blast.paste is not allowed yet")
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("${t.path()}/ask4")?).contains(if yes { "\"ok\":true" } else { "blast.turnOn is not allowed yet" })
+        }
+    }
+}
+
+test "a picked action waits for a yes too, and is done after it" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = started(stand_in(t.path(), [READY, LOADED, stepped([], "null")])?, Grants.none())
+        let _ = go_once(mut h)
+        assert h.perform(.Act { plugin: "demo", act: .Paste("x") })[0] is .Asks { run: 0, .. }
+        assert h.perform(.Allowed { grants: Grants { given: [Grant { plugin: "demo", permissions: ["paste"] }] } })[0] is .Do { ticket: 0, act: .Paste("x"), .. }
+        let _ = h.perform(.Allowed { grants: Grants.none() })
+        assert h.perform(.Act { plugin: "demo", act: .Paste("x") })[0] is .Asks { .. }
+        let no = h.perform(.Declined { plugin: "demo" })
+        assert no.any({ n => n is .Refused { why, .. } && why.starts_with("this action is not allowed yet") }) && !no.any({ n => n is .Do { .. } })
+        // What plugin.json does not list is nothing to ask about.
+        assert h.perform(.Act { plugin: "demo", act: .Copy("x") })[0] is .Refused { .. }
+        h.close()
+    }
+}
+
+test "a plugin that comes with blast is found, and the person's own copy goes before it" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = stand_in(t.path(), [])?
+        f.shipped = "${t.path()}/shipped"
+        for (id, name) in [("demo", "Theirs"), ("extra", "Extra")] {
+            std.sys.Fs.make_dir_all("${f.shipped}/$id")?
+            std.sys.write_text("${f.shipped}/$id/plugin.json", MANIFEST.replace("Demo", name))?
+            std.sys.write_text("${f.shipped}/$id/main.js", "exports.go = 1;")?
+        }
+        assert [p.name.clone() for p in all_plugins(f).0] == ["Demo", "Extra"] && all_plugins(f).1.is_empty()
+        assert f.plugin("demo") == "${f.plugins()}/demo" && f.plugin("extra") == "${f.shipped}/extra"
+        std.sys.Fs.remove_tree("${f.plugins()}/demo")?
+        assert [p.name.clone() for p in all_plugins(f).0] == ["Theirs", "Extra"]
     }
 }
 
