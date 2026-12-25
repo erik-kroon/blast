@@ -1,0 +1,93 @@
+/// Finding emoji the way people ask for them.
+namespace blast.texts
+
+priv fn first(e: Emojis, query: str) -> str { if e.search(query).get_view(0) is .Some(h) { e.glyph(h.at) } else { "" } }
+
+test "emoji are found by name and by the words people use" {
+    provide { std.sys.MemFs } {
+        let e = Emojis.open("/recent", .Default)
+        let cases: [(str, str); 23] = [
+            ("fire", "🔥"), ("red heart", "❤️"), ("heart", "❤️"), ("thumbs up", "👍"), ("+1", "👍"), ("automobile", "🚗"), ("car auto", "🚗")
+            ("sweden", "🇸🇪"), ("flag sweden", "🇸🇪"), ("pinata", "🪅"), ("PIÑATA", "🪅"), (":fire:", "🔥"), ("thumbs_up", "👍"), ("twelve oclock", "🕛"), ("twelve o’clock", "🕛")
+            ("rolling laughing", "🤣"), ("trombone", "🪊"), ("command", "⌘"), ("right-pointing arrow", "→"), ("euro", "€"), ("em dash", "—"), ("🔥", "🔥"), ("  rocket ", "🚀")
+        ]
+        for c in cases { assert "${c.0} ${first(e, c.0)}" == "${c.0} ${c.1}" }
+        assert e.search("qzxqzx").is_empty()
+    }
+}
+
+test "every hit is a match, and a whole word beats a part of one" {
+    provide { std.sys.MemFs } {
+        let e = Emojis.open("/recent", .Default)
+        let hits = e.search("cat")
+        assert e.name(hits[0].at) == "cat"
+        let names = [e.name(h.at) for h in hits]
+        assert names.contains("grinning cat")
+        assert !names.contains("dog")
+        for i in 1..hits.len() { assert hits[i - 1].score >= hits[i].score }
+        // Letters in order still find something when no word matches.
+        assert !e.search("rckt").is_empty()
+    }
+}
+
+test "every emoji has a name, a group and a key that finds it, and is found by its own name" {
+    provide { std.sys.MemFs } {
+        let e = Emojis.open("/recent", .Default)
+        assert e.len() == 2247
+        for i in 0..e.len() {
+            let at = i.to_u32()
+            assert !e.name(at).is_empty()
+            assert !e.group(at).is_empty()
+        }
+        for i in 0..e.len() / 10 {
+            let at = (i * 10).to_u32()
+            let id: str = e.row(at).key["emoji:".len()..]
+            assert e.find(id) == Option<u32>.Some(at)
+            let own = false
+            for h in e.search(e.name(at)) { if h.at == at { own = true } }
+            assert "${e.name(at)} ${own}" == "${e.name(at)} true"
+        }
+        assert e.row(e.find("❤️") ?? 0) == blast.core.Row { kind: .Emoji, key: "emoji:❤️", title: "Red heart", detail: "Smileys & Emotion", side: "❤️" }
+    }
+}
+
+test "skin tones" {
+    provide { std.sys.MemFs } {
+        let e = Emojis.open("/recent", .MediumDark)
+        let cases: [(str, str); 8] = [
+            ("👍", "👍🏾"), ("✌️", "✌🏾"), ("🕵️‍♀️", "🕵🏾‍♀️"), ("🧑‍🤝‍🧑", "🧑🏾‍🤝‍🧑🏾"), ("👩‍❤️‍👨", "👩🏾‍❤️‍👨🏾"), ("🏃‍♀️‍➡️", "🏃🏾‍♀️‍➡️")
+            // These have none.
+            ("🔥", "🔥"), ("👨‍👩‍👦", "👨‍👩‍👦")
+        ]
+        for c in cases { assert e.glyph(e.find(c.0) ?? 0) == c.1 }
+        // The key stays the same whatever the tone.
+        assert e.row(e.find("👍") ?? 0).key == "emoji:👍"
+        e.tone = .Default
+        assert e.glyph(e.find("👍") ?? 0) == "👍"
+        for t in TONES { assert t.name().len() > 0 }
+    }
+}
+
+test "the ones used last come first, now and after a restart" {
+    provide { std.sys.MemFs } {
+        let e = Emojis.open("/blast/recent", .Default)
+        assert e.glyph(e.search("")[0].at) == "😀"
+        for g in ["🔥", "💙", "🔥"] { e.used(e.find(g) ?? 0)? }
+        let again = Emojis.open("/blast/recent", .Default)
+        for x in [e.clone(), again] {
+            let all = x.search("")
+            assert all.len() == x.len()
+            assert x.glyph(all[0].at) == "🔥"
+            assert x.glyph(all[1].at) == "💙"
+            assert x.glyph(all[2].at) == "😀"
+            // As good a match as the others, and used before them.
+            assert first(x, "heart") == "💙"
+        }
+        assert std.sys.Fs.read_text("/blast/recent")? == "🔥\n💙\n"
+        for i in 0..40 { e.used(i.to_u32())? }
+        assert std.sys.Fs.read_text("/blast/recent")?.lines().len() == 16
+        // A file someone broke is no trouble.
+        std.sys.write_text("/blast/recent", "nonsense\n\n🔥\n🔥\n")?
+        assert Emojis.open("/blast/recent", .Default).glyph(Emojis.open("/blast/recent", .Default).search("")[0].at) == "🔥"
+    }
+}

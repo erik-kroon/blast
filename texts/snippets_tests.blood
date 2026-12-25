@@ -1,0 +1,87 @@
+/// Snippets as files that people edit too.
+namespace blast.texts
+
+test "a snippet is a text file, and comes back as it was" {
+    provide { std.sys.MemFs } {
+        let s = Snippets.open("/texts/snippets")
+        assert s.all.is_empty()
+        let at = s.add(" Email sign-off ", ";sig", "Kind regards,\n{cursor}\n")?
+        assert std.sys.Fs.read_text("/texts/snippets/Email sign-off.txt")? == "---\nname: Email sign-off\nkeyword: ;sig\n---\nKind regards,\n{cursor}\n\n"
+        assert s.all[at].name == "Email sign-off"
+        assert s.all[at].keyword == ";sig"
+        assert s.all[at].text == "Kind regards,\n{cursor}\n"
+        let again = Snippets.open("/texts/snippets")
+        assert again.all[0].text == "Kind regards,\n{cursor}\n"
+        assert again.row(0) == blast.core.Row { kind: .Snippet, key: "snippet:Email sign-off.txt", title: "Email sign-off", detail: "Kind regards,", side: ";sig" }
+        assert again.find("Email sign-off.txt") == Option<u32>.Some(0)
+    }
+}
+
+test "files a person wrote by hand" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/Address.txt", "1 High Street\nLondon\n")?
+        std.sys.write_text("/s/dash.md", "---\nkeyword: ;;\nauthor: me\n---\n---\nnot the top\n---")?
+        std.sys.write_text("/s/open.txt", "---\nname: never closed\n")?
+        std.sys.write_text("/s/windows.txt", "---\r\nname: From Windows\r\n---\r\none\r\ntwo\r\n")?
+        std.sys.write_text("/s/picture.png", "no")?
+        std.sys.write_text("/s/.hidden.txt", "no")?
+        std.sys.Fs.write("/s/broken.txt", [0xFF, 0xFE, 0x00])?
+        let s = Snippets.open("/s")
+        let names = std.text.join([x.name.clone() for x in s.all], ", ")
+        assert names == "Address, dash, From Windows, open"
+        assert s.all[0].text == "1 High Street\nLondon"
+        assert s.all[1].keyword == ";;"
+        assert s.all[1].text == "---\nnot the top\n---"
+        assert s.all[2].text == "one\r\ntwo"
+        assert s.all[3].text == "---\nname: never closed"
+        // A change keeps the lines blast doesn't know.
+        let at = s.change(1, "Dashes", ";;", "-----")?
+        assert s.all[at].name == "Dashes"
+        assert std.sys.Fs.read_text("/s/dash.md")? == "---\nname: Dashes\nkeyword: ;;\nauthor: me\n---\n-----\n"
+    }
+}
+
+test "a snippet someone else changed is kept, and so is this version" {
+    provide { std.sys.MemFs } {
+        let s = Snippets.open("/s")
+        let at = s.add("Greeting", ";hi", "Hello")?
+        std.sys.write_text("/s/Greeting.txt", "Hej!\n")?
+        let now = s.change(at, "Greeting", ";hi", "Good day")?
+        assert s.all[now].text == "Good day"
+        assert std.sys.Fs.read_text("/s/Greeting.txt")? == "Hej!\n"
+        assert s.all.len() == 2
+    }
+}
+
+test "a snippet with a mistake is refused, in words" {
+    provide { std.sys.MemFs } {
+        let s = Snippets.open("/s")
+        s.add("One", ";a", "text")?
+        let cases: [(str, str, str, str); 5] = [
+            ("", "", "text", "Give the snippet a name."), ("Two", "", " \n", "Give the snippet some text."), ("Two", ";a b", "text", "A keyword is one word of at most 64 letters.")
+            ("Two", ";a", "text", "“One” already uses ;a."), ("Two\nlines", "", "text", "A name is one line.")
+        ]
+        for c in cases {
+            let why = try { let _ = s.add(c.0, c.1, c.2)?; "" } catch { BadSnippet { why } => why, _ => ? }
+            assert why == c.3
+        }
+        assert s.all.len() == 1
+        // Its own keyword is no clash.
+        s.change(0, "One", ";a", "other")?
+        assert s.all[0].text == "other"
+    }
+}
+
+test "snippets are found by name, by keyword and by what they say" {
+    provide { std.sys.MemFs } {
+        let s = Snippets.open("/s")
+        s.add("Email sign-off", ";sig", "Kind regards")?
+        s.add("Home address", ";home", "1 High Street, Örebro")?
+        assert s.search("").len() == 2
+        assert s.all[s.search("sign")[0].at].name == "Email sign-off"
+        assert s.all[s.search(";home")[0].at].name == "Home address"
+        assert s.all[s.search("örebro street")[0].at].name == "Home address"
+        assert s.search("zebra").is_empty()
+    }
+}

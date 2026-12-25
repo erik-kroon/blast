@@ -1,0 +1,170 @@
+/// Snippets: saved text to paste by name or by keyword. Each is a plain text file that a person can
+/// write, edit and share:
+///
+/// ```text
+/// ---
+/// name: Email sign-off
+/// keyword: ;sig
+/// ---
+/// Kind regards,
+/// {cursor}
+/// ```
+///
+/// Both lines are optional, and so is the whole top part: a file without it is a snippet called what
+/// the file is called. The last line break belongs to the file and is not pasted.
+namespace blast.texts
+
+priv const SNIPPET_ENDINGS: [str; 2] = [".txt", ".md"]
+
+pub struct Snippet {
+    pub name: str
+    /// What to type in any app to have it expand, such as `;sig`. Empty for none.
+    pub keyword: str
+    /// Its text, placeholders and all: see `expand`.
+    pub text: str
+    priv file: str
+    /// The whole file as it was read.
+    priv source: str
+    /// Other lines a person wrote in the top part, which a save keeps.
+    priv others: Vec<str>
+    priv low: str
+}
+
+/// The snippets in a folder, by name.
+pub struct Snippets {
+    pub folder: str
+    pub all: Vec<Snippet>
+}
+
+/// Why a snippet can't be saved as it is, in words for the person.
+@derive(Eq, Show)
+pub struct BadSnippet { pub why: str }
+
+/// The snippets in `folder`. A folder that isn't there has none, and is made for the first one.
+pub fn Snippets.open(folder: str) -> Snippets needs { std.sys.Fs } {
+    let s = Snippets { folder: folder.clone(), all: [] }
+    s.refresh()
+    s
+}
+
+/// Reads the folder again.
+pub fn Snippets.refresh(mut s: Snippets) needs { std.sys.Fs } {
+    s.all = []
+    for f in listed(s.folder, SNIPPET_ENDINGS) {
+        // One that can't be read, or isn't text, is not a snippet.
+        let .Ok(source) = move (try read_source(std.path.join(s.folder, f.file))) else { continue }
+        s.all.push(Snippet.parse(f.file, source))
+    }
+    s.all.sort_by { a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+}
+
+@derive(Copy)
+struct Unreadable {}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { Unreadable } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable {} }
+}
+
+/// Reads a snippet's file.
+fn Snippet.parse(file: str, source: str) -> Snippet {
+    let s = Snippet { name: name_parts(file).0, keyword: "", text: "", file: file.clone(), source: source.clone(), others: [], low: "" }
+    let body = source.clone()
+    if top_part(source) is .Some(top) {
+        body = source[top.1..].clone()
+        for line in top.0.lines() {
+            let cut = try line.split_once(":")
+            let key = if cut is .Ok(c) { std.text.lower(c.before.trim()) } else { "" }
+            let value = if cut is .Ok(c) { c.after.trim() } else { "" }
+            if key == "name" && !value.is_empty() { s.name = value } else if key == "keyword" { s.keyword = value } else if !line.trim().is_empty() && key != "name" { s.others.push(line.trim_end()) }
+        }
+    }
+    if body.ends_with("\r\n") { body = body[..body.len() - 2].clone() } else if body.ends_with("\n") { body = body[..body.len() - 1].clone() }
+    s.low = std.text.lower(body)
+    s.text = body
+    s
+}
+
+/// What stands between a first line of `---` and the next one, and where the rest begins.
+priv fn top_part(source: str) -> Option<(str, u64)> {
+    let from: u64 = if source.starts_with("---\n") { 4 } else if source.starts_with("---\r\n") { 5 } else { return .None }
+    let at = from
+    while at < source.len() {
+        let end = source.find_from("\n", at) ?? source.len()
+        if source[at..end].clone().trim_end() == "---" { return .Some((source[from..at].clone(), std.num.min(end + 1, source.len()))) }
+        at = end + 1
+    }
+    .None
+}
+
+/// The snippet as its file has it.
+priv fn written(name: str, keyword: str, text: str, others: Vec<str>) -> str {
+    let top = "---\nname: ${name}\n"
+    if !keyword.is_empty() { top.push("keyword: ${keyword}\n") }
+    for line in others { top.push("${line}\n") }
+    "${top}---\n${text}\n"
+}
+
+/// The snippets that answer `query`, best first: by name or keyword, then those whose text holds all
+/// its words. Every snippet for an empty query.
+pub fn Snippets.search(s: Snippets, query: str) -> Vec<blast.core.Hit> {
+    let q = blast.find.Query.new(query.trim())
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let out: Vec<blast.core.Hit> = []
+    for i in 0..s.all.len() {
+        let named = if q.text.is_empty() { 1 } else { std.num.max(blast.find.score(s.all[i].name, q), blast.find.score(s.all[i].keyword, q)) }
+        if named > 0 || holds_all(s.all[i].low, words) { out.push(blast.core.Hit { kind: .Snippet, at: i.to_u32(), score: std.num.max(named, 1) }) }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out
+}
+
+/// A snippet as a row: its first line beside its name, and its keyword at the edge.
+pub fn Snippets.row(s: Snippets, at: u32) -> blast.core.Row {
+    let k = s.all[at]
+    let first = ""
+    for l in k.text.lines() { if first.is_empty() { first = l.trim() } }
+    blast.core.Row { kind: .Snippet, key: blast.core.key_of(.Snippet, k.file), title: k.name.clone(), detail: first, side: k.keyword.clone() }
+}
+
+/// The snippet a row's key names, after its `snippet:`.
+pub fn Snippets.find(s: Snippets, id: str) -> Option<u32> {
+    for i in 0..s.all.len() { if s.all[i].file == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// What is wrong with a snippet, if anything. `except` is the one being changed.
+priv fn Snippets.problem(s: Snippets, name: str, keyword: str, text: str, except: Option<u32>) -> Option<str> {
+    if name.is_empty() { return .Some("Give the snippet a name.") }
+    if name.contains("\n") { return .Some("A name is one line.") }
+    if text.trim().is_empty() { return .Some("Give the snippet some text.") }
+    if std.text.split_whitespace(keyword).len() > 1 || keyword.len() > 64 { return .Some("A keyword is one word of at most 64 letters.") }
+    for i in 0..s.all.len() {
+        if except is .Some(own) && own.to_u64() == i { continue }
+        if !keyword.is_empty() && s.all[i].keyword == keyword { return .Some("“${s.all[i].name}” already uses ${keyword}.") }
+    }
+    .None
+}
+
+/// Saves a new snippet and gives its place.
+pub fn Snippets.add(mut s: Snippets, name: str, keyword: str, text: str) -> u32 needs { std.sys.Fs } fails { BadSnippet, std.sys.IoError } {
+    let (title, key) = (name.trim(), keyword.trim())
+    if s.problem(title, key, text, .None) is .Some(why) { fail BadSnippet { why } }
+    std.sys.Fs.make_dir_all(s.folder)?
+    let path = save_new(s.folder, file_stem(title), ".txt", written(title, key, text, []))?
+    s.refresh()
+    s.find(std.path.file_name(path) ?? "") ?? fail std.sys.io(.NotFound, path)
+}
+
+/// Changes the snippet at `at`, and gives its new place. Its file keeps its name. When another
+/// program changed the file since it was read, that stays, and this version becomes a snippet of its
+/// own beside it.
+pub fn Snippets.change(mut s: Snippets, at: u32, name: str, keyword: str, text: str) -> u32 needs { std.sys.Fs } fails { BadSnippet, std.sys.IoError } {
+    let (title, key) = (name.trim(), keyword.trim())
+    if s.problem(title, key, text, .Some(at)) is .Some(why) { fail BadSnippet { why } }
+    let old = s.all[at].clone()
+    let path = std.path.join(s.folder, old.file)
+    let moved = save_over(path, old.source, written(title, key, text, old.others))?
+    s.refresh()
+    let file = if moved is .Some(beside) { std.path.file_name(beside) ?? "" } else { old.file }
+    s.find(file) ?? fail std.sys.io(.NotFound, path)
+}
