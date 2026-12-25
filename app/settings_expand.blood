@@ -1,8 +1,7 @@
-/// Text expansion, joined up: the switch in the settings window, the listener of `blast.mac.typing`, and the
-/// snippets of `blast.texts`.
+/// The listener of `blast.mac.typing`, joined up with what the person wants of it: text expansion with the snippets of
+/// `blast.texts`, and Shift pressed twice for the inbox.
 ///
-/// The listener exists only while the person's switch is on and macOS allows it. Without either, blast sees no
-/// key at all. A keyword that was typed goes to a worker, which reads the snippet as it is on disk then, and what
+/// It exists only while one of the two switches is on and macOS allows it. Without either, blast sees no key at all. A keyword that was typed goes to a worker, which reads the snippet as it is on disk then, and what
 /// it comes to goes back to the listener. Nothing here keeps, logs or shows what was typed.
 namespace blast
 
@@ -11,6 +10,8 @@ pub struct Expanding {
     pub orders: Vec<blast.mac.typing.Job> = []
     /// The keywords it knows.
     priv keywords: Vec<str> = []
+    /// Whether it hears Shift.
+    priv shift: bool = false
     /// What was on the clipboard before a snippet was pasted, by the number of that expansion.
     priv kept: Vec<(u64, Vec<Vec<blast.clips.Part>>)> = []
     /// macOS took the permission away. It takes a new look at the permissions to begin again.
@@ -20,26 +21,42 @@ pub struct Expanding {
 /// A snippet that is ready to go in, or why it is not.
 pub struct Expanded { pub id: u64, pub with: Option<blast.mac.typing.With>, pub back: u64 = 0, pub kept: Option<Vec<Vec<blast.clips.Part>>> = .None, pub trouble: str = "" }
 
+/// Whether blast may listen now, if there is anything to listen for.
+priv fn Blast.can_listen(b: Blast) -> bool { b.room.facts.accessibility && !b.expanding.lost }
+
+/// Whether keywords expand now.
+pub fn Blast.expands(b: Blast) -> bool { b.permits.allowed.expand && b.can_listen() && !b.room.facts.keywords.is_empty() }
+
 /// Whether blast should listen now.
-pub fn Blast.listens(b: Blast) -> bool { b.permits.allowed.expand && b.room.facts.accessibility && !b.expanding.lost && !b.room.facts.keywords.is_empty() }
+pub fn Blast.listens(b: Blast) -> bool { b.expands() || b.permits.allowed.shift && b.can_listen() }
 
 /// The listener has just begun and knows nothing.
 pub fn Blast.begin_listening(mut b: Blast) {
     b.expanding.orders = []
     b.expanding.keywords = []
-    b.teach_keywords()
+    b.expanding.shift = false
+    b.teach_listener()
 }
 
-/// Gives the listener the keywords when they have changed.
-pub fn Blast.teach_keywords(mut b: Blast) {
-    if b.expanding.keywords == b.room.facts.keywords { return }
-    b.expanding.keywords = b.room.facts.keywords.clone()
-    b.expanding.orders.push(.Words(b.expanding.keywords.clone()))
+/// Tells the listener what to hear, when that has changed. Without text expansion it knows no keyword, and then it hears no
+/// key that types anything.
+pub fn Blast.teach_listener(mut b: Blast) {
+    let words: Vec<str> = if b.expands() { b.room.facts.keywords.clone() } else { [] }
+    if b.expanding.keywords != words {
+        b.expanding.keywords = words
+        b.expanding.orders.push(.Words(b.expanding.keywords.clone()))
+    }
+    if b.expanding.shift != b.permits.allowed.shift {
+        b.expanding.shift = b.permits.allowed.shift
+        b.expanding.orders.push(.Shift(b.expanding.shift))
+    }
 }
 
 /// What the listener noticed.
 pub fn Blast.land_heard(mut b: Blast, heard: blast.mac.typing.Heard) {
     match heard {
+        // The same as the hotkey for it, and through the same door.
+        .Twice => b.press(b.line_for(blast.core.key_of(.Command, CATCH)), .Run)
         .Typed { id, keyword } => b.jobs.push(.Settings(.Expand { id, keyword: keyword.clone() }))
         .Replaced { id } | .Left { id, .. } => {
             // The app reads the clipboard a moment after ⌘V.
@@ -118,7 +135,7 @@ pub fn listen_beside(mut r: Running, lanes: Lanes, once: (mut Running) -> ()) ne
             let listener = fork { listen_on(jobs, done) }
             r.blast.begin_listening()
             while r.blast.listens() && !r.blast.quitting {
-                r.blast.teach_keywords()
+                r.blast.teach_listener()
                 for o in move std.mem.take(mut r.blast.expanding.orders) { blast.mac.typing.send(jobs, move o) }
                 once(mut r)
             }

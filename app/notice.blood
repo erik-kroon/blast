@@ -1,0 +1,84 @@
+/// A short word after an action. While blast's window is open it stands at the bottom of it. Once that has closed, as most
+/// actions have it, a small notice says it over whatever app is in front: see `blast.mac.panel.Notice`.
+namespace blast
+
+/// What the notice says now, and until when, in nanoseconds since 1970.
+@derive(Eq)
+pub struct Noticed { pub text: str, pub failed: bool, pub until: i64 }
+
+/// How long a notice stays: as long as it takes to read two words from the corner of an eye, and longer for a sentence.
+priv const NOTICE_NS: i64 = 1_200_000_000
+priv const WARNING_NS: i64 = 2_600_000_000
+
+/// Says that something is done.
+pub fn Blast.say(mut b: Blast, words: str) {
+    if words.is_empty() { return }
+    if b.is_open() { b.said = words.clone() } else { b.notify(words, false) }
+}
+
+/// Says that something is not, where blast has no reason to open: there is nothing that the person could do about it.
+pub fn Blast.warn(mut b: Blast, words: str) { if b.is_open() { b.said = words.clone() } else { b.notify(words, true) } }
+
+priv fn Blast.notify(mut b: Blast, words: str, failed: bool) {
+    if b.settings.notices { b.noticed = .Some(Noticed { text: words.clone(), failed, until: b.now + (if failed { WARNING_NS } else { NOTICE_NS }) }) }
+}
+
+/// Lets go of a notice that was there long enough, and of any while the window is open.
+pub fn Blast.end_notice(mut b: Blast) { if b.noticed is .Some(n) && (b.is_open() || b.now >= n.until) { b.noticed = .None } }
+
+/// The notice as it is drawn.
+pub fn Blast.notice(b: Blast) -> Option<blast.mac.panel.Notice> {
+    let .Some(n) = b.noticed else { return .None }
+    .Some(blast.mac.panel.Notice { text: n.text.clone(), icon: if n.failed { Tile.Alert.icon() } else { Tile.Done.icon() }, until: n.until })
+}
+
+/// What to say once `verb` was done to `line`, or to `n` things, when whoever did it had no words of its own. Nothing where
+/// the person sees it happen. Every verb is named here, so the compiler asks about a new one: otherwise it would be done in
+/// silence, and nobody could tell whether it was.
+pub fn word_after(verb: blast.core.Verb, line: Line, n: u64) -> str {
+    match verb {
+        // An app, a page, a list or an editor opens, or text appears where the caret is.
+        .Open | .Reveal | .OpenWith | .QuickLook | .Edit | .New | .Format | .SearchMenus | .Uninstall | .Paste | .PastePath => ""
+        // A window goes to its place.
+        .Place => ""
+        // blast is still there and shows it.
+        .Choose | .Tick | .TickAll | .Select | .Sort | .Tone => ""
+        .Copy => "Copied"
+        .CopyPath => "Path copied"
+        .CopyId => "PID copied"
+        .Pin => "Pinned"
+        .SaveSnippet => "Saved as a snippet"
+        .Quit => "Quitting ${line.row.title}"
+        .ForceQuit => "${line.row.title} was forced to quit"
+        .Close => "Closed"
+        .Trash | .TrashTicked => "Moved to the Trash"
+        .Delete => "Deleted"
+        .Finish => if line.row.side == "Done" { "Not done after all" } else if n > 1 { "$n done" } else { "Done" }
+        .Merge => "One of $n now"
+        .MoveTo => if n > 1 { "$n moved" } else { "Moved" }
+        .Remove => if n > 1 { "$n removed" } else { "Removed" }
+        .Stop => "Stopped"
+        .Forget => "Forgotten"
+        .TurnOff => "Turned off"
+        .ThrowAway => "Thrown away"
+        // Something shows that it is at work, or a question.
+        .Again | .Permits => ""
+        // A plugin has words of its own.
+        .Act(_) | .Offer(_) => ""
+        .Run => word_after_run(line)
+    }
+}
+
+/// The same for a command, a script or a menu item.
+priv fn word_after_run(line: Line) -> str {
+    let .Some(c) = blast.core.command(id_of(line.row.key)) else { return "" }
+    match c.does {
+        // A screen opens, or a window goes to its place.
+        .Go(_) | .Place => ""
+        // macOS shows what most of them do. The others come with words: see `says_something`.
+        .System => ""
+        .Format => "Copied"
+        // These open something, or are answered elsewhere.
+        .Own | .Ask => ""
+    }
+}

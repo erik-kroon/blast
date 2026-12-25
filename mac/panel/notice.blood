@@ -1,0 +1,123 @@
+/// The notice: a few words over whatever app is in front, for about a second, when blast has done something and its window
+/// is closed. It takes neither the keyboard nor a click, and the app below does not notice it. It is there at once and gone
+/// at once, so there is no motion that anybody would have to turn off.
+///
+/// It is drawn by the same marks and the same theme as the window. Its picture is made for one notice and freed with it. The
+/// little window is made for the first and stays, empty: AppKit keeps some of every window that it has ever shown.
+namespace blast.mac.panel
+
+@derive(Eq)
+pub struct Notice {
+    /// One line. What does not fit is cut.
+    pub text: str
+    pub icon: Icon
+    /// When it ends. A second notice with the same words is another one, and is read out again.
+    pub until: i64 = 0
+}
+
+/// The little window, and what it says while it shows.
+priv struct Slip { window: blast.mac.base.Ref, layer: blast.mac.base.Ref, view: blast.mac.base.Ref, says: Option<Notice> = .None }
+
+/// The words and the icon as marks on a page of their own, and how wide that is.
+priv fn slip_page(n: Notice, mut s: Setter) -> (Page, f64) needs { Native } {
+    let words = fitted(mut s, n.text, .Name, NOTICE_MOST - NOTICE_ROOM * 2.0 - NOTICE_ICON - NOTICE_GAP)
+    let w = (NOTICE_ROOM * 2.0 + NOTICE_ICON + NOTICE_GAP + words.width).ceil()
+    let p = Page { marks: [], spots: [], field: rect(0.0, 0.0, 0.0, 0.0), tall: NOTICE_TALL }
+    let (at, middle) = (rect(0.0, 0.0, w, NOTICE_TALL), NOTICE_TALL / 2.0)
+    // Solid, as a menu is: nothing behind it can make the words hard to read.
+    p.marks.push(.Box { at, round: ROUND_CARD, tint: .Menu })
+    p.marks.push(.Ring { at, round: ROUND_CARD, wide: CARD_LINE, tint: .Line })
+    p.put_icon(n.icon, mut s, rect(NOTICE_ROOM, middle - NOTICE_ICON / 2.0, NOTICE_ICON, NOTICE_ICON), DRAWN)
+    p.say(words, s, .Name, .Text, NOTICE_ROOM + NOTICE_ICON + NOTICE_GAP, middle)
+    (p, w)
+}
+
+/// The notice as a picture, and its width in points. The caller releases it.
+priv fn draw_slip(n: Notice, theme: Theme, scale: f64, mut s: Setter) -> Option<(blast.mac.base.Ref, f64)> needs { Native } {
+    let (page, w) = slip_page(n, mut s)
+    let .Some(c) = new_canvas(.None, (w * scale).to_u64(), (NOTICE_TALL * scale).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    let kept = Pictures {}
+    paint(c, page, theme, scale, mut kept)
+    free_kept(kept)
+    match Mac.picture_of(c) { .Some(p) => .Some((p, w)), .None => .None }
+}
+
+/// The notice alone as a PNG, over the desk that stands in for a desktop.
+pub fn notice_png(n: Notice, theme: Theme, scale: f64) -> Option<Vec<u8>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let s = new_setter()
+    let drawn = draw_slip(n, theme, scale, mut s)
+    free_setter(move s)
+    let .Some((picture, w)) = drawn else { return .None }
+    let (wide, tall) = ((w + SIDES * 2.0) * scale, (NOTICE_TALL + SIDES * 2.0) * scale)
+    let .Some(c) = new_canvas(.None, wide.to_u64(), tall.to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    paint_backdrop(c, theme.mode == .Dark, wide, tall, 1.0)
+    Mac.draw_picture(c, rect(SIDES * scale, SIDES * scale, w * scale, NOTICE_TALL * scale), pooled(picture))
+    let .Some(all) = Mac.picture_of(c) else { return .None }
+    defer blast.mac.base.Cf.release(all)
+    png(all)
+}
+
+/// A window that nobody can click or type in, over every app and in every space.
+priv fn new_slip() -> Slip needs { Native } {
+    let bounds = rect(0.0, 0.0, NOTICE_MOST, NOTICE_TALL)
+    // An ordinary panel without a title can't have the keyboard.
+    let window = Mac.window(Mac.alloc(Mac.c_panel()), rect(AWAY, AWAY, NOTICE_MOST, NOTICE_TALL), PANEL_STYLE, 2, 0)
+    Mac.frees(window, 0)
+    Mac.level(window, LEVEL)
+    Mac.spaces(window, SPACES)
+    Mac.hides(window, 0)
+    Mac.opaque(window, 0)
+    Mac.background(window, Mac.ns_clear(Mac.c_color()))
+    Mac.shadowed(window, 1)
+    Mac.moves(window, 2)
+    Mac.unclicked(window, 1)
+    let view = Mac.framed(Mac.alloc(Mac.c_view()), bounds)
+    let layer = Mac.init(Mac.alloc(Mac.c_layer()))
+    Mac.set_layer(view, layer)
+    Mac.layered(view, 1)
+    Mac.content(window, view)
+    Slip { window, layer, view }
+}
+
+/// Shows `n`, in place of the notice before it, or none any more.
+pub fn Panel.notify(mut p: Panel, n: Option<Notice>) needs { Native } {
+    let shows: Option<Notice> = match p.slip { .Some(s) => s.says.clone(), .None => .None }
+    if shows == n { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(new) = n else { p.clear_slip(); return }
+    let s = p.slip ?? new_slip()
+    let screen = chosen_screen(.Front)
+    let scale: f64 = match screen { .Some(on) => Mac.screen_scale(on), .None => p.pool.scale }
+    let drawn = draw_slip(new, p.theme, scale, mut p.setter)
+    end_frame(mut p.setter)
+    let .Some((picture, w)) = drawn else { return }
+    Mac.begin(Mac.c_commit())
+    Mac.still(Mac.c_commit(), 1)
+    Mac.resize(s.window, point(w, NOTICE_TALL))
+    Mac.set_frame(s.view, rect(0.0, 0.0, w, NOTICE_TALL))
+    Mac.contents(s.layer, pooled(picture))
+    Mac.commit(Mac.c_commit())
+    // Low in the middle of the display that is worked on, over the Dock.
+    if p.stage == .Desktop && screen is .Some(on) {
+        let at = Mac.screen_frame(on)
+        Mac.origin(s.window, point(to_pixel(at.x + (at.w - w) / 2.0, scale), to_pixel(at.y + NOTICE_UP, scale)))
+    }
+    Mac.front(s.window)
+    Mac.flush(Mac.c_commit())
+    announce(s.window, new.text)
+    p.slip = .Some(Slip { says: .Some(new.clone()), ..s })
+}
+
+/// Takes the notice away, and frees its picture.
+priv fn Panel.clear_slip(mut p: Panel) needs { Native } {
+    let .Some(s) = p.slip else { return }
+    Mac.away(s.window, .None)
+    Mac.empty(s.layer, .None)
+    Mac.flush(Mac.c_commit())
+    p.slip = .Some(Slip { says: .None, ..s })
+}

@@ -26,10 +26,12 @@ pub enum Wish {
     /// The first row of the group before this one, and of the next.
     GroupBefore, GroupAfter
     Forget
-    /// Puts back what has just gone to the Trash.
+    /// Puts back what has just gone to the Trash, or the inbox as it was.
     PutBack
-    /// Another snippet or note, on their screens.
+    /// Another snippet or note, or something else in the inbox, on their screens.
     New
+    /// A page further in the text beside the list, and one back.
+    ReadOn, ReadBack
 }
 
 /// Who has a chord that is not simply the row's.
@@ -46,7 +48,7 @@ pub enum Keeper {
     Text
     /// What is typed, while one writes and a part of it is selected.
     Selection
-    /// What is typed, unless a file has just gone to the Trash.
+    /// What is typed, unless there is something to put back.
     Undo
 }
 
@@ -57,7 +59,7 @@ pub struct KeptKey {
     pub lent: bool = false
 }
 
-pub const KEPT: [KeptKey; 25] = [
+pub const KEPT: [KeptKey; 27] = [
     KeptKey { chord: "⌘,", by: .Window(.Settings) }, KeptKey { chord: "⌘K", by: .Window(.Menu) }
     KeptKey { chord: "⌘W", by: .RowOnceThere(.Close) }, KeptKey { chord: "⌘.", by: .RowOnceThere(.Close) }
     KeptKey { chord: "⌘1", by: .Window(.Row(0)) }, KeptKey { chord: "⌘2", by: .Window(.Row(1)) }, KeptKey { chord: "⌘3", by: .Window(.Row(2)) }
@@ -65,6 +67,7 @@ pub const KEPT: [KeptKey; 25] = [
     KeptKey { chord: "⌘7", by: .Window(.Row(6)) }, KeptKey { chord: "⌘8", by: .Window(.Row(7)) }, KeptKey { chord: "⌘9", by: .Window(.Row(8)) }
     KeptKey { chord: "⌘↑", by: .Window(.First) }, KeptKey { chord: "⌘↓", by: .Window(.Last) }
     KeptKey { chord: "⌥↑", by: .Window(.GroupBefore) }, KeptKey { chord: "⌥↓", by: .Window(.GroupAfter) }
+    KeptKey { chord: "⌥⌘↑", by: .Window(.ReadBack) }, KeptKey { chord: "⌥⌘↓", by: .Window(.ReadOn) }
     KeptKey { chord: FORGET, by: .RowOr(.Forget) }
     KeptKey { chord: "⌘⌫", by: .Text, lent: true }, KeptKey { chord: "⌘A", by: .Text }, KeptKey { chord: "⌘V", by: .Text }
     KeptKey { chord: "⌘Z", by: .Undo }, KeptKey { chord: "⌘⇧Z", by: .Text }
@@ -117,10 +120,10 @@ pub fn Blast.whose(b: Blast, chord: str, marked: bool) -> Whose {
     match k {
         .Some(k) => match k.by {
             .Window(w) | .RowOr(w) | .RowOnceThere(w) => if !covered || w is .Settings | .Close { .Window(w) } else { .Text }
-            .Undo => if !covered && b.just_binned() { .Window(.PutBack) } else { .Text }
+            .Undo => if !covered && b.can_put_back() { .Window(.PutBack) } else { .Text }
             .Text | .Selection => .Text
         }
-        .None => if !covered && (b.on(.Snippets) || b.on(.Notes)) && chord == b.settings.key_for(.New) { .Window(.New) } else { .Text }
+        .None => if !covered && (b.on(.Snippets) || b.on(.Notes) || b.on(.Inbox)) && chord == b.settings.key_for(.New) { .Window(.New) } else { .Text }
     }
 }
 
@@ -184,7 +187,7 @@ pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State, can: [CanDo
             // Picking the row comes first, so that Return and the tick agree on which one it is.
             .Tick(at) => {
                 let out = go_to_row(at, picked, open)
-                if s.rows.get_view(at) is .Some(row) && s.ways.verbs(row.kind).contains(.Tick) { out.push(.Do { verb: .Tick }) }
+                if s.rows.get_view(at) is .Some(row) && s.ways.verbs(row.kind).find({ v => v is .Tick | .Select }) is .Some(verb) { out.push(.Do { verb }) }
                 out
             }
             .Agree | .Cancel | .Button(_) | .Field(_) | .Option { .. } | .Note | .Back => []
@@ -235,8 +238,10 @@ pub fn Blast.grant(mut b: Blast, w: Wish) -> bool {
             [.Move { by: to.to_i64() - picked.to_i64(), round: false }]
         }
         .Forget => { b.forget(); return true }
-        .PutBack => { b.put_back(); return true }
-        .New => { if b.on(.Notes) { b.new_note("") } else { b.new_snippet("") }; return true }
+        .ReadOn => { b.pages += 1; return true }
+        .ReadBack => { b.pages -= 1; return true }
+        .PutBack => { if b.just_binned() { b.put_back() } else { b.undo_item() }; return true }
+        .New => { if b.on(.Notes) { b.new_note("") } else if b.on(.Inbox) { b.new_item() } else { b.new_snippet("") }; return true }
     }
     if events.is_empty() { return false }
     // They lead to a row, as an arrow does.

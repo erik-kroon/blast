@@ -1,10 +1,12 @@
-/// Text expansion: noticing that a snippet's keyword was typed in any app, and putting the text in its place.
+/// The one place where blast hears the keyboard of other apps: for a snippet's keyword that was typed, to put the text in
+/// its place, and for Shift pressed twice, which is a hotkey: see `twice.blood`.
 ///
-/// Nothing here runs until the person turns it on. Then:
+/// Nothing here runs until the person turns on one of the two. For Shift alone macOS tells blast only when a modifier key
+/// changes, and no key that types anything. Then:
 ///
 /// 1. On the main thread, `Ear.open`. On a worker, `listen` with `Keyboard.Live(ear)`, which goes on until its
 ///    `jobs` close or macOS takes the permission away. Each `listen` needs an `Ear` of its own.
-/// 2. `send` it the keywords. It tells `Heard.Typed` when one was typed.
+/// 2. `send` it the keywords, or that it is to hear Shift. It tells `Heard.Typed` when one was typed, and `Heard.Twice`.
 /// 3. Make the text, and `send` a `Job.Replace` with the same `id`. It tells `Replaced`, or `Left` when it
 ///    changed nothing, because the person had gone on to something else.
 /// 4. Close `jobs`, `wake` it, and on the main thread `Ear.close` once `listen` has returned.
@@ -21,6 +23,8 @@ namespace blast.mac.typing
 pub enum Job {
     /// The keywords to notice from now on, in place of the ones before. `usable` says which can be noticed.
     Words(Vec<str>)
+    /// Whether to hear Shift pressed twice.
+    Shift(bool)
     /// Puts something in the place of a keyword. `back` is how often to press the left arrow after it.
     Replace { id: u64, with: With, back: u64 }
 }
@@ -39,6 +43,8 @@ pub enum Heard {
     /// `keyword` was typed. `id` is for the `Job.Replace` that answers it.
     Typed { id: u64, keyword: str }
     Replaced { id: u64 }
+    /// Shift was pressed twice.
+    Twice
     /// Nothing was changed.
     Left { id: u64, why: Why }
 }
@@ -122,6 +128,11 @@ priv struct Swap { n: u64, with: With, back: u64, tries: u64, until: u64 }
 
 priv struct Listener {
     keywords: Vec<str> = []
+    /// Whether Shift twice counts, and how far it has come.
+    shift: bool = false
+    twice: Twice = Twice {}
+    /// What macOS was asked for last.
+    hears: Hears = Hears {}
     words: Words = Words {}
     layout: Layout = Layout {}
     dead: u32 = 0
@@ -150,6 +161,13 @@ pub fn listen(jobs: std.sync.Channel<Job>, tell: (move Heard) -> () from { tell 
         while jobs.try_recv() is .Ok(job) { l.do_job(move job) }
         for h in move std.mem.replace(mut l.told, []) { tell(move h) }
         if jobs.is_closed() { l.forget(.Moved); break }
+        let wanted = Hears { keys: !l.keywords.is_empty(), held: l.shift }
+        if wanted != l.hears {
+            l.hears = wanted
+            if !Keyboard.hear(wanted) { fail NotAllowed {} }
+            // The front app is asked about its control only for the sake of the keywords.
+            l.close(0)
+        }
         let note = Keyboard.next(l.until())
         if note is .Lost && !Permit.allowed() { l.forget(.Refused); fail NotAllowed {} }
         l.hear(move note)
@@ -172,6 +190,7 @@ priv fn Listener.do_job(mut l: Listener, move job: Job) needs { Keyboard, std.sy
             l.words = Words.new(keywords)
             l.keywords = keywords
         }
+        .Shift(on) => { l.shift = on; l.twice = Twice {} }
         .Replace { id, with, back } => l.replace(id, move with, back)
     }
 }
@@ -198,13 +217,14 @@ priv fn Listener.replace(mut l: Listener, id: u64, move with: With, back: u64) n
 priv fn Listener.hear(mut l: Listener, move note: Note) needs { Keyboard, std.sys.Clock } {
     match move note {
         .Quiet | .Woken => {}
+        .Held { flags, presses } => if l.shift && l.twice.step(flags, presses, std.sys.Clock.now()) { l.told.push(.Twice) }
         .Key(k) => l.key(k)
         .Unseen(pid) => {
             l.forget(.Moved)
             l.front = pid
             if l.check_at is .None && std.sys.Clock.now() >= l.leave_until { l.check() }
         }
-        .Secret => { l.forget(.Moved); l.open = 0; Keyboard.look(0) }
+        .Secret => { l.forget(.Moved); l.twice = Twice {}; l.open = 0; Keyboard.look(0) }
         .Click => { l.forget(.Moved); l.close(SOON_NS) }
         // Keys wait for this thread during a replacement, and so nothing is asked of an app then.
         .Moved => if l.open == 0 || l.swap is .Some(_) || !Keyboard.same(l.open, ANSWER_NS) { l.forget(.Moved); l.close(0) }
@@ -235,12 +255,12 @@ priv fn Listener.close(mut l: Listener, after: u64) needs { Keyboard, std.sys.Cl
     l.open = 0
     Keyboard.look(0)
     l.leave_until = 0
-    l.check_at = if l.front == 0 || l.layout.composes { .None } else { .Some(std.sys.Clock.now() + after) }
+    l.check_at = if l.keywords.is_empty() || l.front == 0 || l.layout.composes { .None } else { .Some(std.sys.Clock.now() + after) }
 }
 
 priv fn Listener.check(mut l: Listener) needs { Keyboard, std.sys.Clock } {
     l.check_at = .None
-    if l.front == 0 || l.layout.composes { return }
+    if l.keywords.is_empty() || l.front == 0 || l.layout.composes { return }
     if Keyboard.focus(l.front, ANSWER_NS) == .Open {
         l.open = l.front
         Keyboard.look(l.open)
