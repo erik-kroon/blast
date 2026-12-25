@@ -53,13 +53,13 @@ pub linear struct Index {
     added: Vec<Added> = []
     added_at: Map<u64, u32> = Map.new()
     stamps: Map<u32, u32> = Map.new()
-    /// Folders that are known by name only. Someone has to list them.
+    /// Folders that are known by name only, or whose ignore files changed. Someone has to list them.
     unlisted: Set<u32> = Set.new()
     turn: u32 = 0
     work: Work = Work {}
 }
 
-/// One folder as it is now. Make these with `Live`, on a worker, and give them to `Index.take`.
+/// One folder as it is now. `Live.list` makes these, on a worker, for `Index.take`.
 pub struct Listing {
     path: Vec<u8>
     /// `false` when no such folder belongs in the index any more.
@@ -109,8 +109,9 @@ pub fn Index.mark(ix: Index) -> Mark { ix.lay.mark }
 /// How many files and folders it holds now.
 pub fn Index.len(ix: Index) -> u64 { ix.lay.entries.to_u64() - ix.went_count + ix.extras_alive }
 
-/// Whether so much has changed that a new file should be built. This one stays right meanwhile.
-pub fn Index.is_worn(ix: Index) -> bool { ix.extras.len() + ix.went_count > MANY_CHANGES }
+/// Whether so much is not as it is in the file that a new one should be built. This one stays right meanwhile. What came
+/// and went again does not count: see `tidy`.
+pub fn Index.is_worn(ix: Index) -> bool { ix.extras_alive + ix.went_count > MANY_CHANGES }
 
 /// About how many bytes blast holds in its own memory for this index, without the mapped file.
 pub fn Index.held_bytes(ix: Index) -> u64 {
@@ -155,22 +156,26 @@ fn Index.root_of(ix: Index, path: [u8]) -> Option<u32> {
     best
 }
 
-/// The folder at `path`, and whether all of `path` was found. When it was not, the folder is the
-/// nearest one above it.
-fn Index.nearest(ix: Index, path: [u8]) -> Option<(u32, bool)> {
+/// The folder at `path`, and 0 when all of `path` was found. When it was not, the folder is the nearest one above it, and
+/// the number says where in `path` the first part ends that is not there.
+priv fn Index.reach(ix: Index, path: [u8]) -> Option<(u32, u64)> {
     let .Some(folder) = ix.root_of(path) else { return .None }
     let rest = under(path, ix.roots[folder])
     let from: u64 = 0
     while from < rest.len() {
         let to = std.bytes.find_byte(rest, from, rest.len(), '/')
-        let .Some(name) = ix.find_name(rest[from..to]) else { return .Some((folder, false)) }
-        let .Some(next) = ix.child(folder, name) else { return .Some((folder, false)) }
-        if ix.is_gone(next) { return .Some((folder, false)) }
+        let end = path.len() - rest.len() + to
+        let .Some(name) = ix.find_name(rest[from..to]) else { return .Some((folder, end)) }
+        let .Some(next) = ix.child(folder, name) else { return .Some((folder, end)) }
+        if ix.is_gone(next) { return .Some((folder, end)) }
         folder = next
         from = to + 1
     }
-    .Some((folder, true))
+    .Some((folder, 0))
 }
+
+/// The folder at `path`, and whether all of `path` was found.
+fn Index.nearest(ix: Index, path: [u8]) -> Option<(u32, bool)> { match ix.reach(path) { .Some((f, end)) => .Some((f, end == 0)), .None => .None } }
 
 /// The whole path of a folder.
 fn Index.folder_path(ix: Index, folder: u32) -> std.bytes.Bytes {
@@ -186,23 +191,106 @@ fn Index.folder_path(ix: Index, folder: u32) -> std.bytes.Bytes {
     out
 }
 
-/// Takes in folders as they are now, in the order `Live` gave them. Returns the folders that have to be
-/// listed with everything under them: give those to `Live.list_under`, and its answer to this again.
-pub fn Index.take(mut ix: Index, move listings: Vec<Listing>) -> Vec<str> {
-    let again: Set<u32> = Set.new()
-    for l in move listings { ix.take_one(l, mut again) }
-    for f in ix.unlisted.items_view() { let _ = again.insert(f) }
-    [std.text.from_utf8_lossy(ix.folder_path(f).view_of()) for f in again.items_view() if !ix.is_gone(f)]
+/// Which of the folders that macOS names have to be listed. One that is not in the index is left out of it, or is new,
+/// and then the folder above it changed too. So everything under such a folder is passed over after one look, however
+/// much a program writes there, and the disk is not asked.
+pub fn Index.sift(ix: Index, move changed: Vec<Changed>) -> Sifted {
+    changed.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let out = Sifted {}
+    let left_out: Vec<u8> = []
+    for c in changed {
+        if c.lost { out.lost = true; continue }
+        if !left_out.is_empty() && inside(c.path, left_out) { continue }
+        let (known, top) = match ix.reach(c.path) {
+            .Some((_, end)) if end > 0 => { left_out = std.slice.to_vec(c.path[0..end]); continue }
+            .Some((folder, _)) => (true, folder < ix.lay.roots)
+            // Above a chosen folder, all of that one may have changed.
+            .None => (false, ix.roots.any({ r => inside(r, c.path) }))
+        }
+        if c.all_under && (known || top) && !c.past { out.folded = true; continue }
+        if c.all_under && top { out.lost = true; continue }
+        if !known { continue }
+        let path = std.text.from_utf8_lossy(c.path)
+        let last = out.due.len()
+        if last == 0 || out.due[last - 1].path != path { out.due.push(Due { path, whole: c.all_under, id: c.id }); continue }
+        out.due[last - 1].whole = out.due[last - 1].whole || c.all_under
+        out.due[last - 1].id = std.num.max(out.due[last - 1].id, c.id)
+    }
+    out
 }
 
-priv fn Index.take_one(mut ix: Index, l: Listing, mut again: Set<u32>) {
+/// Takes in folders as they are now, in the order `Live` gave them. After the last part, `owed` says what is still to be
+/// listed.
+pub fn Index.take(mut ix: Index, move listings: Vec<Listing>) {
+    for l in move listings { ix.take_one(l) }
+    ix.tidy()
+}
+
+/// The folders that have to be listed with everything under them, because they are new or their ignore files changed. Each
+/// is said once: one that the disk will not list would be asked for without end.
+pub fn Index.owed(mut ix: Index) -> Vec<Due> {
+    let all = std.mem.replace(mut ix.unlisted, Set.new())
+    [Due { path: std.text.from_utf8_lossy(ix.folder_path(f).view_of()), whole: true, id: std.u64.MAX } for f in all.items_view() if !ix.is_gone(f)]
+}
+
+/// This much that came and went again is not worth clearing out.
+priv const LITTER: u64 = 1024
+
+/// Lets go of what came and went again, once that is more than what stayed. Programs write new names all day. Without this
+/// each of them would stay in memory, and every listing of their folder would pass them all.
+priv fn Index.tidy(mut ix: Index) {
+    let dead = ix.extras.len() - ix.extras_alive
+    if dead < LITTER || dead < ix.extras_alive { return }
+    let (names, masks) = (std.mem.replace(mut ix.names, Names {}), std.mem.take(mut ix.masks))
+    let (extras, added) = (std.mem.take(mut ix.extras), std.mem.take(mut ix.added))
+    let (stamps, unlisted) = (std.mem.replace(mut ix.stamps, Map.new()), std.mem.replace(mut ix.unlisted, Set.new()))
+    ix.extras_alive = 0
+    ix.by_name = Map.new()
+    ix.by_folder = Map.new()
+    ix.by_both = Map.new()
+    ix.added_at = Map.new()
+    // What a search knew of each folder went by its old number.
+    ix.work = Work {}
+    // The new number of each added folder, or `NONE`. One comes after the folder it is in.
+    let now: Vec<u32> = Vec.with_capacity(added.len())
+    for a in added {
+        let parent = ix.renumbered(a.parent, now)
+        if a.gone || parent == NONE { now.push(NONE); continue }
+        let name = ix.keep_name(a.name, names, masks)
+        let at = ix.lay.folders + ix.added.len().to_u32()
+        ix.added.push(Added { parent, name, gone: false })
+        ix.added_at.insert(both(parent, name), at)
+        now.push(at)
+    }
+    for e in extras {
+        let folder = ix.renumbered(e.in_folder & ~IS_FOLDER, now)
+        if !e.alive || folder == NONE { continue }
+        let name = ix.keep_name(e.name, names, masks)
+        ix.put_extra(folder, name, folder | e.in_folder & IS_FOLDER, e.time)
+    }
+    stamps.for_each { f, stamp => let to = ix.renumbered(f, now); if to != NONE { ix.stamps.insert(to, stamp) } }
+    for f in unlisted.items_view() { let to = ix.renumbered(f, now); if to != NONE { let _ = ix.unlisted.insert(to) } }
+}
+
+@inline priv fn Index.renumbered(ix: Index, folder: u32, now: [u32]) -> u32 { if folder < ix.lay.folders { folder } else { now[folder - ix.lay.folders] } }
+
+/// The number of a name that had the number `at` among `names`.
+priv fn Index.keep_name(mut ix: Index, at: u32, names: Names, masks: [u64]) -> u32 {
+    if at < ix.lay.names { return at }
+    let was = at - ix.lay.names
+    let kept = ix.names.add(names.get(was))
+    if ix.names.len() > ix.masks.len() { ix.masks.push(masks[was]) }
+    ix.lay.names + kept
+}
+
+priv fn Index.take_one(mut ix: Index, l: Listing) {
     let folder = match ix.nearest(l.path) { .Some((f, true)) => f, _ => return }
     if !l.there { ix.lose(folder); return }
     let _ = ix.unlisted.remove(folder)
     ix.touch(folder, l.held.time)
     if ix.stamp(folder) != l.held.stamp {
         ix.stamps.insert(folder, l.held.stamp)
-        if !l.deep { let _ = again.insert(folder) }
+        if !l.deep { let _ = ix.unlisted.insert(folder) }
     }
     ix.turn += 1
     // Both sides are in name order, so one pass finds what went, what came and what stayed.
@@ -386,6 +474,31 @@ priv fn Index.lose(mut ix: Index, folder: u32) {
     let (parent, name) = (ix.parent(folder), ix.folder_name(folder))
     if parent < ix.lay.folders && name < ix.lay.names && ix.lay.entry(ix.map.view_of(), parent, name) is .Some(at) { ix.mark_went(at) }
     if ix.by_both.lookup(both(parent, name)) is .Some(x) && ix.extras[x].alive { ix.extras[x].alive = false; ix.extras_alive -= 1 }
+}
+
+/// Whether the disk says for certain that nothing is at `path`.
+priv fn is_missing(path: [u8]) -> bool needs { std.os.Libc } { try { let _ = std.os.lstat_bytes(path)?; false } catch { std.os.Errno { code } => code == std.os.ENOENT || code == std.os.ENOTDIR } }
+
+/// Those of `hits` that are still on the disk, and whether the index let go of others. A search can come before the changes
+/// of the last hours are taken in, and must not offer what went. With a folder that went goes all that was in it, so
+/// the next search has better ones in their place.
+pub fn Index.still_there(mut ix: Index, hits: [blast.core.Hit]) -> (Vec<blast.core.Hit>, bool) needs { std.os.Libc } {
+    let (out, dropped): (Vec<blast.core.Hit>, bool) = (Vec.with_capacity(hits.len()), false)
+    for h in hits {
+        if h.at & IS_GROUP != 0 { out.push(h); continue }
+        // It went with one before it.
+        let .Some((name, folder)) = ix.entry(h.at) else { continue }
+        if !is_missing(joined(ix.folder_path(folder).view_of(), ix.name(name))) { out.push(h); continue }
+        let (top, up): (Option<u32>, u32) = (.None, folder)
+        while up >= ix.lay.roots && is_missing(ix.folder_path(up).view_of()) { top = .Some(up); up = ix.parent(up) }
+        // A disk that was taken out comes back as it was, and nobody would tell of that.
+        if up < ix.lay.roots && is_missing(ix.roots[up]) { continue }
+        dropped = true
+        if top is .Some(gone) { ix.lose(gone); continue }
+        if folder < ix.lay.folders && name < ix.lay.names { ix.drop_filed(folder, name) }
+        if ix.by_both.lookup(both(folder, name)) is .Some(x) { ix.drop_extra(x) }
+    }
+    (out, dropped)
 }
 
 /// Every file and folder it holds, with its time, in no particular order.

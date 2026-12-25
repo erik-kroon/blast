@@ -10,13 +10,11 @@ priv fn opened(home: str) -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
 /// Takes in that `folders` changed, as macOS would tell it.
 fn tell(mut ix: Index, home: str, folders: [str]) needs { std.sys.Fs, std.sys.Env, Mac } {
     let l = Lister { scope: Scope.of(ix.roots) }
-    let changed = [Changed { path: std.bytes.of_str("$home/$f"), all_under: false, lost: false } for f in folders]
-    let listings = l.look(changed) ?? []
+    let due = ix.sift([Changed { path: std.bytes.of_str("$home/$f"), all_under: false, lost: false } for f in folders]).due
     for _ in 0u64..16 {
-        let more = ix.take(move listings)
-        listings = []
-        if more.is_empty() { return }
-        for f in more { l.list_all(f, mut listings) }
+        if due.is_empty() { return }
+        l.list(std.mem.take(mut due)) { move part => ix.take(move part) }
+        due = ix.owed()
     }
     assert false
 }
@@ -155,20 +153,112 @@ test "a changed ignore file changes everything under it" {
     }
 }
 
-test "what cannot be known asks for a new index" {
-    provide { std.sys.Host, Mac } {
-        let l = Lister { scope: Scope { roots: ["/a/b"] } }
-        let news: fn(str, bool, bool) -> Vec<Changed> = change
-        assert l.look(news("/a/b/c", false, true)) is .None
-        assert l.look(news("/a", true, false)) is .None
-        assert l.look(news("/a/b", true, false)) is .None
-        assert l.look(news("/elsewhere", false, false)) is .Some(none) && none.is_empty()
-        let now = Mark { event: 5000, record: 7, at: 1_800_000_000 }
-        assert !(Mark { event: 1, at: now.at - 86_400, ..now }).is_lost(now)
-        assert (Mark { at: now.at - LONGEST_GAP - 1, ..now }).is_lost(now)
-        assert (Mark { record: 8, ..now }).is_lost(now)
-        assert (Mark { event: 5001, ..now }).is_lost(now)
-        assert (Mark {}).is_lost(now)
+test "folders that the index leaves out are passed over by their name, and the rest is said once" {
+    let ix = made([("work/src/a.rs", 1), ("work/build.rs", 1), ("notes/b.txt", 1)])?
+    defer Index.close(move ix)
+    // `target` is not in the index, and neither is anything a compiler does in there.
+    let news: Vec<Changed> = [told("/r/work/target/deps/$i") for i in 0u64..5000]
+    for f in ["/r/work/target", "/r/work/target-2/x", "/r/work", "/r/notes", "/r/work/src", "/r/notes", "/elsewhere"] { news.push(told(f)) }
+    news.push(Changed { id: 9, ..told("/r/notes") })
+    let s = ix.sift(move news)
+    assert !s.lost && !s.folded && [d.path.clone() for d in s.due] == ["/r/notes", "/r/work", "/r/work/src"]
+    // The number of its last change goes with it.
+    assert [d.id for d in s.due] == [9u64, 0, 0] && s.due.all({ d => !d.whole })
+}
+
+test "what macOS folds now can be asked for again, and what it lost in the past cannot" {
+    let ix = made([("work/src/a.rs", 1)])?
+    defer Index.close(move ix)
+    // Everything under the home folder, because a thousand folders changed at once.
+    for path in ["/r", "/", "/r/work"] {
+        let s = ix.sift(fold(path, false))
+        assert s.folded && !s.lost && s.due.is_empty()
+    }
+    // Inside a folder that is left out, that is nobody's business, and neither is it elsewhere.
+    for path in ["/r/work/target", "/elsewhere"] { for past in [true, false] { let s = ix.sift(fold(path, past)); assert !s.folded && !s.lost && s.due.is_empty() } }
+    for path in ["/r", "/"] { assert ix.sift(fold(path, true)).lost }
+    let s = ix.sift(fold("/r/work", true))
+    assert !s.lost && s.due.len() == 1 && s.due[0].whole
+    assert ix.sift([Changed { lost: true, ..told("/r/work") }]).lost
+}
+
+test "a mark that macOS cannot go on from asks for a new index" {
+    let now = Mark { event: 5000, record: 7, at: 1_800_000_000 }
+    assert !(Mark { event: 1, at: now.at - 86_400, ..now }).is_lost(now)
+    assert (Mark { at: now.at - LONGEST_GAP - 1, ..now }).is_lost(now)
+    assert (Mark { record: 8, ..now }).is_lost(now)
+    assert (Mark { event: 5001, ..now }).is_lost(now)
+    assert (Mark {}).is_lost(now)
+}
+
+/// The folder `path` with these files in it, and `sub` as a folder.
+priv fn with_files(path: str, names: [str], sub: str = "") -> Listing {
+    let held = Held {}
+    let all: Vec<(str, bool)> = [(n.clone(), false) for n in names]
+    if !sub.is_empty() { all.push((sub.clone(), true)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for (name, folder) in all {
+        held.items.push(Item { off: held.names.len().to_u32(), len: name.len().to_u32(), time: 7, folder, enter: folder })
+        held.names.push_str(name)
+    }
+    Listing { path: std.bytes.of_str(path), there: true, deep: false, held }
+}
+
+test "names that came and went are let go of, and nothing that is there changes by it" {
+    let ix = made([("work/src/a.rs", 1), ("work/out/old.o", 1), ("notes/b.txt", 1)])?
+    defer Index.close(move ix)
+    ix.take([with_files("/r/notes", ["b.txt", "c.txt"], "deep"), with_files("/r/notes/deep", ["d.txt"], "deeper"), with_files("/r/notes/deep/deeper", ["e.txt"])])
+    let _ = ix.owed()
+    ix.stamps.insert(ix.lay.folders + 1, 77)
+    let most: u64 = 0
+    for round in 0u64..200 {
+        ix.take([with_files("/r/work/out", ["unit$i-$round.o" for i in 0u64..100])])
+        most = std.num.max(most, ix.extras.len())
+    }
+    // Twenty thousand names came by.
+    assert most < 2500 && ix.names.len() < 2500 && ix.masks.len() == ix.names.len() && !ix.is_worn()
+    let there = lines(ix)
+    for f in ["/r/notes/c.txt 7 false", "/r/notes/deep/d.txt 7 false", "/r/notes/deep/deeper/e.txt 7 false", "/r/work/out/unit3-199.o 7 false", "/r/work/src/a.rs 1 false"] { assert there.contains(f) }
+    assert there.len() == ix.len() && !there.any({ l => l.contains("-198.o") || l.contains("old.o") })
+    assert ix.stamps.lookup(ix.nearest(std.bytes.of_str("/r/notes/deep/deeper")).map({ move n => n.0 }) ?? 0) == .Some(77)
+    // And it goes on taking changes in.
+    ix.take([with_files("/r/notes/deep/deeper", ["f.txt"])])
+    assert lines(ix).contains("/r/notes/deep/deeper/f.txt 7 false") && !lines(ix).contains("/r/notes/deep/deeper/e.txt 7 false")
+}
+
+test "a folder that will not be listed is asked for once" {
+    let ix = made([("work/a.rs", 1)])?
+    defer Index.close(move ix)
+    ix.take([with_files("/r/work", ["a.rs"], "shut")])
+    assert [d.path.clone() for d in ix.owed()] == ["/r/work/shut"] && ix.owed().is_empty()
+}
+
+test "what went from the disk is not offered, and neither is what was with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a/plan one.txt", "in/a/plan two.txt", "in/old/deep/plan three.txt", "in/old/plan four.txt", "in/plan five.txt"] { put_file(home, f, "x")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        let hits = ix.search("plan", Here {}, 10)
+        assert hits.len() == 5
+        let (all, none) = ix.still_there(hits)
+        assert all.len() == 5 && !none
+        std.sys.Fs.remove("$home/in/a/plan one.txt")?
+        std.sys.Fs.remove_tree("$home/in/old")?
+        let (left, dropped) = ix.still_there(hits)
+        assert left.len() == 2 && dropped
+        assert held_by(ix, home) == "in/a/ in/a/plan two.txt in/plan five.txt"
+        assert ix.search("plan", Here {}, 10).len() == 2
+        // It comes back when its folder is listed.
+        put_file(home, "in/a/plan one.txt", "x")?
+        tell(mut ix, home, ["in/a"])
+        assert held_by(ix, home) == "in/a/ in/a/plan one.txt in/a/plan two.txt in/plan five.txt"
+        // A whole chosen folder that is away is a disk that was taken out.
+        std.sys.Fs.rename("$home/in", "$home/away")?
+        let (away, let_go) = ix.still_there(ix.search("plan", Here {}, 10))
+        assert away.is_empty() && !let_go && ix.len() == 4
     }
 }
 
@@ -191,7 +281,10 @@ test "a new file is found within two seconds, or macOS says it will not tell" {
     }
 }
 
-priv fn change(path: str, all_under: bool, lost: bool) -> Vec<Changed> { [Changed { path: std.bytes.of_str(path), all_under, lost }] }
+priv fn told(path: str) -> Changed { Changed { path: std.bytes.of_str(path), all_under: false, lost: false } }
+
+/// "Everything under `path` may have changed."
+priv fn fold(path: str, past: bool) -> Vec<Changed> { [Changed { all_under: true, past, ..told(path) }] }
 
 priv fn refusal(s: Scope, m: Mark) -> Option<Unfollowed> needs { std.sys.Clock, Mac } {
     let got = try Live.open(s, m)

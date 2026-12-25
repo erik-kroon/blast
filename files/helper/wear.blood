@@ -1,0 +1,135 @@
+/// `blood run --release blast.index.wear.main`
+///
+/// What it costs to take changes in, with a made-up index as large as a real home folder's: for 100, 10,000 and
+/// 200,000 changed files, for a folder in which a program writes new names all day, and for one with very many
+/// files. No real folder is looked at.
+namespace blast.index.wear
+
+@target(os: "macos")
+pub shareable extern service Ran { fn clock(id: i32) -> u64 = "clock_gettime_nsec_np" }
+
+/// `CLOCK_THREAD_CPUTIME_ID`. The clock on the wall also counts what other programs do.
+priv fn ran() -> u64 needs { Ran } { Ran.clock(16) }
+
+priv const FOLDERS: u64 = 90_000
+priv const NAMES: u64 = 160_000
+/// Files in each folder.
+priv const EACH: u64 = 8
+/// Files in the last folder.
+priv const CROWD: u64 = 50_000
+/// How many folders the follower hands over at once.
+priv const AT_ONCE: u64 = 256
+priv const LONG_AGO: u32 = 1_600_000_000
+
+pub fn main() -> u8 fails { std.sys.IoError, blast.files.Refused } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.files.Mac, Ran } { run()? }
+}
+
+/// Every folder is `/r/f<n>/...`, eight in each, and the last one is the crowded one.
+priv fn made_up() -> blast.files.Tree {
+    let (t, r) = (blast.files.Tree { roots: ["/r"], parents: [0], called: [0] }, std.rand.seeded(11))
+    let folder: u64 = 0
+    while folder < t.parents.len() {
+        t.starts.push(t.held.len().to_u32())
+        let names: Vec<(str, bool)> = []
+        for i in 0..EACH { if t.parents.len() + i < FOLDERS { names.push(("f${t.parents.len() + i}", true)) } }
+        for i in 0..(if folder + 1 == FOLDERS { CROWD } else { EACH }) { names.push((if folder + 1 == FOLDERS { "crowd$i.log" } else { "name${r.below(NAMES)}.$i.rs" }, false)) }
+        names.sort_by { a, b => a.0.cmp(b.0) }
+        for (name, is_folder) in names {
+            let n = t.names.add(name)
+            t.held.push(if is_folder { n | blast.files.IS_FOLDER } else { n })
+            t.times.push(LONG_AGO)
+            if is_folder { t.parents.push(folder.to_u32()); t.called.push(n) }
+        }
+        folder += 1
+    }
+    t
+}
+
+priv fn path_of(t: blast.files.Tree, folder: u64) -> str { if folder == 0 { "/r" } else { "${path_of(t, t.parents[folder].to_u64())}/${std.text.from_utf8_lossy(t.names.get(t.called[folder]))}" } }
+
+/// The folder as it is, with every file in it changed at `time`, and `more` beside them.
+priv fn listing(t: blast.files.Tree, folder: u64, time: u32, more: [str]) -> blast.files.Listing {
+    let held = blast.files.Held { time }
+    let names: Vec<(str, bool, u32)> = [(m.clone(), false, time) for m in more]
+    let end = if folder + 1 < t.starts.len() { t.starts[folder + 1].to_u64() } else { t.held.len() }
+    for i in t.starts[folder].to_u64()..end {
+        let is_folder = t.held[i] & blast.files.IS_FOLDER != 0
+        names.push((std.text.from_utf8_lossy(t.names.get(t.held[i] & ~blast.files.IS_FOLDER)), is_folder, if is_folder { LONG_AGO } else { time }))
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for (name, folder, time) in names {
+        held.items.push(blast.files.Item { off: held.names.len().to_u32(), len: name.len().to_u32(), time, folder, enter: folder })
+        held.names.push_str(name)
+    }
+    blast.files.Listing { path: std.bytes.of_str(path_of(t, folder)), there: true, deep: false, held }
+}
+
+/// The median and the longest, in microseconds.
+priv fn spread(move ns: Vec<u64>) -> str { ns.sort(); if ns.is_empty() { "nothing" } else { "median ${ns[ns.len() / 2] / 1000} us, longest ${ns[ns.len() - 1] / 1000} us" } }
+
+/// What typing takes with the index as it is now.
+priv fn typing(mut ix: blast.files.Index) -> str needs { std.tasks.Tasks } {
+    let took: Vec<u64> = []
+    for word in ["name1", "name15", "crowd", "f12", "rs", "name77.3"] { for _ in 0u64..9 { let t = std.perf.now_ns(); let _ = ix.search(word, blast.files.Here { now: 1_800_000_000 }, 60); took.push(std.perf.now_ns() - t) } }
+    spread(move took)
+}
+
+/// Takes `all` in as the follower hands them over, and answers how long each part took.
+priv fn take(mut ix: blast.files.Index, move all: Vec<blast.files.Listing>) -> Vec<u64> needs { Ran } {
+    let took: Vec<u64> = []
+    let part: Vec<blast.files.Listing> = []
+    let left = all.len()
+    for l in move all {
+        part.push(move l)
+        left -= 1
+        if part.len() < AT_ONCE && left > 0 { continue }
+        let from = ran()
+        let _ = ix.take(std.mem.take(mut part))
+        took.push(ran() - from)
+    }
+    took
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, blast.files.Mac, Ran } fails { std.sys.IoError, blast.files.Refused } {
+    let temp = std.r#test.TempDir.with_prefix("blast-wear")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let (t, path, s) = (made_up(), "${temp.path()}/index", blast.files.Scope { roots: ["/r"] })
+    std.sys.Fs.write(path, t.encode(s.print(), blast.files.Mark {}))?
+    {
+        let from = ran()
+        let ix = blast.files.Index.open(path, s)?
+        defer blast.files.Index.close(move ix)
+        std.sys.Stdio.write_out("${ix.len()} files and folders, ${t.names.len()} names. Opening the index: ${(ran() - from) / 1000} us\n")?
+        std.sys.Stdio.write_out("a letter, before anything changed: ${typing(mut ix)}\n")?
+    }
+    for files in [100u64, 10_000, 200_000] {
+        let ix = blast.files.Index.open(path, s)?
+        defer blast.files.Index.close(move ix)
+        let step = (FOLDERS - 2) / (files / EACH + 1)
+        let took = take(mut ix, [listing(t, 1 + i * step, 1_700_000_000, []) for i in 0..files / EACH])
+        let all: u64 = 0
+        for n in took { all += n }
+        std.sys.Stdio.write_out("$files changed files: ${all / 1000} us to take in, ${all / files} ns a file, at most ${spread(took.clone())} at once\n  held ${ix.held_bytes() / 1024} KB, worn: ${ix.is_worn()}, a letter then: ${typing(mut ix)}\n")?
+    }
+    {
+        let ix = blast.files.Index.open(path, s)?
+        defer blast.files.Index.close(move ix)
+        let (rounds, first, last): (u64, u64, u64) = (300, 0, 0)
+        for r in 0..rounds {
+            let l = listing(t, 5, 1_700_000_000 + r.to_u32(), ["unit$i-$r.o" for i in 0..200u64])
+            let took = take(mut ix, [l])
+            if r == 1 { first = took[0] }
+            last = took[0]
+        }
+        std.sys.Stdio.write_out("a folder with 200 new names each time, $rounds times: ${first / 1000} us at first, ${last / 1000} us at last\n  held ${ix.held_bytes() / 1024} KB, worn: ${ix.is_worn()}\n")?
+    }
+    {
+        let ix = blast.files.Index.open(path, s)?
+        defer blast.files.Index.close(move ix)
+        let took: Vec<u64> = []
+        for r in 0..20u64 { let l = listing(t, FOLDERS - 1, LONG_AGO, ["new$r.log"]); took.append_move(take(mut ix, [l])) }
+        std.sys.Stdio.write_out("a folder with $CROWD files, of which one is new: ${spread(move took)}\n")?
+    }
+    0
+}
