@@ -28,12 +28,28 @@ pub enum FileJob {
     Find(FileAsk)
     /// The window went: give back the memory that searching keeps.
     Rest
+    /// Search these from now on.
+    Within(FileRules)
+    /// Make the index anew, whatever there is.
+    Rebuild
     Built(Result<ListedFiles, str>)
     Take(Vec<blast.files.Listing>)
 }
 
 /// For the follower.
-pub enum FollowJob { Build, Follow(blast.files.Mark), List(Vec<str>) }
+pub enum FollowJob { Build(blast.files.Scope), Follow(blast.files.Mark), List(Vec<str>) }
+
+/// Which files the settings let blast find.
+@derive(Eq)
+pub struct FileRules { pub folders: Vec<str>, pub skip: Vec<str>, pub hidden: bool }
+
+pub fn Settings.file_rules(s: Settings, home: str) -> FileRules { FileRules { folders: [blast.extend.at_home(f, home) for f in s.folders], skip: s.skip.clone(), hidden: s.hidden_files } }
+
+/// The files that these rules leave. Needs the variables of blast itself: see `serve_follower`.
+pub fn FileRules.scope(r: FileRules) -> blast.files.Scope needs { std.sys.Fs, std.sys.Env } { r.on(blast.files.Scope.of([])) }
+
+/// The same, with everything else as in `s`.
+priv fn FileRules.on(r: FileRules, s: blast.files.Scope) -> blast.files.Scope needs { std.sys.Fs } { blast.files.Scope { skip: r.skip.clone(), hidden: r.hidden, ..s.over(r.folders.clone()) } }
 
 /// What came of listing the home folder.
 @derive(Eq)
@@ -301,27 +317,35 @@ pub fn Blast.files_back(mut b: Blast, paths: [str]) { for p in paths { let _ = b
 pub fn index_path(folder: str) -> str { std.path.join(folder, "files.index") }
 
 /// Answers questions about files until its lane closes.
-pub fn serve_finder(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, folder: str)
+pub fn serve_finder(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, folder: str, home: str)
     needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let path = index_path(folder)
-    // As macOS spells it, which is how the index does.
-    let home = scope.roots.get_cloned(0) ?? ""
-    let .Some(ix) = first_index(jobs, follower, done, scope, path) else { return }
-    find_in(mut ix, jobs, follower, done, scope, path, home)
+    let (path, now) = (index_path(folder), scope.clone())
+    let .Some(ix) = first_index(jobs, follower, done, mut now, path) else { return }
+    find_in(mut ix, jobs, follower, done, mut now, path, home)
     blast.files.Index.close(move ix)
 }
 
 /// Waits until there is an index. The first question has one made when there is none.
-priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, path: str) -> Option<blast.files.Index>
+priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, mut scope: blast.files.Scope, path: str) -> Option<blast.files.Index>
     needs { blast.mac.panel.Native, std.sys.Fs } {
-    let making = false
+    // How many are being made. After the rules changed, only the last one counts.
+    let making: u64 = 0
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
         let (asked, how): (bool, Option<ListedFiles>) = match move job {
             .Wake => (false, .None)
             .Find(_) => (true, .None)
+            .Within(rules) => {
+                let new = rules.on(scope)
+                if new == scope { continue }
+                scope = move new
+                if making > 0 { making += 1; let _ = follower.try_send(.Build(scope.clone())) }
+                (false, .None)
+            }
+            .Rebuild => (true, .None)
             .Built(what) => {
-                making = false
+                making -= 1
+                if making > 0 { continue }
                 match move what {
                     .Ok(how) => (false, .Some(how))
                     .Err(why) => { hand_back(done, .Files(.Failed(why))); continue }
@@ -329,7 +353,7 @@ priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<Fol
             }
             .Rest | .Take(_) => continue
         }
-        if making { continue }
+        if making > 0 { continue }
         match move (try blast.files.Index.open(path, scope)) {
             .Ok(ix) => {
                 hand_back(done, .Files(.Ready { count: ix.len(), how }))
@@ -338,15 +362,15 @@ priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<Fol
             .Err(_) => {
                 if how is .Some(_) { hand_back(done, .Files(.Failed("The list that was made can’t be read."))); continue }
                 if !asked { continue }
-                making = true
+                making = 1
                 hand_back(done, .Files(.Listing))
-                let _ = follower.try_send(.Build)
+                let _ = follower.try_send(.Build(scope.clone()))
             }
         }
     }
 }
 
-priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, scope: blast.files.Scope, path: str, home: str)
+priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, mut scope: blast.files.Scope, path: str, home: str)
     needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let making = false
     let _ = follower.try_send(.Follow(ix.mark()))
@@ -359,8 +383,17 @@ priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, foll
             .Take(news) => {
                 let _ = follower.try_send(.List(ix.take(move news)))
                 hand_back(done, .Files(.Changed))
-                if ix.is_worn() && !making { making = true; let _ = follower.try_send(.Build) }
+                if ix.is_worn() && !making { making = true; let _ = follower.try_send(.Build(scope.clone())) }
             }
+            // The old index answers until there is a new one.
+            .Within(rules) => {
+                let new = rules.on(scope)
+                if new == scope { continue }
+                scope = move new
+                making = true
+                let _ = follower.try_send(.Build(scope.clone()))
+            }
+            .Rebuild => { making = true; let _ = follower.try_send(.Build(scope.clone())) }
             .Built(what) => {
                 making = false
                 // Without a new list the old one still answers.
@@ -442,36 +475,39 @@ priv const FOLLOW_MS: u64 = 1000
 /// The ignore files need the variables of this program, and only the main thread may read those: `vars` has them.
 pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope, vars: std.sys.EnvMap, helper: str, home: str, folder: str)
     needs { Hands, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let path = index_path(folder)
+    let (path, now) = (index_path(folder), scope.clone())
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let build = match job {
-            .Build => true
-            .Follow(mark) => provide { std.sys.Env.Fixed(vars.clone()) } { follow(mark, jobs, finder, scope) }
-            .List(_) => false
+        let wanted: Option<blast.files.Scope> = match job {
+            .Build(s) => .Some(s.clone())
+            .Follow(mark) => provide { std.sys.Env.Fixed(vars.clone()) } { follow(mark, jobs, finder, now) }
+            .List(_) => .None
         }
-        if build { let _ = finder.try_send(.Built(list_files(helper, scope, path, home))) }
+        if wanted is .Some(s) {
+            now = s.clone()
+            let _ = finder.try_send(.Built(list_files(helper, now, path, home)))
+        }
     }
 }
 
-/// Passes on every change since `mark`. Answers whether a new index has to be made to go on: macOS no
-/// longer knows what changed, or the finder asked for one.
-priv fn follow(mark: blast.files.Mark, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope) -> bool needs { Hands, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// Passes on every change since `mark`. Answers what a new index has to be made of to go on: macOS no longer
+/// knows what changed, or the finder asked for one.
+priv fn follow(mark: blast.files.Mark, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope) -> Option<blast.files.Scope> needs { Hands, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let opened = try blast.files.Live.open(scope, mark)
-    let live = match move opened { .Ok(l) => l, .Err(why) => return why is .Lost }
+    let live = match move opened { .Ok(l) => l, .Err(why) => return if why is .Lost { .Some(scope.clone()) } else { .None } }
     defer blast.files.Live.close(move live)
     loop {
-        while jobs.try_recv() is .Ok(job) { if job is .Build { return true } }
-        if jobs.is_closed() { return false }
+        while jobs.try_recv() is .Ok(job) { if job is .Build(s) { return .Some(s.clone()) } }
+        if jobs.is_closed() { return .None }
         match move live.next(FOLLOW_MS) {
             .Quiet => {}
-            .Lost => return true
+            .Lost => return .Some(scope.clone())
             .Folders(news) => {
                 let _ = finder.try_send(.Take(move news))
                 // The finder says which of them are new to it, and those are listed whole.
                 for _ in 0..16u64 {
                     let .Ok(reply) = jobs.recv_timeout(10_000_000_000) else { break }
-                    if reply is .Build { return true }
+                    if reply is .Build(s) { return .Some(s.clone()) }
                     let .List(folders) = reply else { continue }
                     if folders.is_empty() { break }
                     let whole: Vec<blast.files.Listing> = []
