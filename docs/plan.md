@@ -21,6 +21,7 @@ Erik settled these on 2026-12-25:
 - blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
 - The settings window follows the agreed mockup, and rows start as Roomy.
 - Search includes the tabs open in Ardia.
+- T3 Code is built in as the first plugin: start agents, answer the ones that wait, and keep the Mac awake until they finish.
 - An agent can set up and extend blast through text files and the command line.
 
 blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
@@ -112,13 +113,13 @@ Each folder is one Blood package with one owner per wave.
 ```
 Wave 0   U1 -> U2
 Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12  U20  U21     (all need U1)
-Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18
+Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18  U23
 Wave 3   U22 -> U19
 ```
 
 Units in one wave edit different folders, so they can run at the same time. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
 
-Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, and U22 on screen before they count as finished, because each changes how blast feels.
+Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on screen before they count as finished, because each changes how blast feels.
 
 ## Wave 0: the base
 
@@ -330,6 +331,20 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, and U22 on scree
 - [ ] Unit: typed text is kept only as long as the longest keyword and is never saved
 - [ ] Live: expand in a test text field. Nothing is read in a password field
 - [ ] Perf: time added to each key press in other apps. Fails over 0.1 ms p99
+
+### U23 T3 Code
+
+- [ ] Needs: U11, U13, U9, U12
+- [ ] Edits: `plugins/t3/`
+- [ ] Builds: a JavaScript plugin that ships with blast and talks to T3 Code through its `t3` command, for T3 Code and for apps built from it
+- [ ] Start: type a task and press Return. The project is the one that holds the front window's folder, and the person can pick another. Selected text or a copied error can be added, and the form shows exactly what will be sent
+- [ ] Answer: threads that wait for the person come first on the empty screen, with their question. The answer is typed in blast
+- [ ] Find: threads by title. If T3 Code offers no way to open one thread, its project opens instead, and the row says so
+- [ ] Ask an agent: an action on processes, files, clipboard items, and selected text
+- [ ] Also: usage limits with the time they reset, saved prompts from snippets, keep awake until every running agent has finished, and an agent layout with T3 Code on the left and Ardia on the right
+- [ ] Unit: with a stand-in for `t3`, every command, a slow answer, a failure, and T3 Code not running. Nothing is sent before the person presses Return, and thread text is never saved by blast
+- [ ] Live: start a thread in a test project, answer its question, and settle it. Keep awake ends within one minute after the last agent
+- [ ] Perf: no key press waits for `t3`. Fails if the thread list is over 30 seconds old when blast opens without saying so
 
 ## Wave 3: the whole program
 
