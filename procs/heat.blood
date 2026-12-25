@@ -94,21 +94,29 @@ priv fn Sensors.number(s: Sensors, key: u32) -> Option<f64> needs { Registry } {
 }
 
 /// The mean of what `keys` say in degrees. A sensor that is off says 0, and none is ever as warm as 150.
-priv fn Sensors.mean(s: Sensors, keys: [u32]) -> Option<f64> needs { Registry } {
+///
+/// Each takes a tenth of a millisecond to answer, and there are dozens. When somebody `waits`, that comes first: then there is
+/// no answer at all, and the inner nothing is for a Mac that has none to give.
+priv fn mean_heat(s: Sensors, keys: [u32], waits: () -> bool) -> Option<Option<f64>> needs { Registry } {
     let (sum, n): (f64, u64) = (0.0, 0)
-    for key in keys { if s.number(key) is .Some(t) && t > 0.0 && t < 150.0 { sum += t; n += 1 } }
-    if n == 0 { .None } else { .Some(sum / n.to_f64()) }
+    for key in keys {
+        if waits() { return .None }
+        if s.number(key) is .Some(t) && t > 0.0 && t < 150.0 { sum += t; n += 1 }
+    }
+    .Some(if n == 0 { .None } else { .Some(sum / n.to_f64()) })
 }
 
-priv fn processor_heat(mut s: Sensors) -> Option<f64> needs { Registry } {
+priv fn processor_heat(mut s: Sensors, waits: () -> bool) -> Option<Option<f64>> needs { Registry } {
+    if waits() { return .None }
     s.find()
-    s.mean(s.processor)
+    mean_heat(s, s.processor, waits)
 }
 
-/// The graphics' heat, and the turns a minute of each fan.
-priv fn other_heat(mut s: Sensors) -> (Option<f64>, Vec<u32>) needs { Registry } {
+/// The graphics' heat, and the turns a minute of each fan, unless somebody waits.
+priv fn other_heat(mut s: Sensors, waits: () -> bool) -> Option<(Option<f64>, Vec<u32>)> needs { Registry } {
+    if waits() { return .None }
     s.find()
     let fans: Vec<u32> = []
     for key in s.fans { if s.number(key) is .Some(n) && n >= 0.0 && n < 100_000.0 { fans.push(n.round().to_u32()) } }
-    (s.mean(s.graphics), fans)
+    match mean_heat(s, s.graphics, waits) { .Some(warm) => .Some((warm, fans)), .None => .None }
 }

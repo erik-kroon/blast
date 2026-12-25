@@ -173,9 +173,9 @@ pub fn Vitals.next(v: Vitals) -> u64 needs { Kernel } {
     match v.kept { .Some(k) => { let due = k.at + every; due - std.num.min(Kernel.since_start(CLOCK), due) }, .None => 0 }
 }
 
-/// Keeps a reading. False while the display sleeps: then nothing is read. In a `hurry` the heat is the last one known, because
-/// the sensors take some milliseconds to answer, and somebody may be about to ask something.
-pub fn Vitals.beat(mut v: Vitals, hurry: bool = false) -> bool needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+/// Keeps a reading. False while the display sleeps: then nothing is read. As soon as somebody `waits` for something else, the
+/// sensors are left alone, and the heat is the last one known.
+pub fn Vitals.beat(mut v: Vitals, waits: () -> bool) -> bool needs { Kernel, Power, Registry, blast.mac.base.Cf } {
     v.dark = Kernel.is_dark(Kernel.display()) == 1
     if v.dark {
         // Only the time, so that what comes after the night is not taken for one long reading.
@@ -186,8 +186,7 @@ pub fn Vitals.beat(mut v: Vitals, hurry: bool = false) -> bool needs { Kernel, P
     let rates: Option<Rates> = match v.kept { .Some(k) if k.ticks > 0 => now.since(k), _ => .None }
     v.kept = .Some(now)
     v.seen = .Some(now)
-    if !hurry { v.heat_at = 0 }
-    let reading = v.reading(now.at, rates)
+    let reading = v.reading(now.at, rates, waits)
     // The first look has nothing to compare with.
     if rates is .Some(_) { v.ring.keep(now.at, reading) }
     true
@@ -198,14 +197,14 @@ pub fn Vitals.latest(v: Vitals) -> Option<Reading> needs { Kernel } { if Kernel.
 
 /// How the Mac is now. Its rates are those since the last look, or the last ones known when that was only a moment ago. Without
 /// either, a second look a little later has them.
-pub fn Vitals.look(mut v: Vitals) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+pub fn Vitals.look(mut v: Vitals, waits: () -> bool) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
     let now = v.count()
     let from: Option<Counters> = match v.seen { .Some(s) if s.ticks > 0 && now.at <= s.at + STALE_NS => .Some(s), _ => .None }
     let rates: Option<Rates> = match from { .Some(s) => now.since(s), .None => .None }
     // One that comes too soon leaves the last look where it is, or two in a hurry would never come to a reading.
     if from is .None || rates is .Some(_) { v.seen = .Some(now) }
     if rates is .None && v.latest() is .Some(l) { rates = l.rates }
-    v.reading(now.at, rates)
+    v.reading(now.at, rates, waits)
 }
 
 /// Lets go of the ten minutes.
@@ -225,12 +224,10 @@ pub fn Vitals.now(v: Vitals) -> u64 needs { Kernel } { Kernel.since_start(CLOCK)
 /// `CLOCK_MONOTONIC_RAW`, which goes on while the Mac sleeps.
 priv const CLOCK: u32 = 4
 
-/// How long a Mac is about as warm as it was.
-priv const WARM_NS: u64 = 15_000_000_000
-
-priv fn Vitals.reading(mut v: Vitals, at: u64, rates: Option<Rates>) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+priv fn Vitals.reading(mut v: Vitals, at: u64, rates: Option<Rates>, waits: () -> bool) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
     let warm: Option<f64> = match v.last { .Some(l) => l.heat, .None => .None }
-    if v.heat_at == 0 || at > v.heat_at + WARM_NS { warm = processor_heat(mut v.sensors); v.heat_at = at }
+    // Once for each reading that is kept is often enough, whoever looks in between.
+    if (v.heat_at == 0 || at >= v.heat_at + BEAT_NS * 9 / 10) && processor_heat(mut v.sensors, waits) is .Some(now) { warm = now; v.heat_at = at }
     let r = Reading { rates, memory: memory_in_use(host_of_mac(mut v)), installed: installed(), battery: battery(), heat: warm }
     v.last = .Some(r)
     v.last_at = at

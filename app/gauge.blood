@@ -76,13 +76,13 @@ pub fn serve_gauge(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, h
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
         match job {
-            .Some(job) => g.take(job, done, home, apart)
-            .None => g.do_what_is_due(done, home, apart)
+            .Some(job) => g.take(job, jobs, done, home, apart)
+            .None => g.do_what_is_due(jobs, done, home, apart)
         }
     }
 }
 
-priv fn Gauge.take(mut g: Gauge, job: ProcJob, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+priv fn Gauge.take(mut g: Gauge, job: ProcJob, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
     match job {
         .Open => {
             // From This Mac the reading goes on, and the use of the processor is known already.
@@ -97,14 +97,16 @@ priv fn Gauge.take(mut g: Gauge, job: ProcJob, done: std.sync.Sink<Done>, home: 
             g.mac = true
             g.due = 0
             // The ten minutes are here, and reading the processes takes a while.
-            let _ = g.tell_checkup(done, true, apart)
+            let _ = g.tell_checkup(done, apart, { => true })
         }
         .Close => { g.watch.close(); g.mac = false }
         .Look => if g.watch.next() is .None { g.watch.open(); g.tell_processes(done, home); g.watch.close() }
-        .Ask => if !g.tell_checkup(done, true, apart) {
+        .Ask => {
+            let rates = g.tell_checkup(done, apart, { => true })
             // Nobody has looked for a while, and one look says nothing of a rate.
-            std.sys.Clock.sleep(std.time.millis(SECOND_LOOK_MS))
-            let _ = g.tell_checkup(done, true, apart)
+            if !rates { std.sys.Clock.sleep(std.time.millis(SECOND_LOOK_MS)) }
+            // The sensors come after what is known without them.
+            let _ = g.tell_checkup(done, apart, { => jobs.len() > 0 })
         }
         .Keep(keeping) => {
             if keeping.bar != g.keeping.bar { g.shown = ""; if keeping.bar is .None { hand_back(done, .Procs(.Bar(.None))) } }
@@ -119,16 +121,16 @@ priv fn Gauge.take(mut g: Gauge, job: ProcJob, done: std.sync.Sink<Done>, home: 
 /// How long after a first look a second one has something to say.
 priv const SECOND_LOOK_MS: i64 = 250
 
-priv fn Gauge.do_what_is_due(mut g: Gauge, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
+priv fn Gauge.do_what_is_due(mut g: Gauge, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
     if (g.keeping.past || g.keeping.bar is .Some(_)) && g.vitals.next() == 0 {
-        let _ = g.vitals.beat(g.awake && !g.mac)
+        let _ = g.vitals.beat({ => jobs.len() > 0 })
         // For the menu bar alone no past is kept.
         if !g.keeping.past { g.vitals.forget() }
         g.tell_bar(done)
     }
     if g.watch.next() is .None || g.vitals.now() < g.due { return }
     g.tell_processes(done, home)
-    if g.mac { let _ = g.tell_checkup(done, false, apart) }
+    if g.mac { let _ = g.tell_checkup(done, apart, { => jobs.len() > 0 }) }
     g.due = g.vitals.now() + (g.watch.next() ?? 0)
 }
 
@@ -136,10 +138,10 @@ priv fn Gauge.tell_processes(mut g: Gauge, done: std.sync.Sink<Done>, home: str)
     if g.watch.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
 }
 
-/// Says how the Mac is. False when nothing is known of its rates yet.
-priv fn Gauge.tell_checkup(mut g: Gauge, done: std.sync.Sink<Done>, hurry: bool, apart: bool) -> bool needs { Hands, blast.mac.panel.Native } {
-    let now = g.vitals.look()
-    let behind = g.vitals.behind(hurry)
+/// Says how the Mac is, and nothing of its sensors when somebody `waits`. False when nothing is known of its rates yet.
+priv fn Gauge.tell_checkup(mut g: Gauge, done: std.sync.Sink<Done>, apart: bool, waits: () -> bool) -> bool needs { Hands, blast.mac.panel.Native } {
+    let now = g.vitals.look(waits)
+    let behind = g.vitals.behind(waits)
     // Pictures of a test are for others to see.
     if apart && behind.link is .Some(_) { behind.link = .Some(blast.procs.Link { name: "Wi-Fi", address: "192.168.1.20" }) }
     let known = now.rates is .Some(_)

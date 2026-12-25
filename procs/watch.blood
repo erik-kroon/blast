@@ -24,8 +24,10 @@ priv struct Past {
     short: str
     path: str
     name: str
-    runs: str = ""
 }
+
+/// What a program was found to run. A process can become another program and keep its number and its start.
+priv struct Running { started: u64, name: str, runs: str }
 
 /// Holds what one refresh needs from the one before. It starts no thread and no timer: the caller waits
 /// for `next` and then calls `refresh` on a worker.
@@ -34,6 +36,9 @@ pub struct Watch {
     priv rounds: u64 = 0
     priv at: u64 = 0
     priv past: Map<u32, Past> = Map.new()
+    /// What those run that only run others. macOS is slow to say, so this stays while the screen is closed, for as long as they
+    /// are there.
+    priv running: Map<u32, Running> = Map.new()
     /// Ticks of all cores together, busy and altogether.
     priv busy: u64 = 0
     priv ticks: u64 = 0
@@ -53,8 +58,8 @@ pub fn Watch.new() -> Watch { Watch {} }
 /// The screen opened.
 pub fn Watch.open(mut w: Watch) { w.shown = true }
 
-/// The screen closed: nothing is kept and nothing more is read.
-pub fn Watch.close(mut w: Watch) { w = Watch { host: w.host } }
+/// The screen closed: nothing more is read, and nothing is kept but what was slow to find out.
+pub fn Watch.close(mut w: Watch) { w = Watch { host: w.host, running: std.mem.replace(mut w.running, Map.new()) } }
 
 /// How many nanoseconds to wait before the next refresh. `None` while the screen is closed.
 pub fn Watch.next(w: Watch) -> Option<u64> {
@@ -95,6 +100,7 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
     let me = Kernel.user()
     let own = own_program()
     let before = std.mem.take(mut w.past)
+    let running = std.mem.replace(mut w.running, Map.new())
     let all: Vec<Process> = []
     let seen: Vec<Seen> = []
     for i in 0..read_all(mut w.table) {
@@ -111,9 +117,16 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
     let room: Vec<u8> = []
     for now_read in move read {
         let (e, past) = (now_read.entry, now_read.past.clone())
-        if past.name.is_empty() {
-            past.name = name_of(e.pid, past.path, past.short, mut room)
-            past.runs = if is_runner(past.name) { let words = words_of(e.pid, MOST_WORDS, mut room); if words.is_empty() { "" } else { run_by(past.name, words[1..]) } } else { "" }
+        if past.name.is_empty() { past.name = name_of(e.pid, past.path, past.short, mut room) }
+        let runs = ""
+        if is_runner(past.name) {
+            let found: Option<Running> = match running.remove(e.pid) { .Some(r) if r.started == e.started && r.name == past.name => .Some(r), _ => .None }
+            // The first rows do not wait for this. A moment later it is there.
+            if found is .None && w.rounds > 0 {
+                let words = words_of(e.pid, MOST_WORDS, mut room)
+                found = .Some(Running { started: e.started, name: past.name.clone(), runs: if words.is_empty() { "" } else { run_by(past.name, words[1..]) } })
+            }
+            if found is .Some(r) { runs = r.runs.clone(); w.running.insert(e.pid, r.clone()) }
         }
         let (cpu, disk): (Option<f64>, Option<f64>) = (.None, .None)
         if now_read.used is .Some(u) {
@@ -129,7 +142,7 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
         all.push(Process {
             pid: e.pid, parent: e.parent, started: e.started, cpu, disk, paused: e.paused
             name: past.name.clone()
-            runs: past.runs.clone()
+            runs
             folder: now_read.folder.clone()
             memory: match now_read.used { .Some(u) => u.memory, .None => 0 }
             ports: now_read.ports.clone()
