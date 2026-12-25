@@ -1,0 +1,219 @@
+/// What shows before anything is typed: the parts the person wants, in their order, and the rows that they pinned.
+/// `opening.shows` in the settings file is the one list that says both, so a part that is not in it does not show.
+namespace blast
+
+@derive(Copy, Eq)
+pub enum Showing {
+    /// Questions of agents, and answers that came while blast was closed.
+    Waiting
+    /// Commands of the person that run, or have ended since.
+    Running
+    Pinned
+    Suggestions
+    /// What suits the text that is selected.
+    Selection
+}
+
+/// Their words in the file and in Settings, in the usual order. What waits comes first, so that Return on an empty
+/// search answers it.
+pub const PARTS: [(str, Showing, str, str); 5] = [
+    ("waiting", .Waiting, "What waits for you", "Agents that ask, and answers that came while blast was closed.")
+    ("running", .Running, "What runs", "The commands you started.")
+    ("pinned", .Pinned, "What you pinned", "")
+    ("suggestions", .Suggestions, "Suggestions", "What you use most.")
+    ("selection", .Selection, "For the text you selected", "")
+]
+
+pub fn part_called(word: str) -> Option<Showing> { match PARTS.find_index({ p => p.0 == word }) { .Some(i) => .Some(PARTS[i].1), .None => .None } }
+pub fn Showing.word(p: Showing) -> str { match PARTS.find_index({ q => q.1 == p }) { .Some(i) => PARTS[i].0.clone(), .None => "" } }
+
+/// How long after blast opened nobody can have read a row and pressed a key for it, in nanoseconds.
+priv const UNSEEN: i64 = 150_000_000
+
+/// The page before anything is typed. A way on into files follows the suggestions, and what blast has to say for
+/// itself comes last.
+pub fn Blast.fill_empty(mut b: Blast) -> Page {
+    let (out, on): (Page, bool) = (Page { hint: HINT }, false)
+    for part in b.settings.shows {
+        out.sections.append_move(b.part_sections(part))
+        if part == .Suggestions { out.sections.push(Section { title: "Elsewhere", lines: [on_in_files("")] }); on = true }
+    }
+    if !on { out.sections.push(Section { title: "Elsewhere", lines: [on_in_files("")] }) }
+    out.sections.append_move(b.extra_after())
+    if b.no_tabs is .Some(.NotAsked) { out.sections.push(Section { title: "Not set up yet", lines: [b.line_for(blast.core.key_of(.Command, ALLOW_TABS))] }) }
+    out
+}
+
+priv fn Blast.part_sections(mut b: Blast, part: Showing) -> Vec<Section> {
+    let (title, lines): (str, Vec<Line>) = match part {
+        .Waiting => ("Waits for you", b.what_waits())
+        .Running => ("Your commands", [run_line(r) for r in b.extras.runs if r.shows])
+        .Pinned => ("Pinned", b.pinned_lines())
+        .Suggestions => ("Suggestions", b.suggestions())
+        .Selection => (SELECTED, b.for_selection())
+    }
+    if lines.is_empty() { [] } else { [Section { title: title.clone(), lines: move lines }] }
+}
+
+/// What the person had selected is known a moment after blast opens. Where they want it above something else, it takes
+/// its place while nobody can have read the rows. Any later it goes below them, as everything late does.
+pub fn Blast.show_seen(mut b: Blast) {
+    let above = match b.settings.shows.find_index({ p => p == .Selection }) { .Some(i) => i + 1 < b.settings.shows.len(), .None => false }
+    let untouched = b.state.phase is .Shown { screen: .Search, query: "", picked: 0, menu: .None } && b.extras.layers.is_empty() && b.extras.menu is .None && b.moving is .None
+    if !above || !untouched || b.now - b.opened_at > UNSEEN { b.catch_up(); return }
+    b.page = b.fill(.Search, "")
+    // The first rows that anyone sees: the pick is on the first of them.
+    b.state.answered = false
+    let turn = b.state.turn
+    b.show_rows(turn)
+}
+
+// ---- pinned rows
+
+/// Whether the row stands for something that is still there tomorrow, under the same key.
+pub fn lasts(r: blast.core.Row) -> bool {
+    let id = id_of(r.key)
+    match r.kind {
+        .App | .Pane | .Snippet | .Note => true
+        .File => id.starts_with("/")
+        .Command => is_item(id)
+        .Link => r.key != SELECTED_LINK
+        .Script => true
+        // The commands of plugins, and not the rows that come and go.
+        .Plugin => !id.starts_with("+") && !id.contains("/")
+        _ => false
+    }
+}
+
+/// The key of a pinned row, and whether it is a folder. In the file a command goes by its name, a file may begin at the
+/// home folder, and a folder ends in `/`.
+priv fn pin_key(name: str, home: str) -> (str, bool) {
+    let key = item_key(name)
+    if !key.starts_with("file:") { return (key, false) }
+    let rest: str = key["file:".len()..].clone()
+    let path = blast.extend.at_home(rest, home)
+    let folder = path.len() > 1 && path.ends_with("/")
+    if folder { path = path[..path.len() - 1].clone() }
+    (blast.core.key_of(.File, path), folder)
+}
+
+/// How the file names the row of `line`.
+priv fn Blast.pin_name(b: Blast, line: Line) -> str {
+    if line.row.kind != .File { return item_name(line.row.key) }
+    "file:${from_home(id_of(line.row.key), b.config.home)}${if line.art == Art.Of(FOLDER_ICON) { "/" } else { "" }}"
+}
+
+/// The entry of `opening.pinned` that is about the row with `key`.
+pub fn Blast.pinned_as(b: Blast, key: str) -> Option<str> { b.settings.pins.find { p => pin_key(p, b.config.home).0 == key } }
+
+/// Why `name` cannot be pinned, if it cannot.
+pub fn unfit_pin(name: str) -> Option<str> {
+    let key = item_key(name)
+    let kind = blast.core.KINDS.find_index({ k => key.starts_with(blast.core.key_of(k, "")) })
+    let .Some(i) = kind else { return .Some(name.clone()) }
+    let row = blast.core.Row { kind: blast.core.KINDS[i], key: if key.starts_with("file:~") { "file:/" } else { key }, title: "" }
+    if lasts(row) { .None } else { .Some(name.clone()) }
+}
+
+/// The pinned rows that are there, in the person's order. One that has gone waits in the settings until it is back.
+pub fn Blast.pinned_lines(b: Blast) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for p in b.settings.pins { if b.pinned_line(p) is .Some(l) { if !out.any({ o => o.row.key == l.row.key }) { out.push(l.clone()) } } }
+    out
+}
+
+pub fn Blast.pinned_line(b: Blast, name: str) -> Option<Line> {
+    let (key, folder) = pin_key(name, b.config.home)
+    let id = id_of(key)
+    if key.starts_with("file:") {
+        let title = std.path.file_name(id) ?? id
+        let detail = from_home(std.path.parent(id) ?? "/", b.config.home)
+        return .Some(Line { row: blast.core.Row { kind: .File, key, title, detail, side: if folder { "Folder" } else { "File" } }, art: .Of(icon_place(id, folder)), learned: false })
+    }
+    if key.starts_with("note:") {
+        // Its title is in the note, which is read once blast has opened.
+        if b.note_line_for(key) is .Some(l) { return .Some(l.clone()) }
+        let title: str = if id.ends_with(".md") { id[..id.len() - 3].clone() } else { id }
+        return .Some(Line { row: blast.core.Row { kind: .Note, key, title, side: "Note" }, art: .Drawn(Tile.Note.icon()), learned: false })
+    }
+    let there = if key.starts_with("app:") { b.apps.any({ a => a.key == id }) } else if key.starts_with("pane:") { b.panes.any({ p => p.key == id }) } else if key.starts_with("cmd:") { b.commands.any({ c => c.id == id }) } else if key.starts_with("snippet:") { b.snippet_line_for(key) is .Some(_) } else { b.extra_for(key) is .Some(_) }
+    if there { .Some(b.line_for(key)) } else { .None }
+}
+
+/// Whether a pinned note has to be read for its title.
+pub fn Settings.pins_note(s: Settings) -> bool { s.shows.contains(.Pinned) && s.pins.any({ p => p.starts_with("note:") }) }
+
+/// Pins the row of `line`, after those that are there, or takes it off.
+pub fn Blast.pin_or_not(mut b: Blast, line: Line) {
+    let pins: Vec<str> = match b.pinned_as(line.row.key) {
+        .Some(old) => [p.clone() for p in b.settings.pins if p != old]
+        .None => { let all = b.settings.pins.clone(); all.push(b.pin_name(line)); all }
+    }
+    b.said = if pins.len() < b.settings.pins.len() { "Unpinned" } else if b.settings.shows.contains(.Pinned) { "Pinned. It shows when blast opens" } else { "Pinned, but Settings says that pinned rows don’t show" }
+    b.change([edit_setting("opening", "pinned", texts(pins))])
+}
+
+// ---- in Settings
+
+/// `list` with the entry at `at` one place up or down.
+pub fn moved<T: std.Clone>(list: [T], at: u64, up: bool) -> Vec<T> {
+    let out = list.to_vec()
+    let to = if up { std.num.max(at, 1) - 1 } else { at + 1 }
+    if at < out.len() && to < out.len() { out.swap(at, to) }
+    out
+}
+
+/// Turns a part on, at the end of what shows, or off.
+pub fn Blast.switch_part(mut b: Blast, word: str, on: bool) {
+    let words = [p.word() for p in b.settings.shows if p.word() != word]
+    if on { words.push(word.clone()) }
+    b.change([edit_setting("opening", "shows", texts(words))])
+}
+
+/// Two plain buttons that move an entry of the list `what` in the settings.
+priv fn movers(what: str, entry: str, says: str, at: u64, of: u64) -> Vec<blast.mac.settings.Control> {
+    let out: Vec<blast.mac.settings.Control> = []
+    if at > 0 { out.push(quiet("up:$what:$entry", "Move Up", "Move $says up")) }
+    if at + 1 < of { out.push(quiet("down:$what:$entry", "Move Down", "Move $says down")) }
+    out
+}
+
+/// Moves the entry that one of these buttons is about.
+pub fn Blast.move_entry(mut b: Blast, rest: str, up: bool) {
+    let .Ok(cut) = try rest.split_once(":") else { return }
+    let (table, name): (str, str) = match cut.before { "shows" => ("opening", "shows"), "pin" => ("opening", "pinned"), _ => return }
+    let .List(all) = b.settings.get(table, name) else { return }
+    let .Some(at) = all.find_index({ v => v == blast.toml.Value.Text(cut.after.clone()) }) else { return }
+    b.change([edit_setting(table, name, .List(moved(all, at, up)))])
+}
+
+/// What shows when blast opens: a switch for each part, and how many suggestions.
+pub fn Blast.opening_group(b: Blast) -> blast.mac.settings.Group {
+    let rows: Vec<blast.mac.settings.Row> = []
+    for p in PARTS { rows.push(row_of(p.2, p.3, [.Switch { id: "part:${p.0}", on: b.settings.shows.contains(p.1), says: p.2.clone() }])) }
+    rows.push(b.choice("opening", "suggestions", "How many suggestions", "", true))
+    group("When blast opens, show", move rows)
+}
+
+/// The order of the parts, and the pinned rows with theirs.
+pub fn Blast.opening_order(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let (order, pins): (Vec<blast.mac.settings.Row>, Vec<blast.mac.settings.Row>) = ([], [])
+    let n = b.settings.shows.len()
+    for i in 0..n {
+        let word = b.settings.shows[i].word()
+        let title: str = match PARTS.find_index({ p => p.0 == word }) { .Some(at) => PARTS[at].2.clone(), .None => "" }
+        order.push(row_of(title, "", movers("shows", word, title, i, n)))
+    }
+    for i in 0..b.settings.pins.len() {
+        let name = b.settings.pins[i].clone()
+        let title: str = match b.pinned_line(name) { .Some(l) => l.row.title.clone(), .None => name.clone() }
+        let controls = movers("pin", name, title, i, b.settings.pins.len())
+        controls.push(quiet("unpin:$name", "Unpin", "Unpin $title"))
+        pins.push(row_of(title, "", move controls))
+    }
+    if pins.is_empty() { pins.push(blast.mac.settings.Row { title: "Nothing yet. Pick a row in blast and press ${spaced_keys(b.settings.act_keys(.Pin))}.", quiet: true }) }
+    let out: Vec<blast.mac.settings.Group> = []
+    if order.len() > 1 { out.push(tight("In this order", move order)) }
+    out.push(tight("Pinned", move pins))
+    out
+}

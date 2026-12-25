@@ -1,0 +1,134 @@
+/// What shows when blast opens: which parts, in which order, and the rows that are pinned.
+namespace blast
+
+/// blast that has something for every part: a command that runs, an answer that waits, a pin, and suggestions. The
+/// selected text comes with `selected`.
+priv fn full(settings: str) -> Blast {
+    let b = ready()
+    b.config.home = "/Users/someone"
+    b.wear(settings_from(settings))
+    b.extras.runs.push(Started { id: 1, title: "make all", what: .Typed("make all"), text: LongText { follows: true, code: true }, now: .On, shows: true })
+    b.extras.plugins.kept.push((9, Layer { over: .Said { title: "Answer", text: "yes" }, plugin: "t3" }))
+    b.page = b.fill(.Search, "")
+    open_it(mut b)
+    b
+}
+
+priv fn selected(mut b: Blast, text: str) { b.land(.Seen { opening: b.opening, seen: seen_with(.Some(text.clone()), .None), offers: [Line { row: blast.core.Row { kind: .Command, key: "cmd:format.upper", title: "Change Case to UPPER" }, art: .Drawn(Tile.Code.icon()) }] }) }
+
+priv fn headings(b: Blast) -> Vec<str> { [s.title.clone() for s in b.page.sections] }
+
+test "what waits for the person comes first, and Return is about it" {
+    let b = full("[opening]\npinned = [\"app:com.test.Sketch\"]\n")
+    assert headings(b) == ["Waits for you", "Your commands", "Pinned", "Suggestions", "Elsewhere"]
+    assert b.picked() is .Some(l) && l.row.key == "${KEPT_PAGE}9"
+    selected(mut b, "hello")
+    assert headings(b)[5] == SELECTED && b.picked() is .Some(l) && l.row.key == "${KEPT_PAGE}9"
+}
+
+test "each part goes away by itself, and the rest stay as they were" {
+    let words: [str; 5] = ["waiting", "running", "pinned", "suggestions", "selection"]
+    let titles: [str; 5] = ["Waits for you", "Your commands", "Pinned", "Suggestions", SELECTED]
+    for off in 0..5u64 {
+        let on = ["\"${words[i]}\"" for i in 0..5u64 if i != off]
+        let b = full("[opening]\nshows = [${std.text.join(on, ", ")}]\npinned = [\"app:com.test.Sketch\"]\n")
+        selected(mut b, "hello")
+        let shown = headings(b)
+        for i in 0..5u64 { assert shown.contains(titles[i]) == (i != off) }
+        assert shown.contains("Elsewhere")
+        // The answer to something the person sent is never out of reach.
+        if off == 0 { assert shown.contains("Not finished") }
+    }
+}
+
+test "the parts stand in the person's order" {
+    let b = full("[opening]\nshows = [\"suggestions\", \"pinned\", \"running\"]\npinned = [\"window.center\", \"app:com.test.Sketch\"]\n")
+    assert headings(b) == ["Suggestions", "Elsewhere", "Pinned", "Your commands", "Not finished"]
+    assert [l.row.title.clone() for l in b.page.sections[2].lines] == ["Center", "Sketch"]
+}
+
+test "the selected text takes its place above the rest while nobody can have read a row, and never moves one after that" {
+    let text = "[opening]\nshows = [\"selection\", \"suggestions\"]\n"
+    let b = full(text)
+    selected(mut b, "hello")
+    assert headings(b)[0] == SELECTED && b.picked() is .Some(l) && l.row.key == "cmd:format.upper"
+    for late in [true, false] {
+        let c = full(text)
+        let before = keys_shown(c)
+        if late { c.now += 200_000_000 } else { let _ = c.hear(.Key(.Down)) }
+        let at = c.picked() is .Some(l) && l.row.key == before[if late { 0 } else { 1 }]
+        selected(mut c, "hello")
+        assert at && keys_shown(c)[..before.len()].to_vec() == before && headings(c)[0] == "Suggestions"
+    }
+}
+
+test "as many suggestions as the person wants, and none that is pinned already" {
+    for n in [1u64, 3, 8] {
+        let b = ready()
+        b.wear(settings_from("[opening]\nsuggestions = $n\npinned = [\"window.left-half\"]\n"))
+        for a in b.apps { b.find.history.learn(a.name, blast.core.key_of(.App, a.key), b.secs()) }
+        let shown = b.suggestions()
+        assert shown.len() == std.num.min(n, 9) && !shown.any({ l => l.row.key == "cmd:window.left-half" })
+    }
+}
+
+test "a row is pinned and unpinned from its actions, and the order is the one the person gave" {
+    let b = ready()
+    b.config.home = "/Users/someone"
+    b.wear(settings_from("[opening]\npinned = [\"window.center\"]\n"))
+    open_it(mut b)
+    type_text(mut b, "sketch")
+    let titles = [a.title.clone() for a in b.view().actions]
+    // Before what ends the app or takes it away.
+    assert titles == ["Open", "Show in Finder", "Move its window", "Search its menus", "Pin to the Top", "Quit", "Uninstall"]
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘P"))
+    assert edits(mut b) == ["opening/pinned=[\"window.center\", \"app:com.test.Sketch\"]"] && b.view().count.starts_with("Pinned")
+    b.wear(settings_from("[opening]\npinned = [\"window.center\", \"app:com.test.Sketch\"]\n"))
+    assert b.view().actions.any({ a => a.title == "Unpin" && a.keys == "⌘P" })
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘P"))
+    assert edits(mut b) == ["opening/pinned=[\"window.center\"]"]
+}
+
+test "a file and a folder are pinned by where they are, and drawn without a look at the disk" {
+    let b = ready()
+    b.config.home = "/Users/someone"
+    let folder = Line { row: blast.core.Row { kind: .File, key: "file:/Users/someone/code", title: "code" }, art: .Of(FOLDER_ICON) }
+    b.pin_or_not(folder)
+    assert edits(mut b) == ["opening/pinned=[\"file:~/code/\"]"]
+    b.wear(settings_from("[opening]\npinned = [\"file:~/code/\", \"file:/tmp/a.md\", \"app:gone\"]\n"))
+    // One that is not on this Mac just now is left out, and stays in the settings.
+    let lines = b.pinned_lines()
+    assert lines.len() == 2 && lines[0].row == blast.core.Row { kind: .File, key: "file:/Users/someone/code", title: "code", detail: "~", side: "Folder" } && lines[0].art == Art.Of(FOLDER_ICON)
+    assert lines[1].art == Art.Of(".md") && b.settings.pins.len() == 3
+    assert b.pinned_as("file:/Users/someone/code") == .Some("file:~/code/")
+}
+
+test "only what lasts can be pinned" {
+    for (kind, key, yes) in [(blast.core.Kind.App, "app:x", true), (.Command, "cmd:window.center", true), (.Command, "cmd:$ON_IN_FILES", false), (.Plugin, "plugin:t3.start", true), (.Plugin, "plugin:t3/#1", false), (.Plugin, "plugin:+run/1", false), (.Tab, "tab:1/2", false), (.Clip, "clip:4", false), (.Process, "proc:1", false), (.Link, SELECTED_LINK, false), (.Link, "link:Google", true)] {
+        assert lasts(blast.core.Row { kind, key: key.clone(), title: "" }) == yes
+    }
+    let text = "[opening]\npinned = [\"clip:4\"]\nshows = [\"waiting\", \"waitng\"]\nsuggestions = 0\n[windows]\ngap = 4\n"
+    let (s, faults) = settings_of(text)
+    assert faults == ["bad-value:2", "bad-value:3", "bad-value:4"] && s.gap == 4.0 && s.shows == Settings.new().shows
+    assert faults_of("[opening]\nshows = [\"pinned\", \"pinned\"]\n") == ["bad-value:2"] && settings_from("[opening]\nshows = []\n").shows.is_empty()
+}
+
+test "in Settings each part has a switch, and the order changes with plain buttons" {
+    let b = at_page("general")
+    does(mut b, .Switched { id: "part:suggestions", on: false })
+    assert edits(mut b) == ["opening/shows=[\"waiting\", \"running\", \"pinned\", \"selection\"]"]
+    b.wear(settings_from("[opening]\nshows = [\"waiting\", \"pinned\"]\npinned = [\"window.center\", \"app:com.test.Pen\"]\n"))
+    does(mut b, .Switched { id: "part:suggestions", on: true })
+    assert edits(mut b) == ["opening/shows=[\"waiting\", \"pinned\", \"suggestions\"]"]
+    assert !page_ids(b).contains("down:shows:waiting")
+    does(mut b, .Pressed("more"))
+    let ids = page_ids(b)
+    // The first has no way up, and the last no way down.
+    assert ids.contains("down:shows:waiting") && !ids.contains("up:shows:waiting") && ids.contains("up:shows:pinned") && !ids.contains("down:shows:pinned")
+    does(mut b, .Pressed("up:shows:pinned"))
+    does(mut b, .Pressed("down:pin:window.center"))
+    does(mut b, .Pressed("unpin:app:com.test.Pen"))
+    assert edits(mut b) == ["opening/shows=[\"pinned\", \"waiting\"]", "opening/pinned=[\"app:com.test.Pen\", \"window.center\"]", "opening/pinned=[\"window.center\"]"]
+}

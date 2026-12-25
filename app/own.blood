@@ -21,6 +21,8 @@ pub enum Deed {
     ShowOutput, CopyOutput, Stop, RunAgain
     Permits, TryAgain, CopyText, Close
     GoOn, ThrowAway, TurnOff, OpenFile
+    /// Pins the row to what shows when blast opens, or takes it off.
+    Pin
 }
 
 pub struct OwnAction { pub action: blast.mac.panel.Action, pub does: Own }
@@ -33,24 +35,33 @@ priv fn deed(title: str, keys: str, does: Deed) -> OwnAction { own(title, keys, 
 pub fn Blast.own_of(b: Blast, line: Line) -> Option<Vec<OwnAction>> {
     let key = line.row.key
     match line.row.kind {
-        .Link => if key == SELECTED_LINK { .None } else { .Some([own("Open", "↵", .Verb(0)), deed("Copy Link", b.settings.key_for(.Copy), .CopyAddress), deed("Edit Your Links", b.settings.key_for(.Edit), .Edit)]) }
+        .Link => if key == SELECTED_LINK { .None } else { .Some([own("Open", "↵", .Verb(0)), deed("Copy Link", b.settings.key_for(.Copy), .CopyAddress), deed("Edit Your Links", b.settings.key_for(.Edit), .Edit), b.pin_action(line)]) }
         .Script => {
             let saved = key.starts_with("script:saved/")
             let out: Vec<OwnAction> = [own("Run", "↵", .Verb(0)), deed(if saved { "Edit Your Commands" } else { "Edit" }, b.settings.key_for(.Edit), .Edit)]
             if saved { out.push(deed("Copy Command", b.settings.key_for(.Copy), .CopyCommand)) }
+            out.push(b.pin_action(line))
             .Some(move out)
         }
         .Plugin => .Some(b.own_of_plugin(line))
         _ => {
-            let offers = b.offers_for(line)
-            if offers.is_empty() { return .None }
-            let usual = b.usual_actions(line)
-            let out: Vec<OwnAction> = [OwnAction { action: usual[i].clone(), does: .Verb(i) } for i in 0..usual.len()]
+            let (offers, stays) = (b.offers_for(line), lasts(line.row))
+            if offers.is_empty() && !stays { return .None }
+            let (usual, verbs) = (b.usual_actions(line), b.settings.ways.verbs(line.row.kind))
+            let out: Vec<OwnAction> = []
+            for i in 0..usual.len() {
+                // Before whatever ends the thing or takes it away.
+                if stays && i > 0 && verbs[i] is .Quit | .ForceQuit | .Uninstall | .Trash { out.push(b.pin_action(line)); stays = false }
+                out.push(OwnAction { action: usual[i].clone(), does: .Verb(i) })
+            }
+            if stays { out.push(b.pin_action(line)) }
             out.append_move(move offers)
             .Some(move out)
         }
     }
 }
+
+priv fn Blast.pin_action(b: Blast, line: Line) -> OwnAction { deed(if b.pinned_as(line.row.key) is .Some(_) { "Unpin" } else { "Pin to the Top" }, b.settings.key_for(.Pin), .Pin) }
 
 priv fn Blast.own_of_plugin(b: Blast, line: Line) -> Vec<OwnAction> {
     let key = line.row.key
@@ -73,7 +84,7 @@ priv fn Blast.own_of_plugin(b: Blast, line: Line) -> Vec<OwnAction> {
     if key == SUBJECT { return b.own_of_subject() }
     if key.starts_with(OFFERED) { return [deed("Run", "↵", .GoOn)] }
     if b.actions_in(key) is .Some(all) { return plugin_actions(all) }
-    [own("Run", "↵", .Verb(0)), deed("What It May Do…", "", .Permits)]
+    [own("Run", "↵", .Verb(0)), deed("What It May Do…", "", .Permits), b.pin_action(line)]
 }
 
 /// A plugin's actions, by the names it gave them.
@@ -224,6 +235,7 @@ priv fn Blast.do_deed(mut b: Blast, d: Deed, verb: blast.core.Verb, line: Line) 
             b.start_run(what)
         }
         .Permits => b.show_permits(line)
+        .Pin => b.pin_or_not(line)
         .TryAgain => b.try_again()
         .CopyText => b.copy_text_of(line)
         .Close => if b.is_open() { b.apply(.Hotkey) }

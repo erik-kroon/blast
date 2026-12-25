@@ -31,6 +31,10 @@ pub enum Holds {
     Theme
     /// The keys of an action inside blast, or none.
     Keys(blast.core.Verb)
+    /// Some of these words, each once, in the order the person wants.
+    Order(Vec<str>)
+    /// Rows that can be pinned.
+    Rows
 }
 
 priv fn row(table: str, name: str, move kind: Holds, says: str) -> Setting { Setting { table: table.clone(), name: name.clone(), kind: move kind, says: says.clone() } }
@@ -48,6 +52,9 @@ priv fn plain_settings() -> Vec<Setting> {
         row("general", "menu_bar", .Flag, "Show blast in the menu bar.")
         row("general", "opens_on", .One(["pointer", "main", "front"]), "The display that blast opens on: the one with the pointer, the main one, or the one with the front window.")
         row("general", "keep_typed", .Whole { least: 0, most: 3600 }, "For how many seconds a search is kept after blast closes. 0 clears it at once.")
+        row("opening", "shows", .Order([p.0.clone() for p in PARTS]), "What shows before anything is typed, in this order. What is not in the list does not show.")
+        row("opening", "suggestions", .Whole { least: 1, most: 20 }, "How many suggestions show then.")
+        row("opening", "pinned", .Rows, "The rows that are pinned, in this order: a command by its name, or anything else by the key that `blast search` prints. A folder ends in /.")
         row("look", "appearance", .One(["mac", "dark", "light"]), "Follow the Mac, or always be dark or light.")
         row("look", "rows", .One(["roomy", "compact"]), "Compact fits more results.")
         row("look", "dark", .Theme, "The theme while blast is dark: blast/default, blast/plain, or the name of a file in themes/.")
@@ -93,6 +100,9 @@ pub fn Settings.get(s: Settings, table: str, name: str) -> blast.toml.Value {
         "general.menu_bar" => .Flag(s.menu_bar)
         "general.opens_on" => .Text(match s.opens_on { .Pointer => "pointer", .Main => "main", .Front => "front" })
         "general.keep_typed" => .Whole(s.keep_typed.to_i64())
+        "opening.shows" => texts([p.word() for p in s.shows])
+        "opening.suggestions" => .Whole(s.suggestions.to_i64())
+        "opening.pinned" => texts(s.pins)
         "look.appearance" => .Text(match s.appearance { .Mac => "mac", .Dark => "dark", .Light => "light" })
         "look.rows" => .Text(match s.rows { .Roomy => "roomy", .Compact => "compact" })
         "look.dark" => .Text(s.dark.clone())
@@ -149,6 +159,9 @@ priv fn Settings.put(mut s: Settings, table: str, name: str, v: blast.toml.Value
         "general.menu_bar" => s.menu_bar = yes
         "general.opens_on" => s.opens_on = match word { "main" => .Main, "front" => .Front, _ => .Pointer }
         "general.keep_typed" => s.keep_typed = n.to_u64()
+        "opening.shows" => s.shows = [part_called(w) ?? .Suggestions for w in texts_in(v)]
+        "opening.suggestions" => s.suggestions = n.to_u64()
+        "opening.pinned" => s.pins = texts_in(v)
         "look.appearance" => s.appearance = match word { "dark" => .Dark, "light" => .Light, _ => .Mac }
         "look.rows" => s.rows = if word == "compact" { .Compact } else { .Roomy }
         "look.dark" => s.dark = word
@@ -212,6 +225,26 @@ priv fn Holds.refuses(k: Holds, v: blast.toml.Value, themes: [str]) -> Option<(s
         .Texts => {
             let .List(all) = v else { return .Some(("wrong-type", "must be a list", "Write it as [\"one\", \"two\"]")) }
             if all.any({ one => !(one is .Text(t) && !t.trim_view().is_empty()) }) { .Some(("wrong-type", "must hold only text", "Put each entry in quotes")) } else { .None }
+        }
+        .Order(words) => {
+            let choices = std.text.join(words, ", ")
+            let .List(all) = v else { return .Some(("wrong-type", "must be a list", "Write it as [\"${words[0]}\"], with some of: $choices")) }
+            let seen: Vec<str> = []
+            for one in all {
+                let .Text(t) = one else { return .Some(("wrong-type", "must hold only text", "Put each entry in quotes")) }
+                if !words.contains(t) { return .Some(("bad-value", "cannot hold “$t”", match blast.extend.closest(t, words) { .Some(n) => "Write \"$n\"", .None => "Use some of: $choices" })) }
+                if seen.contains(t) { return .Some(("bad-value", "has “$t” twice", "Leave one of them out")) }
+                seen.push(t.clone())
+            }
+            .None
+        }
+        .Rows => {
+            let .List(all) = v else { return .Some(("wrong-type", "must be a list", "Write it as [\"app:com.apple.Safari\", \"window.center\"]")) }
+            for one in all {
+                let .Text(t) = one else { return .Some(("wrong-type", "must hold only text", "Put each entry in quotes")) }
+                if unfit_pin(t) is .Some(bad) { return .Some(("bad-value", "holds “$bad”, which cannot be pinned", "Use the name of a command, or a key that `blast search` prints")) }
+            }
+            .None
         }
         .Keys(verb) => {
             let .Text(t) = v else { return .Some(("wrong-type", "must be a hotkey", "Write it in quotes, such as \"command+shift+c\", or \"none\"")) }
