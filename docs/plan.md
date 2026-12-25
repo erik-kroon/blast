@@ -111,14 +111,14 @@ Each folder is one Blood package with one owner per wave.
 
 ```
 Wave 0   U1 -> U2
-Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12  U20     (all need U1)
+Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12  U20  U21     (all need U1)
 Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18
-Wave 3   U19
+Wave 3   U22 -> U19
 ```
 
 Units in one wave edit different folders, so they can run at the same time. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
 
-Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished, because each changes how blast feels.
+Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, and U22 on screen before they count as finished, because each changes how blast feels.
 
 ## Wave 0: the base
 
@@ -254,6 +254,16 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 - [ ] Live: with a stand-in for Ardia, list, switch, and close. The real one needs Erik to allow it once in macOS
 - [ ] Perf: list 200 tabs. Fails over 50 ms, if the wait ever holds up the window or a key press, or if blast starts Ardia
 
+### U21 Name mark and icon
+
+- [ ] Needs: nothing
+- [ ] Edits: `brand/`
+- [ ] Builds: several different directions for the app icon and the menu bar icon, then a finished set of the one Erik picks
+- [ ] Result: one page that shows every direction at real sizes on light and dark desktops
+- [ ] Unit: each icon can be told apart at 16 pixels, and the menu bar icon works in one color
+- [ ] Live: Erik picks one
+- [ ] Perf: the finished icon files are under 1 MB
+
 ## Wave 2: screens and behavior
 
 ### U13 Main search
@@ -323,9 +333,20 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 
 ## Wave 3: the whole program
 
+### U22 Design pass
+
+- [ ] Needs: every unit in waves 1 and 2
+- [ ] Edits: drawing and layout in `mac/panel/` and `app/`
+- [ ] Builds: a review of every screen with the `apple-design`, `emil-design-eng`, and `better-ui` skills, each read in full, and the fixes. Their web advice is carried over to blast's own drawing
+- [ ] Method: draw every screen in every state (empty, one row, full, long names, error, no permission), light and dark, Roomy and Compact, at 1x and 2x. List the findings by how much a user would notice them, fix them, and draw each one again
+- [ ] Result: before and after pictures of each fix
+- [ ] Unit: spacing, corner sizes, type sizes, and colors come from one table, with no loose numbers in the drawing code
+- [ ] Live: Erik compares the real screens with the agreed mockups. The layout and keys stay as agreed
+- [ ] Perf: all four limits still hold
+
 ### U19 Proof and install
 
-- [ ] Needs: everything
+- [ ] Needs: everything, with U22 last
 - [ ] Edits: `scripts/`, `README.md`
 - [ ] Builds: a signed `Blast.app` and the final measurements
 - [ ] Result: Erik can quit Tinycast
