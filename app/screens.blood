@@ -1,0 +1,46 @@
+/// From what blast is doing to what its window shows.
+namespace blast
+
+/// The view of `s`. While hidden it is the empty search, so the next show has nothing left to draw.
+pub fn view_of(s: blast.core.State, rows: blast.mac.panel.Density, art: Art) -> blast.mac.panel.View {
+    let (screen, query, picked, menu): (blast.core.Screen, str, u64, Option<u64>) = match s.phase {
+        .Hidden => (.Search, "", 0, .None)
+        .Shown { screen, query, picked, menu } => (screen, query.clone(), picked, menu)
+        .Asking { screen, query, picked, .. } => (screen, query.clone(), picked, .None)
+    }
+    let made = sample(screen, query, art)
+    let layout: blast.mac.panel.Layout = if made.previews.is_empty() { .Column } else {
+        .Split { preview: made.previews.get_cloned(picked) ?? blast.mac.panel.Preview {} }
+    }
+    let v = blast.mac.panel.View { layout, rows, query, picked, menu, ..made.view }
+    if v.item(picked) is .Some(item) {
+        let ask: Option<blast.mac.panel.Question> = if s.phase is .Asking { verb, .. } { .Some(question(verb, item)) } else { .None }
+        let can = actions(item.row.kind)
+        v.actions = move can
+        v.ask = move ask
+    }
+    v
+}
+
+/// Does what `event` asks for, down to the answers that come back at once. Answers `Some(true)` when the
+/// window must now be shown and `Some(false)` when it must be hidden.
+pub fn advance(mut s: blast.core.State, move event: blast.core.Event, art: Art) -> Option<bool> {
+    let shown: Option<bool> = .None
+    for effect in blast.core.update(mut s, move event) {
+        match effect {
+            .Show => shown = .Some(true)
+            .Hide => shown = .Some(false)
+            .Load { screen, query, turn } => {
+                let _ = blast.core.update(mut s, .Landed { turn, rows: sample(screen, query, art).rows() })
+            }
+            .Do { key, .. } => {
+                // The samples can open a tool's screen. Nothing else about them is real.
+                if key.starts_with("cmd:") && blast.core.command(key[4..]) is .Some(c) && c.does is .Go(screen) {
+                    let _ = advance(mut s, .Go { screen }, art)
+                }
+            }
+            .Learn { .. } => {}
+        }
+    }
+    shown
+}

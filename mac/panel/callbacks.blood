@@ -1,0 +1,160 @@
+/// What macOS calls back. A callback cannot see the program's state, so each one leaves a note in a
+/// small box in C memory, and the event loop empties the box as soon as macOS returns to it.
+namespace blast.mac.panel
+
+@derive(Copy, Eq)
+priv enum Note {
+    Typed
+    Key(Key)
+    /// The panel no longer has the keyboard.
+    Left
+    Theme
+    /// The number the hotkey was bound with.
+    Hotkey(u32)
+}
+
+/// A key the text box does not use itself.
+@derive(Copy, Eq)
+pub enum Key { Up, Down, PageUp, PageDown, Return, Escape, Tab }
+
+/// How many notes a box holds. The loop empties it after every event, and an event leaves one or two.
+priv const NOTES: u64 = 63
+priv const BOX: u64 = 8 + NOTES * 8
+
+priv fn Note.code(n: Note) -> u64 {
+    match n {
+        .Typed => 0
+        .Left => 1
+        .Theme => 2
+        .Key(key) => 16 + match key { .Up => 0, .Down => 1, .PageUp => 2, .PageDown => 3, .Return => 4, .Escape => 5, .Tab => 6 }
+        .Hotkey(id) => 1u64 << 32 | id.to_u64()
+    }
+}
+
+priv fn note_of(code: u64) -> Note {
+    if code >> 32 != 0 { return .Hotkey((code & 0xffff_ffff).to_u32()) }
+    match code {
+        0 => .Typed
+        1 => .Left
+        2 => .Theme
+        16 => .Key(.Up)
+        17 => .Key(.Down)
+        18 => .Key(.PageUp)
+        19 => .Key(.PageDown)
+        20 => .Key(.Return)
+        21 => .Key(.Escape)
+        _ => .Key(.Tab)
+    }
+}
+
+priv fn poke(at: blast.mac.base.Ref, n: u64) needs { Native } {
+    let bytes: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { bytes[i] = (n >> (i * 8) & 255).to_u8() }
+    let _ = blast.mac.base.Cf.put(at, bytes)
+}
+
+priv fn peek(at: blast.mac.base.Ref) -> u64 needs { Native } {
+    let bytes: [u8; 8] = [0u8; 8]
+    let _ = blast.mac.base.Cf.get(mut bytes[0..8], at, 8)
+    let n: u64 = 0
+    for i in 0..8u64 { n |= bytes[i].to_u64() << (i * 8) }
+    n
+}
+
+priv fn leave(box: blast.mac.base.Ref, n: Note) needs { Native } {
+    let count = peek(box)
+    if count == NOTES { return }
+    poke(box.offset(8 + count * 8), n.code())
+    poke(box, count + 1)
+}
+
+/// Leaves a note that can come while the loop waits for an event, and ends the wait.
+priv fn leave_and_wake(box: blast.mac.base.Ref, n: Note) needs { Native } {
+    leave(box, n)
+    post_own(NOTED)
+}
+
+/// Empties the box, oldest first.
+priv fn collect(box: blast.mac.base.Ref) -> Vec<Note> needs { Native } {
+    let out = [note_of(peek(box.offset(8 + i * 8))) for i in 0..peek(box)]
+    if out.len() > 0 { poke(box, 0) }
+    out
+}
+
+/// The object macOS calls: the text box's delegate, the window's, and the one that hears of a new theme.
+/// Its box is the memory after it.
+priv fn new_ear() -> blast.mac.base.Ref needs { Native } {
+    let class = new_class(Mac.c_object(), c"BlastEar")
+    let _ = Mac.class_note(class, Mac.selector(c"controlTextDidChange:"), Mac.typed_work(), c"v@:@")
+    let _ = Mac.class_note(class, Mac.selector(c"windowDidResignKey:"), Mac.left_work(), c"v@:@")
+    let _ = Mac.class_command(class, Mac.selector(c"control:textView:doCommandBySelector:"), Mac.command_work(), c"B@:@@:")
+    let _ = Mac.class_change(class, Mac.selector(c"observeValueForKeyPath:ofObject:change:context:"), Mac.theme_work(), c"v@:@@@^v")
+    Mac.class_ready(class)
+    let made = Mac.create(class, BOX)
+    assert made is .Some(_)
+    made ?? class
+}
+
+/// A class macOS does not have yet. A program makes each one once.
+priv fn new_class(super: blast.mac.base.Ref, name: std.ffi.CStr) -> blast.mac.base.Ref needs { Native } {
+    let made = Mac.class_new(super, name, 0)
+    assert made is .Some(_)
+    made ?? super
+}
+
+@c_fn("blast_panel_yes")
+pub fn on_yes(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 1 }
+
+@c_fn("blast_panel_no")
+pub fn on_no(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 0 }
+
+@c_fn("blast_panel_typed")
+pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { leave(Mac.memory(ear), .Typed) } }
+}
+
+@c_fn("blast_panel_left")
+pub fn on_left(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { leave_and_wake(Mac.memory(ear), .Left) } }
+}
+
+/// `observeValueForKeyPath:`, only ever asked for the app's appearance.
+@c_fn("blast_panel_theme")
+pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _path: Option<blast.mac.base.Ref>, _of: Option<blast.mac.base.Ref>, _change: Option<blast.mac.base.Ref>, _context: Option<blast.mac.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { leave_and_wake(Mac.memory(ear), .Theme) } }
+}
+
+/// The text box asks before it acts on a key. By then an input method has had its turn, so Return that
+/// picks a Japanese word never gets here.
+@c_fn("blast_panel_command")
+pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, _editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+    let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
+    provide { Native } {
+        let .Some(key) = key_of(command) else { return 0 }
+        leave(Mac.memory(ear), .Key(key))
+        1
+    }
+}
+
+priv fn key_of(sel: blast.mac.base.Ref) -> Option<Key> needs { Native } {
+    if sel == Mac.selector(c"moveUp:") { return .Some(.Up) }
+    if sel == Mac.selector(c"moveDown:") { return .Some(.Down) }
+    if sel == Mac.selector(c"insertNewline:") { return .Some(.Return) }
+    if sel == Mac.selector(c"cancelOperation:") { return .Some(.Escape) }
+    if sel == Mac.selector(c"insertTab:") { return .Some(.Tab) }
+    if sel == Mac.selector(c"pageUp:") || sel == Mac.selector(c"scrollPageUp:") { return .Some(.PageUp) }
+    if sel == Mac.selector(c"pageDown:") || sel == Mac.selector(c"scrollPageDown:") { return .Some(.PageDown) }
+    .None
+}
+
+/// Carbon calls this on the main thread, while the loop waits for an event.
+@c_fn("blast_panel_hotkey")
+pub fn on_hotkey(_next: Option<blast.mac.base.Ref>, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> i32 {
+    let (.Some(press), .Some(notes)) = (event, box) else { return NOT_OURS }
+    provide { Native } {
+        let id: [u32; 2] = [0u32; 2]
+        if Mac.hot_get(press, DIRECT_OBJECT, HOTKEY_ID, .None, 8, .None, mut id[0..2]) != 0 || id[0] != SIGNATURE { return NOT_OURS }
+        leave_and_wake(notes, .Hotkey(id[1]))
+        0
+    }
+}

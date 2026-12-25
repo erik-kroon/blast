@@ -1,0 +1,214 @@
+/// Puts a page's marks on a CoreGraphics canvas. The window and `snap` both draw through here.
+namespace blast.mac.panel
+
+/// 8 bits a part, blue first, with the color already multiplied by its opacity: what a surface holds.
+priv const PIXELS: u32 = 8194
+
+priv fn srgb() -> blast.mac.base.Ref needs { Native } { pooled(Mac.space(ns("kCGColorSpaceSRGB"))) }
+
+/// A canvas `w` by `h` pixels over `data`, or over memory of its own.
+priv fn new_canvas(data: Option<blast.mac.base.Ref>, w: u64, h: u64, stride: u64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let made = Mac.canvas(data, w, h, 8, stride, srgb(), PIXELS)
+    if made is .Some(c) { Mac.smooth_fonts(c, 0) }
+    made
+}
+
+/// `at` with every edge on a whole pixel. The canvas counts up from the bottom, a page down from the top.
+priv fn placed(at: blast.mac.base.Rect, scale: f64) -> blast.mac.base.Rect {
+    let (x, y) = (to_pixel(at.x, scale), to_pixel(HEIGHT - at.y - at.h, scale))
+    rect(x, y, to_pixel(at.x + at.w, scale) - x, to_pixel(HEIGHT - at.y, scale) - y)
+}
+
+priv fn to_pixel(n: f64, scale: f64) -> f64 { std.f64.floor(n * scale + 0.5) / scale }
+
+priv fn fill_with(c: blast.mac.base.Ref, color: Color) needs { Native } { Mac.fill_color(c, color.r, color.g, color.b, color.a) }
+
+priv fn add_rounded(c: blast.mac.base.Ref, at: blast.mac.base.Rect, round: f64) needs { Native } {
+    let r = std.f64.min(round, std.f64.min(at.w, at.h) / 2.0)
+    let path = Mac.rounded(at, r, r, .None)
+    Mac.add_path(c, path)
+    blast.mac.base.Cf.release(path)
+}
+
+/// What a page is drawn with.
+priv struct Brush {
+    canvas: blast.mac.base.Ref
+    theme: Theme
+    /// Pixels to a point.
+    scale: f64
+    /// How much of every color is left.
+    fade: f64 = 1.0
+    /// The large boxes so far, latest last, each with the color it came out as.
+    flats: Vec<Flat>
+}
+
+priv struct Flat { at: blast.mac.base.Rect, round: f64, color: Color }
+
+priv fn Brush.ink(b: Brush, tint: Tint) -> Color { faded(color_of(tint, b.theme), b.fade) }
+
+/// Boxes under this many square points are not worth a flat.
+priv const LARGE: f64 = 4000.0
+
+/// Fills a box that lies on whole pixels. CoreGraphics takes 2 ms to blend a see-through color over the
+/// whole panel, and 0.07 ms to copy one in. A large box lies on another of a single color, so what the
+/// two come to is worked out here, once, and copied. `arrange` puts such a box down before anything
+/// that goes on top of it.
+priv fn fill_box(mut b: Brush, at: blast.mac.base.Rect, round: f64, color: Color) needs { Native } {
+    let c = b.canvas
+    if at.w * at.h < LARGE {
+        fill_with(c, color)
+        if round == 0.0 { Mac.fill_rect(c, at); return }
+        add_rounded(c, at, round)
+        Mac.fill(c)
+        return
+    }
+    let result = color
+    for f in b.flats { if holds(f, at) { result = over(color, f.color) } }
+    b.flats.push(Flat { at, round, color: result })
+    fill_with(c, result)
+    Mac.blend(c, COPY)
+    // Only the corners need a path, which costs far more than plain boxes.
+    let r = round.ceil()
+    let (right, top) = (at.x + at.w - r, at.y + at.h - r)
+    Mac.fill_rect(c, rect(at.x + r, at.y, at.w - r * 2.0, at.h))
+    Mac.fill_rect(c, rect(at.x, at.y + r, r, at.h - r * 2.0))
+    Mac.fill_rect(c, rect(right, at.y + r, r, at.h - r * 2.0))
+    for corner in [point(at.x, at.y), point(right, at.y), point(at.x, top), point(right, top)] {
+        if r == 0.0 { continue }
+        Mac.save(c)
+        Mac.clip_rect(c, rect(corner.x, corner.y, r, r))
+        add_rounded(c, at, round)
+        Mac.fill(c)
+        Mac.restore(c)
+    }
+    Mac.blend(c, BLEND)
+}
+
+/// `CGBlendMode`.
+priv const BLEND: i32 = 0
+priv const COPY: i32 = 17
+
+/// Whether all of `at` lies inside `f`, round corners included: it does if its own four corners do.
+priv fn holds(f: Flat, at: blast.mac.base.Rect) -> bool {
+    for x in [at.x, at.x + at.w] {
+        for y in [at.y, at.y + at.h] {
+            if x < f.at.x || x > f.at.x + f.at.w || y < f.at.y || y > f.at.y + f.at.h { return false }
+            let dx = std.f64.max(std.f64.max(f.at.x + f.round - x, x - f.at.x - f.at.w + f.round), 0.0)
+            let dy = std.f64.max(std.f64.max(f.at.y + f.round - y, y - f.at.y - f.at.h + f.round), 0.0)
+            if dx * dx + dy * dy > f.round * f.round { return false }
+        }
+    }
+    true
+}
+
+/// A shadow, kept because blurring one takes 2 ms and a menu keeps its size while it is open.
+@derive(Copy)
+priv struct Shade { w: f64, h: f64, scale: f64, color: Color, picture: blast.mac.base.Ref }
+
+/// How far a shadow reaches past its box.
+priv const REACH: f64 = 60.0
+
+/// The shadow of a box `at`'s size, with the box itself in the middle.
+priv fn new_shade(at: blast.mac.base.Rect, round: f64, theme: Theme, scale: f64) -> Option<Shade> needs { Native } {
+    let (w, h) = (at.w + REACH * 2.0, at.h + REACH * 2.0)
+    let .Some(c) = new_canvas(.None, (w * scale).to_u64(), (h * scale).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    let dark = color_of(.MenuShadow, theme)
+    Mac.scale(c, scale, scale)
+    // A shadow is measured in pixels, whatever the scale.
+    Mac.shadow(c, point(0.0, -12.0 * scale), 34.0 * scale, .Some(pooled(Mac.color(srgb(), [dark.r, dark.g, dark.b, dark.a]))))
+    let color = color_of(.Menu, theme)
+    fill_with(c, color)
+    add_rounded(c, rect(REACH, REACH, at.w, at.h), round)
+    Mac.fill(c)
+    match Mac.picture_of(c) { .Some(picture) => .Some(Shade { w: at.w, h: at.h, scale, color, picture }), .None => .None }
+}
+
+priv fn free_shade(shade: Option<Shade>) needs { Native } { if shade is .Some(s) { blast.mac.base.Cf.release(s.picture) } }
+
+/// Draws `p` on `c`, which is the panel's size and empty in its corners. `shade` is the shadow kept from earlier pages.
+priv fn paint(c: blast.mac.base.Ref, p: Page, theme: Theme, scale: f64, mut shade: Option<Shade>) needs { Native } {
+    let empty = Flat { at: rect(0.0, 0.0, WIDTH, HEIGHT), round: 0.0, color: rgb(0, 0.0) }
+    let b = Brush { canvas: c, theme: theme.clone(), scale, flats: [empty] }
+    Mac.save(c)
+    Mac.scale(c, scale, scale)
+    for mark in p.marks { paint_mark(mut b, mark, mut shade) }
+    Mac.restore(c)
+}
+
+priv fn paint_mark(mut b: Brush, mark: Mark, mut shade: Option<Shade>) needs { Native } {
+    let (c, scale) = (b.canvas, b.scale)
+    match mark {
+        .Box { at, round, tint } => fill_box(mut b, placed(at, scale), round, b.ink(tint))
+        .Ring { at, round, wide, tint } => {
+            let color = b.ink(tint)
+            let r = placed(at, scale)
+            Mac.line_color(c, color.r, color.g, color.b, color.a)
+            Mac.line_width(c, wide)
+            add_rounded(c, rect(r.x + wide / 2.0, r.y + wide / 2.0, r.w - wide, r.h - wide), round - wide / 2.0)
+            Mac.stroke(c)
+        }
+        .Text { line, x, base, tint } => {
+            fill_with(c, b.ink(tint))
+            Mac.text_at(c, x, to_pixel(HEIGHT - base, scale))
+            Mac.draw_line(line, c)
+        }
+        .Picture { at, round, picture } => {
+            let (w, h) = (Mac.picture_w(picture).to_f64(), Mac.picture_h(picture).to_f64())
+            let fit = std.f64.min(at.w / w, at.h / h)
+            let r = placed(rect(at.x + (at.w - w * fit) / 2.0, at.y + (at.h - h * fit) / 2.0, w * fit, h * fit), scale)
+            Mac.save(c)
+            Mac.quality(c, 3)
+            Mac.alpha(c, b.fade)
+            if round > 0.0 { add_rounded(c, r, round); Mac.clip(c) }
+            Mac.draw_picture(c, r, picture)
+            Mac.restore(c)
+        }
+        .Drawing { at, wide, shape, tint } => paint_shape(c, at, wide, shape, b.ink(tint))
+        .Shadow { at, round } => {
+            let fits = shade is .Some(s) && s.w == at.w && s.h == at.h && s.scale == scale && s.color == color_of(.Menu, b.theme)
+            if !fits {
+                free_shade(shade)
+                shade = new_shade(at, round, b.theme, scale)
+            }
+            if shade is .Some(s) { Mac.draw_picture(c, placed(rect(at.x - REACH, at.y - REACH, at.w + REACH * 2.0, at.h + REACH * 2.0), scale), s.picture) }
+        }
+        .Clip { at, round } => {
+            Mac.save(c)
+            if round == 0.0 { Mac.clip_rect(c, placed(at, scale)); return }
+            add_rounded(c, placed(at, scale), round)
+            Mac.clip(c)
+        }
+        .Unclip => Mac.restore(c)
+        .Fade(left) => b.fade = left
+    }
+}
+
+priv fn paint_shape(c: blast.mac.base.Ref, at: blast.mac.base.Rect, wide: f64, shape: Shape, ink: Color) needs { Native } {
+    let unit = at.w / 24.0
+    let top = HEIGHT - at.y
+    if shape.solid.len() > 0 {
+        fill_with(c, ink)
+        trace(c, steps_of(shape.solid), at.x, top, unit)
+        Mac.fill(c)
+    }
+    if shape.lines.is_empty() { return }
+    Mac.line_color(c, ink.r, ink.g, ink.b, ink.a)
+    Mac.line_width(c, wide * unit)
+    // Round ends and corners.
+    Mac.line_cap(c, 1)
+    Mac.line_join(c, 1)
+    trace(c, steps_of(shape.lines), at.x, top, unit)
+    Mac.stroke(c)
+}
+
+priv fn trace(c: blast.mac.base.Ref, steps: Vec<Step>, x0: f64, top: f64, unit: f64) needs { Native } {
+    for s in steps {
+        match s {
+            .Move { x, y } => Mac.move_to(c, x0 + x * unit, top - y * unit)
+            .Line { x, y } => Mac.line_to(c, x0 + x * unit, top - y * unit)
+            .Curve { ax, ay, bx, by, x, y } => Mac.curve_to(c, x0 + ax * unit, top - ay * unit, x0 + bx * unit, top - by * unit, x0 + x * unit, top - y * unit)
+            .Close => Mac.close_path(c)
+        }
+    }
+}

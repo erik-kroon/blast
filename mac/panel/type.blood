@@ -1,0 +1,145 @@
+/// Lines of text, set by CoreText. Most of a frame's text was in the frame before it, so a line is kept
+/// until a frame goes by without it.
+namespace blast.mac.panel
+
+/// Everything this package asks of macOS.
+pub bundle Native = { blast.mac.base.Cf, Mac }
+
+/// A `CTLine` that belongs to the `Setter` it came from, until the end of the frame.
+@derive(Copy)
+priv struct Words { line: blast.mac.base.Ref, width: f64 }
+
+@derive(Copy)
+priv struct Kept { words: Words, frame: u64 }
+
+priv struct Setter {
+    /// By `Face`: the text attributes, how far a baseline sits below the middle of its line, and the lines.
+    styles: Vec<blast.mac.base.Ref>
+    drops: Vec<f64>
+    lines: Vec<Map<str, Kept>>
+    /// Lines cut or wrapped for this frame alone.
+    loose: Vec<blast.mac.base.Ref>
+    frame: u64
+}
+
+/// `text` as an `NSString` in the current pool.
+priv fn ns(text: str) -> blast.mac.base.Ref needs { Native } {
+    let made = blast.mac.base.string(text)
+    assert made is .Some(_)
+    let .Some(s) = made else { return ns("") }
+    pooled(s)
+}
+
+/// Hands `o` to the current pool.
+priv fn pooled(o: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native } { Mac.later(o) }
+
+priv fn font_of(t: Type) -> blast.mac.base.Ref needs { Native } {
+    match t.family {
+        .Text => Mac.font(Mac.c_font(), t.size, t.weight)
+        .Digits => Mac.font_digits(Mac.c_font(), t.size, t.weight)
+        .Mono => Mac.font_mono(Mac.c_font(), t.size, t.weight)
+    }
+}
+
+/// Call it inside a pool.
+priv fn new_setter() -> Setter needs { Native } {
+    let (styles, drops, lines): (Vec<blast.mac.base.Ref>, Vec<f64>, Vec<Map<str, Kept>>) = ([], [], [])
+    for face in FACES {
+        let t = style_of(face)
+        let font = font_of(t)
+        let style = Mac.init(Mac.alloc(Mac.c_dict()))
+        Mac.put(style, font, ns("NSFont"))
+        Mac.put(style, Mac.real(Mac.c_number(), t.spread), ns("NSKern"))
+        Mac.put(style, Mac.truth(Mac.c_number(), 1), ns("CTForegroundColorFromContext"))
+        styles.push(style)
+        drops.push((Mac.ascent(font) - Mac.descent(font)) / 2.0)
+        lines.push(Map.new())
+    }
+    Setter { styles: move styles, drops: move drops, lines: move lines, loose: [], frame: 0 }
+}
+
+priv fn styled(s: Setter, text: str, face: Face) -> blast.mac.base.Ref needs { Native } {
+    pooled(Mac.styled(.None, ns(text), s.styles[slot_of(face)]))
+}
+
+/// `text` on one line.
+priv fn one_line(mut s: Setter, text: str, face: Face) -> Words needs { Native } {
+    let at = slot_of(face)
+    let frame = s.frame
+    if s.lines[at].index_of_str_opt(text) is .Some(i) {
+        let kept = s.lines[at].values_view_mut()
+        kept[i].frame = frame
+        return kept[i].words
+    }
+    let line = Mac.line(styled(s, text, face))
+    let words = Words { line, width: Mac.line_w(line, .None, .None, .None) }
+    s.lines[at].insert(text.clone(), Kept { words, frame })
+    words
+}
+
+/// `text` on one line, cut with an ellipsis where it is wider than `room`.
+priv fn fitted(mut s: Setter, text: str, face: Face, room: f64) -> Words needs { Native } {
+    let whole = one_line(mut s, text, face)
+    if whole.width <= room + 0.01 { return whole }
+    let dots = one_line(mut s, "…", face)
+    match Mac.line_cut(whole.line, room, 1, .Some(dots.line)) {
+        .Some(line) => {
+            s.loose.push(line)
+            Words { line, width: Mac.line_w(line, .None, .None, .None) }
+        }
+        .None => dots
+    }
+}
+
+/// The first `most` lines of `text`, wrapped to `room`.
+priv fn wrapped(mut s: Setter, text: str, face: Face, room: f64, most: u64) -> Vec<Words> needs { Native } {
+    let out: Vec<Words> = []
+    for part in text.lines() {
+        if out.len() >= most { return out }
+        let styled = styled(s, if part.is_empty() { " " } else { part }, face)
+        let setter = pooled(Mac.setter(styled))
+        let (at, len): (i64, i64) = (0, Mac.styled_len(styled))
+        while at < len && out.len() < most {
+            let n = std.num.max(Mac.set_break(setter, at, room), 1)
+            let line = Mac.set_line(setter, Span { at, len: n })
+            s.loose.push(line)
+            // The space a line was broken at still counts as part of it.
+            out.push(Words { line, width: Mac.line_w(line, .None, .None, .None) - Mac.line_gap(line) })
+            at += n
+        }
+    }
+    out
+}
+
+/// The widest `room` allows, then as narrow as keeps the same number of lines, so none is left short.
+priv fn balanced(mut s: Setter, text: str, face: Face, room: f64) -> Vec<Words> needs { Native } {
+    let count = wrapped(mut s, text, face, room, 9).len()
+    let (low, high) = (room / 2.0, room)
+    for _ in 0..7u64 {
+        let middle = (low + high) / 2.0
+        if wrapped(mut s, text, face, middle, 9).len() > count { low = middle } else { high = middle }
+    }
+    wrapped(mut s, text, face, high, 9)
+}
+
+/// Forgets every line this frame did not use.
+priv fn end_frame(mut s: Setter) needs { Native } {
+    for line in s.loose { blast.mac.base.Cf.release(line) }
+    s.loose.clear()
+    let frame = s.frame
+    for i in 0..s.lines.len() {
+        let old: Vec<blast.mac.base.Ref> = [k.words.line for k in s.lines[i].values_view() if k.frame != frame]
+        if old.is_empty() { continue }
+        let lines = std.mem.replace(mut s.lines[i], Map.new())
+        lines.retain { _, k => k.frame == frame }
+        s.lines[i] = move lines
+        for line in old { blast.mac.base.Cf.release(line) }
+    }
+    s.frame += 1
+}
+
+priv fn free_setter(move s: Setter) needs { Native } {
+    for line in s.loose { blast.mac.base.Cf.release(line) }
+    for lines in s.lines { for k in lines.values_view() { blast.mac.base.Cf.release(k.words.line) } }
+    for style in s.styles { blast.mac.base.Cf.release(style) }
+}

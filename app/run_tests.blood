@@ -1,0 +1,103 @@
+namespace blast
+
+priv fn no_art() -> Art { Art { pictures: Map.new() } }
+
+/// A shown state with one row of `kind`.
+priv fn with_row(kind: blast.core.Kind, id: str) -> blast.core.State {
+    let s = blast.core.State {}
+    let _ = blast.core.update(mut s, .Hotkey)
+    let turn = s.turn
+    let _ = blast.core.update(mut s, .Landed { turn, rows: [blast.core.Row { kind, key: blast.core.key_of(kind, id), title: id.clone() }] })
+    s
+}
+
+/// The verb that `input` leads to, done or asked about.
+priv fn verb_after(mut s: blast.core.State, input: blast.mac.panel.Input) -> Option<blast.core.Verb> {
+    let done: Option<blast.core.Verb> = .None
+    for event in move events_for(input, s) {
+        for effect in blast.core.update(mut s, move event) { if effect is .Do { verb, .. } { done = .Some(verb) } }
+    }
+    if s.phase is .Asking { verb, .. } { .Some(verb) } else { done }
+}
+
+test "every line of the actions menu does what it says, by click and by hotkey" {
+    for kind in blast.core.KINDS {
+        let (all, can) = (actions(kind), blast.core.verbs(kind))
+        assert all.len() == can.len()
+        for i in 0..can.len() {
+            let s = with_row(kind, "x")
+            assert verb_after(mut s, .Click { on: .Action(i), twice: false }) == .Some(can[i])
+            if i == 0 { continue }
+            let other = with_row(kind, "x")
+            assert verb_after(mut other, .Chord(all[i].keys.clone())) == .Some(can[i])
+        }
+    }
+}
+
+test "no two actions of a kind share a hotkey, and none takes the menu's" {
+    for kind in blast.core.KINDS {
+        let seen: Set<str> = ["⌘K"]
+        for a in actions(kind) { assert seen.insert(a.keys.clone()) }
+    }
+}
+
+test "every question is a sentence that names the action and the thing" {
+    for c in blast.core.commands() {
+        if !c.asks { continue }
+        let item = blast.mac.panel.Item { row: blast.core.Row { kind: .Command, key: "cmd:${c.id}", title: c.title.clone() }, icon: .Color(0) }
+        let q = question(.Run, item)
+        assert q.text.ends_with("?") && q.text != "${c.title}?"
+    }
+    let file = blast.mac.panel.Item { row: blast.core.Row { kind: .File, key: "file:/a/notes.txt", title: "notes.txt", detail: "/a" }, icon: .Color(0) }
+    assert question(.Trash, file).text == "Move “notes.txt” in /a to the Trash?"
+}
+
+test "a question takes only its answers, and typing goes back to the rows" {
+    let s = with_row(.App, "x")
+    assert verb_after(mut s, .Chord("⌘⌫")) == .Some(blast.core.Verb.Uninstall)
+    assert events_for(.Key(.Down), s).is_empty()
+    assert events_for(.Click { on: .Item(0), twice: true }, s).is_empty()
+    assert view_of(s, .Roomy, no_art()).ask is .Some(_)
+    let back = s
+    for input in [blast.mac.panel.Input.Click { on: .Cancel, twice: false }] {
+        for event in move events_for(input, back) { let _ = blast.core.update(mut back, move event) }
+    }
+    assert back.phase is .Shown { .. }
+    assert view_of(back, .Roomy, no_art()).ask is .None
+}
+
+test "what is drawn while hidden is what the next press shows" {
+    let art = no_art()
+    let s = blast.core.State {}
+    let before = view_of(s, .Roomy, art)
+    assert advance(mut s, .Hotkey, art) == .Some(true)
+    assert view_of(s, .Roomy, art) == before
+}
+
+test "while hidden, only the hotkey does anything" {
+    let s = blast.core.State {}
+    for input in [blast.mac.panel.Input.Typed("x"), .Key(.Return), .Chord("⌘K"), .Click { on: .Menu, twice: false }, .Left, .Woken] {
+        assert events_for(input, s).is_empty()
+    }
+    assert events_for(.Hotkey(SHOW), s).len() == 1
+}
+
+test "Tab carries what was typed into file search" {
+    let art = no_art()
+    let s = blast.core.State {}
+    let _ = advance(mut s, .Hotkey, art)
+    let _ = advance(mut s, .Typed { text: "readme" }, art)
+    for event in move events_for(.Key(.Tab), s) { let _ = advance(mut s, move event, art) }
+    assert s.phase is .Shown { screen: .Files, query, .. } && query == "readme"
+}
+
+test "every screen draws in both themes and at both row heights" {
+    provide { blast.mac.panel.Native } {
+        for name in ["search", "files", "clipboard", "processes", "uninstall", "ask", "ask-files"] {
+            let .Some(s) = posed(name, no_art()) else { assert false; return }
+            for theme in [blast.mac.panel.DARK, blast.mac.panel.LIGHT] {
+                for rows in [blast.mac.panel.Density.Roomy, .Compact] { assert blast.mac.panel.snap(view_of(s, rows, no_art()), theme, 1.0) is .Some(_) }
+            }
+        }
+    }
+}

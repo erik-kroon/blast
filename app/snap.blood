@@ -1,0 +1,59 @@
+/// `blast snap`: a screen drawn into a file, with no window.
+namespace blast
+
+/// The sample screen called `name`, as the mockup opens it.
+pub fn posed(name: str, art: Art) -> Option<blast.core.State> {
+    let (screen, query, down): (blast.core.Screen, str, i64) = match name {
+        "search" | "ask" => (.Search, "c", 0)
+        "files" | "ask-files" => (.Files, "readme", 0)
+        "clipboard" => (.Clipboard, "", 1)
+        "processes" => (.Processes, "", 0)
+        "uninstall" => (.Uninstall, "", 0)
+        _ => return .None
+    }
+    let s = blast.core.State {}
+    let _ = advance(mut s, .Go { screen }, art)
+    if query.len() > 0 { let _ = advance(mut s, .Typed { text: query }, art) }
+    let _ = advance(mut s, .Move { by: down }, art)
+    if name.starts_with("ask") {
+        // The last thing that can be done to an app or a file is to be rid of it, and that asks first.
+        let events: Vec<blast.core.Event> = [.Menu, .Move { by: 99 }, .Return]
+        for event in move events { let _ = advance(mut s, move event, art) }
+    }
+    .Some(s)
+}
+
+priv const SNAP_USAGE: str = "usage: blast snap search|files|clipboard|processes|uninstall|ask|ask-files OUT.png [--dark|--light] [--menu] [--compact] [--1x]"
+
+pub fn snap(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blast.mac.panel.Native } fails { std.sys.IoError } {
+    let plain = [a.clone() for a in args if !a.starts_with("--")]
+    let art = load_art()
+    let state: Option<blast.core.State> = if plain.len() == 2 { posed(plain[0], art) } else { .None }
+    let .Some(s) = state else {
+        std.sys.Stdio.eprintln(SNAP_USAGE)
+        return 2
+    }
+    let (theme, rows, scale): (blast.mac.panel.Theme, blast.mac.panel.Density, f64) = (blast.mac.panel.DARK, .Roomy, 2.0)
+    for a in args {
+        if !a.starts_with("--") { continue }
+        match a {
+            "--dark" => theme = blast.mac.panel.DARK
+            "--light" => theme = blast.mac.panel.LIGHT
+            "--compact" => rows = .Compact
+            "--1x" => scale = 1.0
+            "--menu" => { let _ = advance(mut s, .Menu, art) }
+            _ => {
+                std.sys.Stdio.eprintln(SNAP_USAGE)
+                return 2
+            }
+        }
+    }
+    let v = view_of(s, rows, art)
+    if s.phase is .Shown { screen, .. } { v.actions = mockup_actions(screen) }
+    let .Some(png) = blast.mac.panel.snap(v, theme, scale) else {
+        std.sys.Stdio.eprintln("blast: macOS could not draw the picture.")
+        return 1
+    }
+    std.sys.Fs.write(plain[1], png)?
+    0
+}

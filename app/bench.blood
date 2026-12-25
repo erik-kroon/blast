@@ -1,0 +1,172 @@
+/// `blast bench`: how long the window takes, measured on the real one. It stays off every display,
+/// refuses the keyboard, and gets its keys from this program alone.
+namespace blast
+
+priv const BENCH_USAGE: str = "usage: blast bench keys|show|replay"
+priv const WORDS: [str; 4] = ["readme", "schema", "settings", "package"]
+
+pub fn bench(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, blast.mac.panel.Native } fails { std.sys.IoError } {
+    let what: str = if args.len() == 1 { args[0].clone() } else { "" }
+    if what != "keys" && what != "show" && what != "replay" {
+        std.sys.Stdio.eprintln(BENCH_USAGE)
+        return 2
+    }
+    let r = open(.Away)
+    let good = match what { "keys" => bench_keys(mut r)?, "show" => bench_show(mut r)?, _ => replay(mut r)? }
+    if r.panel.has_keyboard() {
+        std.sys.Stdio.eprintln("blast: the test window took the keyboard. It must not.")
+        return 1
+    }
+    if good { 0 } else { 1 }
+}
+
+/// Lets macOS and the loop work for `seconds`.
+priv fn idle(mut r: Running, seconds: f64) needs { blast.mac.panel.Native } {
+    let end = std.perf.now_ns() + (seconds * 1e9).to_u64()
+    while std.perf.now_ns() < end { let _ = turn(mut r, .Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
+}
+
+priv fn query_of(r: Running) -> str { if r.state.phase is .Shown { query, .. } { query.clone() } else { "" } }
+
+priv fn figures(mut ns: Vec<u64>) -> str {
+    if ns.is_empty() { return "none" }
+    ns.sort()
+    let ms = [(n / 1000).to_f64() / 1000.0 for n in ns]
+    "${ms.len()} times, median ${ms[ms.len() / 2]} ms, 99th percentile ${ms[ms.len() * 99 / 100]} ms, longest ${ms[ms.len() - 1]} ms"
+}
+
+/// From a key in the queue to its frame handed to the window server: the text box, the update, the
+/// drawing and the commit. The rows are samples, so no search is in it.
+priv fn bench_keys(mut r: Running) -> bool needs { std.sys.Stdio, blast.mac.panel.Native } fails { std.sys.IoError } {
+    let good = true
+    for gap in [0.016f64, 0.0] {
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        idle(mut r, 0.3)
+        let (took, wrong): (Vec<u64>, u64) = ([], 0)
+        let before = r.panel.drawn
+        for round in 0..41u64 {
+            for word in WORDS {
+                for i in 0..word.len() {
+                    let _ = r.panel.replay(.Key { text: "${word[i..i + 1]}" })
+                    let from = std.perf.now_ns()
+                    let _ = turn(mut r, .Some(1.0))
+                    // The first round fills the caches.
+                    if round > 0 { took.push(std.perf.now_ns() - from) }
+                    if query_of(r) != word[..i + 1] { wrong += 1 }
+                    if gap > 0.0 { idle(mut r, gap) }
+                }
+                let _ = advance(mut r.state, .Typed { text: "" }, r.art)
+                r.panel.draw(view_of(r.state, r.rows, r.art))
+            }
+        }
+        idle(mut r, 0.1)
+        let (frames, waits) = (r.panel.drawn.frames - before.frames, r.panel.drawn.waits - before.waits)
+        std.sys.Stdio.write_out("keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}: ${figures(mut took)}\n  wrong text $wrong, frames $frames, waits for a surface $waits\n")?
+        if wrong > 0 { good = false }
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        idle(mut r, 0.1)
+    }
+    good
+}
+
+/// From the hotkey's event to macOS listing the window. The time macOS takes to notice the press comes
+/// before that, and the time to light the pixels after.
+priv fn bench_show(mut r: Running) -> bool needs { std.sys.Stdio, blast.mac.panel.Native } fails { std.sys.IoError } {
+    let (called, listed): (Vec<u64>, Vec<u64>) = ([], [])
+    let frames = r.panel.drawn.frames
+    for _ in 0..240u64 {
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        let from = std.perf.now_ns()
+        let _ = turn(mut r, .Some(1.0))
+        called.push(std.perf.now_ns() - from)
+        while !r.panel.listed() && std.perf.now_ns() - from < 1_000_000_000 {}
+        listed.push(std.perf.now_ns() - from)
+        idle(mut r, 0.03)
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        let _ = turn(mut r, .Some(1.0))
+        while r.panel.listed() && std.perf.now_ns() - from < 2_000_000_000 {}
+        idle(mut r, 0.03)
+    }
+    std.sys.Stdio.write_out("hotkey to window listed by macOS: ${figures(mut listed)}\n  of that, blast's own work: ${figures(mut called)}\n  frames drawn while showing: ${r.panel.drawn.frames - frames}\n")?
+    true
+}
+
+/// Whether another thread can end the loop's wait: it starts to wait first, for up to two seconds.
+priv fn woken_by_worker(mut r: Running) -> bool needs { std.tasks.Tasks, blast.mac.panel.Native } {
+    let from = std.perf.now_ns()
+    let woken = false
+    scope {
+        let worker = fork {
+            while std.perf.now_ns() < from + 50_000_000 {}
+            blast.mac.panel.wake()
+        }
+        while !woken && std.perf.now_ns() < from + 2_000_000_000 { woken = r.panel.next(.Some(2.0)).contains(.Woken) }
+        std.tasks.Task.join_ok(move worker)
+    }
+    woken && std.perf.now_ns() < from + 1_000_000_000
+}
+
+/// Presses `text` in the real text box and answers what became of it.
+priv fn press(mut r: Running, text: str, code: u16, command: bool) -> blast.core.Phase needs { blast.mac.panel.Native } {
+    let _ = r.panel.replay(.Key { text: text.clone(), code, command })
+    let _ = turn(mut r, .Some(1.0))
+    r.state.phase.clone()
+}
+
+/// The keys that are not letters reach blast through the text box too. The first that goes wrong is named.
+priv fn press_all(mut r: Running) -> str needs { blast.mac.panel.Native } {
+    let _ = r.panel.replay(.Hotkey(SHOW))
+    let _ = turn(mut r, .Some(1.0))
+    let _ = press(mut r, "c", 8, false)
+    if !(press(mut r, "\u{f701}", 125, false) is .Shown { picked: 1, .. }) { return "Down" }
+    if !(press(mut r, "\u{f700}", 126, false) is .Shown { picked: 0, .. }) { return "Up" }
+    if !(press(mut r, "k", 40, true) is .Shown { menu: .Some(0), .. }) { return "Command-K" }
+    if !(press(mut r, "\u{f701}", 125, false) is .Shown { menu: .Some(1), .. }) { return "Down in the menu" }
+    if !(press(mut r, "\u{1b}", 53, false) is .Shown { menu: .None, .. }) { return "Escape in the menu" }
+    if !(press(mut r, "\u{7f}", 51, true) is .Asking { verb: .Uninstall, .. }) { return "Command-Delete" }
+    if !(press(mut r, "\u{1b}", 53, false) is .Shown { query, .. } && query == "c") { return "Escape at a question" }
+    // Not an action here, so the text box has it: what is typed next replaces everything.
+    let _ = press(mut r, "a", 0, true)
+    if !(press(mut r, "x", 7, false) is .Shown { query, .. } && query == "x") { return "Command-A" }
+    if !(press(mut r, "\u{1b}", 53, false) is .Shown { query, .. } && query == "") { return "Escape with text" }
+    if !(press(mut r, "y", 16, false) is .Shown { query, .. } && query == "y") { return "typing after Escape" }
+    if !(press(mut r, "\t", 48, false) is .Shown { screen: .Files, query, .. } && query == "y") { return "Tab" }
+    if !(press(mut r, "z", 6, false) is .Shown { screen: .Files, query, .. } && query == "yz") { return "typing after Tab" }
+    for _ in 0..2u64 { let _ = press(mut r, "\u{1b}", 53, false) }
+    let _ = press(mut r, "\u{f701}", 125, false)
+    if !(press(mut r, "\r", 36, false) is .Shown { screen: .Clipboard, .. }) { return "Return" }
+    let _ = press(mut r, "\u{1b}", 53, false)
+    if !(press(mut r, "\u{1b}", 53, false) is .Hidden) { return "the last Escape" }
+    ""
+}
+
+/// Control-Option-Shift-Command-F19. Binding a chord takes it from every other app, so this one is a chord
+/// that nobody presses, and it is given back at once.
+priv const UNLIKELY: blast.mac.panel.Chord = blast.mac.panel.Chord { code: 80, command: true, shift: true, option: true, control: true }
+
+/// Types `schema` straight after the hotkey: both are in the queue before the window is shown.
+priv fn replay(mut r: Running) -> bool needs { std.sys.Stdio, std.tasks.Tasks, blast.mac.panel.Native } fails { std.sys.IoError } {
+    let bound = r.panel.bind(UNLIKELY, 2)
+    r.panel.unbind()
+    let again = r.panel.bind(UNLIKELY, 2)
+    r.panel.unbind()
+    std.sys.Stdio.write_out("a hotkey can be bound: $bound, and bound again once freed: $again\n")?
+    let woken = woken_by_worker(mut r)
+    std.sys.Stdio.write_out("another thread can wake the loop: $woken\n")?
+    let failed = press_all(mut r)
+    std.sys.Stdio.write_out(if failed.is_empty() { "arrows, Return, Escape, Tab and Command chords arrive: true\n" } else { "went wrong at: $failed\n" })?
+    let word = "schema"
+    let (right, letters): (u64, u64) = (0, 0)
+    for _ in 0..50u64 {
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        for i in 0..word.len() { let _ = r.panel.replay(.Key { text: "${word[i..i + 1]}" }) }
+        while turn(mut r, .Some(0.05)) {}
+        let got = query_of(r)
+        letters += got.len()
+        if got == word { right += 1 }
+        let _ = r.panel.replay(.Hotkey(SHOW))
+        while turn(mut r, .Some(0.05)) {}
+    }
+    std.sys.Stdio.write_out("`schema` queued straight behind the hotkey: $right of 50 right, $letters of 300 letters\n")?
+    right == 50 && bound && again && woken && failed.is_empty()
+}

@@ -1,0 +1,125 @@
+/// Pictures in and out: a view drawn into a PNG file with no window, and PNG, JPEG or TIFF data made
+/// ready to draw.
+namespace blast.mac.panel
+
+/// How much desk a snap shows around the panel.
+priv const SIDES: f64 = 22.0
+priv const ABOVE: f64 = 34.0
+priv const BELOW_PANEL: f64 = 44.0
+
+/// `v` as a PNG, `scale` pixels to a point. There is no window, so the mockup's desk stands in for the
+/// desktop and its blur.
+pub fn snap(v: View, theme: Theme, scale: f64) -> Option<Vec<u8>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (w, h) = (WIDTH + SIDES * 2.0, HEIGHT + ABOVE + BELOW_PANEL)
+    let .Some(c) = new_canvas(.None, (w * scale).to_u64(), (h * scale).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    paint_desk(c, theme, w, h, scale)
+    let .Some(panel) = draw_panel(v, theme, scale) else { return .None }
+    Mac.draw_picture(c, rect(SIDES * scale, BELOW_PANEL * scale, WIDTH * scale, HEIGHT * scale), pooled(panel))
+    let .Some(picture) = Mac.picture_of(c) else { return .None }
+    defer blast.mac.base.Cf.release(picture)
+    png(picture)
+}
+
+/// The panel alone, as the window's surface holds it, with the query drawn as text.
+priv fn draw_panel(v: View, theme: Theme, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let .Some(c) = new_canvas(.None, (WIDTH * scale).to_u64(), (HEIGHT * scale).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    let s = new_setter()
+    let shade: Option<Shade> = .None
+    paint(c, arrange(v, mut s, Scroll {}, true), theme, scale, mut shade)
+    free_shade(shade)
+    free_setter(move s)
+    Mac.picture_of(c)
+}
+
+/// The mockup's backdrop, its shadow under the panel, and inside the panel the same backdrop as its
+/// `blur() saturate(170%)` leaves it. The backdrop is smooth, so the blur itself changes nothing.
+priv fn paint_desk(c: blast.mac.base.Ref, theme: Theme, w: f64, h: f64, scale: f64) needs { Native } {
+    let dark = theme.mode == .Dark
+    let panel = rect(SIDES, BELOW_PANEL, WIDTH, HEIGHT)
+    Mac.save(c)
+    Mac.scale(c, scale, scale)
+    paint_backdrop(c, dark, w, h, 1.0)
+    Mac.save(c)
+    let shade: [f64; 4] = if dark { [0.0, 0.0, 0.0, 0.55] } else { [50.0 / 255.0, 35.0 / 255.0, 25.0 / 255.0, 0.28] }
+    Mac.shadow(c, point(0.0, -24.0 * scale), 60.0 * scale, .Some(pooled(Mac.color(srgb(), shade))))
+    add_rounded(c, panel, ROUND)
+    Mac.fill(c)
+    Mac.restore(c)
+    fill_with(c, rgb(0, if dark { 0.7 } else { 0.2 }))
+    add_rounded(c, rect(panel.x - 0.5, panel.y - 0.5, WIDTH + 1.0, HEIGHT + 1.0), ROUND + 0.5)
+    Mac.fill(c)
+    add_rounded(c, panel, ROUND)
+    Mac.clip(c)
+    paint_backdrop(c, dark, w, h, 1.7)
+    Mac.restore(c)
+}
+
+priv fn paint_backdrop(c: blast.mac.base.Ref, dark: bool, w: f64, h: f64, vivid: f64) needs { Native } {
+    // `linear-gradient(170deg)`: the ends lie where a line at that angle leaves the box.
+    let (sin, cos) = std.f64.sin_cos(170.0 * std.f64.PI / 180.0)
+    let half = (w * sin.abs() + h * cos.abs()) / 2.0
+    let (from, to) = (point(w / 2.0 - sin * half, h / 2.0 - cos * half), point(w / 2.0 + sin * half, h / 2.0 + cos * half))
+    Mac.draw_linear(c, fade(rgb(if dark { 0x1a2830 } else { 0xdfe6e6 }, 1.0), rgb(if dark { 0x2b1d1e } else { 0xc9b9ae }, 1.0), 1.0, vivid), from, to, 3)
+    let warm = rgb(if dark { 0x7a4330 } else { 0xf0cdb0 }, 1.0)
+    paint_glow(c, warm, 0.58, vivid, point(w * 0.95, h * 0.85), w * 0.8, h * 0.9)
+    let cool = rgb(if dark { 0x27495a } else { 0xbcd3dd }, 1.0)
+    paint_glow(c, cool, 0.6, vivid, point(w * 0.12, h), w * 0.9, h * 0.8)
+}
+
+/// `radial-gradient(rx ry at middle, color, transparent end)`.
+priv fn paint_glow(c: blast.mac.base.Ref, color: Color, end: f64, vivid: f64, middle: blast.mac.base.Point, rx: f64, ry: f64) needs { Native } {
+    Mac.save(c)
+    Mac.shift(c, middle.x, middle.y)
+    Mac.scale(c, rx, ry)
+    Mac.draw_radial(c, fade(color, Color { a: 0.0, ..color }, end, vivid), point(0.0, 0.0), 0.0, point(0.0, 0.0), 1.0, 0)
+    Mac.restore(c)
+}
+
+priv fn fade(from: Color, to: Color, end: f64, vivid: f64) -> blast.mac.base.Ref needs { Native } {
+    let (a, b) = (saturated(from, vivid), saturated(to, vivid))
+    pooled(Mac.gradient(srgb(), [a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a], [0.0, end], 2))
+}
+
+/// CSS `saturate()`.
+priv fn saturated(c: Color, by: f64) -> Color {
+    let gray = 0.213 * c.r + 0.715 * c.g + 0.072 * c.b
+    Color { r: gray + (c.r - gray) * by, g: gray + (c.g - gray) * by, b: gray + (c.b - gray) * by, a: c.a }
+}
+
+priv fn png(picture: blast.mac.base.Ref) -> Option<Vec<u8>> needs { Native } {
+    let data = pooled(Mac.data_new(.None, 0))
+    let .Some(file) = Mac.file_new(data, ns("public.png"), 1, .None) else { return .None }
+    defer blast.mac.base.Cf.release(file)
+    Mac.file_add(file, picture, .None)
+    if Mac.file_end(file) == 0 { return .None }
+    let .Some(from) = Mac.data_at(data) else { return .None }
+    let n = Mac.data_len(data).to_u64()
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let _ = blast.mac.base.Cf.get(mut out[0..n], from, n)
+    .Some(out)
+}
+
+/// A picture file's `bytes` as a `CGImage` at most `points` wide or high, ready for a 2x screen. Any
+/// thread may call it. The caller releases the picture, once no view holds it.
+pub fn picture(bytes: [u8], points: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(file) = Mac.file_read(pooled(Mac.data(.None, bytes)), .None) else { return .None }
+    defer blast.mac.base.Cf.release(file)
+    let how = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
+    Mac.put(how, Mac.truth(Mac.c_number(), 1), ns("kCGImageSourceCreateThumbnailFromImageAlways"))
+    Mac.put(how, Mac.truth(Mac.c_number(), 1), ns("kCGImageSourceCreateThumbnailWithTransform"))
+    Mac.put(how, Mac.whole(Mac.c_number(), (points * 2.0).to_i64()), ns("kCGImageSourceThumbnailMaxPixelSize"))
+    let .Some(small) = Mac.file_small(file, 0, how) else { return .None }
+    defer blast.mac.base.Cf.release(small)
+    // Drawn once into a surface's own pixel format, so that every frame after only copies it.
+    let (w, h) = (Mac.picture_w(small), Mac.picture_h(small))
+    let .Some(c) = new_canvas(.None, w, h, 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    Mac.draw_picture(c, rect(0.0, 0.0, w.to_f64(), h.to_f64()), small)
+    Mac.picture_of(c)
+}

@@ -1,0 +1,94 @@
+/// Surfaces shared with the window server. It reads one while the next is drawn, so a surface it still
+/// holds must not be drawn into.
+namespace blast.mac.panel
+
+@derive(Copy)
+priv struct Surface {
+    shared: blast.mac.base.Ref
+    canvas: blast.mac.base.Ref
+    /// macOS may take its memory back.
+    spare: bool = false
+}
+
+priv struct Pool {
+    all: Vec<Surface>
+    /// The one shown last. The window server may not have picked it up yet, so it counts as in use.
+    last: Option<u64> = .None
+    scale: f64
+}
+
+priv const SURFACES: u64 = 3
+
+/// `kCVPixelFormatType_32BGRA`.
+priv const BGRA: i64 = 0x4247_5241
+
+priv fn new_pool(scale: f64) -> Pool { Pool { all: [], scale } }
+
+/// A surface nobody reads, made if there are fewer than three. `None` means wait: the newest view is
+/// drawn once one is free.
+priv fn free_surface(mut p: Pool) -> Option<u64> needs { Native } {
+    for i in 0..p.all.len() {
+        if p.last == .Some(i) || Mac.in_use(p.all[i].shared) != 0 { continue }
+        if p.all[i].spare {
+            let _ = Mac.purgeable(p.all[i].shared, KEEP, .None)
+            p.all[i].spare = false
+        }
+        return .Some(i)
+    }
+    if p.all.len() == SURFACES { return .None }
+    let .Some(made) = new_surface(p.scale) else { return .None }
+    p.all.push(move made)
+    .Some(p.all.len() - 1)
+}
+
+priv fn new_surface(scale: f64) -> Option<Surface> needs { Native } {
+    let (w, h) = ((WIDTH * scale).to_i64(), (HEIGHT * scale).to_i64())
+    let about = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
+    Mac.put(about, Mac.whole(Mac.c_number(), w), ns("IOSurfaceWidth"))
+    Mac.put(about, Mac.whole(Mac.c_number(), h), ns("IOSurfaceHeight"))
+    Mac.put(about, Mac.whole(Mac.c_number(), 4), ns("IOSurfaceBytesPerElement"))
+    Mac.put(about, Mac.whole(Mac.c_number(), BGRA), ns("IOSurfacePixelFormat"))
+    let .Some(shared) = Mac.surface(about) else { return .None }
+    // Without its color space, a wide-gamut display shows every color too strong.
+    if Mac.space_data(srgb()) is .Some(space) { Mac.surface_set(shared, ns("IOSurfaceColorSpace"), pooled(space)) }
+    match new_canvas(.Some(Mac.pixels(shared)), w.to_u64(), h.to_u64(), Mac.stride(shared)) {
+        .Some(canvas) => .Some(Surface { shared, canvas })
+        .None => {
+            blast.mac.base.Cf.release(shared)
+            .None
+        }
+    }
+}
+
+/// Lets macOS take back the memory of every surface but the one shown last: 5 MB each at 2x. A hidden
+/// window needs no other, and a surface is cleared before it is drawn on again.
+priv fn spare_surfaces(mut p: Pool) needs { Native } {
+    for i in 0..p.all.len() {
+        if p.last == .Some(i) || p.all[i].spare { continue }
+        let _ = Mac.purgeable(p.all[i].shared, MAY_GO, .None)
+        p.all[i].spare = true
+    }
+}
+
+/// `IOSurfacePurgeabilityState`.
+priv const KEEP: u32 = 0
+priv const MAY_GO: u32 = 1
+
+/// Draws `page` on surface `i`. The panel's ground covers what was there, except outside its round corners.
+priv fn draw_on(p: Pool, i: u64, page: Page, theme: Theme, mut shade: Option<Shade>) needs { Native } {
+    let s = p.all[i]
+    let _ = Mac.lock(s.shared, 0, .None)
+    let side = ROUND * p.scale
+    for x in [0.0f64, WIDTH * p.scale - side] {
+        for y in [0.0f64, HEIGHT * p.scale - side] { Mac.clear(s.canvas, rect(x, y, side, side)) }
+    }
+    paint(s.canvas, page, theme, p.scale, mut shade)
+    let _ = Mac.unlock(s.shared, 0, .None)
+}
+
+priv fn free_pool(move p: Pool) needs { Native } {
+    for s in p.all {
+        blast.mac.base.Cf.release(s.canvas)
+        blast.mac.base.Cf.release(s.shared)
+    }
+}

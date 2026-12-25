@@ -1,0 +1,113 @@
+/// blast while it runs: one loop on the main thread that owns all the state. Whatever happens becomes an
+/// event, `blast.core.update` answers it, and the window shows the result.
+namespace blast
+
+pub struct Running {
+    pub state: blast.core.State
+    pub panel: blast.mac.panel.Panel
+    pub rows: blast.mac.panel.Density
+    pub art: Art
+}
+
+/// The hotkey that shows and hides the window.
+pub const SHOW: u32 = 1
+
+priv fn theme_for(mode: blast.mac.panel.Mode) -> blast.mac.panel.Theme { if mode == .Dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT } }
+
+/// blast with its window built and drawn, but hidden.
+pub fn open(stage: blast.mac.panel.Stage) -> Running needs { std.sys.Env, std.sys.Fs, blast.mac.panel.Native } {
+    let art = load_art()
+    let state = blast.core.State {}
+    let panel = blast.mac.panel.Panel.open(stage, theme_for(blast.mac.panel.system_mode()), view_of(state, .Roomy, art))
+    Running { state: move state, panel: move panel, rows: .Roomy, art: move art }
+}
+
+/// `blast start`.
+pub fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blast.mac.panel.Native } {
+    let r = open(.Desktop)
+    if !r.panel.bind(blast.mac.panel.OPTION_SPACE, SHOW) {
+        std.sys.Stdio.eprintln("blast: another app has Option-Space. Quit it or change its hotkey, then try again.")
+        return 1
+    }
+    while true { let _ = turn(mut r, .None) }
+    0
+}
+
+/// Waits for something to happen, at most `seconds`, and answers it. False if nothing did.
+pub fn turn(mut r: Running, seconds: Option<f64>) -> bool needs { blast.mac.panel.Native } {
+    let inputs = r.panel.next(seconds)
+    for input in inputs { answer(mut r, input) }
+    inputs.len() > 0
+}
+
+priv fn answer(mut r: Running, input: blast.mac.panel.Input) needs { blast.mac.panel.Native } {
+    if input is .Mode(mode) { r.panel.wear(theme_for(mode)) }
+    let events = events_for(input, r.state)
+    if input is .Chord(_) && events.is_empty() { r.panel.pass() }
+    for event in move events {
+        match advance(mut r.state, move event, r.art) {
+            .Some(shown) => {
+                // Hidden, it draws what the next show needs. Shown, it is drawn before anyone sees it.
+                if !shown { r.panel.hide() }
+                r.panel.draw(view_of(r.state, r.rows, r.art))
+                if shown { r.panel.show() }
+            }
+            .None => r.panel.draw(view_of(r.state, r.rows, r.art))
+        }
+    }
+}
+
+/// What `input` means while blast is in state `s`.
+pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State) -> Vec<blast.core.Event> {
+    if input is .Hotkey(id) { return if id == SHOW { [.Hotkey] } else { [] } }
+    if s.phase is .Asking { .. } {
+        return match input {
+            .Typed(text) => [.Typed { text: text.clone() }]
+            .Key(.Return) | .Click { on: .Agree, .. } => [.Return]
+            .Key(.Escape) | .Click { on: .Cancel, .. } => [.Escape]
+            .Left => [.Hotkey]
+            _ => []
+        }
+    }
+    let .Shown { screen, query, picked, menu } = s.phase else { return [] }
+    match input {
+        .Hotkey(_) | .Mode(_) | .Woken => []
+        .Typed(text) => if text == query { [] } else { [.Typed { text: text.clone() }] }
+        .Key(key) => match key {
+            .Up => [.Move { by: -1 }]
+            .Down => [.Move { by: 1 }]
+            .PageUp => [.Move { by: -8 }]
+            .PageDown => [.Move { by: 8 }]
+            .Return => [.Return]
+            .Escape => [.Escape]
+            // The mockup's last row: go on in file search with what was typed.
+            .Tab => if screen == .Search { [.Go { screen: .Files }, .Typed { text: query.clone() }] } else { [] }
+        }
+        .Chord(name) => {
+            if name == "⌘K" { return [.Menu] }
+            let .Some(row) = s.rows.get_view(picked) else { return [] }
+            match actions(row.kind).find_index({ a => a.keys == name }) { .Some(at) => do_action(at, menu), .None => [] }
+        }
+        .Click { on, twice } => match on {
+            .Menu => [.Menu]
+            .Item(at) => {
+                let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
+                out.push(.Move { by: at.to_i64() - picked.to_i64() })
+                if twice { out.push(.Return) }
+                out
+            }
+            .Action(at) => do_action(at, menu)
+            .Agree | .Cancel => []
+        }
+        // Someone clicked elsewhere, so the window goes, as it does for a second press of the hotkey.
+        .Left => [.Hotkey]
+    }
+}
+
+/// The actions menu, its line `at`, and Return, whether or not the menu was open already at `menu`.
+priv fn do_action(at: u64, menu: Option<u64>) -> Vec<blast.core.Event> {
+    let out: Vec<blast.core.Event> = if menu is .None { [.Menu] } else { [] }
+    out.push(.Move { by: at.to_i64() - (menu ?? 0).to_i64() })
+    out.push(.Return)
+    out
+}

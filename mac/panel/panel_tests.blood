@@ -1,0 +1,90 @@
+namespace blast.mac.panel
+
+test "notes come back in order, once" {
+    provide { Native } {
+        let box = blast.mac.base.Cf.calloc(BOX, 1)
+        defer blast.mac.base.Cf.free(box)
+        let notes: [Note; 11] = [.Hotkey(7), .Typed, .Left, .Theme, .Key(.Up), .Key(.Down), .Key(.PageUp), .Key(.PageDown), .Key(.Return), .Key(.Escape), .Key(.Tab)]
+        for n in notes { leave(box, n) }
+        let got = collect(box)
+        assert got.len() == notes.len()
+        for i in 0..notes.len() { assert got[i] == notes[i] }
+        assert collect(box).is_empty()
+        for _ in 0..NOTES + 20 { leave(box, .Typed) }
+        assert collect(box).len() == NOTES
+    }
+}
+
+test "a chord is spelled as the actions spell it" {
+    assert chord_name(COMMAND, "k") == "⌘K"
+    assert chord_name(COMMAND | SHIFT, "C") == "⌘⇧C"
+    assert chord_name(COMMAND, "\u{7f}") == "⌘⌫"
+    assert chord_name(COMMAND, "\r") == "⌘↵"
+    assert chord_name(COMMAND | CONTROL | OPTION, "c") == "⌃⌥⌘C"
+}
+
+test "a box laid on a flat color comes to what blending gives" {
+    let (top, under) = (rgb(0xff8040, 0.25), rgb(0x202124, 0.76))
+    let sum = over(top, under)
+    // The same sum, with each color multiplied by its opacity first, as a canvas does it.
+    assert (sum.a - (0.25 + 0.76 * 0.75)).abs() < 1e-9
+    assert (sum.r * sum.a - (top.r * 0.25 + under.r * 0.76 * 0.75)).abs() < 1e-9
+    assert over(top, rgb(0, 0.0)) == top
+}
+
+test "a flat holds a box inside its round corners, and no other" {
+    let f = Flat { at: rect(0.0, 0.0, 684.0, 462.0), round: 18.0, color: rgb(0, 1.0) }
+    assert holds(f, rect(282.0, 10.0, 392.0, 398.0))
+    assert !holds(f, rect(0.0, 0.0, 100.0, 100.0))
+    assert !holds(f, rect(600.0, 100.0, 100.0, 50.0))
+}
+
+test "a key shows on a picked row even when a theme's selection is solid" {
+    for theme in [LIGHT, DARK] {
+        assert color_of(.Cap, theme) == theme.selection
+        let solid = Theme { selection: rgb(0x44475a, 1.0), ..theme }
+        assert color_of(.Cap, solid) != solid.selection
+    }
+}
+
+test "VoiceOver hears a row's name first, then all the row shows" {
+    let item = Item { row: blast.core.Row { kind: .File, key: "file:x", title: "Caches", detail: "~/Library", side: "42 MB" }, icon: .Color(0), tick: .Some(.On) }
+    assert spoken_item(item) == "Caches, ticked, ~/Library, 42 MB"
+    let v = View { groups: [Group { title: "Files", items: [item.clone()] }], actions: [Action { title: "Open", keys: "↵" }] }
+    assert spoken_pick(v) == "Caches, ticked, ~/Library, 42 MB"
+    assert spoken_pick(View { menu: .Some(0), ..v.clone() }) == "Open, action"
+    let ask: Question = Question { text: "Move “Caches” to the Trash?", icon: .Color(0), agree: "Move to Trash" }
+    assert spoken_pick(View { ask: .Some(ask), ..v }) == "Move “Caches” to the Trash? Return: Move to Trash. Escape: Cancel."
+}
+
+test "macOS is told which row is picked" {
+    provide { Native } {
+        let memory = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(memory)
+        let list = Mac.framed(Mac.alloc(Mac.c_view()), rect(0.0, 0.0, WIDTH, HEIGHT))
+        let voice = new_voice(list)
+        let items: Vec<Item> = [Item { row: blast.core.Row { kind: .App, key: "app:$n", title: n.clone() }, icon: .Color(0) } for n in ["One", "Two", "Three"]]
+        let v = View { groups: [Group { title: "", items: move items }] }
+        for picked in 0..3u64 {
+            v.picked = picked
+            let s = new_setter()
+            describe(mut voice, v, arrange(v, mut s, Scroll {}, false).spots)
+            free_setter(move s)
+            let .Some(chosen) = Mac.chosen_of(list) else { assert false; return }
+            let .Some(row) = Mac.first(chosen) else { assert false; return }
+            assert blast.mac.base.text_of(Mac.label_of(row)) == .Some(["One", "Two", "Three"][picked].clone())
+        }
+    }
+}
+
+test "a picture shrinks to what a 2x screen needs" {
+    provide { Native } {
+        let v = View { query: "x" }
+        let .Some(png) = snap(v, DARK, 1.0) else { assert false; return }
+        assert png[0..4] == b"\x89PNG"
+        let .Some(small) = picture(png, 50.0) else { assert false; return }
+        assert Mac.picture_w(small) == 100
+        blast.mac.base.Cf.release(small)
+        assert picture(b"not a picture", 50.0) is .None
+    }
+}

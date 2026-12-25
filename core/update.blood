@@ -15,6 +15,8 @@ pub enum Phase {
         /// The picked line of the actions menu while it is open.
         menu: Option<u64>
     }
+    /// A question over the rows: Return does `verb` to `key`, and Escape goes back to the rows.
+    Asking { screen: Screen, query: str, picked: u64, verb: Verb, key: str }
 }
 
 pub struct State {
@@ -58,10 +60,14 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
             out.append_move(s.ask(screen, ""))
             out
         }
-        .Typed { text } => if s.phase is .Shown { screen, .. } { s.ask(screen, text) } else { [] }
+        .Typed { text } => match s.phase.clone() {
+            .Shown { screen, .. } => s.ask(screen, text)
+            .Asking { screen, .. } => s.ask(screen, text)
+            .Hidden => []
+        }
         .Move { by } => { s.move_by(by); [] }
         .Menu => { s.toggle_menu(); [] }
-        .Return => s.choose()
+        .Return => if s.phase is .Asking { .. } { s.agree() } else { s.choose() }
         .Escape => s.back()
         .Landed { turn, rows } => {
             if turn == s.turn && !(s.phase is .Hidden) { s.rows = move rows }
@@ -83,8 +89,12 @@ priv fn State.hide(mut s: State) -> Vec<Effect> {
     [.Hide]
 }
 
-/// One step back: the menu, then what was typed, then the tool's screen, then the window.
+/// One step back: the question or the menu, then what was typed, then the tool's screen, then the window.
 priv fn State.back(mut s: State) -> Vec<Effect> {
+    if s.phase.clone() is .Asking { screen, query, picked, .. } {
+        s.phase = .Shown { screen, query, picked, menu: .None }
+        return []
+    }
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return [] }
     if menu is .Some(_) {
         s.phase = .Shown { screen, query, picked, menu: .None }
@@ -118,8 +128,25 @@ priv fn State.toggle_menu(mut s: State) {
 }
 
 priv fn State.choose(mut s: State) -> Vec<Effect> {
-    let .Shown { query, picked, menu, .. } = s.phase.clone() else { return [] }
+    let .Shown { screen, query, picked, menu } = s.phase.clone() else { return [] }
     let (key, kind) = match s.rows.get_view(picked) { .Some(r) => (r.key.clone(), r.kind), .None => return [] }
     let verb = verbs(kind)[menu ?? 0]
+    if asks_first(kind, verb, key) {
+        s.phase = .Asking { screen, query, picked, verb, key }
+        return []
+    }
+    [.Learn { query, key: key.clone() }, .Do { verb, key }]
+}
+
+/// Whether the person must agree before `verb` is done to `key`. Only `update` decides this, so no screen
+/// can forget to.
+pub fn asks_first(kind: Kind, verb: Verb, key: str) -> bool {
+    if kind != .Command { return verb == .Uninstall || verb == .Trash }
+    match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false }
+}
+
+priv fn State.agree(mut s: State) -> Vec<Effect> {
+    let .Asking { screen, query, picked, verb, key } = s.phase.clone() else { return [] }
+    s.phase = .Shown { screen, query: query.clone(), picked, menu: .None }
     [.Learn { query, key: key.clone() }, .Do { verb, key }]
 }

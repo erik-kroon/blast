@@ -1,0 +1,45 @@
+/// Hotkeys that work in every app, through Carbon, which needs no permission. Binding a chord takes it
+/// away from every other app, so a test binds one that nobody presses and frees it at once.
+namespace blast.mac.panel
+
+/// A key and the keys held with it. `code` is where the key sits, not its letter.
+@derive(Copy, Eq)
+pub struct Chord { pub code: u32, pub command: bool = false, pub shift: bool = false, pub option: bool = false, pub control: bool = false }
+
+pub const OPTION_SPACE: Chord = Chord { code: 49, option: true }
+
+/// `BLST`: tells blast's hotkeys from any other on the same target.
+priv const SIGNATURE: u32 = 0x424c_5354
+/// `kEventClassKeyboard`, `kEventHotKeyPressed`, `kEventParamDirectObject`, `typeEventHotKeyID`.
+priv const KEYBOARD: u32 = 0x6b65_7962
+priv const HOTKEY_PRESSED: u32 = 5
+priv const DIRECT_OBJECT: u32 = 0x2d2d_2d2d
+priv const HOTKEY_ID: u32 = 0x686b_6964
+/// `eventNotHandledErr`.
+priv const NOT_OURS: i32 = -9874
+/// Refuses a chord another app holds. Without it Carbon lets both apps answer one press.
+priv const EXCLUSIVE: u32 = 1
+
+/// Notes every press of a bound hotkey in `box`.
+priv fn hear_hotkeys(box: blast.mac.base.Ref) -> bool needs { Native } {
+    let made: Option<blast.mac.base.Ref> = .None
+    Mac.hot_listen(Mac.hot_target(), Mac.hotkey_work(), 1, [KEYBOARD, HOTKEY_PRESSED], box, mut made) == 0
+}
+
+/// `EventHotKeyID` is two 32-bit numbers in one register: the signature, then the number.
+priv fn bind_chord(c: Chord, id: u32) -> Option<blast.mac.base.Ref> needs { Native } {
+    let mods = (if c.command { 256u32 } else { 0 }) | (if c.shift { 512u32 } else { 0 }) | (if c.option { 2048u32 } else { 0 }) | (if c.control { 4096u32 } else { 0 })
+    let key: Option<blast.mac.base.Ref> = .None
+    let failed = Mac.hot_add(c.code, mods, SIGNATURE.to_u64() | id.to_u64() << 32, Mac.hot_target(), EXCLUSIVE, mut key) != 0
+    if failed { .None } else { key }
+}
+
+/// Puts a press of hotkey `id` in this program's own event queue, as macOS would. No key is pressed and
+/// no other program sees it.
+priv fn replay_hotkey(id: u32) -> bool needs { Native } {
+    let made: Option<blast.mac.base.Ref> = .None
+    if Mac.hot_event(.None, KEYBOARD, HOTKEY_PRESSED, 0.0, 0, mut made) != 0 { return false }
+    let .Some(event) = made else { return false }
+    defer Mac.hot_free(event)
+    Mac.hot_set(event, DIRECT_OBJECT, HOTKEY_ID, 8, [SIGNATURE, id]) == 0 && Mac.hot_post(Mac.hot_queue(), event, 2) == 0
+}
