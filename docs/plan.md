@@ -157,13 +157,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U4 Calculator
 
-- [ ] Needs: U1
-- [ ] Edits: `calc/`
-- [ ] Builds: Blood Type's calculator adapted to blast, plus daily currency rates given to it as data
-- [ ] Result: `15% of 340`, `120 usd to eur`, and `3 days from now` give answers
-- [ ] Unit: exact decimals, unit conversions, leap days, time zones, and rates older than one day shown with their date
+- [x] Needs: U1
+- [x] Edits: `calc/`
+- [x] Builds: Blood Type's calculator adapted to blast, plus daily currency rates given to it as data
+- [x] Result: `15% of 340`, `120 usd to eur`, and `3 days from now` give answers
+- [x] Unit: exact decimals, unit conversions, leap days, time zones, and rates older than one day shown with their date
 - [ ] Live: `blast calc "120 usd to eur"` matches the downloaded rate. With no network, it uses the saved rate and shows its date
-- [ ] Perf: time 1,000 queries, including ones that are not math. Fails over 0.2 ms p99
+- [x] Perf: time 1,000 queries, including ones that are not math. Fails over 0.2 ms p99
 
 ### U5 Files
 
@@ -237,13 +237,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U12 Snippets, emoji, and notes
 
-- [ ] Needs: U1
-- [ ] Edits: `texts/`
-- [ ] Builds: snippets with placeholders, emoji and symbols with recents, and notes as Markdown files in a folder the user owns
-- [ ] Result: `note buy milk` adds a line to a file that any editor can open
-- [ ] Unit: placeholders, emoji skin tones, and a note changed by another program is never overwritten
+- [x] Needs: U1
+- [x] Edits: `texts/`
+- [x] Builds: snippets with placeholders, emoji and symbols with recents, and notes as Markdown files in a folder the user owns
+- [x] Result: `note buy milk` adds a line to a file that any editor can open
+- [x] Unit: placeholders, emoji skin tones, and a note changed by another program is never overwritten
 - [ ] Live: edit one note from blast and from a second program. Both changes survive
-- [ ] Perf: search every emoji. Fails over 0.5 ms p99
+- [x] Perf: search every emoji. Fails over 0.5 ms p99
 
 ### U20 Ardia tabs
 
