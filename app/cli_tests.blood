@@ -1,0 +1,150 @@
+/// The command line without a socket: what each command becomes, and what comes back.
+namespace blast
+
+/// Asks as the socket would, and gives the answer if it is there at once.
+priv fn ask(mut b: Blast, args: Vec<str>, yes: bool) -> Option<Reply> {
+    b.jobs = []
+    b.asked(7, Request { args: args.clone(), yes })
+    for j in b.jobs { if j is .Reply { to: 7, reply } { return .Some(reply.clone()) } }
+    .None
+}
+
+priv fn code_of(r: Option<Reply>) -> str { if r is .Some(x) { if x.error is .Some(e) { e.code.clone() } else { "" } } else { "waits" } }
+
+priv fn ends(mut b: Blast, key: str, said: Result<str, Trouble>) -> Option<Reply> {
+    b.jobs = []
+    b.land(.Did { key: key.clone(), said: said.clone() })
+    for j in b.jobs { if j is .Reply { reply, .. } { return .Some(reply.clone()) } }
+    .None
+}
+
+test "every command of the table has a command line form" {
+    for c in blast.core.commands() {
+        let b = loaded()
+        let args: Vec<str> = if c.takes == .Text { [c.id.clone(), if c.id == "run" { "window.center" } else { "2+2" }] } else { [c.id.clone()] }
+        assert refused(Asked { args: args.clone() }) is .None
+        // `files` reads the index itself.
+        if c.id == "files" { continue }
+        if c.asks { assert code_of(ask(mut b, args, false)) == "needs-yes" && !b.jobs.any({ j => j is .Do { .. } }) }
+        let r = ask(mut b, args, true)
+        assert r is .None || code_of(r) == ""
+    }
+}
+
+test "what asks first in the window needs --yes, and is then done once" {
+    let b = loaded()
+    let r = ask(mut b, ["system.empty-trash"], false)
+    assert r is .Some(x) && x.error is .Some(e) && e.fix == "blast system.empty-trash --yes" && x.status() == 1
+    assert ask(mut b, ["run", "cmd:system.empty-trash"], true) is .None
+    let acts: Vec<str> = []
+    for j in b.jobs { if j is .Do { act, .. } { acts.push(act.words()) } }
+    assert acts == ["run system.empty-trash"]
+    assert ends(mut b, "cmd:system.empty-trash", .Ok("Emptied")) is .Some(done) && done.text == "Emptied" && done.error is .None
+    // Nobody waits any more, so a second end is the window's own.
+    assert ends(mut b, "cmd:system.empty-trash", .Ok("Emptied")) is .None
+}
+
+test "what went wrong comes back with a code, and a missing permission is the person's to give" {
+    let b = loaded()
+    let _ = ask(mut b, ["window.left-half"], false)
+    assert code_of(ends(mut b, "cmd:window.left-half", .Err(NOT_ALLOWED))) == "not-allowed"
+    let _ = ask(mut b, ["run", "app:com.test.Pen"], false)
+    assert code_of(ends(mut b, "app:com.test.Pen", .Err(Trouble { text: "It is gone." }))) == "failed"
+}
+
+test "blast does not end before the one who asked it to has an answer" {
+    let b = loaded()
+    let r = ask(mut b, ["blast.quit"], false)
+    assert r is .Some(x) && x.error is .None && b.quitting && b.saving == 1
+    b.land(.Answered)
+    assert b.saving == 0
+}
+
+test "the clipboard is read only once the person has allowed it" {
+    let b = loaded()
+    assert code_of(ask(mut b, ["clipboard"], true)) == "not-allowed" && !b.jobs.any({ j => j is .ReadCopied })
+    b.permits.allowed.clipboard = true
+    assert ask(mut b, ["clipboard"], false) is .None && b.jobs.any({ j => j is .ReadCopied })
+    b.jobs = []
+    b.land(.CopiedRead(.Ok("words")))
+    assert b.jobs.any({ j => j is .Reply { to: 7, reply } && reply.text == "words" })
+}
+
+test "search names keys and leaves open pages out" {
+    let b = loaded()
+    let r = ask(mut b, ["search", "pen"], false)
+    assert r is .Some(x) && x.text.contains("app:com.test.Pen") && x.data.contains("\"key\":\"app:com.test.Pen\"")
+    b.apply(.Hotkey)
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok([blast.mac.browser.Tab { at: blast.mac.browser.At { window: "1", tab: "2" }, title: "Pension plans", address: "https://private.example", pinned: false, selected: false }]) }))
+    assert finds(mut b, "pension").contains("Pension plans")
+    assert ask(mut b, ["search", "pension"], false) is .Some(x) && !x.text.contains("Pension") && !x.data.contains("private")
+}
+
+test "a sum that waits for the calculator is answered when that is there" {
+    let b = loaded()
+    assert ask(mut b, ["calc", "2+3"], false) is .None
+    b.jobs = []
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc()), at: 0 })
+    assert b.jobs.any({ j => j is .Reply { reply, .. } && reply.text.starts_with("5") })
+    assert code_of(ask(mut b, ["calc", "hello there"], false)) == "not-found"
+}
+
+test "a mistyped name is answered with the nearest one" {
+    for (typed, code, near) in [("serch x", "unknown-command", "search"), ("window.lefthalf", "unknown-command", "window.left-half"), ("status --jsn", "unknown-option", "--json")] {
+        let r = refused(read_asked(typed.split(" ")))
+        assert r is .Some(x) && x.error is .Some(e) && e.code == code && e.closest == .Some(near.clone()) && x.status() == 2
+    }
+    assert code_of(refused(Asked { args: ["search"] })) == "missing-argument"
+    let b = loaded()
+    assert ask(mut b, ["run", "app:com.test.Pne"], false) is .Some(x) && x.error is .Some(e) && e.code == "not-found" && e.closest == .Some("app:com.test.Pen")
+    for (code, _) in CLI_CODES { assert code.len() > 0 && !code.contains(" ") }
+}
+
+test "flags are taken out wherever they stand, and -- ends them" {
+    let a = read_asked(["search", "--json", "a b", "--yes"])
+    assert a.args == ["search", "a b"] && a.json && a.yes
+    assert read_asked(["note", "--", "--json", "x"]).args == ["note", "--json", "x"]
+}
+
+test "the answer is JSON that says whether it worked" {
+    let good = Reply { text: "x", data: "[1]" }
+    assert good.json() == "{\"ok\":true,\"data\":[1]}" && good.status() == 0
+    let bad = failure("not-running", "blast is not running.", "blast start")
+    assert bad.status() == 3 && bad.json().starts_with("{\"ok\":false,\"error\":{\"code\":\"not-running\"")
+    assert std.json.decode<std.json.Value>(bad.json())? is .Object { .. }
+}
+
+test "only the same user is let in" {
+    assert same_user(.Some(501), .Some(501))
+    for (other, own) in [(Option<u32>.Some(0), Option<u32>.Some(501)), (.Some(502), .Some(501)), (.None, .Some(501)), (.Some(501), .None), (.None, .None)] { assert !same_user(other, own) }
+}
+
+test "nothing that the socket can ask allows anything" {
+    let b = loaded()
+    for name in cli_names() { for more in ["", "x"] {
+        let args: Vec<str> = if more.is_empty() { [name.clone()] } else { [name.clone(), more.clone()] }
+        let _ = ask(mut b, args, true)
+        assert !b.jobs.any({ j => j is .Settings(.Allow(_)) || j is .ChangeConfig(_) })
+    } }
+}
+
+test "help and the guide for agents name every command and every setting" {
+    provide { std.sys.Host } {
+        let (short, long) = (help(), skill())
+        for c in blast.core.commands() { assert short.contains(c.id) && (c.does is .Ask || long.contains("`${c.id}`")) }
+        for c in CLI_COMMANDS { assert short.contains(c.0) }
+        for s in settings_table() { assert long.contains("`${s.table}.${s.name}`") }
+        for c in CLI_CODES { assert long.contains("| `${c.0}` |") }
+        for n in NEEDED { assert long.contains(n) }
+    }
+}
+
+test "a search from outside never tells the titles of the front app's menus" {
+    let b = loaded()
+    open_it(mut b)
+    type_text(mut b, "secret")
+    let turn = b.menus.turn
+    b.land(.Menus(.Read { turn, menus: .Ok(made_up_menus("Pages", ["Window/Secret plans.pages"])) }))
+    assert b.view().groups.any({ g => g.items.any({ i => i.row.title == "Secret plans.pages" }) })
+    assert ask(mut b, ["search", "secret"], false) is .Some(r) && !r.data.contains("Secret plans") && !r.text.contains("Secret plans")
+}

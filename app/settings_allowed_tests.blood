@@ -1,0 +1,78 @@
+namespace blast
+
+/// A keychain in memory. With `shut`, macOS refuses.
+priv layer TestChain(move held: std.sync.Shared<std.sync.Mutex<Option<Vec<u8>>>>, shut: bool): blast.mac.settings.Keychain {
+    fn read() -> Option<Vec<u8>> fails { blast.mac.settings.NoKeychain } {
+        if shut { fail blast.mac.settings.NoKeychain { code: -25293 } }
+        std.sync.Shared.with_mutex(held) { mut h => h.clone() }
+    }
+    fn write(secret: [u8]) fails { blast.mac.settings.NoKeychain } {
+        if shut { fail blast.mac.settings.NoKeychain { code: -25293 } }
+        std.sync.Shared.with_mutex(held) { mut h => h = .Some(secret.to_vec()) }
+    }
+}
+
+priv fn new_chain() -> std.sync.Shared<std.sync.Mutex<Option<Vec<u8>>>> { std.sync.Shared.new_mutex<Option<Vec<u8>>>(.None) }
+
+test "a yes lasts, and nothing written into the file makes one" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        provide { TestChain(new_chain(), false) } {
+            assert read_permits(root, "/").allowed == Allowed {}
+            // Nothing was allowed, so there is no key yet either.
+            assert blast.mac.settings.Keychain.read()? is .None
+            assert allow(root, "/", "/none", .Expand(true))?.allowed == Allowed { expand: true }
+            assert allow(root, "/", "/none", .Clipboard(true))?.allowed == Allowed { expand: true, clipboard: true }
+            assert read_permits(root, "/").allowed == Allowed { expand: true, clipboard: true }
+            assert allow(root, "/", "/none", .Expand(false))?.allowed == Allowed { clipboard: true }
+            let path = allowed_path(root)
+            let text = std.sys.Fs.read_text(path)?
+            blast.extend.save_private(path, text.replace("\\\"expand\\\":false", "\\\"expand\\\":true"))?
+            assert std.sys.Fs.read_text(path)? != text
+            assert read_permits(root, "/").allowed == Allowed {}
+            blast.extend.save_private(path, "{\"expand\":true,\"clipboard\":true}")?
+            assert read_permits(root, "/").allowed == Allowed {}
+            blast.extend.save_private(path, text)?
+            assert read_permits(root, "/").allowed == Allowed { clipboard: true }
+        }
+        // Another key, such as another person's.
+        provide { TestChain(new_chain(), false) } {
+            blast.mac.settings.Keychain.write([7u8; 32])?
+            assert read_permits(root, "/").allowed == Allowed {}
+        }
+    }
+}
+
+test "a plugin gets exactly what the window showed" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let folder = "$root/plugins/news"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/plugin.json", "{\"blast\":1,\"name\":\"News\",\"commands\":[{\"run\":\"top\",\"title\":\"News\"}],\"permissions\":[\"open\",\"web:example.com\"]}")?
+        std.sys.write_text("$folder/main.js", "exports.top = () => ({ done: 'x' })")?
+        provide { TestChain(new_chain(), false) } {
+            // It asked for one thing when the person looked, and for two by the time they agreed.
+            let p = allow(root, "/", "/none", .Plugin { id: "news", asks: ["open"], on: true })?
+            assert p.grants.covers("news", "open") && !p.grants.covers("news", "web:example.com")
+            assert read_permits(root, "/").grants.covers("news", "open")
+            assert !allow(root, "/", "/none", .Plugin { id: "news", asks: ["open"], on: false })?.grants.covers("news", "open")
+            assert (try allow(root, "/", "/none", .Plugin { id: "gone", asks: [], on: true })) is .Err(_)
+        }
+    }
+}
+
+test "without the keychain nothing is allowed, and it says why" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { TestChain(new_chain(), true) } {
+            assert (try allow(t.path(), "/", "/none", .Expand(true))) is .Err(why) && why.text.contains("keychain")
+            blast.extend.save_private(allowed_path(t.path()), "{}")?
+            assert read_permits(t.path(), "/").trouble is .Some(_)
+        }
+    }
+}

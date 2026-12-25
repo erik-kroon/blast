@@ -150,7 +150,7 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     add_rounded(c, rect(0.0, 0.0, w * scale, h * scale), round * scale)
     Mac.clip(c)
     match what {
-        .Burn(b) => paint_burn(c, b, w * scale, h * scale, (SQUARE * scale + 0.5).to_u64())
+        .Burn(b) => paint_burn(c, b, w * scale, h * scale, (DOT * scale + 0.5).to_u64())
         .Plate(p) => {
             let parts: [f64; 8] = [p.top.r, p.top.g, p.top.b, p.top.a, p.bottom.r, p.bottom.g, p.bottom.b, p.bottom.a]
             Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, h * scale), point(0.0, 0.0), 0)
@@ -164,62 +164,42 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     Mac.picture_of(c)
 }
 
-/// The side of a square's cell, in points.
-priv const SQUARE: f64 = 4.0
+/// The side of a dot, in points.
+priv const DOT: f64 = 2.0
 
-/// Each cell has the color of the step it reached, and in it a square of the next step's that grows with the way
-/// there: the halftone of blast's icon.
-priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, cell: u64) needs { Native } {
-    let side = cell.to_f64()
+/// Draws the ink of a picked row, in dots of one size. It fades as print does: not by a paler ink, but by dots that
+/// lie further and further apart. The way it looks follows dithercn (MIT, github.com/opencoredev/dithercn).
+priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, dot: u64) needs { Native } {
+    let side = dot.to_f64()
+    let across = (w / side).ceil().to_u64()
+    fill_with(c, b.ink)
     for j in 0..(h / side).ceil().to_u64() {
-        for i in 0..(w / side).ceil().to_u64() {
-            let level = std.f64.min(burn_level(i, j, (i.to_f64() + 0.5) * side / w) * b.heat, 4.0)
-            if level < 0.05 { continue }
-            let step = std.num.min(level.to_u64(), 4)
-            let (x, y, way) = (i.to_f64() * side, h - (j + 1).to_f64() * side, level - step.to_f64())
-            if step > 0 {
-                fill_with(c, faded(b.ramp[step - 1], b.strength))
-                Mac.fill_rect(c, rect(x, y, side, side))
-            }
-            if step == 4 || way <= 0.03 { continue }
-            let grown = square_in(cell, way)
-            let edge = ((cell - grown) / 2).to_f64()
-            // The first ones fade in, or the burn would end at a line.
-            fill_with(c, faded(b.ramp[step], b.strength * (if step > 0 { 1.0 } else { std.f64.min((way - 0.03) / 0.28, 1.0) })))
-            Mac.fill_rect(c, rect(x + edge, y + edge, grown.to_f64(), grown.to_f64()))
+        let from: Option<u64> = .None
+        // Dots that touch are one box, or the whole part would take thousands.
+        for i in 0..=across {
+            let inked = i < across && tone_at(b, (i.to_f64() + 0.5) * side / w) > ordered(i, j)
+            if inked && from is .None { from = .Some(i) }
+            if inked { continue }
+            if from is .Some(first) { Mac.fill_rect(c, rect(first.to_f64() * side, h - (j + 1).to_f64() * side, (i - first).to_f64() * side, side)) }
+            from = .None
         }
     }
 }
 
-/// How wide a square is that covers `part` of its cell, with as many pixels on its left as on its right.
-priv fn square_in(cell: u64, part: f64) -> u64 {
-    let w = std.num.clamp((cell.to_f64() * std.f64.sqrt(part) + 0.5).to_u64(), 1, cell)
-    if (cell - w) % 2 == 0 { w } else if w + 1 < cell { w + 1 } else { w - 1 }
+/// How much of the ink there is `part` of the way along the row, from 0 to 1.
+priv fn tone_at(b: Burn, part: f64) -> f64 {
+    if part <= b.solid { return 1.0 }
+    std.f64.pow(std.f64.max(1.0 - (part - b.solid) / (1.0 - b.solid), 0.0), 1.2)
 }
 
-/// How hot the cell `i`, `j` is, `part` of the way along the row: from about 2 at its start to nothing. It is a
-/// little uneven, but always in the same way, so that nothing flickers.
-priv fn burn_level(i: u64, j: u64, part: f64) -> f64 {
-    let left = 1.0 - part
-    let uneven = (scatter((i * 7 + 3).to_u32(), (j * 13 + 1).to_u32()) - 0.5) * 0.62 * std.f64.min(left * 3.2, 1.0) * std.f64.min(part * 3.0, 1.0)
-    std.f64.max(2.15 * std.f64.pow(left, 1.12) + uneven + (ordered(i, j) - 0.5) * 0.22 - 0.05, 0.0)
-}
-
-/// A number from 0 to 1 that looks like chance, the same one for the same cell.
-priv fn scatter(x: u32, y: u32) -> f64 {
-    let n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))
-    n = (n ^ n >> 13).wrapping_mul(1274126177)
-    ((n ^ n >> 16) & 65535).to_f64() / 65535.0
-}
-
-/// Bayer's 8 by 8 matrix, from 0 to 1.
+/// How much ink it takes to have a dot at `i`, `j`: Bayer's matrix of 4 by 4, from 0 to 1.
 priv fn ordered(i: u64, j: u64) -> f64 {
     let n: u64 = 0
-    for bit in 0..3u64 {
+    for bit in 0..2u64 {
         let (x, y) = (i >> bit & 1, j >> bit & 1)
         n = n * 4 + (if y == 0 { x * 2 } else { 3 - x * 2 })
     }
-    (n.to_f64() + 0.5) / 64.0
+    (n.to_f64() + 0.5) / 16.0
 }
 
 priv fn free_kept(k: Pictures) needs { Native } {

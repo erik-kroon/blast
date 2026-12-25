@@ -1,0 +1,139 @@
+/// What changes in a running blast when its settings do. No file is read here.
+namespace blast
+
+
+priv fn loaded() -> Blast {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.land(.Recalled(.Ok("")))
+    b.land(.Listed {
+        apps: [blast.mac.apps.App { key: "com.test.Pen", name: "Pen", path: "/Pen.app" }]
+        panes: [blast.mac.apps.Pane { key: "com.test.Sound", name: "Sound", path: "/Sound.appex" }]
+    })
+    b.jobs = []
+    b
+}
+
+priv fn reads(mut b: Blast, text: str) { b.land(.Configured(.Ok(Config { text: .Ok(text.clone()) }))) }
+
+/// The rows that `query` finds, without the one that leads to files.
+priv fn finds(mut b: Blast, query: str) -> Vec<str> {
+    if !b.is_open() { b.apply(.Hotkey) }
+    b.apply(.Typed { text: query.clone() })
+    let out: Vec<str> = []
+    for r in b.page.rows() { if r.key != "cmd:$ON_IN_FILES" { out.push(r.title.clone()) } }
+    out
+}
+
+test "names, aliases and hidden rows change at once" {
+    let b = loaded()
+    assert finds(mut b, "pen")[0] == "Pen"
+    reads(mut b, "[items.\"app:com.test.Pen\"]\ntitle = \"Quill\"\nalias = \"zz\"\n[items.\"window.left-half\"]\nhidden = true\n")
+    assert finds(mut b, "quill")[0] == "Quill" && finds(mut b, "zz")[0] == "Quill"
+    assert !finds(mut b, "left half").contains("Left Half")
+    // Nor among what is suggested, though it has a hotkey. The hotkey itself goes on.
+    b.apply(.Typed { text: "" })
+    assert !b.page.rows().any({ r => r.key == "cmd:window.left-half" })
+    assert b.settings.keys_of("cmd:window.left-half") == "⌃⌥←"
+    reads(mut b, "")
+    assert finds(mut b, "pen")[0] == "Pen" && finds(mut b, "left half")[0] == "Left Half"
+}
+
+test "a source that is off finds nothing, and its hotkeys go on" {
+    let b = loaded()
+    reads(mut b, "[search]\napps = false\nsettings = false\n")
+    assert finds(mut b, "pen").is_empty() && finds(mut b, "sound").filter({ t => t == "Sound" }).is_empty()
+    assert b.line_for("app:com.test.Pen").row.title == "Pen"
+}
+
+test "a mistake is told once, and a broken file changes nothing" {
+    let b = loaded()
+    b.apply(.Hotkey)
+    reads(mut b, "[windows]\ngap = 20\n[look]\nrows = \"tiny\"\n")
+    assert b.settings.gap == 20.0 && b.view().count.contains("line 4")
+    assert b.config.faults.len() == 1
+    reads(mut b, "[windows\n")
+    assert b.settings.gap == 20.0 && b.config.faults[0].code == "not-toml"
+    b.land(.Configured(.Ok(Config { text: .Err("no") })))
+    assert b.settings.gap == 20.0 && b.config.faults[0].code == "unreadable-file"
+}
+
+test "new hotkeys are bound again, and nothing else asks for that" {
+    let b = loaded()
+    reads(mut b, "[windows]\ngap = 20\n")
+    assert !b.config.rebind
+    reads(mut b, "[items.\"window.top-half\"]\nhotkey = \"control+option+up\"\n")
+    assert b.config.rebind
+}
+
+test "what was typed waits as long as the person wants" {
+    let b = loaded()
+    let _ = finds(mut b, "pe")
+    b.apply(.Hotkey)
+    b.apply(.Hotkey)
+    assert b.state.phase is .Shown { query: "", .. }
+    reads(mut b, "[general]\nkeep_typed = 30\n")
+    let _ = finds(mut b, "pe")
+    b.apply(.Hotkey)
+    b.now += 29_000_000_000
+    b.apply(.Hotkey)
+    assert b.state.phase is .Shown { query: "pe", .. }
+    b.apply(.Hotkey)
+    b.now += 31_000_000_000
+    b.apply(.Hotkey)
+    assert b.state.phase is .Shown { query: "", .. }
+}
+
+test "where the person is stays unread when they want that, and picks are not learned" {
+    let b = loaded()
+    reads(mut b, "[search]\ncontext = false\nlearn = false\n")
+    b.jobs = []
+    b.apply(.Hotkey)
+    assert !b.jobs.any({ j => j is .Look { .. } })
+    b.apply(.Typed { text: "pen" })
+    b.apply(.Return)
+    assert !b.jobs.any({ j => j is .Save(_) })
+}
+
+test "a theme from a file is worn, and one with mistakes is not" {
+    let b = loaded()
+    let ember = "accent = \"#e0885a\"\nselection = \"#3a2a24\"\nmuted = \"#8a746a\"\nbackground = \"#1d1614\"\nforeground = \"#ecdcd2\"\n"
+    b.land(.Configured(.Ok(Config { text: .Ok("[look]\ndark = \"ember\"\n"), themes: [("ember", ember), ("bad", "x = 1")] })))
+    assert b.config.theme_names() == [BLAST_THEME, PLAIN_THEME, "ember"] && b.config.faults.len() == 1
+    assert b.settings.theme(b.config.themes, .Dark).accent == blast.mac.panel.rgb(0xe0885a, 1.0)
+    // One that is broken is told once, and not as missing.
+    b.land(.Configured(.Ok(Config { text: .Ok("[look]\ndark = \"bad\"\n"), themes: [("bad", "accent = 1")] })))
+    assert !b.config.faults.any({ f => f.code == "unknown-theme" }) && b.settings.theme(b.config.themes, .Dark) == blast.mac.panel.DARK
+}
+
+test "a hotkey is where its letter is on the person's keyboard" {
+    // On a French keyboard, A is where an American one has Q.
+    let french = [(12u32, "A"), (0, "Q"), (13, "Z"), (10, "@")]
+    assert chord_on("⌥A", french) is .Some(c) && c.code == 12 && c.option && !c.command
+    assert chord_on("⌃⌥←", french) is .Some(c) && c.code == 123
+    assert chord_on("⌥Space", french) is .Some(c) && c.code == 49
+    assert chord_on("⇧F5", french) is .Some(c) && c.code == 96 && c.shift
+    // There is no such key, so nothing else may answer to it.
+    assert chord_on("⌥W", french) is .None
+}
+
+/// What the finder and the clipboard's workers are told.
+priv fn told(mut b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in std.mem.take(mut b.jobs) {
+        if j is .Files(.Within(r)) { out.push("files ${std.text.join(r.folders, " ")} -${std.text.join(r.skip, " -")} ${r.hidden}") }
+        if j is .Clips(.Rules(r)) { out.push("clips ${r.keep} ${r.images} ${r.limits.days} ${r.limits.bytes} ${std.text.join(r.never, " ")}") }
+    }
+    out
+}
+
+test "the finder and the clipboard hear of their own settings, and only of a change" {
+    let b = loaded()
+    b.config.home = "/Users/someone"
+    let files = "[files]\nfolders = [\"~/Work\", \"/Volumes/Big\"]\nskip = [\"*.o\"]\nhidden = true\n"
+    reads(mut b, files)
+    assert told(mut b) == ["files /Users/someone/Work /Volumes/Big -*.o true"]
+    reads(mut b, "$files[clipboard]\nkeep = false\ndays = 7\nimages = false\nmegabytes = 50\nnever = [\"com.test.Pen\"]\n")
+    assert told(mut b) == ["clips false false 7 50000000 com.test.Pen"]
+    reads(mut b, "$files[clipboard]\nkeep = false\ndays = 7\nimages = false\nmegabytes = 50\nnever = [\"com.test.Pen\"]\n[windows]\ngap = 20\n")
+    assert told(mut b).is_empty()
+}

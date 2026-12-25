@@ -1,0 +1,60 @@
+/// Text expansion without a keyboard: what blast makes of the switch, the permission and what was noticed.
+namespace blast
+
+priv fn with_switch(on: bool, accessibility: bool) -> Blast {
+    let b = loaded()
+    b.land_settings(.Permits(Permits { allowed: Allowed { expand: on }, grants: blast.extend.Grants.none() }))
+    b.land_settings(.Facts(Facts { accessibility, keywords: [";sig"] }))
+    b.jobs = []
+    b
+}
+
+test "blast listens only with the switch on, the permission given and something to notice" {
+    assert with_switch(true, true).listens()
+    assert !with_switch(false, true).listens() && !with_switch(true, false).listens()
+    let b = with_switch(true, true)
+    b.land_settings(.Facts(Facts { accessibility: true }))
+    assert !b.listens()
+}
+
+test "turning it off, or losing the permission, ends it" {
+    let b = with_switch(true, true)
+    b.land_settings(.Permits(Permits { grants: blast.extend.Grants.none() }))
+    assert !b.listens()
+    let c = with_switch(true, true)
+    c.land_settings(.Deaf)
+    assert !c.listens()
+    // It begins again once the person has given it back.
+    c.land_settings(.Facts(Facts { accessibility: false, keywords: [";sig"] }))
+    c.land_settings(.Facts(Facts { accessibility: true, keywords: [";sig"] }))
+    assert c.listens()
+}
+
+test "the listener learns new keywords, and each only once" {
+    let b = with_switch(true, true)
+    b.begin_listening()
+    assert b.expanding.orders.len() == 1 && b.expanding.orders[0] is .Words(w) && w == [";sig"]
+    b.expanding.orders = []
+    b.teach_keywords()
+    assert b.expanding.orders.is_empty()
+    b.land_settings(.Facts(Facts { accessibility: true, keywords: [";sig", ";meet"] }))
+    b.teach_keywords()
+    assert b.expanding.orders.len() == 1
+}
+
+test "a keyword goes to a worker and its text back, and the clipboard is given back after" {
+    let b = with_switch(true, true)
+    b.land_settings(.Heard(.Typed { id: 4, keyword: ";sig" }))
+    assert b.jobs.len() == 1 && b.jobs[0] is .Settings(.Expand { id: 4, keyword }) && keyword == ";sig"
+    b.jobs = []
+    let kept = blast.clips.Copied.of("mine").pieces
+    b.land_settings(.Expanded(Expanded { id: 4, with: .Some(.Paste), back: 2, kept: .Some(kept) }))
+    assert b.expanding.orders.len() == 1 && b.expanding.orders[0] is .Replace { id: 4, with: .Paste, back: 2 }
+    b.land_settings(.Heard(.Left { id: 4, why: .Moved }))
+    assert b.jobs.len() == 1 && b.jobs[0] is .Settings(.PutBack(_))
+}
+
+test "a snippet that has to ask something waits for the person to pick it" {
+    assert expands_alone(";sig", "Kind regards, {date}") && expands_alone(";to", "Hi {argument name=\"To\" default=\"you\"}")
+    for (keyword, text) in [("", "x"), ("two words", "x"), (";to", "Hi {argument name=\"To\"}"), (";q", "“{selection}”")] { assert !expands_alone(keyword, text) }
+}

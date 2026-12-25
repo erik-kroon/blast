@@ -1,0 +1,69 @@
+/// What a command answers, for people as text and for programs as JSON (`--json`), and the mistakes there are.
+namespace blast
+
+/// A mistake. `code` is one of `CLI_CODES` and never changes its meaning, because agents act on it.
+@derive(Eq, Show, std.Json)
+pub struct CliError {
+    pub code: str
+    pub what: str
+    /// The right name nearest to a mistyped one.
+    pub closest: Option<str> = .None
+    /// The command that puts it right, or in words what does.
+    pub fix: str = ""
+}
+
+pub const CLI_CODES: [(str, str); 11] = [
+    ("unknown-command", "There is no such command.")
+    ("unknown-option", "The command has no such option.")
+    ("missing-argument", "The command needs something after it.")
+    ("not-found", "Nothing has that name or key.")
+    ("not-running", "blast is not running, and this command asks the running one.")
+    ("needs-yes", "It ends work or removes something, so it needs --yes.")
+    ("not-allowed", "Only the person can allow it, in the settings window.")
+    ("not-available", "This build of blast cannot do it yet.")
+    ("failed", "It was tried and did not work.")
+    ("mistakes", "The files have mistakes. They are listed.")
+    ("wrong-user", "The other end of the socket is another user.")
+]
+
+/// One answer. `data` is JSON.
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub text: str
+    pub data: str = "null"
+    pub error: Option<CliError> = .None
+}
+
+pub fn failure(code: str, what: str, fix: str) -> Reply { Reply { text: "", error: .Some(CliError { code: code.clone(), what: what.clone(), fix: fix.clone() }) } }
+
+/// A name that is not one of `known`: names the nearest one.
+pub fn mistyped(code: str, what: str, name: str, known: [str], fix: str) -> Reply {
+    let near = blast.extend.closest(name, known)
+    Reply { text: "", error: .Some(CliError { code: code.clone(), what: what.clone(), closest: near.clone(), fix: match near { .Some(n) => "Did you mean $n?", .None => fix.clone() } }) }
+}
+
+/// How the program ends: 0 when it worked, 2 when it was asked wrongly, 3 when blast is not running, and else 1.
+pub fn Reply.status(r: Reply) -> u8 {
+    match r.error {
+        .Some(e) => match e.code { "unknown-command" | "unknown-option" | "missing-argument" => 2, "not-running" => 3, _ => 1 }
+        .None => 0
+    }
+}
+
+pub fn Reply.json(r: Reply) -> str {
+    match r.error {
+        .Some(e) => "{\"ok\":false,\"error\":${std.json.encode(e)}${if r.data == "null" { "" } else { ",\"data\":${r.data}" }}}"
+        .None => "{\"ok\":true,\"data\":${r.data}}"
+    }
+}
+
+/// Prints the answer, and gives the program's status.
+pub fn Reply.print(r: Reply, json: bool) -> u8 needs { std.sys.Stdio } {
+    let shown = if json { r.json() } else { r.text.clone() }
+    if !shown.is_empty() { std.sys.Stdio.write_out(if shown.ends_with("\n") { shown } else { "$shown\n" }) catch { std.sys.IoError { .. } => return r.status() } }
+    if !json && r.error is .Some(e) {
+        std.sys.Stdio.eprintln("blast: ${e.what} [${e.code}]")
+        if !e.fix.is_empty() { std.sys.Stdio.eprintln("       ${e.fix}") }
+    }
+    r.status()
+}

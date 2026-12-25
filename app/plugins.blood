@@ -16,6 +16,9 @@ pub struct PluginDesk {
     pub kept: Vec<(u64, Layer)> = []
     /// What the person left out while they allowed the rest. Nobody asks for it again and again.
     pub left_out: Vec<(str, str)> = []
+    /// Whether blast has read what the person allowed before. Questions that come earlier wait in `early`.
+    pub knows: bool = false
+    pub early: Vec<Early> = []
     /// Commands that wait to know where the person was.
     pub held: Vec<PluginRun> = []
     /// How many runs have failed, for the measurements.
@@ -74,8 +77,8 @@ pub fn prepared(move n: blast.extend.PluginNews) -> PluginDone needs { blast.mac
                 .Nothing => .Nothing
                 .Said(text) => .Said(on_one_line(text))
                 .List(l) => .List(list_screen(title, l))
-                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(unescaped(readable(d.markdown.clone())), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
-                .Form(f) => .Form { text: if f.text.is_empty() { Stretch {} } else { stretch_from(readable(f.text.clone()), false) }, form: f.clone() }
+                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(unescaped(plain_text(d.markdown.clone())), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
+                .Form(f) => .Form { text: if f.text.is_empty() { Stretch {} } else { stretch_from(plain_text(f.text.clone()), false) }, form: f.clone() }
             }
             .Shown { run, title: title.clone(), replace: shown.replace, screen: move screen, faults }
         }
@@ -131,10 +134,10 @@ pub fn Blast.plugin(b: Blast, id: str) -> Option<view blast.extend.Plugin> {
 pub fn Blast.plugin_name(b: Blast, id: str) -> str { match b.plugin(id) { .Some(p) => on_one_line(p.name, 80), .None => id.clone() } }
 
 /// Puts the commands of the plugins, and the rows they keep, into the search.
-priv fn Blast.put_plugins(mut b: Blast) {
+pub fn Blast.put_plugins(mut b: Blast) {
     let (entries, placed): (Vec<blast.find.Entry>, Vec<PluginPlace>) = ([], [])
     for (f, plugin, command) in blast.extend.plugin_rows(b.extras.plugins.all) {
-        entries.push(blast.find.Entry { words: "${f.words} ${f.row.detail}", ..b.entry_of(f, "") })
+        entries.push(b.entry_of(f, "", true))
         placed.push(.Command { plugin, command })
     }
     for i in 0..b.extras.plugins.rows.len() {
@@ -370,7 +373,7 @@ priv fn Blast.land_news(mut b: Blast, move n: blast.extend.PluginNews) {
 
 /// What went wrong, without the place in the plugin's code that comes after it.
 pub fn first_words(why: str) -> str {
-    let lines = readable(why.clone()).trim().split("\n")
+    let lines = plain_text(why.clone()).trim().split("\n")
     let first: str = lines[0].clone()
     on_one_line(if first.starts_with("Error: ") { first["Error: ".len()..].clone() } else { first })
 }
@@ -566,7 +569,7 @@ priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: bla
     for x in form.fields {
         if x.needed { needed.push(fields.len()) }
         let kind: blast.mac.panel.FieldKind = match x.kind { .Text => .Text, .Area => .Area, .Secret => .Secret, .Check => .Check, .Choice => .Choice }
-        fields.push(blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: readable(x.value.clone()), hint: on_one_line(x.hint, 200), options: [on_one_line(o, 200) for o in x.options] })
+        fields.push(blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: plain_text(x.value.clone()), hint: on_one_line(x.hint, 200), options: [on_one_line(o, 200) for o in x.options] })
     }
     let focus = fields.find_index({ x => x.kind.is_text() && x.value.is_empty() && needed.contains(fields.find_index({ y => y.id == x.id }) ?? 0) }) ?? (fields.find_index({ x => x.kind.is_text() }) ?? 0)
     let id = "plugin-form:${b.extras.plugins.next}"
@@ -669,8 +672,12 @@ pub fn Blast.throw_away_draft(mut b: Blast, line: Line) {
 
 // ---- what a plugin may do
 
+/// A question that came before blast knew what was allowed.
+pub struct Early { run: u64, plugin: str, permission: str, all: Vec<blast.extend.Permission> }
+
 /// Asks the person what the plugin may do, in blast's own words, with nothing ticked that it does not have yet.
 priv fn Blast.ask_permission(mut b: Blast, run: u64, plugin: str, permission: str, all: Vec<blast.extend.Permission>) {
+    if !b.extras.plugins.knows { b.extras.plugins.early.push(Early { run, plugin: plugin.clone(), permission: permission.clone(), all: all.clone() }); return }
     let again = b.extras.plugins.left_out.any({ l => l.0 == plugin && l.1 == permission })
     // A pick that comes to nothing without it is worth asking about each time.
     if !b.is_open() || all.is_empty() || run > 0 && again {
@@ -691,7 +698,7 @@ pub fn permission_form(plugin: str, name: str, permission: str, all: Vec<blast.e
     let text = "By itself, “$name” can only keep notes of its own. Tick what else it may do."
     if !permission.is_empty() { text.push(" It needs the first one now.") }
     // A long path does not fit beside its tick, and no part of what is allowed may be hidden.
-    for p in sorted { if p.text.len() > FITS_A_TICK { text.push("\n${readable(p.text.clone())}") } }
+    for p in sorted { if p.text.len() > FITS_A_TICK { text.push("\n${plain_text(p.text.clone())}") } }
     let fields = [blast.mac.panel.Field { id: p.asks.clone(), title: on_one_line(p.text, 500), kind: .Check, value: if p.allowed { "true" } else { "" } } for p in sorted]
     let form = blast.mac.panel.Form { id: "permit:$plugin", title: "What “$name” may do", text, fields: move fields, buttons: [] }
     let f = Filling { purpose: .Permit { plugin: plugin.clone(), asks: [p.asks.clone() for p in sorted], before: [p.asks.clone() for p in sorted if p.allowed] }, form }
@@ -726,7 +733,7 @@ pub fn Blast.submit_permit(mut b: Blast, button: u64) {
     // A plain no is no choice between them: the next run asks again.
     if !same && !yes.is_empty() { for a in asks { if !yes.contains(a) { b.extras.plugins.left_out.push((plugin.clone(), a.clone())) } } }
     b.back_to_parked()
-    b.jobs.push(.Extra(if same { .Ask(.Declined { plugin: plugin.clone() }) } else { .Allow { plugin: plugin.clone(), asks: yes } }))
+    b.jobs.push(if same { .Extra(.Ask(.Declined { plugin: plugin.clone() })) } else { .Settings(.Allow(.Plugin { id: plugin.clone(), asks: yes, on: true })) })
 }
 
 /// Escape on the question is a no to whatever is new.
@@ -739,19 +746,15 @@ pub fn Blast.left_permit(mut b: Blast, f: Filling) {
 /// The form that the question lay over.
 priv fn Blast.back_to_parked(mut b: Blast) { if std.mem.take(mut b.extras.plugins.parked) is .Some(f) { b.form = .Some(f) } }
 
-pub fn Blast.land_allowed(mut b: Blast, plugin: str, grants: Result<blast.extend.Grants, str>) {
-    match grants {
-        .Ok(g) => b.jobs.push(.Extra(.Ask(.Allowed { grants: g.clone() })))
-        .Err(why) => { b.report(why); b.jobs.push(.Extra(.Ask(.Declined { plugin: plugin.clone() }))) }
-    }
+/// Tells the plugins what the person has allowed, here or in the settings window. `before` is what blast went by.
+pub fn Blast.pass_on_grants(mut b: Blast, before: blast.extend.Grants) {
+    b.jobs.push(.Extra(.Ask(.Allowed { grants: b.permits.grants.clone() })))
+    if b.extras.plugins.knows { return }
+    b.extras.plugins.knows = true
+    // Whoever turns out to have something allowed tries again by itself.
+    for q in move std.mem.take(mut b.extras.plugins.early) { if before.same_for(b.permits.grants, q.plugin) { b.ask_permission(q.run, q.plugin, q.permission, q.all) } }
+    if b.is_open() { b.jobs.push(.Extra(.Ask(.Opened))) }
 }
 
 /// Shows what the plugin of `line` may do, to change it.
 pub fn Blast.show_permits(mut b: Blast, line: Line) { let plugin = b.plugin_in(line.row.key); b.jobs.push(.Extra(.Ask(.Permissions { plugin }))) }
-
-/// For a worker: lets the plugin have exactly `asks`, and seals that with `key`.
-pub fn allow_plugin(f: blast.extend.Folders, key: [u8], plugin: str, asks: Vec<str>) -> Result<blast.extend.Grants, str> needs { std.sys.Fs } {
-    let .Some(p) = blast.extend.read_plugin(f.plugin(plugin)).plugin else { return .Err("That plugin has a mistake in it now, so nothing was allowed.") }
-    let g = blast.extend.Grants.load(f, key)
-    match (try g.allow(p, asks, f, key)) { .Ok(_) => .Ok(g), .Err(_) => .Err("blast can’t keep what you allowed, so nothing was.") }
-}

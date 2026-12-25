@@ -1,0 +1,303 @@
+/// Themes: a color file each in `~/.config/blast/themes`, called `NAME.toml`, in the format of Omarchy's
+/// `colors.toml` (MIT, see `THIRD-PARTY.md`). blast brings two itself, `blast/default` and `blast/plain`, each for
+/// dark and light. A file starts from the plain one, and what makes blast's own look can be asked for by name.
+///
+/// Text that would be hard to read is made lighter or darker until it is not, and the change is told. A theme
+/// whose text and background are nearly the same color is refused, because no small change would save it.
+namespace blast
+
+@derive(Eq)
+pub struct NamedTheme { pub name: str, pub theme: blast.mac.panel.Theme }
+
+pub struct ReadTheme {
+    pub theme: Option<blast.mac.panel.Theme> = .None
+    pub faults: Vec<blast.extend.Fault> = []
+    /// What was changed so that it can be read.
+    pub notes: Vec<str> = []
+}
+
+/// The colors a file has to have. The rest are made from these.
+priv const NEEDED: [str; 5] = ["accent", "selection", "muted", "background", "foreground"]
+priv const MORE_COLORS: [str; 12] = ["dark_background", "darker_background", "lighter_background", "dark_foreground", "light_foreground", "bright_foreground", "red", "yellow", "green", "cyan", "blue", "magenta"]
+
+/// What a file may say besides colors for everything. Reading, the schema and `blast skill` go by this list.
+pub struct ThemePart { pub name: str, pub kind: PartKind, pub says: str }
+
+@derive(Copy, Eq)
+pub enum PartKind {
+    Color
+    /// From 0 to 1.
+    Share
+}
+
+pub fn theme_parts() -> Vec<ThemePart> {
+    let part = [
+        ("caret", PartKind.Color, "The caret. Without it, accent.")
+        ("typed", .Color, "What the person types. Without it, foreground.")
+        ("selection_foreground", .Color, "Details and keys on the picked row. Without it, dark_foreground.")
+        ("cap", .Color, "Behind a key, such as ⌘K.")
+        ("plate_top", .Color, "The top of blast's own tiles, which then all look alike. Without it, each has its own color.")
+        ("plate_bottom", .Color, "Their bottom. Without it, plate_top.")
+        ("plate_drawing", .Color, "The drawing on them. Without it, white.")
+        ("burn_ink", .Color, "Makes the picked row whole at its left, in this color, and lets it come apart into dots.")
+        ("burn_ash", .Color, "Behind those dots. Without it, selection.")
+        ("burn_solid", .Share, "How much of the row is whole, from 0 to 1. Without it, 0.34.")
+    ]
+    [ThemePart { name: p.0.clone(), kind: p.1, says: p.2.clone() } for p in part]
+}
+
+/// The part that another one belongs to and is nothing without.
+priv fn whole_of(name: str) -> str { if name is "plate_bottom" | "plate_drawing" { "plate_top" } else if name.starts_with("burn_") && name != "burn_ink" { "burn_ink" } else { "" } }
+
+/// Everything in a file that is not a color for everything.
+priv struct Parts { colors: Map<str, blast.mac.panel.Color>, shares: Map<str, f64> }
+
+/// How far text must stand out from what is behind it, as WCAG counts it, and how far hints and marks must.
+priv const TEXT: f64 = 4.5
+priv const MARK: f64 = 3.0
+
+pub fn read_theme(file: str, text: str) -> ReadTheme {
+    let out = ReadTheme {}
+    let doc = try { blast.toml.read(text)? } catch { blast.toml.Bad { line, why } => { out.faults.push(mistake("not-toml", file, line, why, "Correct this line")); return out } }
+    let colors: Map<str, blast.mac.panel.Color> = Map.new()
+    let (known, parts, more) = (NEEDED.to_vec(), theme_parts(), Parts { colors: [], shares: [] })
+    for m in MORE_COLORS { known.push(m.clone()) }
+    for q in parts { known.push(q.name.clone()) }
+    let mode: Option<blast.mac.panel.Mode> = .None
+    for e in doc.entries {
+        if e.path.len() != 1 { continue }
+        let name = e.path[0].clone()
+        if name == "mode" {
+            match e.value {
+                .Text("dark") => mode = .Some(.Dark)
+                .Text("light") => mode = .Some(.Light)
+                _ => out.faults.push(mistake("bad-value", file, e.line, "`mode` must be dark or light", "Write \"dark\" or \"light\""))
+            }
+            continue
+        }
+        if !known.contains(name) {
+            // Omarchy's files hold colors for other programs too. Only a slip in a name that is missing is worth a word.
+            if blast.extend.closest(name, known) is .Some(near) && doc.find([near.clone()]) is .None && !name.starts_with("bright_") {
+                out.faults.push(stranger("unknown-setting", file, e.line, "a theme has no color `$name`", name, known))
+            }
+            continue
+        }
+        let at = parts.find_index({ q => q.name == name })
+        if at is .Some(_) && !whole_of(name).is_empty() && doc.find([whole_of(name)]) is .None {
+            out.faults.push(mistake("missing-field", file, e.line, "`$name` does nothing without `${whole_of(name)}`", "Add `${whole_of(name)}`, or take this line out"))
+            continue
+        }
+        let kind: PartKind = match at { .Some(i) => parts[i].kind, .None => .Color }
+        if kind == .Share {
+            let n: f64 = match e.value { .Real(r) => r, .Whole(w) => w.to_f64(), _ => -1.0 }
+            if n >= 0.0 && n <= 1.0 { more.shares.insert(name, n) } else { out.faults.push(mistake("bad-value", file, e.line, "`$name` must be a number from 0 to 1", "Write it as 0.7")) }
+            continue
+        }
+        let color: Option<blast.mac.panel.Color> = if e.value is .Text(t) { color_from(t) } else { .None }
+        match color {
+            .Some(c) => if at is .Some(_) { more.colors.insert(name, c) } else { colors.insert(name, c) }
+            .None => out.faults.push(mistake("bad-value", file, e.line, "`$name` is not a color", "Write it as \"#1a1b26\""))
+        }
+    }
+    let missing = [n.clone() for n in NEEDED if doc.find([n.clone()]) is .None]
+    if !missing.is_empty() { out.faults.push(mistake("missing-field", file, 0, "it has no ${std.text.join(missing, ", ")}", "Add ${if missing.len() == 1 { "it" } else { "them" }}, each as in accent = \"#7aa2f7\"")) }
+    if !out.faults.is_empty() { return out }
+    let theme = theme_of(colors, more, mode)
+    let plain = contrast(theme.foreground, theme.background)
+    if plain < MARK {
+        let line = match doc.find(["foreground"]) { .Some(e) => e.line, .None => 0 }
+        out.faults.push(mistake("unreadable", file, line, "`foreground` and `background` are too alike to read: ${ratio(plain)} to 1, and text needs ${ratio(TEXT)}", "Make one of them much lighter or darker"))
+        return out
+    }
+    out.notes = make_readable(mut theme)
+    out.theme = .Some(move theme)
+    out
+}
+
+/// `#1a1b26` or `#abc`.
+priv fn color_from(text: str) -> Option<blast.mac.panel.Color> {
+    if !text.starts_with("#") || text.len() != 7 && text.len() != 4 { return .None }
+    let n: u32 = 0
+    for i in 1..text.len() {
+        let d = std.text.ascii_lower(text.byte(i))
+        if !(d >= '0' && d <= '9' || d >= 'a' && d <= 'f') { return .None }
+        let part = (if d >= 'a' { d - 'a' + 10 } else { d - '0' }).to_u32()
+        n = if text.len() == 4 { n << 8 | part * 17 } else { n << 4 | part }
+    }
+    .Some(blast.mac.panel.rgb(n, 1.0))
+}
+
+priv fn theme_of(colors: Map<str, blast.mac.panel.Color>, more: Parts, mode: Option<blast.mac.panel.Mode>) -> blast.mac.panel.Theme {
+    let none = blast.mac.panel.rgb(0, 1.0)
+    let (back, fore) = (colors.lookup("background") ?? none, colors.lookup("foreground") ?? none)
+    let is_dark = match mode { .Some(m) => m == .Dark, .None => brightness_of(back) < brightness_of(fore) }
+    let t = if is_dark { blast.mac.panel.PLAIN_DARK } else { blast.mac.panel.PLAIN_LIGHT }
+    t.background = back
+    t.foreground = fore
+    t.accent = colors.lookup("accent") ?? none
+    t.selection = colors.lookup("selection") ?? none
+    t.muted = colors.lookup("muted") ?? none
+    t.dark_background = colors.lookup("dark_background") ?? back
+    t.darker_background = colors.lookup("darker_background") ?? back
+    t.lighter_background = colors.lookup("lighter_background") ?? mixed(back, fore, 0.05)
+    t.dark_foreground = colors.lookup("dark_foreground") ?? mixed(fore, back, 0.35)
+    t.light_foreground = colors.lookup("light_foreground") ?? fore
+    t.bright_foreground = colors.lookup("bright_foreground") ?? fore
+    // Without one of its own, a theme has those of the plain look.
+    t.red = colors.lookup("red") ?? t.red
+    t.yellow = colors.lookup("yellow") ?? t.yellow
+    t.green = colors.lookup("green") ?? t.green
+    t.cyan = colors.lookup("cyan") ?? t.cyan
+    t.blue = colors.lookup("blue") ?? t.blue
+    t.magenta = colors.lookup("magenta") ?? t.magenta
+    t.caret = more.colors.lookup("caret")
+    t.typed = more.colors.lookup("typed")
+    t.selection_foreground = more.colors.lookup("selection_foreground")
+    t.cap = more.colors.lookup("cap")
+    if more.colors.lookup("plate_top") is .Some(top) {
+        t.plate = .Some(blast.mac.panel.Plate { top, bottom: more.colors.lookup("plate_bottom") ?? top, drawing: more.colors.lookup("plate_drawing") ?? blast.mac.panel.rgb(0xffffff, 1.0) })
+    }
+    if more.colors.lookup("burn_ink") is .Some(ink) {
+        let b = blast.mac.panel.Burn { ash: more.colors.lookup("burn_ash") ?? t.selection, ink }
+        b.solid = more.shares.lookup("burn_solid") ?? b.solid
+        t.burn = .Some(b)
+    }
+    t
+}
+
+/// Changes what could not be read, and says what. A color keeps its hue as far as it can: one that is not red, for
+/// taking something away in a theme that is, stays another color.
+priv fn make_readable(mut t: blast.mac.panel.Theme) -> Vec<str> {
+    let notes: Vec<str> = []
+    // The picked row first: everything else is then held against it.
+    if contrast(t.foreground, t.selection) < MARK || contrast(t.selection, t.background) < 1.06 {
+        t.selection = mixed(t.background, t.foreground, 0.12)
+        notes.push("selection")
+    }
+    let page = [t.background, t.dark_background, t.lighter_background]
+    let all = [t.background, t.dark_background, t.lighter_background, t.selection]
+    t.foreground = held(mut notes, "foreground", t.foreground, all, TEXT)
+    if t.burn is .Some(b) { t.burn = .Some(quieted(mut notes, b, t.foreground, t.background)) }
+    let row = under_picked(t)
+    // Details have a color of their own on the picked row, when they need one there.
+    let one = t.selection_foreground is .None && t.burn is .None
+    t.dark_foreground = held(mut notes, "dark_foreground", t.dark_foreground, if one { all[..] } else { page[..] }, TEXT)
+    if !one {
+        let was = t.selection_foreground ?? t.dark_foreground
+        let now = held(mut notes, "selection_foreground", was, row, TEXT)
+        if now != was || t.selection_foreground is .Some(_) { t.selection_foreground = .Some(now) }
+    }
+    if t.typed is .Some(c) { t.typed = .Some(held(mut notes, "typed", c, page, TEXT)) }
+    let anywhere = all.to_vec()
+    anywhere.append_cloned(row)
+    t.red = held(mut notes, "red", t.red, anywhere, TEXT)
+    // A hint and a mark never stand on the picked row alone.
+    t.muted = held(mut notes, "muted", t.muted, page, MARK)
+    t.accent = held(mut notes, "accent", t.accent, page, MARK)
+    if t.caret is .Some(c) { t.caret = .Some(held(mut notes, "caret", c, page, MARK)) }
+    if t.cap is .Some(c) {
+        let now = under_keys(c, t)
+        if now != .Some(c) { notes.push("cap") }
+        t.cap = now
+    }
+    if t.plate is .Some(p) { t.plate = .Some(blast.mac.panel.Plate { drawing: held(mut notes, "plate_drawing", p.drawing, [p.top, p.bottom], MARK), ..p.clone() }) }
+    notes
+}
+
+/// `was` as it can be read on `behind`, with a note when that is another color.
+priv fn held(mut notes: Vec<str>, name: str, was: blast.mac.panel.Color, behind: [blast.mac.panel.Color], least: f64) -> blast.mac.panel.Color {
+    let now = readable(was, behind, least)
+    if now != was { notes.push(name.clone()) }
+    now
+}
+
+/// What can lie under words on the picked row: the ink, and what is between its dots.
+pub fn under_picked(t: blast.mac.panel.Theme) -> Vec<blast.mac.panel.Color> {
+    match t.burn { .Some(b) => [b.ash, mixed(b.ash, b.ink, b.ink.a)], .None => [t.selection] }
+}
+
+/// `b` with quieter colors, if the names of rows could not be read on it.
+priv fn quieted(mut notes: Vec<str>, b: blast.mac.panel.Burn, fore: blast.mac.panel.Color, back: blast.mac.panel.Color) -> blast.mac.panel.Burn {
+    let out = b.clone()
+    for i in 0..=50u64 {
+        out.ash = mixed(b.ash, back, i.to_f64() / 50.0)
+        if contrast(fore, out.ash) >= TEXT { break }
+    }
+    if out.ash != b.ash { notes.push("burn_ash") }
+    for i in 0..=50u64 {
+        out.ink = mixed(b.ink, out.ash, i.to_f64() / 50.0)
+        if contrast(fore, out.ink) >= TEXT { break }
+    }
+    if out.ink != b.ink { notes.push("burn_ink") }
+    out
+}
+
+/// `cap`, or the color nearest to it on the way to the background that keys can be read on, picked or not. None
+/// when there is no such color: then blast makes one from the others.
+priv fn under_keys(cap: blast.mac.panel.Color, t: blast.mac.panel.Theme) -> Option<blast.mac.panel.Color> {
+    for i in 0..50u64 {
+        let tried = mixed(cap, t.background, i.to_f64() / 50.0)
+        if contrast(t.dark_foreground, tried) >= TEXT && contrast(t.selection_foreground ?? t.dark_foreground, tried) >= TEXT { return .Some(tried) }
+    }
+    .None
+}
+
+/// `c`, or the color nearest to it on the way to white or black that stands out from all of `behind`.
+pub fn readable(c: blast.mac.panel.Color, behind: [blast.mac.panel.Color], least: f64) -> blast.mac.panel.Color {
+    let (white, black) = (blast.mac.panel.rgb(0xffffff, 1.0), blast.mac.panel.rgb(0, 1.0))
+    if lowest(c, behind) >= least { return c }
+    let end = if lowest(white, behind) >= lowest(black, behind) { white } else { black }
+    for i in 1..=50u64 {
+        let tried = mixed(c, end, i.to_f64() / 50.0)
+        if lowest(tried, behind) >= least { return tried }
+    }
+    end
+}
+
+/// How far `c` stands out from the one of `behind` that it is most like.
+priv fn lowest(c: blast.mac.panel.Color, behind: [blast.mac.panel.Color]) -> f64 {
+    let out: f64 = 21.0
+    for b in behind { out = std.f64.min(out, contrast(c, b)) }
+    out
+}
+
+/// `a` with `part` of `b` in it.
+priv fn mixed(a: blast.mac.panel.Color, b: blast.mac.panel.Color, part: f64) -> blast.mac.panel.Color {
+    blast.mac.panel.Color { r: a.r + (b.r - a.r) * part, g: a.g + (b.g - a.g) * part, b: a.b + (b.b - a.b) * part }
+}
+
+/// WCAG 2's relative luminance.
+priv fn brightness_of(c: blast.mac.panel.Color) -> f64 {
+    let sum: f64 = 0.0
+    for (part, weight) in [(c.r, 0.2126f64), (c.g, 0.7152), (c.b, 0.0722)] { sum += weight * (if part <= 0.04045 { part / 12.92 } else { std.f64.pow((part + 0.055) / 1.055, 2.4) }) }
+    sum
+}
+
+/// From 1, the same color, to 21, black on white.
+pub fn contrast(a: blast.mac.panel.Color, b: blast.mac.panel.Color) -> f64 {
+    let (x, y) = (brightness_of(a), brightness_of(b))
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+/// `n` with one decimal.
+priv fn ratio(n: f64) -> str {
+    let all = std.f64.floor(n * 10.0).to_u64()
+    "${all / 10}.${all % 10}"
+}
+
+/// The theme called `name`, of those from files and blast's own two. Those have a side for each `mode`.
+pub fn theme_named(themes: [NamedTheme], name: str, mode: blast.mac.panel.Mode) -> Option<blast.mac.panel.Theme> {
+    let dark = mode == .Dark
+    if name == BLAST_THEME { return .Some(if dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT }) }
+    if name == PLAIN_THEME { return .Some(if dark { blast.mac.panel.PLAIN_DARK } else { blast.mac.panel.PLAIN_LIGHT }) }
+    match themes.find_index({ t => t.name == name }) { .Some(i) => .Some(themes[i].theme.clone()), .None => .None }
+}
+
+/// What a person reads for the name of a theme.
+pub fn theme_title(name: str) -> str { if name == BLAST_THEME { "Blast" } else if name == PLAIN_THEME { "Plain" } else { name.clone() } }
+
+/// What blast is drawn in, while the Mac is in `mode`.
+pub fn Settings.theme(s: Settings, themes: [NamedTheme], mode: blast.mac.panel.Mode) -> blast.mac.panel.Theme {
+    let side: blast.mac.panel.Mode = match s.appearance { .Mac => mode, .Dark => .Dark, .Light => .Light }
+    theme_named(themes, if side == .Dark { s.dark } else { s.light }, side) ?? (if side == .Dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT })
+}

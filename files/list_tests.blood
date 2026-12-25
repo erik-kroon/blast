@@ -46,6 +46,28 @@ test "hidden files and the user's Library are left out unless asked for" {
     }
 }
 
+test "names to skip are left out with all that is in them, and an index knows which they were" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a.tmp", "in/a.tmp.txt", "in/old/a.txt", "in/new/old/b.txt", "in/new/c.txt", "in/older.txt"] { put_file(home, f, "x")? }
+        let s = Scope { skip: ["old", "*.tmp"], ..Scope.of(["$home/in"]) }
+        assert listed(home, s)? == "in/a.tmp.txt in/new/ in/new/c.txt in/older.txt"
+        assert why_not("$home/index", Scope { skip: ["old"], ..s.clone() }) == .Some(Refused.OtherScope)
+        assert why_not("$home/index", s) is .None
+        let l = Lister { scope: s.clone() }
+        let news = [Changed { path: std.bytes.of_str("$home/in/$f"), all_under: false, lost: false } for f in ["old", "new/old", "new"]]
+        assert (l.look(news) ?? []).len() == 1
+    }
+}
+
+test "a star in a name to skip stands for any letters or none" {
+    let hits = [("a.tmp", "*.tmp"), (".tmp", "*.tmp"), ("a.tmp.tmp", "*.tmp"), ("node_modules", "node_modules"), ("abcbd", "a*b*d"), ("x", "*"), ("cache-1", "cache*")]
+    for (name, pattern) in hits { assert fits(std.bytes.of_str(name), std.bytes.of_str(pattern)) }
+    for (name, pattern) in [("a.tmpx", "*.tmp"), ("node_module", "node_modules"), ("Node_modules", "node_modules"), ("abd", "a*c*d"), ("a", "")] { assert !fits(std.bytes.of_str(name), std.bytes.of_str(pattern)) }
+}
+
 test "links are listed and not followed, and a chosen folder inside another is listed once" {
     provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
         let t = std.r#test.TempDir.with_prefix("blast-files")?

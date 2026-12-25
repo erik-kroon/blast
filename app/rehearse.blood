@@ -90,6 +90,14 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
         })
         .Fetch => { s.log.push("download the rates"); .NotFetched }
         .Extra(.StayAwake(_)) => { s.log.push("keep this Mac awake"); .Extra(.Handed) }
+        .Settings(what) => match what {
+            .Login(on) => { s.log.push("open at login: $on"); .Settings(.Wrote(.Ok(""))) }
+            .OpenPlace { what: place, name } => { s.log.push("open $place $name"); .Settings(.Wrote(.Ok(""))) }
+            .AskTabs => { s.log.push("ask about Ardia"); .Settings(.Wrote(.Ok(""))) }
+            .Expand { id, .. } => .Settings(.Expanded(Expanded { id, with: .None }))
+            .PutBack(_) => .Settings(.Quiet)
+            _ => .Settings(.Wrote(.Err(NOT_ALLOWED)))
+        }
         .Snippets(what) => .Snippets(s.answer_snippet(what))
         .Menus(what) => .Menus(s.answer_menu(what))
         .Remove(.List { app, .. }) => .Remove(.Listed { key: app.key.clone(), found: .Err("This test has no home folder of its own."), running: false })
@@ -174,6 +182,7 @@ pub fn Act.words(a: Act) -> str {
         .Quit { app, force } => "${if force { "force quit" } else { "quit" }} ${app.name}"
         .System(id) => "run $id"
         .Place { id, on } => "$id on ${match on { .Some(w) => "window ${w.number}", .None => "the front window" }}"
+        .Arrange(l) => "arrange ${l.name}"
         .Format { id, text } => "$id on ${match text { .Some(t) => "“$t”", .None => "the clipboard" }}"
         .Copy(text) => "copy “$text”"
         .Paste(text) => "paste “$text”"
@@ -218,6 +227,9 @@ pub const HELP_STEPS: str = """
   mine PID                A process that the test started and may really end
   forbid, allow           Whether Accessibility is granted
   slow, late              Hold every answer back, and hand them over
+  settings [PAGE]         Open the settings window, off every display, at that page
+  use ID [HOW]            Use a control of it: on, off, a place, a number, a text
+  page                    Print what the page shows
   crash                   Crash a worker
   first, rows, said, asks, did    Print the first row, all rows, the line at the bottom, the question, and what
                           would have been done
@@ -228,7 +240,8 @@ pub const HELP_STEPS: str = """
   snap OUT.png [light]    Draw what the window shows into a file
   photo OUT.png           The same from the window itself, with macOS's own text fields in it
   light, dark, compact, roomy
-  wait SECONDS
+  wait SECONDS            Do nothing
+  serve SECONDS           Go on as for a person, for commands from other programs
 """
 
 /// Takes steps until the input ends.
@@ -237,6 +250,12 @@ pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, bl
     load_all(mut r, lanes)
     while next_line() is .Some(line) {
         if line.trim_view().is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("serve ") {
+            let end = std.perf.now_ns() + ((std.num.parse_f64(line["serve ".len()..]) ?? 0.0) * 1e9).to_u64()
+            while std.perf.now_ns() < end && !r.blast.quitting { let _ = turn(mut r, lanes, .Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
+            if r.blast.quitting { finish(mut r, lanes); return }
+            continue
+        }
         let said = r.step(line, lanes)
         settle(mut r, lanes)
         if !said.is_empty() { say(said) }
@@ -302,6 +321,12 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "hold" => { let _ = r.panel.replay(.Held { command: rest.contains("⌘"), shift: rest.contains("⇧") }) }
         "click" | "double" => { let _ = r.blast.hear(.Click { on: .Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1), twice: word == "double" }) }
         "crash" => scope { std.tasks.Task.join_ok(fork { crash() }) }
+        "settings" => r.blast.open_settings(rest)
+        "use" => {
+            let (id, how): (str, str) = match (try rest.split_once(" ")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (rest.clone(), "") }
+            r.blast.jobs.push(.Settings(.Show(.Use { id, how })))
+        }
+        "page" => out = page_text(r.blast.settings_view(false))
         "first" => out = if v.item(0) is .Some(i) { i.row.title.clone() } else { "" }
         "rows" => out = rows_text(v)
         "said" => out = v.count.clone()
@@ -332,6 +357,32 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         _ => out = "no step called $word"
     }
     out
+}
+
+/// The page of the settings window as text: each row with what its controls show.
+priv fn page_text(v: blast.mac.settings.View) -> str {
+    let out: Vec<str> = ["[${v.title}]"]
+    for g in v.groups {
+        if !g.title.is_empty() { out.push("== ${g.title}") }
+        for r in g.rows {
+            let shown: Vec<str> = []
+            for c in r.controls {
+                shown.push(match c {
+                    .Switch { on, .. } => if on { "on" } else { "off" }
+                    .Segments { options, at, .. } | .Choice { options, at, .. } => options[at].clone()
+                    .Slider { value, .. } => "$value"
+                    .Press { title, .. } | .Quiet { title, .. } | .Browse { title, .. } => "($title)"
+                    .Keys { keys, id, .. } => if v.recording == id { "press keys" } else if keys.is_empty() { "no keys" } else { keys.clone() }
+                    .Chip(t) | .Code(t) => t.clone()
+                    .State { text, .. } => text.clone()
+                    .Field { text, .. } => "“$text”"
+                })
+            }
+            out.push("  ${r.title} | ${std.text.join(shown, " ")}")
+            if r.say is .Some(s) { out.push("    ! ${s.text}${match s.button { .Some(b) => " (${b.title})", .None => "" }}") }
+        }
+    }
+    std.text.join(out, "\n")
 }
 
 /// The open form: a line for each field, with a mark at the one that has the keyboard.

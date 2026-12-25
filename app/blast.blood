@@ -7,6 +7,14 @@ pub struct Blast {
     pub state: blast.core.State
     pub page: Page
     pub settings: Settings
+    /// What else the person's folder holds: themes, and the mistakes in it.
+    pub config: Configured
+    /// The settings window, and what the person has allowed there.
+    pub room: Room
+    pub permits: Permits
+    pub expanding: Expanding
+    /// Commands from the socket that wait for a worker.
+    pub pending: Vec<Pending> = []
     /// Nanoseconds since 1970. The loop sets it before each turn.
     pub now: i64
     /// For the workers, in order. The loop hands them out once the window is as it should be, so whatever
@@ -113,13 +121,13 @@ priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
-    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, glyphs: [], money: money_words(), peek: Peek.new(), files: Files.new(), clips: Clips.new(), procs: Procs.new(), removal: Removal.new() }
+    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, config: Configured {}, room: Room {}, permits: Permits { grants: blast.extend.Grants.none() }, expanding: Expanding {}, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, glyphs: [], money: money_words(), peek: Peek.new(), files: Files.new(), clips: Clips.new(), procs: Procs.new(), removal: Removal.new() }
     // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
     b.find.put(.Tab, [], .Private)
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.Recall, .List, .Reckon, .Snippets(.Read), .Files(.Wake), .Extra(.Read), .Extra(.Ask(.List))]
+    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
     b
 }
 
@@ -130,6 +138,23 @@ pub fn Blast.secs(b: Blast) -> u64 { std.num.max(b.now, 0).to_u64() / 1_000_000_
 /// Tells the person `news` the next time blast opens, or now if it is open.
 pub fn Blast.report(mut b: Blast, news: str) {
     if b.is_open() { b.said = news.clone() } else if !b.news.contains(news) { b.news.push(news.clone()) }
+}
+
+/// Everything there is to say at the moment, or the next time blast opens.
+pub fn Blast.news_now(b: Blast) -> str { if b.is_open() { b.said.clone() } else { std.text.join(b.news, " ") } }
+
+/// Whether an answer to a calculation may still come.
+pub fn Blast.reckoning(b: Blast) -> bool { b.calculator is .None || b.fetching }
+
+/// Tells the person's hooks that something happened, by names and never by contents.
+pub fn Blast.happened(mut b: Blast, event: str, args: Vec<str>) { b.jobs.push(.Hook(blast.extend.Happened { event: event.clone(), args: args.clone() })) }
+
+priv fn Blast.land_hook(mut b: Blast, news: blast.extend.HookNews) {
+    match news {
+        .Failed { event, script, why } => b.report("The hook $script for $event failed: ${sentence(why)}")
+        .TimedOut { event, script, after_ms } => b.report("The hook $script for $event took longer than ${after_ms / 1000} seconds and was stopped.")
+        _ => {}
+    }
 }
 
 /// Something the person did. False when it means nothing to blast, so that the text box can have it.
@@ -203,6 +228,15 @@ pub fn Blast.press(mut b: Blast, line: Line, verb: blast.core.Verb) {
 
 /// One event through `blast.core.update`, and all that follows from it.
 pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
+    let (was_open, typed): (bool, str) = (b.is_open(), if b.state.phase is .Shown { screen: .Search, query, .. } { query.clone() } else { "" })
+    b.do_event(move event)
+    if was_open == b.is_open() { return }
+    if was_open { b.keep_typed(typed); return }
+    let before = b.typed_before()
+    if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Typed { text: before }) }
+}
+
+priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
     for effect in blast.core.update(mut b.state, move event) {
         match effect {
             .Show => b.opened()
@@ -253,8 +287,10 @@ priv fn Blast.opened(mut b: Blast) {
     b.opening += 1
     b.held = ""
     let opening = b.opening
-    b.jobs.push(.Look { opening })
+    if b.settings.context { b.jobs.push(.Look { opening }) }
     b.jobs.push(.Front { opening })
+    // The person may have allowed it since.
+    if b.permits.allowed.expand && !b.listens() { b.jobs.push(.Settings(.Facts)) }
     b.jobs.push(.Tabs(.List { turn: opening }))
     // Someone may have changed one in an editor.
     b.jobs.push(.Snippets(.Read))
@@ -310,7 +346,7 @@ pub fn Blast.catch_up(mut b: Blast) {
 }
 
 /// Asks for the icons on the page that are not here yet.
-priv fn Blast.want_icons(mut b: Blast) {
+pub fn Blast.want_icons(mut b: Blast) {
     b.pictures.trim(b.page)
     let missing: Vec<str> = []
     for s in b.page.sections { for l in s.lines { if l.art is .Of(path) { missing.push(path.clone()) } } }
@@ -347,8 +383,9 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             b.rates_at = at
             b.fetching = false
             b.catch_up()
+            b.sums_again()
         }
-        .NotFetched => { b.fetching = false; b.catch_up() }
+        .NotFetched => { b.fetching = false; b.catch_up(); b.sums_again() }
         .Drawn { path, picture } => b.pictures.keep(path, picture)
         .Seen { opening, seen, offers } => if opening == b.opening && b.is_open() {
             let refused = seen.trouble == .Some(.NotAllowed)
@@ -373,12 +410,21 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Did { key, said } if key.starts_with(TICKET) => b.did_for_plugin(key, said)
         .Did { key, said } => {
             let doing = b.done_with(key)
+            if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
+            if b.answer_cli(key, said) { return }
             match said {
                 .Ok(words) => if b.is_open() { b.said = words.clone() }
                 .Err(why) => b.tell(why, doing)
             }
         }
         .Ready { key } => b.pasting = .Some(key)
+        .Configured(found) => match move found { .Ok(c) => b.take_config(c), .Err(why) => b.report(why.text) }
+        .Touched => { b.jobs.push(.ReadConfig); b.jobs.push(.Settings(.Facts)) }
+        .Settings(done) => b.land_settings(move done)
+        .Asked { to, request } => b.asked(to, request)
+        .CopiedRead(text) => b.copied_read(text)
+        .Hooked(news) => b.land_hook(news)
+        .Answered => b.saving -= std.num.min(b.saving, 1)
         .Emoji(what) => b.land_emoji(move what)
         .Snippets(what) => b.land_snippets(move what)
         .Notes(what) => b.land_notes(move what)
@@ -398,18 +444,8 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
 priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move panes: Vec<blast.mac.apps.Pane>) {
     b.apps = move apps
     b.panes = move panes
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.apps.len())
-    for a in b.apps {
-        let key = blast.core.key_of(.App, a.key)
-        entries.push(blast.find.Entry { title: a.name.clone(), words: std.text.join(a.others, " "), alias: b.settings.alias_of(key), key })
-    }
-    b.find.put(.App, move entries)
-    let pages: Vec<blast.find.Entry> = Vec.with_capacity(b.panes.len())
-    for p in b.panes {
-        let key = blast.core.key_of(.Pane, p.key)
-        pages.push(blast.find.Entry { title: p.name.clone(), words: p.words.clone(), alias: b.settings.alias_of(key), within: p.within.clone(), key })
-    }
-    b.find.put(.Pane, move pages)
+    b.put_apps()
+    b.put_panes()
     b.pictures.doubt()
     b.catch_up()
     // Drawn ahead, so that an icon is there the first time its row is.
@@ -418,16 +454,36 @@ priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move 
     for path in move ahead { b.want_icon(path) }
 }
 
+/// What search knows of the row with `key`. One without a title is left out of it, and keeps its place.
+pub fn Blast.entry(b: Blast, key: str, title: str, words: str, wanted: bool) -> blast.find.Entry {
+    if !wanted || b.settings.hides(key) { return blast.find.Entry { key: key.clone(), title: "", words: "" } }
+    let (name, more) = b.settings.named(key, title, words)
+    blast.find.Entry { title: name, words: more, alias: b.settings.alias_of(key), key: key.clone() }
+}
+
+pub fn Blast.put_apps(mut b: Blast) {
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.apps.len())
+    for a in b.apps { entries.push(b.entry(blast.core.key_of(.App, a.key), a.name, std.text.join(a.others, " "), b.settings.find_apps)) }
+    b.find.put(.App, move entries)
+}
+
+pub fn Blast.put_panes(mut b: Blast) {
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.panes.len())
+    for p in b.panes {
+        let e = b.entry(blast.core.key_of(.Pane, p.key), p.name, p.words, b.settings.find_panes)
+        entries.push(blast.find.Entry { within: if e.title.is_empty() { "" } else { p.within.clone() }, ..e })
+    }
+    b.find.put(.Pane, move entries)
+}
+
 /// Every command that has a row, and those that ask for something blast does not have yet.
-priv fn Blast.list_commands(mut b: Blast) {
+pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
     if b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
+    for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
     let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.commands.len())
-    for c in b.commands {
-        let key = blast.core.key_of(.Command, c.id)
-        entries.push(blast.find.Entry { title: c.title.clone(), words: c.words.clone(), alias: b.settings.alias_of(key), key })
-    }
+    for c in b.commands { entries.push(b.entry(blast.core.key_of(.Command, c.id), c.title, c.words, b.settings.find_commands)) }
     b.find.put(.Command, move entries)
 }
 
@@ -552,7 +608,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
 /// Records a pick, unless it came from what the person had selected.
 pub fn Blast.learn(mut b: Blast, query: str, key: str) {
     let line = b.line_picked(key)
-    if !line.learned { return }
+    if !line.learned || !b.settings.learn { return }
     // With nothing typed it counts as its name. As a pick for nothing it would jump to the top each time, and
     // that list is ordered by use.
     b.find.history.learn(if query.trim_view().is_empty() { line.row.title } else { query }, key, b.secs())
@@ -569,6 +625,16 @@ pub fn Blast.forget(mut b: Blast) {
     b.save()
     b.answer_again()
     b.said = "Forgotten"
+}
+
+/// Forgets everything that was learned, for good.
+pub fn Blast.forget_all(mut b: Blast) {
+    b.find.history = blast.find.History.new()
+    // It also knew what must never be learned.
+    b.find.put(.Answer, [], .Private)
+    b.put_tabs([])
+    b.save()
+    b.answer_again()
 }
 
 /// Whether anything that was picked moves `key` for `query`.

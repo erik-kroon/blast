@@ -1,0 +1,28 @@
+/// `blast config check` and `blast plugin check`: every mistake in the person's files, each with a fixed code, its
+/// line, the nearest right name and what to change. They read the files and change nothing.
+namespace blast
+
+pub fn check_config(desk: Desk) -> Reply needs { std.sys.Fs } {
+    let (_, c) = read_all(read_config(desk.root))
+    let faults = c.faults.clone()
+    let f = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() }
+    faults.append_cloned(blast.extend.read_links("links.json", blast.extend.read_text(f.links(), 1_048_576) ?? "[]").1)
+    faults.append_cloned(blast.extend.read_commands("commands.json", blast.extend.read_text(f.commands(), 1_048_576) ?? "[]").1)
+    faults.append_cloned(blast.extend.list_scripts(f.scripts(), desk.home).1)
+    if (std.sys.Fs.exists(layouts_path(desk.root)) ?? false) && (try blast.windows.layouts_from(blast.extend.read_text(layouts_path(desk.root), 1_048_576) ?? "")) is .Err(why) { faults.push(mistake("not-json", "layouts.json", 0, why.why, "Save the layout again in the settings window")) }
+    let r = faults_reply(faults)
+    for (name, colors) in c.notes { r.text.push("\nthemes/$name.toml: made easier to read: ${std.text.join(colors, ", ")}. Change them in the file to choose for yourself.") }
+    r
+}
+
+pub fn check_plugins(desk: Desk, only: str) -> Reply needs { blast.mac.settings.Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() }
+    let ids = [e.name.clone() for e in std.sys.Fs.list(f.plugins()) ?? [] if e.kind is .Dir && !e.name.starts_with(".")]
+    if !only.is_empty() && !ids.contains(only) { return mistyped("not-found", "You have no plugin called $only.", only, ids, "A plugin is a folder in ${f.plugins()}.") }
+    if ids.is_empty() { return Reply { text: "You have no plugins.", data: "[]" } }
+    let host = blast.extend.Host.new(f, [helper_path("blast-plugins")], blast.extend.Grants.none())
+    let faults: Vec<blast.extend.Fault> = []
+    for id in ids { if only.is_empty() || id == only { faults.append_move(host.check(id)) } }
+    host.close()
+    faults_reply(faults)
+}

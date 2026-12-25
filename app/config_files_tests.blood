@@ -1,0 +1,48 @@
+namespace blast
+
+test "a change goes into the file, and a linked file stays a link" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = "${t.path()}/config"
+        assert read_config(root).text == .Ok("")
+        let c = change_config(root, [edit_setting("windows", "gap", .Whole(12))])?
+        assert c.text == .Ok("$NEW_FILE\n[windows]\ngap = 12\n")
+        // The same file, kept elsewhere.
+        std.sys.Fs.rename(settings_path(root), "${t.path()}/mine.toml")?
+        std.sys.Fs.symlink("${t.path()}/mine.toml", settings_path(root))?
+        let _ = change_config(root, [edit_setting("windows", "gap", .Whole(8))])?
+        assert std.sys.Fs.read_text("${t.path()}/mine.toml")? == NEW_FILE
+        assert std.sys.Fs.stat(settings_path(root))?.kind is .Symlink
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "a file with a mistake in it is not changed" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(settings_path(t.path()), "[look\n")?
+        let got = try change_config(t.path(), [edit_setting("windows", "gap", .Whole(12))])
+        assert got.err() is .Some(why) && why.text.contains("line 1")
+        assert std.sys.Fs.read_text(settings_path(t.path()))? == "[look\n"
+    }
+}
+
+test "themes are the .toml files in their folder" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(themes_folder(t.path()))?
+        for name in ["ember.toml", ".hidden.toml", "readme.md"] { std.sys.write_text("${themes_folder(t.path())}/$name", "x")? }
+        assert read_config(t.path()).themes == [("ember", "x")]
+    }
+}
+
+test "the schema names every setting and every command" {
+    let text = settings_schema()
+    assert std.json.decode<std.json.Value>(text)? is .Object { .. }
+    for s in settings_table() { assert text.contains(std.json.encode(s.name)) && text.contains(std.json.encode(s.says)) }
+    for c in blast.core.commands() { if !(c.does is .Ask) { assert text.contains("\"${c.id}\"") } }
+    assert text.contains("\"$$ref\"") && text.contains("\"$$schema\"")
+}

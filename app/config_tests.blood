@@ -1,0 +1,106 @@
+namespace blast
+
+priv const THEMES: [str; 3] = [BLAST_THEME, PLAIN_THEME, "ember"]
+
+/// What `text` comes to, and its mistakes as `code:line`.
+priv fn settings_of(text: str) -> (Settings, Vec<str>) {
+    match (try read_settings("s.toml", text, THEMES)) { .Ok(r) => (r.settings.clone(), ["${f.code}:${f.line}" for f in r.faults]), .Err(f) => (Settings.new(), ["${f.code}:${f.line}"]) }
+}
+
+priv fn settings_from(text: str) -> Settings { settings_of(text).0 }
+priv fn faults_of(text: str) -> Vec<str> { settings_of(text).1 }
+
+/// Another value than blast came with, for each setting.
+priv fn another(s: Setting) -> blast.toml.Value {
+    let usual = Settings.new().get(s.table, s.name)
+    match s.kind {
+        .Flag => .Flag(!(usual is .Flag(true)))
+        .One(words) => .Text(if usual == blast.toml.Value.Text(words[0].clone()) { words[1].clone() } else { words[0].clone() })
+        .Whole { least, .. } => .Whole(least + 3)
+        .Texts => .List([.Text("one two"), .Text("~/x")])
+        .Theme => .Text("ember")
+    }
+}
+
+test "every setting is written, read back, and gone from the file once it is as blast came" {
+    let text = "# mine\n"
+    for s in settings_table() {
+        let v = another(s)
+        text = edited(text, [edit_setting(s.table, s.name, v)])?
+        assert faults_of(text).is_empty()
+        assert settings_from(text).get(s.table, s.name) == v
+    }
+    for s in settings_table() { assert settings_from(text).get(s.table, s.name) == another(s) }
+    for s in settings_table() { text = edited(text, [edit_setting(s.table, s.name, Settings.new().get(s.table, s.name))])? }
+    assert text == "# mine\n"
+    assert settings_from(text) == Settings.new()
+}
+
+test "an item changes only the fields it gives" {
+    let s = settings_from("[items.\"window.left-half\"]\ntitle = \"Links\"\nalias = \"li\"\n[items.\"app:com.test.Pen\"]\nhotkey = \"ctrl+alt+p\"\nhidden = true\n")
+    assert s.change_of("cmd:window.left-half") is .Some(c) && c.title == .Some("Links") && c.words is .None && !c.hidden
+    assert s.alias_of("cmd:window.left-half") == .Some("li") && s.keys_of("cmd:window.left-half") == "⌃⌥←"
+    assert s.keys_of("app:com.test.Pen") == "⌃⌥P" && s.change_of("app:com.test.Pen") is .Some(c) && c.hidden
+    assert s.hotkeys.len() == Settings.new().hotkeys.len() + 1
+}
+
+test "one bad entry is left out and named with its line, and the rest apply" {
+    let text = "[windows]\ngap = \"wide\"\ncycle = false\nround = 3\n[look]\nrows = \"compct\"\nappearance = \"dark\"\ndark = \"embr\"\n[items.\"window.left-hlf\"]\ntitle = \"x\"\nhotkey = \"ctrl+q\"\n[items.\"window.center\"]\nhotkey = \"c\"\ncolor = \"red\"\ntitle = \"Middle\"\n[general]\nkeep_typed = -4\n"
+    let (s, faults) = settings_of(text)
+    assert faults == ["wrong-type:2", "unknown-setting:4", "bad-value:6", "unknown-theme:8", "unknown-command:10", "bad-hotkey:13", "unknown-setting:14", "bad-value:17"]
+    assert !s.cycle && s.appearance == .Dark && s.gap == 8.0 && s.rows is .Roomy && s.dark == BLAST_THEME && s.keep_typed == 0
+    assert s.change_of("cmd:window.center") is .Some(c) && c.title == .Some("Middle")
+    let r = read_settings("s.toml", text, THEMES)?
+    assert r.faults[2].fix == "Write \"compact\"" && r.faults[4].closest == .Some("window.left-half")
+    for f in r.faults { assert CONFIG_CODES.any({ c => c == f.code }) && !f.fix.is_empty() }
+}
+
+test "text that is not TOML changes nothing and says where" {
+    assert faults_of("[look]\nrows = compact\n") == ["not-toml:2"]
+}
+
+test "nothing in the file can let anything in" {
+    let text = "[snippets]\nexpand = true\n[clipboard]\ncommand_line = true\ndays = 7\n[plugins.agents]\nallow = [\"copy\"]\n[permissions]\nagents = true\n"
+    let (s, faults) = settings_of(text)
+    for f in faults { assert f.starts_with("only-in-window:") }
+    assert faults.len() == 4 && s.clip_days == 7
+    assert faults_of("snippets.expand = true\nplugins = { agents = { copy = true } }\nitems = { \"blast.show\" = { title = \"x\" } }") == ["only-in-window:1", "only-in-window:2"]
+}
+
+test "the hotkey that opens blast is never taken or cleared" {
+    let own = settings_from("[items.\"blast.show\"]\nhotkey = \"command+space\"\n")
+    assert own.hotkeys[0] == Hotkey { key: OPEN, keys: "⌘Space" }
+    assert faults_of("[items.\"blast.show\"]\nhotkey = \"none\"") == ["bad-hotkey:2"]
+    let (s, faults) = settings_of("[items.\"window.center\"]\nhotkey = \"option+space\"")
+    assert faults == ["hotkey-taken:2"] && s.hotkeys[0].keys == "⌥Space" && s.keys_of("cmd:window.center") == "⌃⌥C"
+    // Blast's new one is settled first, wherever it stands.
+    let (t, taken) = settings_of("[items.\"window.top-half\"]\nhotkey = \"option+v\"\n[items.\"blast.show\"]\nhotkey = \"option+v\"")
+    assert taken == ["hotkey-taken:2"] && t.hotkeys[0].keys == "⌥V" && t.keys_of("cmd:open.clipboard") == ""
+}
+
+test "a hotkey has one owner" {
+    // What the person says goes before what blast came with.
+    let s = settings_from("[items.\"window.top-half\"]\nhotkey = \"option+v\"")
+    assert s.keys_of("cmd:window.top-half") == "⌥V" && s.keys_of("cmd:open.clipboard") == ""
+    let (t, faults) = settings_of("[items.\"window.top-half\"]\nhotkey = \"control+1\"\n[items.\"window.bottom-half\"]\nhotkey = \"⌃1\"")
+    assert faults == ["hotkey-taken:4"] && t.keys_of("cmd:window.top-half") == "⌃1" && t.keys_of("cmd:window.bottom-half") == ""
+    assert settings_from("[items.\"open.clipboard\"]\nhotkey = \"none\"").keys_of("cmd:open.clipboard") == ""
+    for a in s.hotkeys { assert s.hotkeys.filter({ b => b.keys == a.keys }).len() == 1 }
+}
+
+test "hotkeys are read in signs and in words, and written in words" {
+    for (text, keys) in [("control+option+left", "⌃⌥←"), ("alt+Space", "⌥Space"), ("⌘⇧k", "⇧⌘K"), ("cmd+shift+K", "⇧⌘K"), ("f5", "F5"), ("ctrl + return", "⌃↵"), ("command+-", "⌘-"), ("command+=", "⌘="), ("option+é", "⌥É")] {
+        assert keys_of(text) == .Ok(keys.clone())
+        assert keys_of(keys_in_words(keys)) == .Ok(keys.clone())
+    }
+    for bad in ["", "hyper+a", "control+", "control+lefft", "f21", "ab"] { assert keys_of(bad) is .Err(_) }
+    assert keys_in_words("⌃⌥←") == "control+option+left"
+    for plain in ["K", "⇧K", "←", "Space", "⌘C"] { assert unfit_keys(plain) is .Some(_) }
+    for fine in ["⌥K", "F5", "⇧F5", "⌃←", "⌥⌘C"] { assert unfit_keys(fine) is .None }
+}
+
+test "a change to a hotkey keeps the file as small as it can be" {
+    let text = edited("", [edit_hotkey("cmd:window.top-half", "⌃⌥↑"), edit_hotkey("cmd:open.clipboard", "")])?
+    assert text == "$NEW_FILE\n[items.\"window.top-half\"]\nhotkey = \"control+option+up\"\n\n[items.\"open.clipboard\"]\nhotkey = \"none\"\n"
+    assert edited(text, [edit_hotkey("cmd:window.top-half", ""), edit_hotkey("cmd:open.clipboard", "⌥V")])? == NEW_FILE
+}

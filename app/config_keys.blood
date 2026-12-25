@@ -1,0 +1,95 @@
+/// How hotkeys are written. Inside blast they are signs, as macOS shows them: `⌃⌥←`. In the settings file and on
+/// the command line they are words that any keyboard can type: `control+option+left`. Either one is read.
+namespace blast
+
+priv const HELD: [(str, str); 9] = [
+    ("control", "⌃"), ("option", "⌥"), ("shift", "⇧"), ("command", "⌘")
+    ("ctrl", "⌃"), ("alt", "⌥"), ("opt", "⌥"), ("cmd", "⌘"), ("super", "⌘")
+]
+/// The first word for a sign is the one that blast writes.
+priv const NAMED: [(str, str); 12] = [
+    ("left", "←"), ("right", "→"), ("up", "↑"), ("down", "↓"), ("return", "↵"), ("delete", "⌫"), ("escape", "⎋"), ("tab", "⇥"), ("space", "Space")
+    ("enter", "↵"), ("backspace", "⌫"), ("esc", "⎋")
+]
+
+/// `keys` as signs, or why it is no hotkey.
+pub fn keys_of(text: str) -> Result<str, str> {
+    let rest = text.trim()
+    if rest.is_empty() { return .Err("a hotkey is missing") }
+    let held: Vec<str> = []
+    loop {
+        let found = false
+        for (sign, _) in SIGNS { if rest.starts_with(sign) && rest.len() > sign.len() { held.push(sign.clone()); rest = rest[sign.len()..].clone().trim(); found = true } }
+        if (try rest.split_once("+")) is .Ok(cut) && !cut.before.trim().is_empty() && !cut.after.trim().is_empty() {
+            let word = std.text.lower(cut.before.trim())
+            let .Some(at) = HELD.find_index({ h => h.0 == word }) else { return .Err("“${cut.before.trim()}” is no key that is held. Those are control, option, shift and command") }
+            held.push(HELD[at].1.clone())
+            rest = cut.after.trim()
+            found = true
+        }
+        if !found { break }
+    }
+    let .Some(key) = key_sign(rest) else { return .Err("“$rest” is no key. Write a letter, a digit, a sign, f1 to f20, or a name such as left, return or space") }
+    let out = ""
+    for (sign, _) in SIGNS { if held.contains(sign) { out.push(sign) } }
+    out.push(key)
+    .Ok(out)
+}
+
+/// In the order in which macOS shows them, with what each one is called.
+priv const SIGNS: [(str, str); 4] = [("⌃", "control"), ("⌥", "option"), ("⇧", "shift"), ("⌘", "command")]
+
+priv fn key_sign(name: str) -> Option<str> {
+    let low = std.text.lower(name)
+    for (word, sign) in NAMED { if word == low || sign == name { return .Some(sign.clone()) } }
+    if is_function_key(std.text.upper(name)) { return .Some(std.text.upper(name)) }
+    if std.text.grapheme_count(name) == 1 && name.byte(0) > ' ' { return .Some(std.text.upper(name)) }
+    .None
+}
+
+priv fn is_function_key(name: str) -> bool {
+    if name.len() < 2 || name.len() > 3 || !name.starts_with("F") || name.byte(1) == '0' { return false }
+    let number: Option<u64> = try std.num.parse_u64(name[1..])
+    number is .Some(n) && n >= 1 && n <= 20
+}
+
+/// The signs that are held in `keys`, and the key itself.
+priv fn parts_of(keys: str) -> (Vec<str>, str) {
+    let (held, rest): (Vec<str>, str) = ([], keys.clone())
+    for (sign, _) in SIGNS { if rest.starts_with(sign) && rest.len() > sign.len() { held.push(sign.clone()); rest = rest[sign.len()..].clone() } }
+    (held, rest)
+}
+
+/// `⌃⌥←` as `control+option+left`.
+pub fn keys_in_words(keys: str) -> str {
+    let (held, key) = parts_of(keys)
+    let out: Vec<str> = []
+    for (sign, word) in SIGNS { if held.contains(sign) { out.push(word.clone()) } }
+    let name = std.text.lower(key)
+    for (word, sign) in NAMED { if sign == key { name = word.clone(); break } }
+    out.push(name)
+    std.text.join(out, "+")
+}
+
+/// Every app needs these for itself, and a hotkey takes them from all of them.
+priv const EVERYWHERE: [str; 6] = ["⌘A", "⌘C", "⌘V", "⌘X", "⌘Z", "⇧⌘Z"]
+
+/// Why `keys` cannot be a hotkey, whoever wants it.
+pub fn unfit_keys(keys: str) -> Option<str> {
+    let (held, key) = parts_of(keys)
+    let plain = !held.contains("⌃") && !held.contains("⌥") && !held.contains("⌘")
+    if plain && !is_function_key(key) { return .Some("Add ⌘, ⌥ or ⌃, so normal typing still works.") }
+    if EVERYWHERE.any({ e => e == keys }) { return .Some("Every app uses $keys. Add ⌥ or ⌃.") }
+    .None
+}
+
+/// `keys` as macOS binds it on a keyboard whose keys are called `names`, or nothing when it has no such key.
+pub fn chord_on(keys: str, names: [(u32, str)]) -> Option<blast.mac.panel.Chord> {
+    let (held, key) = parts_of(keys)
+    for (code, name) in names {
+        if name == key { return .Some(blast.mac.panel.Chord { code, control: held.contains("⌃"), option: held.contains("⌥"), shift: held.contains("⇧"), command: held.contains("⌘") }) }
+    }
+    // Arrows, Return and the like sit in the same place on all of them.
+    let chord = chord_of(keys)
+    if chord is .Some(_) && (names.is_empty() || key.len() > 1 && std.text.grapheme_count(key) > 1 || NAMED.any({ n => n.1 == key })) { chord } else { .None }
+}

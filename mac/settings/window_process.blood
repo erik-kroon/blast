@@ -1,0 +1,141 @@
+/// The two ends of the settings window. The window is a process of its own, so that everything AppKit loads for it
+/// goes when it closes, and blast stays as small as it was.
+///
+/// Its standard input and output are pipes that only blast holds. What the person allows there reaches blast
+/// through them and in no other way: a program that starts the window itself talks to nobody.
+namespace blast.mac.settings
+
+@derive(Eq, std.Json)
+pub enum Order {
+    /// Shows this, in front of every other window.
+    Open(View)
+    /// Shows this if the window is open.
+    Change(View)
+    /// Uses a control as the person would. Only a window of a test does it.
+    Use { id: str, how: str }
+}
+
+/// The longest line of either pipe.
+priv const LINE_BYTES: u64 = 4_194_304
+
+/// The whole lines at the start of `from`, which keeps the rest.
+priv fn lines_in(mut from: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let (begin, bytes): (u64, [u8]) = (0, from.view_of())
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(bytes[begin..i]))
+        begin = i + 1
+    }
+    if begin > 0 { from = std.bytes.Bytes.from_vec(from.view_of()[begin..].to_vec()) }
+    out
+}
+
+// ---- the window's side
+
+/// Shows what blast sends until the person closes the window or blast ends. Main thread.
+pub fn run_window(stage: Stage) needs { Native, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let w = Window.open(stage)
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    let sink = orders.sink()
+    scope {
+        let reader = fork { read_orders(sink) }
+        while true {
+            for i in w.next(.None) {
+                if !tell(i) || i is .Closed { std.sys.Process.exit(0) }
+            }
+            while orders.try_recv() is .Ok(o) { match move o { .Open(v) => { w.draw(move v); w.show() }, .Change(v) => w.draw(move v), .Use { id, how } => { w.use_control(id, how); wake() } } }
+            // blast is gone, and with it everyone this window could tell.
+            if orders.is_closed() { std.sys.Process.exit(0) }
+        }
+        reader.join_ok()
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move orders)
+}
+
+priv fn tell(i: Input) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("${std.json.encode(i)}\n")) is .Ok(_) }
+
+priv fn read_orders(orders: std.sync.Sink<Order>) needs { Native, std.sys.Stdio } {
+    let from = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut from) ?? 0) > 0 && from.len() < LINE_BYTES {
+        for line in lines_in(mut from) {
+            let read: Option<Order> = try std.json.decode<Order>(line)
+            if read is .Some(o) { let _ = orders.try_send(o.clone()) }
+        }
+        wake()
+    }
+    std.sync.Sink.close(orders)
+    wake()
+}
+
+/// Ends the event loop's wait. Any thread.
+priv fn wake() needs { Run, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    // `NSEventTypeApplicationDefined`.
+    if Run.event(Run.c_event(), 15, blast.mac.base.Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, .None, 0, 0, 0) is .Some(e) { Run.post(Run.app(Run.c_app()), e, 0) }
+}
+
+// ---- blast's side
+
+/// What came from the window.
+pub enum WindowNews {
+    Did(Input)
+    /// It is open and nothing has happened for a second.
+    Quiet
+}
+
+/// How long the worker listens to the window before it looks for new orders, and how long blast may take to
+/// answer something the person did.
+priv const LISTEN_NS: u64 = 100_000_000
+priv const ANSWER_NS: u64 = 1_000_000_000
+
+/// Runs the window whenever an order opens it, until `orders` close. `command` starts it. Give it a worker of its
+/// own. blast answers each `Did` with one order, so that the page follows at once.
+pub fn serve_window(orders: std.sync.Channel<Order>, command: Vec<str>, tell: (move WindowNews) -> () from { tell }) needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        let first = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let .Open(_) = first else { continue }
+        let cmd = std.sys.command(command[0])
+        for a in command.slice(1, command.len()) { std.sys.arg(mut cmd, a) }
+        let how = std.sys.SpawnOptions.piped()
+        how.stderr = .Null
+        match move (try std.sys.spawn_io(cmd, how)) {
+            .Ok(child) => { attend(move child, orders, first, { move n => tell(move n) }) }
+            .Err(_) => {}
+        }
+        tell(.Did(.Closed))
+    }
+}
+
+/// Carries orders to the window and what the person did back, until it closes.
+priv fn attend(move child: std.sys.IoChild, orders: std.sync.Channel<Order>, first: Order, tell: (move WindowNews) -> () from { tell }) needs { std.sys.Process, std.sys.Clock } {
+    let from = std.bytes.Bytes.new()
+    let waiting: Option<Order> = .Some(first.clone())
+    let quiet = std.sys.Clock.now()
+    loop {
+        if std.mem.take(mut waiting) is .Some(o) { if (try child.write_all("${std.json.encode(o)}\n")) is .Err(_) { break } }
+        let got = try child.read_stdout_within(mut from, LISTEN_NS)
+        // It closed its end.
+        if got is .Ok(0) || got is .Err(e) && !(e.kind is .TimedOut) { break }
+        let closed = for line in lines_in(mut from) {
+            let read: Option<Input> = try std.json.decode<Input>(line)
+            let .Some(i) = read else { continue }
+            if i is .Closed { break true }
+            tell(.Did(i.clone()))
+            quiet = std.sys.Clock.now()
+            if orders.recv_timeout(ANSWER_NS) is .Ok(o) { waiting = .Some(o) }
+        } else { false }
+        if closed || orders.is_closed() { break }
+        // Only the newest counts, and one that opens the window goes before one that changes it.
+        while orders.try_recv() is .Ok(o) { waiting = .Some(match (waiting, o) { (.Some(.Open(_)), .Change(v)) => .Open(v.clone()), _ => o.clone() })
+            // What a test does comes one at a time.
+            if waiting is .Some(.Use { .. }) { break }
+        }
+        if std.sys.Clock.now() - quiet > 1_000_000_000 { quiet = std.sys.Clock.now(); tell(.Quiet) }
+    }
+    child.close_stdin()
+    let _ = child.wait_within(500_000_000) ?? .None
+    child.abort()
+}

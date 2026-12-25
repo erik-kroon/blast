@@ -20,7 +20,7 @@ Erik settled these on 2026-12-25:
 - blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
 - blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
 - The settings window follows the agreed mockup, and rows start as Roomy.
-- blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Pixels show only on the picked row, which burns from its left and melts away. There is no picture behind the rows. Red stands for blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
+- blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Dots show only on the picked row: it is whole at its left and comes apart toward its right, at the same places in every row, whatever its width or words. One ink, dots of one size. There is no picture behind the rows. Red stands for blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
 - Search includes the tabs open in Ardia.
 - T3 Code is built in as the first plugin: start agents, answer the ones that wait, and keep the Mac awake until they finish.
 - An agent can set up and extend blast through text files and the command line.

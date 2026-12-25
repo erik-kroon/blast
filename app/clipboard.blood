@@ -25,6 +25,24 @@ pub enum ClipJob {
     SaveSnippet { key: str }
     /// All of its text, for what `plugin` offers for it.
     Whole { key: str, plugin: str, run: str, title: str }
+    /// What the settings say now. The watcher gets it too.
+    Rules(ClipRules)
+    /// Remove everything that isn't pinned.
+    Clear
+}
+
+/// What the settings say of the history.
+@derive(Eq)
+pub struct ClipRules {
+    pub keep: bool
+    pub images: bool
+    /// The ids of apps whose copies are never kept.
+    pub never: Vec<str>
+    pub limits: blast.clips.Limits
+}
+
+pub fn Settings.clip_rules(s: Settings) -> ClipRules {
+    ClipRules { keep: s.clips, images: s.clip_images, never: s.clip_never.clone(), limits: blast.clips.Limits { days: s.clip_days.to_u32(), bytes: s.clip_megabytes * 1_000_000 } }
 }
 
 pub enum ClipDone {
@@ -65,6 +83,7 @@ priv const MOST_CLIPS: u64 = 10_000
 
 pub const CLIP_ACCESS: str = "clip-access"
 pub const OPEN_CLIPS: str = "open-clips"
+pub const CLIPS_OFF: str = "clips-off"
 /// Where the person says which apps may read the clipboard.
 pub const PASTEBOARD: str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard"
 /// The place of a copied image's small picture, before its id. See `Art.Of`.
@@ -101,7 +120,7 @@ pub fn Blast.clips_page(b: Blast, query: str) -> Page {
     if b.clips.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show older items", "", .More, "Show More")] }) }
     if b.awaits is .None {
         out.empty = if query.trim_view().is_empty() { "Nothing yet. What you copy from now on shows here." } else { "Nothing you copied matches “$query”." }
-        if b.clips.is_shut() { out.sections.push(Section { title: "Not set up yet", lines: [access_line()] }) }
+        if !b.settings.clips { out.sections.push(Section { title: "Turned off", lines: [choice(CLIPS_OFF, "Keep clipboard history", "New copies aren’t kept", .Allow, "Open Settings")] }) } else if b.clips.is_shut() { out.sections.push(Section { title: "Not set up yet", lines: [access_line()] }) }
     }
     out
 }
@@ -193,7 +212,7 @@ pub fn Blast.step_back_clips(mut b: Blast) -> bool {
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
 /// Where the history is.
-priv fn clips_folder(folder: str) -> str { std.path.join(folder, "clipboard") }
+pub fn clips_folder(folder: str) -> str { std.path.join(folder, "clipboard") }
 
 
 /// How often to look for items that are too old.
@@ -201,9 +220,9 @@ priv const EXPIRE_MS: i64 = 3_600_000
 
 /// Holds the store and does everything to it, until its lane closes. `boards` has the clipboard, and is empty when
 /// macOS keeps it out of reach.
-pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, boards: [blast.mac.clipboard.Board], folder: str)
+pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, boards: [blast.mac.clipboard.Board], folder: str, limits: blast.clips.Limits)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let .Some(store) = open_store(jobs, done, clips_folder(folder)) else { return }
+    let .Some(store) = open_store(jobs, done, clips_folder(folder), limits) else { return }
     let expired = now_ms()
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
@@ -243,14 +262,23 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
                 // Its own screen and the main search know of it at once.
                 hand_back(done, .Snippets(.Listed(.Ok(blast.texts.Snippets.open(snippets_in(folder))))))
             }
+            .Rules(r) => {
+                store.limits = r.limits
+                if (store.expire(now) ?? 0) > 0 { hand_back(done, .Clips(.Changed)) }
+            }
+            .Clear => {
+                hand_back(done, .Settings(.Wrote(if (try store.clear()) is .Ok(_) { .Ok("") } else { .Err(NOT_CLEARED) })))
+                hand_back(done, .Clips(.Changed))
+            }
         }
     }
 }
 
 /// The store, once it opens. While it can't, whoever asks hears why. Nothing when the lane closes first.
-priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, at: str) -> Option<blast.clips.Store> needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, at: str, first: blast.clips.Limits) -> Option<blast.clips.Store> needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+    let limits = first
     loop {
-        match move (try blast.clips.open(at, blast.clips.Limits {}, now_ms())) {
+        match move (try blast.clips.open(at, limits, now_ms())) {
             .Ok(s) => {
                 hand_back(done, .Clips(.Changed))
                 return .Some(move s)
@@ -259,6 +287,8 @@ priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, a
         }
         loop {
             let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+            if job is .Rules(r) { limits = r.limits }
+            if job is .Clear { hand_back(done, .Settings(.Wrote(.Err(NOT_CLEARED)))) }
             if job is .Open | .Find(_) { break }
         }
     }
@@ -277,6 +307,7 @@ priv fn use_clip(mut s: blast.clips.Store, key: str, boards: [blast.mac.clipboar
     s.raise(id, now) ?? ()
 }
 
+priv const NOT_CLEARED: Trouble = Trouble { text: "The history can’t be changed on the disk, so nothing was cleared." }
 priv const UNCHANGED: Trouble = Trouble { text: "The history can’t be changed on the disk, so that item stays as it was." }
 
 priv fn pin_clip(mut s: blast.clips.Store, key: str, on: bool) -> str needs { std.sys.Fs } fails { Trouble } {
@@ -466,15 +497,24 @@ priv fn save_snippet(text: str, folder: str) -> str needs { std.sys.Fs } fails {
 
 // The watcher.
 
-/// Gives each new copy to the keeper, until `stop` closes. The slow part, saving a big one, is done here. A
+/// Gives each new copy to the keeper, until `told` closes. The slow part, saving a big one, is done here. A
 /// test says which app every copy is `from`, so that it learns nothing of the person's own.
-pub fn serve_copies(stop: std.sync.Channel<u8>, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str)
+pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if boards.is_empty() { return }
-    let board = boards[0]
-    let w = blast.mac.clipboard.Watch.new(board, [])
+    let (board, rules) = (boards[0], first.clone())
+    let w = blast.mac.clipboard.Watch.new(board, rules.never.clone())
     let known: Option<blast.mac.clipboard.Access> = .None
-    while !stop.is_closed() {
+    loop {
+        // While no history is kept, blast doesn't even look at the clipboard. What is copied then stays unknown.
+        let news: Option<ClipRules> = if rules.keep { match told.try_recv() { .Ok(r) => .Some(r), .Err(_) => .None } } else { .Some(try { told.recv()? } catch { std.sync.ChannelClosed {} => return }) }
+        if news is .Some(new) {
+            if !rules.keep { w = blast.mac.clipboard.Watch.new(board, []) }
+            w.excluded = new.never.clone()
+            rules = new.clone()
+            continue
+        }
+        if told.is_closed() { return }
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
         let seen = blast.mac.clipboard.next(mut w)
@@ -485,10 +525,22 @@ pub fn serve_copies(stop: std.sync.Channel<u8>, boards: [blast.mac.clipboard.Boa
         }
         let .New(copied) = move seen else { continue }
         if from is .Some(name) { copied.app = blast.clips.App { name: name.clone() } }
+        if !rules.images && !without_image(mut copied) { continue }
         match move (try blast.clips.stow(clips_folder(folder), move copied, now_ms())) {
             .Ok(.Some(fresh)) => { let _ = clips.try_send(.Add(move fresh)) }
             .Ok(.None) => {}
             .Err(_) => hand_back(done, .Clips(.Unsaved))
         }
     }
+}
+
+/// Takes the image out of a copy. False when nothing is left of it. A file that was copied stays: its picture is
+/// only how it looks.
+priv fn without_image(mut c: blast.clips.Copied) -> bool {
+    let pictured = c.pieces.any({ p => p.any({ x => x.form.is_image() }) })
+    if !pictured { return true }
+    if c.paths().is_empty() { return false }
+    for i in 0..c.pieces.len() { c.pieces[i] = [x.clone() for x in c.pieces[i] if !x.form.is_image()] }
+    c.picture = .None
+    true
 }

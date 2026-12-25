@@ -1,0 +1,103 @@
+/// The object that macOS tells when a control is used. A callback cannot see the window, so it leaves a note in
+/// the object's own memory: how many there are, then two numbers for each.
+namespace blast.mac.settings
+
+priv const NOTES: u64 = 64
+/// What a note is about.
+priv const ACTED: u64 = 0
+priv const TYPED: u64 = 1
+priv const ENTERED: u64 = 2
+priv const CLOSED: u64 = 3
+
+priv fn made_class(super: blast.mac.base.Ref, name: std.ffi.CStr) -> blast.mac.base.Ref needs { Run } {
+    let made = Run.class_new(super, name, 0)
+    assert made is .Some(_)
+    made ?? super
+}
+
+priv fn new_hand() -> blast.mac.base.Ref needs { Run, Ui, blast.mac.base.Cf } {
+    let class = made_class(Run.c_object(), c"BlastHand")
+    let _ = Run.class_pick(class, Run.selector(c"blastActed:"), Ui.acted_work(), c"v@:@")
+    let _ = Run.class_pick(class, Run.selector(c"controlTextDidChange:"), Ui.typed_work(), c"v@:@")
+    let _ = Run.class_pick(class, Run.selector(c"windowWillClose:"), Ui.closed_work(), c"v@:@")
+    let _ = Ui.class_command(class, Run.selector(c"control:textView:doCommandBySelector:"), Ui.command_work(), c"B@:@@:")
+    Run.class_ready(class)
+    let hand = Run.create(class, 8 + NOTES * 16)
+    assert hand is .Some(_)
+    let h = hand ?? class
+    set_number(Run.memory(h), 0)
+    h
+}
+
+priv fn set_number(at: blast.mac.base.Ref, n: u64) needs { blast.mac.base.Cf } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(n)
+    let _ = blast.mac.base.Cf.put(at, bytes.view_of())
+}
+
+priv fn number_at(at: blast.mac.base.Ref) -> u64 needs { blast.mac.base.Cf } {
+    let bytes: [u8; 8] = [0u8; 8]
+    let _ = blast.mac.base.Cf.get(mut bytes[0..8], at, 8)
+    let n: u64 = 0
+    for i in 0..8u64 { n |= bytes[i].to_u64() << (i * 8) }
+    n
+}
+
+priv fn note(hand: blast.mac.base.Ref, what: u64, tag: i64) needs { Run, blast.mac.base.Cf } {
+    let m = Run.memory(hand)
+    let count = number_at(m)
+    // Typing and sliding tell of the same control many times over, and its last state is what counts.
+    for i in 0..count { if number_at(m.offset(8 + i * 16)) == what && number_at(m.offset(16 + i * 16)) == tag.to_u64() { return } }
+    if count == NOTES { return }
+    set_number(m.offset(8 + count * 16), what)
+    set_number(m.offset(16 + count * 16), tag.to_u64())
+    set_number(m, count + 1)
+}
+
+/// Takes the notes, oldest first.
+pub fn Window.notes(w: Window) -> Vec<(u64, i64)> needs { Run, blast.mac.base.Cf } {
+    let m = Run.memory(w.hand)
+    let out: Vec<(u64, i64)> = []
+    for i in 0..number_at(m) { out.push((number_at(m.offset(8 + i * 16)), number_at(m.offset(16 + i * 16)).to_i64())) }
+    if !out.is_empty() { set_number(m, 0) }
+    out
+}
+
+@c_fn("blast_settings_yes")
+pub fn on_yes(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 1 }
+
+/// How many pixels a point has on a display that is not there: as many as on most that are.
+@c_fn("blast_settings_scale")
+pub fn on_scale(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> f64 { 2.0 }
+
+@c_fn("blast_settings_acted")
+pub fn on_acted(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, from: Option<blast.mac.base.Ref>) {
+    let (.Some(hand), .Some(control)) = (me, from) else { return }
+    provide { Run, blast.mac.base.Cf } { note(hand, ACTED, Run.tag(control)) }
+}
+
+@c_fn("blast_settings_typed")
+pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, about: Option<blast.mac.base.Ref>) {
+    let (.Some(hand), .Some(n)) = (me, about) else { return }
+    provide { Run, Ui, blast.mac.base.Cf } { if Ui.object(n) is .Some(field) { note(hand, TYPED, Run.tag(field)) } }
+}
+
+@c_fn("blast_settings_closed")
+pub fn on_closed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _about: Option<blast.mac.base.Ref>) {
+    if me is .Some(hand) { provide { Run, blast.mac.base.Cf } { note(hand, CLOSED, 0) } }
+}
+
+/// A field asks before it acts on a key. Return in one of several lines begins a new line, and in any other it is
+/// told, as in every form.
+@c_fn("blast_settings_command")
+pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, field: Option<blast.mac.base.Ref>, editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+    let (.Some(hand), .Some(f), .Some(command)) = (me, field, what) else { return 0 }
+    provide { Run, Ui, blast.mac.base.Cf } {
+        if command != Run.selector(c"insertNewline:") { return 0 }
+        if Ui.frame(f).h > ONE_LINE { if editor is .Some(e) { Ui.new_line(e, .None) } } else { note(hand, ENTERED, Run.tag(f)) }
+        1
+    }
+}
+
+/// No field of one line is taller.
+priv const ONE_LINE: f64 = 40.0

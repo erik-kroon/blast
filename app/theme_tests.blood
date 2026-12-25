@@ -1,0 +1,184 @@
+namespace blast
+
+priv const EMBER: str = "mode = \"dark\"\naccent = \"#e0885a\"\nselection = \"#3a2a24\"\nmuted = \"#8a746a\"\nbackground = \"#1d1614\"\nforeground = \"#ecdcd2\"\n"
+
+priv fn ember_with(from: str, to: str) -> ReadTheme { read_theme("ember.toml", EMBER.replace(from, to)) }
+
+test "a theme needs five colors, and the rest follow from them" {
+    let r = read_theme("ember.toml", EMBER)
+    assert r.faults.is_empty() && r.notes.is_empty()
+    let .Some(t) = r.theme else { assert false; return }
+    assert t.mode == .Dark && t.accent == blast.mac.panel.rgb(0xe0885a, 1.0) && t.dark_background == t.background
+    assert contrast(t.dark_foreground, t.background) >= 4.5
+}
+
+test "without a mode, the colors say whether it is dark" {
+    assert ember_with("mode = \"dark\"\n", "").theme is .Some(t) && t.mode == .Dark
+    let light = "accent = \"#0a58c0\"\nselection = \"#d8dde4\"\nmuted = \"#6b7078\"\nbackground = \"#f7f7f5\"\nforeground = \"#1c1d20\"\n"
+    assert read_theme("day.toml", light).theme is .Some(t) && t.mode == .Light
+}
+
+test "text that is hard to read is corrected, and it says so" {
+    // Real themes have details as faint as this.
+    let r = ember_with("muted = \"#8a746a\"", "muted = \"#4a3f3a\"\ndark_foreground = \"#6a5850\"")
+    assert r.notes == ["dark_foreground", "muted"]
+    let .Some(t) = r.theme else { assert false; return }
+    for b in [t.background, t.lighter_background, t.selection] { assert contrast(t.dark_foreground, b) >= 4.5 }
+    assert contrast(t.muted, t.background) >= 3.0
+    assert ember_with("#3a2a24", "#e0d0c8").notes.contains("selection")
+}
+
+test "a theme that nobody could read is refused with the reason" {
+    let r = ember_with("#ecdcd2", "#3b302c")
+    assert r.theme is .None && r.faults.len() == 1 && r.faults[0].code == "unreadable" && r.faults[0].line == 6
+    assert r.faults[0].what.contains("1.3 to 1") || r.faults[0].what.contains("1.4 to 1")
+}
+
+test "mistakes are named with their line" {
+    assert ember_with("#e0885a", "orange").faults[0].line == 2
+    assert ember_with("accent", "acent").faults[0].closest == .Some("accent")
+    assert ember_with("muted = \"#8a746a\"\n", "").faults[0].what == "it has no muted"
+    assert ember_with("\"dark\"", "\"dim\"").faults[0].code == "bad-value"
+    assert read_theme("x.toml", "accent = #fff").faults[0].code == "not-toml"
+    // Colors for other programs are nobody's mistake.
+    assert ember_with("mode", "bright_red = \"#ff0000\"\nhyprland_active_border = \"rgba(1)\"\nmode").faults.is_empty()
+}
+
+test "contrast is counted as WCAG counts it" {
+    let (white, black) = (blast.mac.panel.rgb(0xffffff, 1.0), blast.mac.panel.rgb(0, 1.0))
+    assert contrast(white, black) > 20.99 && contrast(white, white) == 1.0
+    let gray = contrast(blast.mac.panel.rgb(0x767676, 1.0), white)
+    assert gray > 4.53 && gray < 4.55
+}
+
+test "blast follows the Mac until it is told otherwise" {
+    let named = NamedTheme { name: "ember", theme: read_theme("ember.toml", EMBER).theme ?? blast.mac.panel.LIGHT }
+    let s = Settings.new()
+    assert s.theme([], .Dark) == blast.mac.panel.DARK && s.theme([], .Light) == blast.mac.panel.LIGHT
+    s.dark = "ember"
+    assert s.theme([named.clone()], .Dark) == named.theme && s.theme([], .Dark) == blast.mac.panel.DARK
+    s.appearance = .Light
+    assert s.theme([named.clone()], .Dark) == blast.mac.panel.LIGHT
+}
+
+test "each of blast's own looks has one name for both of its sides" {
+    let s = Settings.new()
+    assert s.dark == "blast/default" && s.light == "blast/default" && theme_title(s.dark) == "Blast"
+    s.dark = PLAIN_THEME
+    s.light = PLAIN_THEME
+    assert s.theme([], .Dark) == blast.mac.panel.PLAIN_DARK && s.theme([], .Light) == blast.mac.panel.PLAIN_LIGHT
+    assert theme_title(PLAIN_THEME) == "Plain" && theme_title("ember") == "ember"
+    // The old names are nobody's any more, so a file may have them.
+    let (_, c) = read_all(Config { text: .Ok("[look]\ndark = \"dark\"\n"), themes: [("dark", EMBER)] })
+    assert c.faults.is_empty() && c.theme_names() == [BLAST_THEME, PLAIN_THEME, "dark"]
+}
+
+/// Ember with `lines` after it.
+priv fn ember_and(lines: str) -> ReadTheme { read_theme("ember.toml", "$EMBER$lines\n") }
+
+priv fn hex(n: u32) -> blast.mac.panel.Color { blast.mac.panel.rgb(n, 1.0) }
+
+test "a theme file takes nothing of blast's own look unless it asks" {
+    let .Some(t) = read_theme("ember.toml", EMBER).theme else { assert false; return }
+    assert t.caret is .None && t.typed is .None && t.selection_foreground is .None && t.cap is .None && t.plate is .None && t.burn is .None
+    assert t.red == blast.mac.panel.PLAIN_DARK.red && t.green == blast.mac.panel.PLAIN_DARK.green
+}
+
+test "a caret of its own" {
+    assert ember_and("caret = \"#ffd08a\"").theme is .Some(t) && t.caret == .Some(hex(0xffd08a)) && t.accent == hex(0xe0885a)
+    let r = ember_and("caret = \"#2a201d\"")
+    assert r.notes == ["caret"] && r.theme is .Some(t) && contrast(t.caret ?? t.background, t.background) >= 3.0
+}
+
+test "what is typed has a color of its own, and can be read" {
+    assert ember_and("typed = \"#ffd08a\"").theme is .Some(t) && t.typed == .Some(hex(0xffd08a))
+    let r = ember_and("typed = \"#5a4a44\"")
+    assert r.notes == ["typed"]
+    let .Some(t) = r.theme else { assert false; return }
+    for b in [t.background, t.dark_background, t.lighter_background] { assert contrast(t.typed ?? b, b) >= 4.5 }
+}
+
+test "details on the picked row have a color of their own, and can be read there" {
+    let r = ember_and("selection_foreground = \"#f0dad3\"")
+    assert r.notes.is_empty() && r.theme is .Some(t) && t.selection_foreground == .Some(hex(0xf0dad3))
+    // As terminals have it, dark on a light selection. blast's is dark.
+    let dark = ember_and("selection_foreground = \"#1d1614\"")
+    assert dark.notes == ["selection_foreground"]
+    assert dark.theme is .Some(t) && contrast(t.selection_foreground ?? t.selection, t.selection) >= 4.5
+    // Then the details elsewhere need not stand out from the selection.
+    let faint = "dark_foreground = \"#9a8a82\"\n"
+    assert ember_and("selection = \"#5a4238\"\n").faults[0].code == "not-toml"
+    let bright = EMBER.replace("#3a2a24", "#5a4238")
+    assert read_theme("e.toml", "$bright$faint").notes.contains("dark_foreground")
+    assert !read_theme("e.toml", "$bright${faint}selection_foreground = \"#fff1ea\"\n").notes.contains("dark_foreground")
+}
+
+test "keys can be read on what is behind them" {
+    assert ember_and("cap = \"#33261f\"").theme is .Some(t) && t.cap == .Some(hex(0x33261f))
+    let r = ember_and("cap = \"#a08070\"")
+    assert r.notes == ["cap"] && r.theme is .Some(t) && t.cap is .Some(c) && contrast(t.dark_foreground, c) >= 4.5
+}
+
+test "a plate gives every tile one look" {
+    assert ember_and("plate_top = \"#a3182f\"").theme is .Some(t) && t.plate == .Some(blast.mac.panel.Plate { top: hex(0xa3182f), bottom: hex(0xa3182f), drawing: hex(0xffffff) })
+    let r = ember_and("plate_top = \"#f0d0c0\"\nplate_bottom = \"#e0b0a0\"\nplate_drawing = \"#ffffff\"")
+    assert r.notes == ["plate_drawing"] && r.theme is .Some(t) && t.plate is .Some(p) && contrast(p.drawing, p.bottom) >= 3.0 && p.bottom == hex(0xe0b0a0)
+    let alone = ember_and("plate_bottom = \"#e0b0a0\"")
+    assert alone.faults.len() == 1 && alone.faults[0].code == "missing-field" && alone.faults[0].line == 7 && alone.faults[0].what.contains("plate_top")
+}
+
+test "a row comes apart in one color, and the rest of it is optional" {
+    let r = ember_and("burn_ink = \"#4a2416\"")
+    let .Some(t) = r.theme else { assert false; return }
+    let .Some(b) = t.burn else { assert false; return }
+    assert r.notes.is_empty() && b.ash == t.selection && b.ink == hex(0x4a2416) && b.solid == 0.34
+    assert ember_and("burn_ink = \"#4a2416\"\nburn_ash = \"#241a16\"\nburn_solid = 0.5").theme is .Some(q) && q.burn is .Some(c) && c.ash == hex(0x241a16) && c.solid == 0.5
+    assert ember_and("burn_solid = 0.5").faults[0].what.contains("burn_ink")
+    assert ember_and("burn_ink = \"#4a2416\"\nburn_solid = 2").faults[0].code == "bad-value" && ember_and("burn_ink = \"#4a2416\"\nburn_solid = \"much\"").faults[0].line == 8
+    assert ember_and("burn_ink = \"hot\"").faults[0].code == "bad-value"
+}
+
+test "everything on a row that comes apart can be read, however bright its colors are" {
+    let r = ember_and("burn_ink = \"#ff8040\"\nburn_ash = \"#b09080\"\nselection_foreground = \"#8a746a\"")
+    assert r.notes.contains("burn_ash") && r.notes.contains("burn_ink") && r.notes.contains("selection_foreground")
+    let .Some(t) = r.theme else { assert false; return }
+    for b in under_picked(t) { for ink in [t.foreground, t.selection_foreground ?? b, t.red] { assert contrast(ink, b) >= 4.5 } }
+    // Without a color for them, the details get one there and stay as they were elsewhere.
+    let .Some(u) = ember_and("burn_ink = \"#a04020\"").theme else { assert false; return }
+    for b in under_picked(u) { assert contrast(u.selection_foreground ?? u.dark_foreground, b) >= 4.5 }
+}
+
+test "taking something away keeps a color that is not red" {
+    let amber = hex(0xffb057)
+    let r = ember_and("red = \"#ffb057\"")
+    assert r.notes.is_empty() && r.theme is .Some(t) && t.red == amber
+    // Even where it has to be made lighter, it stays more yellow than red.
+    let dim = ember_and("red = \"#8a5a20\"")
+    assert dim.notes == ["red"] && dim.theme is .Some(t) && t.red.g > t.red.b && t.red.g > t.red.r * 0.6
+}
+
+test "blast's own looks need no correction by their own rules" {
+    for t in [blast.mac.panel.DARK, blast.mac.panel.LIGHT] {
+        let .Some(b) = t.burn else { assert false; return }
+        // Its colors let the desktop through. Solid, as a file would have them:
+        let solid = t.clone()
+        let ground = t.background
+        solid.lighter_background = laid(t.lighter_background, ground)
+        solid.selection = laid(t.selection, ground)
+        solid.cap = match t.cap { .Some(c) => .Some(laid(c, ground)), .None => .None }
+        solid.burn = .Some(blast.mac.panel.Burn { ash: laid(b.ash, ground), ..b.clone() })
+        assert make_readable(mut solid) .is_empty()
+        assert solid.red == t.red
+    }
+}
+
+/// `top` on `under`, as one solid color.
+priv fn laid(top: blast.mac.panel.Color, under: blast.mac.panel.Color) -> blast.mac.panel.Color { mixed(blast.mac.panel.Color { a: 1.0, ..under }, top, top.a) }
+
+test "the schema and the guide know every part of a theme" {
+    provide { std.sys.Host } {
+        let (schema, guide) = (theme_schema(), skill())
+        for q in theme_parts() { assert schema.contains("\"${q.name}\"") && guide.contains("| `${q.name}` |") }
+        assert (try std.json.decode<std.json.Value>(schema)) is .Ok(_) && guide.contains("blast/plain")
+    }
+}

@@ -4,7 +4,7 @@ namespace blast
 
 priv const SNAP_USAGE: str = "usage: blast snap search|ask|files|clipboard|processes|uninstall|emoji|snippets|blanks|editor|notes|note|menus OUT.png [--dark|--light] [--menu] [--compact] [--1x] [--for TEXT]"
 
-pub fn snap(args: [str], home: str) -> u8 needs { Hands, blast.mac.panel.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+pub fn snap(args: [str], home: str) -> u8 needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let (theme, scale, menu): (blast.mac.panel.Theme, f64, bool) = (blast.mac.panel.DARK, 2.0, false)
     let settings = Settings.new()
     let (plain, query): (Vec<str>, str) = ([], "c")
@@ -29,11 +29,12 @@ pub fn snap(args: [str], home: str) -> u8 needs { Hands, blast.mac.panel.Native,
         return 2
     }
     if menu { b.apply(.Menu) }
+    let desk = Desk.new(home, folder_in(home), b.settings.gap)
     let temp = std.r#test.TempDir.with_prefix("blast-snap")?
     defer std.r#test.TempDir.close_quiet(move temp)
     write_samples(temp.path())?
-    b.do_all(home, temp.path())
-    if b.pose_form(plain[0]) { b.do_all(home, temp.path()) }
+    b.do_all(mut desk, temp.path())
+    if b.pose_form(plain[0]) { b.do_all(mut desk, temp.path()) }
     let v = b.view()
     let .Some(png) = blast.mac.panel.snap(v, theme, scale) else {
         std.sys.Stdio.eprintln("blast: macOS could not draw the picture.")
@@ -78,7 +79,7 @@ pub fn Blast.pose(mut b: Blast, name: str, query: str) -> bool {
 priv const SAMPLE_MENUS: [str; 9] = ["File/New…  ⌘N", "File/Open…  ⌘O", "File/Export To/PDF…", "File/Export To/Word…", "File/Rename…", "Edit/Undo Typing  ⌘Z", "Edit/Select All  ⌘A", "-Edit/Paste", "Insert/Table"]
 
 /// Snippets and notes for a picture. Those of the person are nobody else's to see.
-priv fn write_samples(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write_samples(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let (snippets, notes) = (snippets_in(folder), notes_in(folder))
     std.sys.Fs.make_dir_all(snippets)?
     std.sys.Fs.make_dir_all(notes)?
@@ -95,7 +96,7 @@ priv fn write_samples(folder: str) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 /// Opens the form called `name` over its screen, once that has its rows.
-priv fn Blast.pose_form(mut b: Blast, name: str) -> bool {
+pub fn Blast.pose_form(mut b: Blast, name: str) -> bool {
     match name {
         "editor" => { b.pick("snippet:sign-off.txt"); let _ = b.hear(.Chord("⌘E")) }
         "blanks" => {
@@ -111,13 +112,12 @@ priv fn Blast.pose_form(mut b: Blast, name: str) -> bool {
 
 /// Does the jobs that only read, here and now, until none are left. The rest are dropped. What is the person's
 /// own is read from `samples` instead.
-priv fn Blast.do_all(mut b: Blast, home: str, samples: str) needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let desk = Desk.new(home, folder_in(home), b.settings.gap)
-    let sample = Desk.new(home, samples, b.settings.gap)
+pub fn Blast.do_all(mut b: Blast, mut desk: Desk, samples: str) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let sample = Desk { folder: samples.clone(), ..desk.anew() }
     while !b.jobs.is_empty() {
         for job in move std.mem.take(mut b.jobs) {
             // What the person picks is not in a picture that others may see.
-            if job.reaches_out() || job is .Recall | .Save(_) { continue }
+            if job.reaches_out() || job is .Recall | .Save(_) | .Settings(_) { continue }
             // The tools have made-up answers already.
             if job is .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Peek(.File { .. }) | .Rest { continue }
             // Drawing hundreds of icons ahead is no use to one picture.

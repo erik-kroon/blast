@@ -8,6 +8,11 @@ pub struct Running {
     /// In a test, what stands in for other apps, the clipboard and macOS. Then nothing is really done.
     pub stand: Option<Stand>
     priv shown: bool = false
+    priv mode: blast.mac.panel.Mode
+    /// The keys that open blast now.
+    priv open_keys: str = ""
+    /// Whether it is dark, and the name of the theme.
+    priv worn: str = ""
 }
 
 /// The main thread's side of the workers: where the work for each lane goes in, and where all that they
@@ -22,31 +27,44 @@ pub linear struct Lanes {
     priv net: std.sync.Sink<Errand>
     priv peek: std.sync.Sink<Errand>
     priv tabs: std.sync.Sink<blast.mac.browser.Job>
+    priv room: std.sync.Sink<blast.mac.settings.Order>
+    priv hooks: std.sync.Sink<blast.extend.Happened>
     priv finder: std.sync.Sink<FileJob>
     priv clips: std.sync.Sink<ClipJob>
     priv gauge: std.sync.Sink<ProcJob>
     priv extras: std.sync.Sink<ExtraWork>
+    /// For the watcher of the clipboard.
+    priv rules: std.sync.Sink<ClipRules>
     pub done: std.sync.Channel<Done>
 }
 
-/// A job, and the displays as they are now where it needs them: only the main thread can ask for those.
-pub struct Errand { priv job: Job, priv displays: Vec<blast.windows.Display> }
+/// A job, and what it needs of the main thread: the displays, which only that one can ask for, and the settings.
+pub struct Errand { priv job: Job, priv displays: Vec<blast.windows.Display>, priv gap: f64, priv cycle: bool }
 
-/// Where blast works from: whose Mac it is, and where it keeps its own files.
-pub struct Place { pub home: str, pub folder: str }
+/// Where blast works from: whose Mac it is, where it keeps its own files, and where the person keeps theirs.
+pub struct Place {
+    pub home: str
+    pub folder: str
+    pub root: str
+    /// Where the plugins that come with blast are.
+    pub plugins: str = ""
+    /// This is a test: see `Desk.apart`.
+    pub apart: bool = false
+    /// The variables that hooks, commands, scripts and plugins get.
+    pub environment: blast.extend.Environment
+}
 
 /// How wide a row's icon is, in pixels of a 2x display. macOS shrinks it on a 1x one.
-priv fn icon_px(rows: blast.mac.panel.Density) -> u32 { if rows is .Compact { 36 } else { 54 } }
-
-priv fn theme_for(mode: blast.mac.panel.Mode) -> blast.mac.panel.Theme { if mode == .Dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT } }
+pub fn icon_px(rows: blast.mac.panel.Density) -> u32 { if rows is .Compact { 36 } else { 54 } }
 
 /// blast with its window built and drawn, but hidden.
 pub fn open(stage: blast.mac.panel.Stage, move stand: Option<Stand>) -> Running needs { blast.mac.panel.Native, std.sys.Clock } {
     let settings = Settings.new()
     let px = icon_px(settings.rows)
     let b = Blast.new(move settings, px, std.time.wall_ns())
-    let panel = blast.mac.panel.Panel.open(stage, theme_for(blast.mac.panel.system_mode()), b.view())
-    Running { blast: move b, panel: move panel, stand: move stand }
+    let mode = blast.mac.panel.system_mode()
+    let panel = blast.mac.panel.Panel.open(stage, b.settings.theme([], mode), b.view())
+    Running { blast: move b, panel: move panel, stand: move stand, mode }
 }
 
 /// Waits for something to happen, at most `seconds`, and answers it. False if nothing did.
@@ -54,7 +72,7 @@ pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { 
     let inputs = r.panel.next(seconds)
     r.blast.now = std.time.wall_ns()
     for input in inputs {
-        if input is .Mode(mode) { r.panel.wear(theme_for(mode)) }
+        if input is .Mode(mode) { r.mode = mode }
         let used = r.blast.hear(input)
         if input is .Chord(_) && !used { r.panel.pass() }
     }
@@ -75,6 +93,15 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     let open = r.blast.is_open()
     if !open && r.shown { r.panel.hide() }
     let gone = std.mem.take(mut r.blast.pictures.gone)
+    let theme = r.blast.settings.theme(r.blast.config.themes, r.mode)
+    let dark = theme.mode == .Dark
+    if dark != r.blast.config.dark { r.blast.config.dark = dark; r.blast.show_settings() }
+    r.panel.wear(theme)
+    let (name, side): (str, str) = if dark { (r.blast.settings.dark.clone(), "dark") } else { (r.blast.settings.light.clone(), "light") }
+    // One name can stand for both sides.
+    let worn = "$side $name"
+    if worn != r.worn { if !r.worn.is_empty() { r.blast.happened("theme.changed", [name, side]) }; r.worn = worn }
+    r.panel.opens_on = r.blast.settings.opens_on
     // Hidden, it draws what the next show needs. Shown, it is drawn before anyone sees it.
     r.panel.draw(r.blast.view())
     for p in gone { blast.mac.base.Cf.release(p) }
@@ -85,8 +112,9 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
 /// Gives every job to its worker. The window is as it should be by now.
 pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
     for job in move std.mem.take(mut r.blast.jobs) {
-        if r.stands_in_for(job) { r.stand_in(move job, lanes) } else { lanes.send(move job) }
+        if r.stands_in_for(job) { r.stand_in(move job, lanes) } else { lanes.send(move job, r.blast.settings) }
     }
+    if r.blast.config.rebind && r.stand is .None { if r.blast.room.recording.is_empty() { r.bind_all() } else { r.blast.config.rebind = false; r.panel.unbind() } }
     let .Some(key) = std.mem.take(mut r.blast.pasting) else { return }
     let back = std.mem.replace(mut r.blast.step_back, 0)
     if r.stand is .Some(s) {
@@ -115,23 +143,28 @@ pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
 }
 
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
-pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch | .Extra(.StayAwake(_)) }
+pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch | .Settings(.Login(_)) | .Settings(.AskTabs) | .Settings(.OpenPlace { .. }) | .Settings(.SaveLayout(_)) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) | .Extra(.StayAwake(_)) }
 
 /// Every channel is unbounded, so handing out a job never waits.
-pub fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
+pub fn Lanes.send(l: Lanes, move job: Job, s: Settings) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
     match move job {
         .Tabs(what) => { let _ = l.tabs.try_send(move what) }
         .Files(what) => { let _ = l.finder.try_send(move what) }
-        .Clips(what) => { let _ = l.clips.try_send(move what) }
+        .Clips(what) => {
+            if what is .Rules(r) { let _ = l.rules.try_send(r.clone()) }
+            let _ = l.clips.try_send(move what)
+        }
         .Procs(what) => { let _ = l.gauge.try_send(move what) }
         .Extra(what) => { let _ = l.extras.try_send(.Job(move what)) }
+        .Settings(.Show(order)) => { let _ = l.room.try_send(order.clone()) }
+        .Hook(what) => { let _ = blast.extend.happened(l.hooks, move what) }
         // AppKit keeps the displays on this thread.
-        .Menus(.Icons { turn, .. }) => { let _ = l.menus.try_send(Errand { job: .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
-        .Menus(.Press { choice, .. }) => { let _ = l.hands.try_send(Errand { job: .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
+        .Menus(.Icons { turn, .. }) => { let _ = l.menus.try_send(Errand { job: .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }), displays: [], gap: s.gap, cycle: s.cycle }) }
+        .Menus(.Press { choice, .. }) => { let _ = l.hands.try_send(Errand { job: .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }), displays: [], gap: s.gap, cycle: s.cycle }) }
         other => {
             let lane = other.lane()
             let displays: Vec<blast.windows.Display> = if lane is .Windows { blast.mac.access.Access.displays() } else { [] }
-            let _ = l.of(lane).try_send(Errand { job: move other, displays: move displays })
+            let _ = l.of(lane).try_send(Errand { job: move other, displays: move displays, gap: s.gap, cycle: s.cycle })
         }
     }
 }
@@ -163,14 +196,17 @@ pub fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.net)
     std.sync.Sink.close(l.peek)
     std.sync.Sink.close(l.tabs)
+    std.sync.Sink.close(l.room)
+    std.sync.Sink.close(l.hooks)
     std.sync.Sink.close(l.finder)
     std.sync.Sink.close(l.clips)
     std.sync.Sink.close(l.gauge)
     std.sync.Sink.close(l.extras)
+    std.sync.Sink.close(l.rules)
 }
 
 pub fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, finder, clips, gauge, extras, done } = move l
+    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, room, hooks, finder, clips, gauge, rules, extras, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
@@ -180,21 +216,30 @@ pub fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move net)
     std.sync.Sink.release(move peek)
     std.sync.Sink.release(move tabs)
+    std.sync.Sink.release(move room)
+    std.sync.Sink.release(move hooks)
     std.sync.Sink.release(move finder)
     std.sync.Sink.release(move clips)
     std.sync.Sink.release(move gauge)
     std.sync.Sink.release(move extras)
+    std.sync.Sink.release(move rules)
     std.sync.Channel.release(move done)
 }
 
 /// A worker: does each errand and hands back what came of it, until its lane closes.
-priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, home: str, folder: str, gap: f64, program: str)
-    needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let desk = Desk { program: program.clone(), ..Desk.new(home, folder, gap) }
+priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, at: Place)
+    needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let desk = Desk.new(at.home, at.folder, 0.0)
+    desk.root = at.root.clone()
+    desk.plugins = at.plugins.clone()
+    desk.apart = at.apart
+    desk.program = std.sys.Process.self_path() ?? ""
     loop {
         let e = try { errands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
+        desk.gap = e.gap
+        desk.memory.steps = e.cycle
         hand_back(done, work(move e.job, mut desk, e.displays))
     }
 }
@@ -208,11 +253,39 @@ priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>) needs 
     while blast.mac.apps.next_change(w) is .Some(change) { if change is .Folders { hand_back(done, .Moved) } }
 }
 
+/// Tells the main thread each time the person's folder changes, until `until` closes.
+priv fn serve_config(until: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, root: str) needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+    watch_config(root, { => until.is_closed() }, { => hand_back(done, .Touched) })
+}
+
+/// Runs the person's hooks, one after another, so that a slow one holds up only the next.
+priv fn serve_hook(events: std.sync.Channel<blast.extend.Happened>, done: std.sync.Sink<Done>, at: Place) needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let folders = blast.extend.Folders { root: at.root.clone(), home: at.home.clone() }
+    loop {
+        let h = try { events.recv()? } catch { std.sync.ChannelClosed {} => return }
+        blast.extend.run_hooks(folders, h, blast.extend.HOOK_MS, at.environment) { move n => hand_back(done, .Hooked(move n)) }
+    }
+}
+
+/// Takes in what other programs ask over the socket, until `until` closes.
+priv fn serve_asked(until: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, folder: str) needs { blast.mac.panel.Native, blast.mac.settings.Run, std.sys.Unix, std.sys.Fs, std.os.Libc } {
+    serve_socket(folder, { => until.is_closed() }, { to, request => hand_back(done, .Asked { to, request: request.clone() }) })
+}
+
+/// Runs the settings window whenever it is opened.
+priv fn serve_room(orders: std.sync.Channel<blast.mac.settings.Order>, done: std.sync.Sink<Done>, apart: bool) needs { blast.mac.panel.Native, std.sys.Process, std.sys.Clock } {
+    let command: Vec<str> = [std.sys.Process.self_path() ?? "blast", "settings-window"]
+    if apart { command.push("--away") }
+    blast.mac.settings.serve_window(orders, command) { move n =>
+        hand_back(done, .Settings(match move n { .Did(i) => .Input(i), .Quiet => .Quiet }))
+    }
+}
+
 /// What the main thread does while the workers are there.
 @derive(Eq)
 pub enum Part {
-    /// Serve the person until they quit.
-    Serve
+    /// Serve the person until they quit. With `show`, blast begins open.
+    Serve { show: bool }
     /// Take the steps on standard input.
     Rehearse
     BenchKeys
@@ -225,9 +298,9 @@ pub enum Part {
 }
 
 pub fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, blast.mac.settings.Keychain, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     match part {
-        .Serve => { serve_person(mut r, lanes); true }
+        .Serve { show } => { serve_person(mut r, lanes, show); true }
         .Rehearse => { rehearse(mut r, lanes); true }
         .BenchKeys => bench_keys(mut r, lanes)
         .BenchMenus => bench_menus(mut r, lanes)
@@ -241,7 +314,7 @@ pub fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
 
 /// Plays `part` with every worker at its place, and stops them after it. Answers whether it went well.
 pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Unix, Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, blast.mac.settings.Keychain, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let files: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let icons: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let eyes: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
@@ -251,30 +324,34 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let net: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let peeks: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let tabs: std.sync.Channel<blast.mac.browser.Job> = std.sync.Channel.unbounded()
+    let room: std.sync.Channel<blast.mac.settings.Order> = std.sync.Channel.unbounded()
+    let hooks: std.sync.Channel<blast.extend.Happened> = std.sync.Channel.new(blast.extend.HOOKS_WAITING)
     let keepers = Keepers.new()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), room: room.sink(), hooks: hooks.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), rules: keepers.rules.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
-    let gap = r.blast.settings.gap
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }
-    // The workers read these, so they have to outlive all of them.
-    let (home, folder, program) = (at.home.clone(), at.folder.clone(), std.sys.Process.self_path() ?? "")
     let good = false
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        all.push_linear(fork { serve(files, done, home, folder, gap, program) })
-        all.push_linear(fork { serve(icons, done, home, folder, gap, program) })
-        all.push_linear(fork { serve(eyes, done, home, folder, gap, program) })
-        all.push_linear(fork { serve(windows, done, home, folder, gap, program) })
-        all.push_linear(fork { serve(menus, done, home, folder, gap, program) })
-        all.push_linear(fork { serve(net, done, home, folder, gap, program) })
-        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap, program) }) }
-        all.push_linear(fork { serve(peeks, done, home, folder, gap, program) })
+        all.push_linear(fork { serve(files, done, at) })
+        all.push_linear(fork { serve(icons, done, at) })
+        all.push_linear(fork { serve(eyes, done, at) })
+        all.push_linear(fork { serve(windows, done, at) })
+        all.push_linear(fork { serve(menus, done, at) })
+        all.push_linear(fork { serve(net, done, at) })
+        for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, at) }) }
+        all.push_linear(fork { serve(peeks, done, at) })
         all.push_linear(fork { serve_tabs(tabs, done) })
+        all.push_linear(fork { serve_room(room, done, at.apart) })
+        all.push_linear(fork { serve_hook(hooks, done, at) })
+        all.push_linear(fork { serve_asked(files, done, at.folder) })
+        all.push_linear(fork { serve_config(files, done, at.root) })
         if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done) }) }
         r.hand_out(lanes)
         good = play_with_keepers(part, mut r, lanes, move keepers, done, at)
         lanes.close()
+        knock(at.folder)
         if watch is .Ok(w) { blast.mac.apps.stop_watch(w) }
         all.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
@@ -289,45 +366,97 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     std.sync.Channel.release(move net)
     std.sync.Channel.release(move peeks)
     std.sync.Channel.release(move tabs)
+    std.sync.Channel.release(move room)
+    std.sync.Channel.release(move hooks)
     good
 }
 
 /// Emptying the Trash and the color picker can each keep a worker busy, and there is still one left.
 priv const HANDS: u64 = 3
 
+/// The person's own folder.
+pub fn root_in(home: str) -> str { std.path.join(home, ".config/blast") }
+
 /// blast's own folder for the person whose home is `home`.
 pub fn folder_in(home: str) -> str { std.path.join(home, "Library/Application Support/blast") }
 
 /// `blast start --alone`: shows on the desktop until the person quits it. With `trial`, a folder, it stays off
 /// every display, keeps its files there, does nothing to this Mac, and takes its steps from standard input.
-pub fn start(home: str, trial: Option<str>) -> u8
-    needs { Hands, blast.mac.panel.Native, Ticks, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn start(home: str, how: Start) -> u8
+    needs { std.sys.Unix, std.sys.Env, Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, blast.mac.settings.Keychain, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let trial = how.trial.clone()
     // A home folder inside the test's own folder was made for it. As macOS spells it, or its files would seem to
     // be somebody else's.
     let own: Option<str> = if trial is .Some(folder) && home.starts_with("$folder/") { .Some(std.sys.Fs.resolve(home)?) } else { .None }
-    let at = Place { home: match own { .Some(real) => real.clone(), .None => home.clone() }, folder: match trial { .Some(folder) => folder.clone(), .None => folder_in(home) } }
+    let whose: str = match own { .Some(real) => real.clone(), .None => home.clone() }
+    let at = match trial { .Some(folder) => Place { home: whose, folder: folder.clone(), root: "$folder/config", apart: true, environment: test_environment(folder) }, .None => Place { home: whose, folder: folder_in(home), root: root_in(home), environment: blast.extend.Environment.read() } }
+    at.plugins = own_plugins()
     make_folder(at.folder)?
+    std.sys.Fs.make_dir_all(at.root)?
+    if trial is .None && !blast.mac.settings.keep_private(at.folder, true) { std.sys.Stdio.eprintln("blast: ${at.folder} is not this user's own folder."); return 1 }
     let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(at.folder, "lock")), .ReadWriteCreateNoFollow, 0o600)?
     defer std.sys.Fs.close_quiet(move lock)
     if !((try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_)) {
+        // The person started blast to see it.
+        let r = ask_running(at.folder, Request { args: ["blast.show"] }, 5)
+        if r.error is .None { return 0 }
         std.sys.Stdio.eprintln("blast: it is running already. Press its hotkey to open it.")
         return ALREADY
     }
     let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand { own }) } else { .None })
-    if trial is .None && !bind_all(mut r) { return NO_HOTKEY }
-    let _ = with_workers(mut r, at, if trial is .Some(_) { .Rehearse } else { .Serve })
+    r.blast.config.home = at.home.clone()
+    r.blast.take_config(read_config(at.root))
+    let bound = trial is .Some(_) || r.bind_first()
+    if !bound {
+        if how.bundle is .None { return NO_HOTKEY }
+        // Whoever opened the app sees no terminal, and without the hotkey there would be no way in.
+        r.blast.ask_for_hotkey()
+    }
+    if trial is .None { try { write_schema(at.root)? } catch { std.sys.IoError { .. } => r.blast.report("blast can’t write into ${at.root}.") } }
+    let part: Part = if trial is .Some(_) { .Rehearse } else { .Serve { show: how.show && bound } }
+    match how.bundle {
+        .Some(app) => {
+            let keeper = start_keeper(app, at.folder, how.crashes)?
+            defer std.sys.PipeChild.abort(move keeper)
+            let _ = with_workers(mut r, at, part)
+        }
+        .None => { let _ = with_workers(mut r, at, part) }
+    }
     0
 }
 
-priv fn serve_person(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Process } {
-    while !r.blast.quitting { let _ = turn(mut r, lanes, r.blast.nap()) }
-    r.blast.stop_all_runs()
+/// What reaches blast from outside its window, and its item in the menu bar.
+priv struct Outside { door: blast.mac.settings.Door, bar: Option<blast.mac.settings.MenuBar> = .None, first: bool }
+
+/// One turn of the loop that serves the person.
+priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.settings.Run, std.sys.Clock } {
+    if r.blast.settings.menu_bar != o.bar.is_some() {
+        o.bar = match o.bar { .Some(m) => { m.remove(); .None }, .None => .Some(blast.mac.settings.MenuBar.show(o.door)) }
+    }
+    let _ = turn(mut r, lanes, r.blast.nap())
+    for k in o.door.knocks() { if k == .Opened && o.first { o.first = false } else { r.answer_knock(k) } }
+    r.redraw()
+    r.hand_out(lanes)
+}
+
+priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+    // What macOS says after the start is not the person's knock when blast was started without them.
+    let o = Outside { door: blast.mac.settings.Door.open(), first: !show }
+    while !r.blast.quitting {
+        if r.blast.listens() { listen_beside(mut r, lanes) { mut q => serve_turn(mut q, lanes, mut o) } } else { serve_turn(mut r, lanes, mut o) }
+    }
     r.panel.unbind()
-    // What was learned last is still on its way to the disk.
-    let end = std.perf.now_ns() + LAST_NS
-    while (r.blast.saving > 0 || r.blast.any_run()) && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
+    finish(mut r, lanes)
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
+}
+
+/// Ends what the person's commands run. What was learned last is still on its way to the disk, and an answer to the
+/// one who asked blast to end.
+pub fn finish(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    r.blast.stop_all_runs()
+    let end = std.perf.now_ns() + LAST_NS
+    while (r.blast.saving > 0 || r.blast.any_run()) && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
 }
 
 /// How long to wait for the last save.
@@ -337,23 +466,43 @@ priv const LAST_NS: u64 = 2_000_000_000
 pub const ALREADY: u8 = 3
 pub const NO_HOTKEY: u8 = 4
 
-/// Binds every hotkey of the settings. One that another app holds is reported and does not stop the rest,
-/// except for the one that opens blast: without it there is no way in.
-priv fn bind_all(mut r: Running) -> bool needs { blast.mac.panel.Native, std.sys.Stdio } {
-    let taken: Vec<str> = []
+/// What the person did outside the window.
+priv fn Running.answer_knock(mut r: Running, k: blast.mac.settings.Knock) needs { blast.mac.settings.Run, blast.mac.base.Cf } {
+    match k {
+        .Opened | .Show => if !r.blast.is_open() { r.blast.apply(.Hotkey) }
+        .Layout => { r.blast.config.keys = blast.mac.settings.key_names(); r.blast.config.rebind = true }
+        .Settings => r.blast.open_settings("")
+        .Quit => r.blast.quitting = true
+    }
+}
+
+/// The first binding. Without the hotkey that opens blast there is no way in.
+priv fn Running.bind_first(mut r: Running) -> bool needs { blast.mac.panel.Native, blast.mac.settings.Run, std.sys.Stdio } {
+    r.blast.config.keys = blast.mac.settings.key_names()
+    r.bind_all()
+    if r.open_keys.is_empty() {
+        std.sys.Stdio.eprintln("blast: another app has ${r.blast.settings.hotkeys[0].keys}. Quit it or change its hotkey, then try again.")
+        return false
+    }
+    for (keys, why) in r.blast.config.unbound { std.sys.Stdio.eprintln("blast: $keys does nothing. $why") }
+    true
+}
+
+/// Binds every hotkey of the settings, in place of those before. One that does not work is told and does not
+/// stop the rest. If that is the one that opens blast, the keys that opened it until now go on.
+priv fn Running.bind_all(mut r: Running) needs { blast.mac.panel.Native } {
+    r.blast.config.rebind = false
+    let was = r.blast.config.unbound.clone()
+    r.panel.unbind()
+    let unbound: Vec<(str, str)> = []
     for i in 0..r.blast.settings.hotkeys.len() {
         let h = r.blast.settings.hotkeys[i].clone()
-        let bound = match chord_of(h.keys) { .Some(chord) => r.panel.bind(chord, i.to_u32() + 1), .None => false }
-        if bound { continue }
-        if h.key == OPEN {
-            std.sys.Stdio.eprintln("blast: another app has ${h.keys}. Quit it or change its hotkey, then try again.")
-            return false
-        }
-        taken.push(h.keys)
+        let id = i.to_u32() + 1
+        let why = match chord_on(h.keys, r.blast.config.keys) { .Some(chord) => if r.panel.bind(chord, id) { "" } else { "Another app has it." }, .None => "No key on this keyboard is called that." }
+        if why.is_empty() { if h.key == OPEN { r.open_keys = h.keys.clone() }; continue }
+        unbound.push((h.keys.clone(), why.clone()))
+        if h.key == OPEN && !r.open_keys.is_empty() && r.open_keys != h.keys && chord_on(r.open_keys, r.blast.config.keys) is .Some(chord) { let _ = r.panel.bind(chord, id) }
     }
-    if taken.is_empty() { return true }
-    let why = "Another app has ${std.text.join(taken, " and ")}"
-    std.sys.Stdio.eprintln("blast: $why. The other hotkeys work.")
-    r.blast.report(why)
-    true
+    if unbound != was { for (keys, why) in unbound { r.blast.report("$keys does nothing. $why") } }
+    r.blast.config.unbound = move unbound
 }

@@ -59,8 +59,6 @@ pub enum ExtraJob {
     Stop(u64)
     /// For the plugin host.
     Ask(blast.extend.PluginAsk)
-    /// Lets a plugin have exactly these permissions, which the person has just been shown.
-    Allow { plugin: str, asks: Vec<str> }
     /// Keeps this Mac awake for a plugin, until its order is stopped.
     StayAwake(Order)
 }
@@ -71,7 +69,6 @@ pub enum ExtraDone {
     Remembered(Result<Vec<str>, str>)
     Order(OrderNews)
     Plugin(PluginDone)
-    Allowed { plugin: str, grants: Result<blast.extend.Grants, str> }
     /// A file in the person's folder changed.
     Touched
     /// Nothing to say.
@@ -110,7 +107,6 @@ pub fn Blast.land_extra(mut b: Blast, move done: ExtraDone) {
         .Remembered(.Err(why)) => b.report(why)
         .Order(news) => b.land_order(move news)
         .Plugin(news) => b.land_plugin(move news)
-        .Allowed { plugin, grants } => b.land_allowed(plugin, grants)
         .Touched => b.jobs.push(.Extra(.Read))
         .Handed => {}
     }
@@ -127,23 +123,43 @@ priv fn Blast.put_added(mut b: Blast, move all: Added) {
     b.extras.scripts = move all.scripts
     b.extras.faults = move all.faults
     b.extras.inline.retain { i => b.extras.scripts.any({ s => s.file == i.file }) }
-    let (links, scripts): (Vec<blast.find.Entry>, Vec<blast.find.Entry>) = ([], [])
-    for f in blast.extend.link_rows(b.extras.links) { links.push(b.entry_of(f, f.words)) }
-    // The place of a hit is the place here: scripts, then saved commands.
-    for f in blast.extend.script_rows(b.extras.scripts) { scripts.push(b.entry_of(f, "")) }
-    for f in blast.extend.saved_rows(b.extras.saved) { scripts.push(b.entry_of(f, f.words)) }
-    b.find.put(.Link, move links)
-    b.find.put(.Script, move scripts)
+    b.put_extras()
     if news { b.report(first_fault(b.extras.faults)) }
     b.start_inline()
     b.catch_up()
 }
 
-/// A keyword is what the person types for it, so it counts as an alias. One from the settings goes before it.
-pub fn Blast.entry_of(b: Blast, f: blast.extend.Found, keyword: str) -> blast.find.Entry {
-    let alias: Option<str> = match b.settings.alias_of(f.row.key) { .Some(a) => .Some(a), .None => if keyword.is_empty() { .None } else { .Some(keyword.clone()) } }
-    blast.find.Entry { title: on_one_line(f.row.title), words: if keyword.is_empty() { "${f.words} ${f.row.detail}" } else { f.row.detail.clone() }, alias, key: f.row.key.clone() }
+/// Puts all of it where search finds it, by the settings as they are now.
+pub fn Blast.put_extras(mut b: Blast) {
+    let wanted = b.settings.find_links
+    let (links, scripts): (Vec<blast.find.Entry>, Vec<blast.find.Entry>) = ([], [])
+    for f in blast.extend.link_rows(b.extras.links) { links.push(b.entry_of(f, f.words, wanted)) }
+    // The place of a hit is the place here: scripts, then saved commands.
+    for f in blast.extend.script_rows(b.extras.scripts) { scripts.push(b.entry_of(f, "", wanted)) }
+    for f in blast.extend.saved_rows(b.extras.saved) { scripts.push(b.entry_of(f, f.words, wanted)) }
+    b.find.put(.Link, move links)
+    b.find.put(.Script, move scripts)
+    b.put_plugins()
 }
+
+/// A keyword is what the person types for it, so it counts as an alias. One from the settings goes before it.
+pub fn Blast.entry_of(b: Blast, f: blast.extend.Found, keyword: str, wanted: bool) -> blast.find.Entry {
+    let e = b.entry(f.row.key, on_one_line(f.row.title), if keyword.is_empty() { "${f.words} ${f.row.detail}" } else { f.row.detail.clone() }, wanted)
+    if e.alias is .None && !e.title.is_empty() && !keyword.is_empty() { e.alias = .Some(keyword.clone()) }
+    e
+}
+
+/// The key and the title of everything in the person's folder that has a row of its own.
+pub fn Blast.added_names(b: Blast) -> Vec<(str, str)> {
+    let found = blast.extend.link_rows(b.extras.links)
+    found.append_move(blast.extend.script_rows(b.extras.scripts))
+    found.append_move(blast.extend.saved_rows(b.extras.saved))
+    for r in blast.extend.plugin_rows(b.extras.plugins.all) { found.push(r.0.clone()) }
+    [(f.row.key.clone(), b.settings.named(f.row.key, on_one_line(f.row.title), "").0) for f in found]
+}
+
+/// Whether the person wants to be asked before the row with `key` runs. `blast.core.asks_first` cannot see that.
+pub fn Blast.asks_too(b: Blast, key: str) -> bool { b.saved_of(key) is .Some(s) && s.confirm || b.script_of(key) is .Some(t) && t.confirm }
 
 /// The first mistake in a line, and how many more there are.
 priv fn first_fault(faults: [blast.extend.Fault]) -> str {
@@ -216,7 +232,7 @@ pub fn Blast.extra_found(b: Blast, query: str) -> Vec<Section> {
     if line is .None { for s in b.extras.saved { if takes_text(s) && b.calls(word, blast.core.key_of(.Script, "saved/${s.name}"), s.keyword) { line = .Some(b.saved_line(s)) } } }
     if line is .None { line = b.plugin_called(word) }
     let .Some(l) = line else { return [] }
-    [Section { title: "With what you typed", lines: [with_text(l.clone(), rest)] }]
+    [Section { title: "With what you typed", lines: [with_text(l.clone().called(b.settings), rest)] }]
 }
 
 /// Whether `word` is what the person types for the row with `key`.
@@ -387,7 +403,7 @@ priv fn read_list<T>(file: str, read: fn(str, str) -> (Vec<T>, Vec<blast.extend.
 }
 
 /// Does what is done with files. `serve_extras` has other ways for the rest.
-pub fn work_extra(job: ExtraJob, f: blast.extend.Folders, key: [u8]) -> ExtraDone needs { std.sys.Fs } {
+pub fn work_extra(job: ExtraJob, f: blast.extend.Folders) -> ExtraDone needs { std.sys.Fs } {
     match job {
         .Read => .Found(read_added(f))
         .Remember(c) => {
@@ -398,7 +414,6 @@ pub fn work_extra(job: ExtraJob, f: blast.extend.Folders, key: [u8]) -> ExtraDon
             let h = blast.extend.History.load(f)
             .Remembered(match (try h.remove(c, f)) { .Ok(_) => .Ok(h.commands.clone()), .Err(_) => .Err("blast can’t change the list of commands you typed.") })
         }
-        .Allow { plugin, asks } => .Allowed { grants: allow_plugin(f, key, plugin, asks), plugin: plugin.clone() }
         _ => .Handed
     }
 }

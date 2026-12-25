@@ -1,0 +1,349 @@
+/// The settings file, `~/.config/blast/settings.toml`. It holds only what the person changed, and `Settings` has
+/// the rest. `settings_table` names every setting once: reading, writing, the schema, the window's changes and
+/// the guide for agents all go by it.
+///
+/// A mistake is reported with its line and left out, and everything else applies. Text that is not TOML at all
+/// changes nothing, so the last good settings stay.
+///
+/// Three things can never be turned on here, because any program can write a file: text expansion, what a plugin
+/// may do, and reading the clipboard from the command line. `settings_allowed.blood` keeps those.
+namespace blast
+
+/// What the name of a saved window layout begins with, as a command.
+pub const LAYOUT: str = "layout."
+
+pub struct Setting {
+    pub table: str
+    pub name: str
+    pub kind: Holds
+    /// What it does, for the schema and for agents.
+    pub says: str
+}
+
+@derive(Eq)
+pub enum Holds {
+    Flag
+    /// One of these words.
+    One(Vec<str>)
+    Whole { least: i64, most: i64 }
+    Texts
+    /// The name of a theme.
+    Theme
+}
+
+priv fn row(table: str, name: str, move kind: Holds, says: str) -> Setting { Setting { table: table.clone(), name: name.clone(), kind: move kind, says: says.clone() } }
+
+/// Every setting but those of single items.
+pub fn settings_table() -> Vec<Setting> {
+    [
+        row("general", "menu_bar", .Flag, "Show blast in the menu bar.")
+        row("general", "opens_on", .One(["pointer", "main", "front"]), "The display that blast opens on: the one with the pointer, the main one, or the one with the front window.")
+        row("general", "keep_typed", .Whole { least: 0, most: 3600 }, "For how many seconds a search is kept after blast closes. 0 clears it at once.")
+        row("look", "appearance", .One(["mac", "dark", "light"]), "Follow the Mac, or always be dark or light.")
+        row("look", "rows", .One(["roomy", "compact"]), "Compact fits more results.")
+        row("look", "dark", .Theme, "The theme while blast is dark: blast/default, blast/plain, or the name of a file in themes/.")
+        row("look", "light", .Theme, "The theme while blast is light: blast/default, blast/plain, or the name of a file in themes/.")
+        row("search", "apps", .Flag, "Find apps.")
+        row("search", "settings", .Flag, "Find the pages of System Settings.")
+        row("search", "commands", .Flag, "Find blast's own commands.")
+        row("search", "links", .Flag, "Find quicklinks and scripts.")
+        row("search", "context", .Flag, "Use the front window's folder and the selected text when blast opens. They are never saved.")
+        row("search", "learn", .Flag, "Put what is picked often first.")
+        row("files", "folders", .Texts, "The folders whose files can be found. ~ is the home folder.")
+        row("files", "skip", .Texts, "Names of files and folders to leave out. * stands for anything.")
+        row("files", "hidden", .Flag, "Find hidden files too.")
+        row("clipboard", "keep", .Flag, "Keep a history of what is copied.")
+        row("clipboard", "days", .Whole { least: 1, most: 3650 }, "How many days an item is kept. Pinned items stay.")
+        row("clipboard", "images", .Flag, "Keep images too.")
+        row("clipboard", "megabytes", .Whole { least: 10, most: 20_000 }, "How much room the history may take.")
+        row("clipboard", "never", .Texts, "The IDs of apps whose copies are never kept, such as com.apple.Passwords.")
+        row("windows", "gap", .Whole { least: 0, most: 64 }, "Points between windows, and between a window and the edge of its display.")
+        row("windows", "cycle", .Flag, "Repeating the hotkey of a half makes it two thirds, then one third.")
+    ]
+}
+
+/// What an entry under `[items."NAME"]` may hold.
+pub const ITEM_FIELDS: [(str, str); 5] = [
+    ("title", "What blast calls it.")
+    ("words", "Other words that find it.")
+    ("alias", "What to type for it. It then comes first.")
+    ("hotkey", "Such as \"control+option+left\", or \"none\" to have none.")
+    ("hidden", "Leave it out of search.")
+]
+
+pub fn Settings.get(s: Settings, table: str, name: str) -> blast.toml.Value {
+    match "$table.$name" {
+        "general.menu_bar" => .Flag(s.menu_bar)
+        "general.opens_on" => .Text(match s.opens_on { .Pointer => "pointer", .Main => "main", .Front => "front" })
+        "general.keep_typed" => .Whole(s.keep_typed.to_i64())
+        "look.appearance" => .Text(match s.appearance { .Mac => "mac", .Dark => "dark", .Light => "light" })
+        "look.rows" => .Text(match s.rows { .Roomy => "roomy", .Compact => "compact" })
+        "look.dark" => .Text(s.dark.clone())
+        "look.light" => .Text(s.light.clone())
+        "search.apps" => .Flag(s.find_apps)
+        "search.settings" => .Flag(s.find_panes)
+        "search.commands" => .Flag(s.find_commands)
+        "search.links" => .Flag(s.find_links)
+        "search.context" => .Flag(s.context)
+        "search.learn" => .Flag(s.learn)
+        "files.folders" => texts(s.folders)
+        "files.skip" => texts(s.skip)
+        "files.hidden" => .Flag(s.hidden_files)
+        "clipboard.keep" => .Flag(s.clips)
+        "clipboard.days" => .Whole(s.clip_days.to_i64())
+        "clipboard.images" => .Flag(s.clip_images)
+        "clipboard.megabytes" => .Whole(s.clip_megabytes.to_i64())
+        "clipboard.never" => texts(s.clip_never)
+        "windows.gap" => .Whole(s.gap.to_i64())
+        "windows.cycle" => .Flag(s.cycle)
+        _ => .Table
+    }
+}
+
+priv fn texts(all: Vec<str>) -> blast.toml.Value { .List([.Text(one.clone()) for one in all]) }
+
+priv fn texts_in(v: blast.toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List(all) { for one in all { if one is .Text(t) { out.push(t.clone()) } } }
+    out
+}
+
+/// Takes a value that `Holds.refuses` had nothing against.
+priv fn Settings.put(mut s: Settings, table: str, name: str, v: blast.toml.Value) {
+    let yes = v is .Flag(true)
+    let word: str = if v is .Text(t) { t.clone() } else { "" }
+    let n: i64 = if v is .Whole(w) { w } else { 0 }
+    match "$table.$name" {
+        "general.menu_bar" => s.menu_bar = yes
+        "general.opens_on" => s.opens_on = match word { "main" => .Main, "front" => .Front, _ => .Pointer }
+        "general.keep_typed" => s.keep_typed = n.to_u64()
+        "look.appearance" => s.appearance = match word { "dark" => .Dark, "light" => .Light, _ => .Mac }
+        "look.rows" => s.rows = if word == "compact" { .Compact } else { .Roomy }
+        "look.dark" => s.dark = word
+        "look.light" => s.light = word
+        "search.apps" => s.find_apps = yes
+        "search.settings" => s.find_panes = yes
+        "search.commands" => s.find_commands = yes
+        "search.links" => s.find_links = yes
+        "search.context" => s.context = yes
+        "search.learn" => s.learn = yes
+        "files.folders" => s.folders = texts_in(v)
+        "files.skip" => s.skip = texts_in(v)
+        "files.hidden" => s.hidden_files = yes
+        "clipboard.keep" => s.clips = yes
+        "clipboard.days" => s.clip_days = n.to_u64()
+        "clipboard.images" => s.clip_images = yes
+        "clipboard.megabytes" => s.clip_megabytes = n.to_u64()
+        "clipboard.never" => s.clip_never = texts_in(v)
+        "windows.gap" => s.gap = n.to_f64()
+        "windows.cycle" => s.cycle = yes
+        _ => {}
+    }
+}
+
+/// A mistake in the settings file. Its codes never change once they are out, because agents act on them.
+pub const CONFIG_CODES: [str; 10] = [
+    "not-toml", "unreadable-file", "unknown-setting", "wrong-type", "bad-value", "unknown-command", "bad-hotkey", "hotkey-taken", "unknown-theme", "only-in-window"
+]
+
+priv fn mistake(code: str, file: str, line: u64, what: str, fix: str) -> blast.extend.Fault {
+    blast.extend.Fault { code: code.clone(), file: file.clone(), line, what: what.clone(), closest: .None, fix: fix.clone() }
+}
+
+/// A name that is not one of `known`, with the nearest one when a slip explains it.
+priv fn stranger(code: str, file: str, line: u64, what: str, name: str, known: [str]) -> blast.extend.Fault {
+    let near = blast.extend.closest(name, known)
+    let fix = match near { .Some(n) => "Write `$n`", .None => if known.len() > 12 { "`blast help` lists them" } else { "Use one of: ${std.text.join(known.to_vec(), ", ")}" } }
+    blast.extend.Fault { code: code.clone(), file: file.clone(), line, what: what.clone(), closest: near, fix }
+}
+
+/// What is wrong with `v`, and what to write instead.
+priv fn Holds.refuses(k: Holds, v: blast.toml.Value, themes: [str]) -> Option<(str, str, str)> {
+    match k {
+        .Flag => if v is .Flag(_) { .None } else { .Some(("wrong-type", "must be true or false", "Write true or false, without quotes")) }
+        .One(words) => {
+            let choices = std.text.join(words, ", ")
+            let .Text(t) = v else { return .Some(("wrong-type", "must be one of these words: $choices", "Write one of them in quotes")) }
+            if words.contains(t) { return .None }
+            .Some(("bad-value", "cannot be “$t”", match blast.extend.closest(t, words) { .Some(n) => "Write \"$n\"", .None => "Use one of: $choices" }))
+        }
+        .Whole { least, most } => {
+            let .Whole(n) = v else { return .Some(("wrong-type", "must be a whole number", "Write a number from $least to $most, without quotes")) }
+            if n >= least && n <= most { .None } else { .Some(("bad-value", "cannot be $n", "Write a number from $least to $most")) }
+        }
+        .Texts => {
+            let .List(all) = v else { return .Some(("wrong-type", "must be a list", "Write it as [\"one\", \"two\"]")) }
+            if all.any({ one => !(one is .Text(t) && !t.trim_view().is_empty()) }) { .Some(("wrong-type", "must hold only text", "Put each entry in quotes")) } else { .None }
+        }
+        .Theme => {
+            let .Text(t) = v else { return .Some(("wrong-type", "must be the name of a theme", "Write it in quotes")) }
+            if themes.any({ n => n == t }) { return .None }
+            .Some(("unknown-theme", "names a theme that is not there: “$t”", match blast.extend.closest(t, themes) { .Some(n) => "Write \"$n\"", .None => "Use one of: ${std.text.join(themes.to_vec(), ", ")}" }))
+        }
+    }
+}
+
+/// What a file came to.
+pub struct ReadSettings { pub settings: Settings, pub faults: Vec<blast.extend.Fault> }
+
+/// Reads the settings in `text`. `themes` are the names there are. Fails when it is not TOML.
+pub fn read_settings(file: str, text: str, themes: [str]) -> ReadSettings fails { blast.extend.Fault } {
+    let doc = try { blast.toml.read(text)? } catch { blast.toml.Bad { line, why } => fail mistake("not-toml", file, line, why, "Correct this line. Until then the last good settings stay") }
+    let out = ReadSettings { settings: Settings.new(), faults: [] }
+    let table = settings_table()
+    let wanted: Vec<Wanted> = []
+    for e in doc.entries {
+        let name = std.text.join(e.path, ".")
+        // What a table holds is looked at one by one.
+        if e.value is .Table && e.path[0] != "items" { continue }
+        if grants_something(e.path) {
+            out.faults.push(mistake("only-in-window", file, e.line, "`$name` lets something in, and any program can write this file, so it does nothing here", "Take it out, and turn it on in the settings window"))
+            continue
+        }
+        if e.path[0] == "items" { out.item(file, e, mut wanted); continue }
+        let known: Option<u64> = if e.path.len() == 2 { table.find_index({ s => s.table == e.path[0] && s.name == e.path[1] }) } else { .None }
+        let .Some(i) = known else {
+            out.faults.push(stranger("unknown-setting", file, e.line, "there is no setting `$name`", name, setting_names()))
+            continue
+        }
+        if table[i].kind.refuses(e.value, themes) is .Some(why) {
+            out.faults.push(mistake(why.0, file, e.line, "`$name` ${why.1}", why.2))
+            continue
+        }
+        out.settings.put(e.path[0], e.path[1], e.value)
+    }
+    out.bind(file, wanted)
+    out.faults.sort_by { a, b => a.line.cmp(b.line) }
+    out
+}
+
+pub fn setting_names() -> Vec<str> { ["${s.table}.${s.name}" for s in settings_table()] }
+
+/// Whether an entry tries to turn on what only the window can, under any name it may be given.
+priv fn grants_something(path: [str]) -> bool {
+    let table = path[0]
+    let name: str = if path.len() > 1 { path[1].clone() } else { "" }
+    if table == "plugins" || table == "permissions" || table == "allow" { return true }
+    if table == "snippets" { return name == "expand" || name == "expansion" }
+    table == "clipboard" && (name == "command_line" || name == "read")
+}
+
+/// A hotkey that the file asks for. Empty `keys` stands for none.
+priv struct Wanted { key: str, keys: str, line: u64 }
+
+/// The key of the row that an entry under `items` is about: a command by its name, or anything by its key.
+pub fn item_key(name: str) -> str { if name.contains(":") { name.clone() } else { blast.core.key_of(.Command, name) } }
+
+/// The name of the entry for the row with `key`.
+pub fn item_name(key: str) -> str { if key.starts_with("cmd:") { key[4..].clone() } else { key.clone() } }
+
+priv fn is_item(name: str) -> bool {
+    if !name.contains(":") { return name.starts_with(LAYOUT) || blast.core.command(name) is .Some(c) && !(c.does is .Ask) }
+    blast.core.KINDS.any({ k => name.starts_with("${k.name()}:") })
+}
+
+priv fn ReadSettings.item(mut r: ReadSettings, file: str, e: blast.toml.Entry, mut wanted: Vec<Wanted>) {
+    if e.path.len() < 2 { if !(e.value is .Table) { r.faults.push(mistake("wrong-type", file, e.line, "`items` must be a table", "Write [items.\"window.left-half\"], and the changes below it")) }; return }
+    let name = e.path[1].clone()
+    if !is_item(name) {
+        // Said once, at its first line.
+        if r.faults.any({ f => f.what.contains("“$name”") }) { return }
+        let known = [c.id.clone() for c in blast.core.commands() if !(c.does is .Ask)]
+        r.faults.push(stranger("unknown-command", file, e.line, "nothing in blast is called “$name”", name, known))
+        return
+    }
+    if e.path.len() == 2 { if !(e.value is .Table) { r.faults.push(mistake("wrong-type", file, e.line, "`items.$name` must be a table", "Write [items.\"$name\"], and the changes below it")) }; return }
+    let field = e.path[2].clone()
+    let fields = [f.0.clone() for f in ITEM_FIELDS]
+    if !fields.contains(field) || e.path.len() > 3 {
+        r.faults.push(stranger("unknown-setting", file, e.line, "an item has no `$field`", field, fields))
+        return
+    }
+    let key = item_key(name)
+    if field == "hidden" {
+        let .Flag(yes) = e.value else { r.faults.push(mistake("wrong-type", file, e.line, "`hidden` must be true or false", "Write true or false, without quotes")); return }
+        let at = r.change(key)
+        r.settings.changes[at].hidden = yes
+        return
+    }
+    let .Text(raw) = e.value else { r.faults.push(mistake("wrong-type", file, e.line, "`$field` must be text", "Put it in quotes")); return }
+    let text = raw.trim()
+    match field {
+        "words" => { let at = r.change(key); r.settings.changes[at].words = .Some(text) }
+        "title" => if text.is_empty() { r.faults.push(mistake("bad-value", file, e.line, "`title` is empty", "Write a title, or take the line out for blast's own")) } else { let at = r.change(key); r.settings.changes[at].title = .Some(text) }
+        "alias" => {
+            if text.is_empty() || text.contains(" ") { r.faults.push(mistake("bad-value", file, e.line, "an alias is one word", "Write it without spaces")); return }
+            for a in r.settings.aliases {
+                if a.typed == text && a.key != key { r.faults.push(mistake("bad-value", file, e.line, "the alias “$text” is used by ${item_name(a.key)} already", "Give one of them another alias")); return }
+            }
+            r.settings.aliases.push(Alias { key, typed: text })
+        }
+        _ => {
+            if text == "none" { wanted.push(Wanted { key, keys: "", line: e.line }); return }
+            match keys_of(text) {
+                .Ok(keys) => match unfit_keys(keys) { .Some(why) => r.faults.push(mistake("bad-hotkey", file, e.line, "${keys_in_words(keys)} cannot be a hotkey", why)), .None => wanted.push(Wanted { key, keys, line: e.line }) }
+                .Err(why) => r.faults.push(mistake("bad-hotkey", file, e.line, why, "Write it as in \"control+option+left\""))
+            }
+        }
+    }
+}
+
+/// Where the change of the row with `key` is, once there is one.
+priv fn ReadSettings.change(mut r: ReadSettings, key: str) -> u64 {
+    let at = r.settings.changes.find_index({ c => c.key == key }) ?? r.settings.changes.len()
+    if at == r.settings.changes.len() { r.settings.changes.push(Change { key: key.clone() }) }
+    at
+}
+
+/// Settles who gets which hotkey. The one that opens blast is settled first and nobody can take it. What the
+/// file says goes before what blast came with, and of two lines the first one wins.
+priv fn ReadSettings.bind(mut r: ReadSettings, file: str, wanted: Vec<Wanted>) {
+    let given: Vec<Hotkey> = []
+    let gone: Vec<str> = []
+    for w in wanted {
+        if w.key != OPEN { continue }
+        if w.keys.is_empty() { r.faults.push(mistake("bad-hotkey", file, w.line, "the hotkey that opens blast cannot be taken away", "Give it another one")) } else { r.settings.hotkeys[0].keys = w.keys.clone() }
+    }
+    let own = r.settings.hotkeys[0].keys.clone()
+    for w in wanted {
+        if w.key == OPEN { continue }
+        if w.keys.is_empty() { gone.push(w.key.clone()); continue }
+        if w.keys == own { r.faults.push(mistake("hotkey-taken", file, w.line, "${keys_in_words(w.keys)} opens blast", "Change items.\"blast.show\".hotkey first, or use other keys here")); continue }
+        if given.find_index({ h => h.keys == w.keys }) is .Some(i) { r.faults.push(mistake("hotkey-taken", file, w.line, "${keys_in_words(w.keys)} is the hotkey of ${item_name(given[i].key)} already", "Use other keys here")); continue }
+        given.push(Hotkey { key: w.key.clone(), keys: w.keys.clone() })
+    }
+    r.settings.hotkeys.retain { h => h.key == OPEN || h.keys != own && !gone.contains(h.key) && !given.any({ g => g.key == h.key || g.keys == h.keys }) }
+    r.settings.hotkeys.append_move(move given)
+}
+
+// ---- changing the file
+
+/// One change to the file: a new value, or none to go back to what blast came with.
+@derive(Eq)
+pub struct Edit { pub path: Vec<str>, pub value: Option<blast.toml.Value> }
+
+/// A changed setting. The file holds only what differs from what blast came with.
+pub fn edit_setting(table: str, name: str, value: blast.toml.Value) -> Edit {
+    let usual = Settings.new().get(table, name)
+    Edit { path: [table.clone(), name.clone()], value: if value == usual { .None } else { .Some(value.clone()) } }
+}
+
+pub fn edit_item(key: str, field: str, value: Option<str>) -> Edit {
+    Edit { path: ["items", item_name(key), field.clone()], value: match value { .Some(t) => .Some(.Text(t.clone())), .None => .None } }
+}
+
+/// Gives the row with `key` the hotkey `keys`, or none when that is empty.
+pub fn edit_hotkey(key: str, keys: str) -> Edit {
+    let usual = Settings.new().keys_of(key)
+    edit_item(key, "hotkey", if keys == usual { .None } else if keys.is_empty() { .Some("none") } else { .Some(keys_in_words(keys)) })
+}
+
+/// The first lines of a new file.
+pub const NEW_FILE: str = "#:schema ./settings.schema.json\n# What you changed in blast. Whatever is not here is as blast came. `blast config check` finds mistakes.\n"
+
+/// `text` with every edit in it.
+pub fn edited(text: str, edits: [Edit]) -> str fails { blast.toml.Bad } {
+    let out = if text.trim_view().is_empty() { NEW_FILE.clone() } else { text.clone() }
+    for e in edits { out = match e.value { .Some(v) => blast.toml.set(out, e.path, v)?, .None => blast.toml.unset(out, e.path)? } }
+    out
+}
