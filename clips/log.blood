@@ -1,0 +1,152 @@
+/// The history on disk: one file of records, and a file of its own for each part too big for a record.
+///
+/// A record is a head and a body, each with its own checksum. Records are only added at the end. Removing
+/// one writes zeros over its body, so the text is gone from the file, and a body that fails its checksum
+/// is a record that isn't there. So a crash can lose the record being written and nothing before it, and
+/// a removal cut short still removes. When two records have one id, the later one counts.
+namespace blast.clips
+
+priv const MAGIC: str = "blastcb1"
+/// The magic, the next id, a checksum of both, and four spare bytes.
+priv const FILE_HEAD: u64 = 24
+priv const MARK: u32 = 0x70696c63
+priv const HEAD: u64 = 40
+/// Read and written by its owner only.
+priv const PRIVATE_FILE: u32 = 384
+priv const PRIVATE_FOLDER: u32 = 448
+
+@derive(Copy, Eq)
+priv struct Head { len: u32, sum: u32, id: u64, at: i64, pinned: bool }
+
+/// A record's place in the file.
+@derive(Copy, Eq)
+priv struct Spot { from: u64, len: u32, sum: u32 }
+
+/// A record's length, head and all.
+priv fn whole(s: Spot) -> u64 { HEAD + s.len.to_u64() }
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | u32_at(b, at + 4).to_u64() << 32 }
+
+priv fn push_record(mut out: std.bytes.Bytes, id: u64, at: i64, pinned: bool, body: [u8]) {
+    let from = out.len()
+    out.push_u32_le(MARK)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(body))
+    out.push_u32_le(if pinned { 1 } else { 0 })
+    out.push_u64_le(id)
+    out.push_u64_le(at.to_u64())
+    let sum = std.hash.crc32c(out.view_of()[from..])
+    out.push_u32_le(sum)
+    out.push_u32_le(0)
+    out.push_bytes(body)
+}
+
+/// The record head at `at`, when a whole and sound one is there.
+priv fn head_at(b: [u8], at: u64) -> Option<Head> {
+    if at + HEAD > b.len() || u32_at(b, at) != MARK || std.hash.crc32c(b[at..at + 32]) != u32_at(b, at + 32) { return .None }
+    .Some(Head { len: u32_at(b, at + 4), sum: u32_at(b, at + 8), pinned: u32_at(b, at + 12) == 1, id: u64_at(b, at + 16), at: u64_at(b, at + 24).to_i64() })
+}
+
+/// The next id a log promises, or nothing when it isn't a log this version can read.
+priv fn promised_id(b: [u8]) -> Option<u64> {
+    if b.len() < FILE_HEAD || b[..8] != std.bytes.of_str(MAGIC).view_of() || std.hash.crc32c(b[..16]) != u32_at(b, 16) { return .None }
+    .Some(u64_at(b, 8))
+}
+
+@derive(Copy)
+priv struct Record { head: Head, from: u64, sound: bool }
+
+/// Every record in `b`, and where the last one ends. A damaged head is passed over by looking for the next
+/// sound one, so damage in the middle costs only what it touched.
+priv fn scan(b: [u8]) -> (Vec<Record>, u64) {
+    let out: Vec<Record> = []
+    let (at, end) = (FILE_HEAD, FILE_HEAD)
+    while at + HEAD <= b.len() {
+        let .Some(head) = head_at(b, at) else { at += 1; continue }
+        let to = at + HEAD + head.len.to_u64()
+        // Its body was cut short. What follows can only be the rest of it.
+        if to > b.len() { break }
+        out.push(Record { head, from: at, sound: std.hash.crc32c(b[at + HEAD..to]) == head.sum })
+        at = to
+        end = to
+    }
+    (out, end)
+}
+
+priv fn log_path(folder: str) -> str { std.path.join(folder, "log") }
+priv fn big_folder(folder: str) -> str { std.path.join(folder, "big") }
+priv fn big_path(folder: str, name: str) -> str { std.path.join(big_folder(folder), name) }
+
+priv fn make_private(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { return }
+    let above = std.path.parent(folder) ?? ""
+    if !above.is_empty() { std.sys.Fs.make_dir_all(above)? }
+    std.sys.Fs.create_dir_mode(folder, PRIVATE_FOLDER)?
+}
+
+priv fn open_private(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE_FILE)?
+}
+
+/// Adds `bytes` at the end and answers where they begin. Nothing is left behind when the disk is full.
+priv fn append(folder: str, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_private(log_path(folder), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd)?
+    try { let _ = std.sys.Fs.write_at(fd, end, bytes)? } catch {
+        e => {
+            std.sys.Fs.truncate(fd, end) ?? ()
+            fail e
+        }
+    }
+    end
+}
+
+/// Drops what follows `end`: the rest of a write that a crash cut short.
+priv fn cut_log(folder: str, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_private(log_path(folder), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, end)?
+}
+
+/// Writes zeros over the bodies at `spots`.
+priv fn scrub(folder: str, spots: Vec<Spot>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if spots.is_empty() { return }
+    let fd = open_private(log_path(folder), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for s in spots { let _ = std.sys.Fs.write_at(fd, s.from + HEAD, std.bytes.Bytes.zeroed(s.len.to_u64()))? }
+}
+
+/// A record's body. Fails `Malformed` when it isn't what was written there.
+priv fn read_body(folder: str, s: Spot) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(log_path(folder), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(s.len.to_u64())
+    let _ = std.sys.Fs.read_at(fd, s.from + HEAD, s.len.to_u64(), mut out)?
+    if out.len() != s.len.to_u64() || std.hash.crc32c(out) != s.sum { fail std.Malformed { at: 0 } }
+    out
+}
+
+/// Replaces the log in one step with `records`. A crash leaves the old log or the new one, both whole.
+priv fn replace_log(folder: str, next: u64, records: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.with_capacity(FILE_HEAD)
+    head.push_str(MAGIC)
+    head.push_u64_le(next)
+    let sum = std.hash.crc32c(head)
+    head.push_u32_le(sum)
+    head.push_u32_le(0)
+    let fresh = std.path.join(folder, "log.new")
+    std.sys.Fs.remove_tree(fresh)?
+    write_private(fresh, [head.view_of(), records], .Stable)?
+    std.sys.Fs.rename(fresh, log_path(folder))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+/// Writes a new file and waits until it is on the disk.
+priv fn write_private(path: str, chunks: [[u8]], how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_private(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for c in chunks { std.sys.Fs.write_all(fd, c)? }
+    std.sys.Fs.sync(fd, how)?
+}

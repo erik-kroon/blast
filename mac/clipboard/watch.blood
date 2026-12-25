@@ -1,0 +1,82 @@
+/// Noticing copies. macOS tells nobody when something is copied, so blast compares the change counter twice
+/// a second, and reads the clipboard only after the counter moved.
+namespace blast.mac.clipboard
+
+/// How long to wait between looks, and how much later macOS may wake blast to save power. A run loop's timer
+/// that calls `look` should use the same two.
+pub const EVERY_MS: u64 = 500
+pub const SLACK_MS: u64 = 100
+
+/// A kernel event, as `kevent64` takes it.
+@derive(Copy) @repr(C)
+priv struct Wake { id: u64, kind: i16, what: u16, unit: u32, after: i64, tag: u64, spare: u64, slack: u64 }
+
+@target(os: "macos")
+pub shareable extern service Naps {
+    fn queue() -> i32 = "kqueue"
+    fn wait(queue: i32, wake: Wake, count: i32, mut woken: Wake, room: i32, flags: u32, limit: Option<blast.mac.base.Ref>) -> i32 = "kevent64"
+    fn close(queue: i32) -> i32 = "close"
+}
+
+/// Watches one clipboard. Keep it on one worker.
+pub struct Watch {
+    /// The ids of apps whose copies are never kept.
+    pub excluded: Vec<str> = []
+    /// A bigger copy is not kept.
+    pub most: u64 = 100_000_000
+    priv board: Board
+    priv count: i64
+    /// The app in front at the last look.
+    priv front: blast.clips.App
+}
+
+pub enum Seen {
+    /// Nothing was copied since the last look.
+    Same
+    /// Something was copied that blast doesn't keep.
+    Skipped(Why)
+    New(blast.clips.Copied)
+}
+
+/// Starts from what is on the clipboard now, which was there before anyone watched and isn't read.
+pub fn Watch.new(board: Board, excluded: Vec<str>) -> Watch needs { blast.mac.base.Cf, Pb } {
+    Watch { excluded: excluded.clone(), board, count: board.count(), front: front_app() }
+}
+
+/// Waits about half a second and looks. Call it over and over on a worker, and check in between whether to stop.
+pub fn next(mut w: Watch) -> Seen needs { blast.mac.base.Cf, Pb, Pics, Naps } {
+    nap(EVERY_MS, SLACK_MS)
+    look(mut w)
+}
+
+/// Looks once, without waiting.
+pub fn look(mut w: Watch) -> Seen needs { blast.mac.base.Cf, Pb, Pics } { look_with(mut w, front_app()) }
+
+/// The same, with the app that is in front given.
+priv fn look_with(mut w: Watch, front: blast.clips.App) -> Seen needs { blast.mac.base.Cf, Pb, Pics } {
+    let before = std.mem.replace(mut w.front, front.clone())
+    let count = w.board.count()
+    if count == w.count { return .Same }
+    w.count = count
+    // An app may have come to the front since the copy, so either one could have made it.
+    if w.excluded.contains(front.id) || w.excluded.contains(before.id) { return .Skipped(.Excluded) }
+    if w.board.access() is .Asks | .Denied { return .Skipped(.NoAccess) }
+    // A person copies and then changes apps far more often than the other way round.
+    match move w.board.read(if before.id.is_empty() { front } else { before }, w.most) {
+        .Ok(copied) => .New(move copied)
+        .Err(why) => {
+            if why is .Changed { w.count -= 1 }
+            .Skipped(why)
+        }
+    }
+}
+
+/// Sleeps for `ms`, and up to `slack` longer when that lets macOS wake up once for several programs.
+priv fn nap(ms: u64, slack: u64) needs { Naps } {
+    let queue = Naps.queue()
+    // `EVFILT_TIMER`, `EV_ADD | EV_ONESHOT`, and `NOTE_USECONDS | NOTE_LEEWAY`.
+    let wake = Wake { id: 1, kind: -7, what: 0x11, unit: 0x12, after: (ms * 1000).to_i64(), tag: 0, spare: 0, slack: slack * 1000 }
+    let woken = wake
+    let _ = Naps.wait(queue, wake, 1, mut woken, 1, 0, .None)
+    let _ = Naps.close(queue)
+}

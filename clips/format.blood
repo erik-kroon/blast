@@ -1,0 +1,174 @@
+/// The format tools: one function for each `format.` command. Each gives new text or says why it can't.
+namespace blast.clips
+
+/// Why a text can't be formatted, in words for the person.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// Does the command called `id`, such as `format.json-pretty`, to `text`. `format.uuid` ignores the text.
+pub fn format(id: str, text: str) -> str needs { std.sys.Random } fails { Refused } {
+    match id {
+        "format.json-pretty" => json_pretty(text)?
+        "format.json-compact" => json_compact(text)?
+        "format.upper" => upper(text)
+        "format.lower" => lower(text)
+        "format.title" => title(text)
+        "format.camel" => camel(text)
+        "format.pascal" => pascal(text)
+        "format.snake" => snake(text)
+        "format.kebab" => kebab(text)
+        "format.base64-encode" => base64_encode(text)
+        "format.base64-decode" => base64_decode(text)?
+        "format.url-encode" => url_encode(text)
+        "format.url-decode" => url_decode(text)?
+        "format.uuid" => {
+            let random = std.sys.Random.bytes(16) ?? fail Refused { why: "macOS gave no random numbers." }
+            uuid(random)
+        }
+        _ => fail Refused { why: "blast has no format tool called $id." }
+    }
+}
+
+/// Indented by two spaces. Keys keep their order, and numbers and text keep their exact spelling.
+pub fn json_pretty(text: str) -> str fails { Refused } {
+    let raw: view str = without_mark(text)
+    try { std.json.format_pretty(raw)? } catch { b => fail Refused { why: json_trouble(raw, b) } }
+}
+
+/// On one line, with no spaces outside text. Keys keep their order, and numbers and text their spelling.
+pub fn json_compact(text: str) -> str fails { Refused } {
+    // Only sound JSON comes back from this, so what is left is to drop the spaces between tokens.
+    let sound = json_pretty(text)?
+    let from: [u8] = sound
+    let out = std.bytes.Bytes.with_capacity(from.len())
+    let (quoted, escaped) = (false, false)
+    for c in from {
+        if !quoted && (c == ' ' || c == '\n') { continue }
+        out.push_byte(c)
+        if escaped { escaped = false } else if quoted && c == '\\' { escaped = true } else if c == '"' { quoted = !quoted }
+    }
+    out.into_str_lossy()
+}
+
+/// Some programs put an invisible mark before the text.
+priv fn without_mark(text: str) -> view str { if text.starts_with("\u{feff}") { text[3..] } else { text[0..] } }
+
+/// Says where the JSON goes wrong and what is wrong there.
+priv fn json_trouble(raw: str, b: std.json.Bad) -> str {
+    if is_blank(raw) { return "There is no JSON here, only empty text." }
+    let bytes: [u8] = raw
+    let at = std.num.min(b.offset(), bytes.len())
+    let word = word_at(raw, at)
+    // The last thing before it that isn't a space.
+    let back = at
+    while back > 0 && std.text.is_ascii_space(bytes[back - 1]) { back -= 1 }
+    let after_comma = back > 0 && bytes[back - 1] == ','
+    let (place, what): (u64, str) = match word {
+        "" => (at, "the text ends before the JSON is complete")
+        "\"" if b.expected is "str" | "a JSON value" => broken_text(raw, at)
+        "}" | "]" if after_comma => (back - 1, "a comma comes before “$word” with nothing after it")
+        "'" => (at, "text needs double quotes, not single ones")
+        "“" | "”" => (at, "text needs straight quotes, not curly ones")
+        "/" | "#" => (at, "JSON can't hold comments")
+        _ => (at, match b.expected {
+            "str" => "a key in double quotes should be here, not “$word”"
+            "`:`" => "a colon should be here, not “$word”"
+            "`,` or `}`" | "`,` or `]`" => "a comma or a closing bracket should be here, not “$word”"
+            "a JSON value" => if word is "," | "}" | "]" | ":" { "a value should be here, not “$word”" } else { "“$word” isn't a JSON value" }
+            "the end of the input" => "the JSON is already complete, but “$word” follows it"
+            _ => "the JSON should have ${b.expected} here"
+        })
+    }
+    "${spot(raw, place)}: $what."
+}
+
+/// What stops the text that opens at `at`.
+priv fn broken_text(raw: str, at: u64) -> (u64, str) {
+    let bytes: [u8] = raw
+    let i = at + 1
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '\n' || c == '\r' { return (at, "the text that starts here has no closing quote on its line") }
+        if c < ' ' { return (i, "a tab or control character inside text has to be written as an escape, such as \\t") }
+        if c != '\\' { i += 1; continue }
+        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        let hex: u64 = 0
+        while next == 'u' && hex < 4 && i + 2 + hex < bytes.len() && std.text.is_ascii_hexdigit(bytes[i + 2 + hex]) { hex += 1 }
+        if next == 'u' && hex < 4 { return (i, "\\u needs four hex digits after it") }
+        if !(next is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') { return (i, "a backslash can't come before “${word_at(raw, i + 1)}” in JSON text") }
+        i += 2
+    }
+    (at, "the text that starts here has no closing quote")
+}
+
+/// The mark at `at`, or the word that starts there when it is one, cut short. Nothing at the end.
+priv fn word_at(raw: str, at: u64) -> str {
+    if at >= raw.len() { return "" }
+    let end = std.text.next_grapheme(raw, at)
+    if std.text.is_ascii_alnum(raw.byte(at)) || raw.byte(at) is '-' | '+' | '.' {
+        while end < raw.len() && end < at + 20 && (std.text.is_ascii_alnum(raw.byte(end)) || raw.byte(end) is '-' | '+' | '.' | '_') { end += 1 }
+    }
+    raw[at..end].clone()
+}
+
+/// A place in `text` as a person counts: `Line 3, column 7`.
+priv fn spot(text: str, at: u64) -> str {
+    let (line, column): (u64, u64) = (1, 1)
+    for c in text[..at].chars() { if c == '\n' { line += 1; column = 1 } else { column += 1 } }
+    "Line $line, column $column"
+}
+
+pub fn base64_encode(text: str) -> str { std.enc.base64_str(text, .Standard) }
+
+/// Takes either Base64 alphabet, with or without its `=` at the end, and broken over lines.
+pub fn base64_decode(text: str) -> str fails { Refused } {
+    let packed: Vec<u8> = Vec.with_capacity(text.len())
+    let (web, padded) = (false, false)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_space(c) { continue }
+        if c == '=' { padded = true; continue }
+        if !std.text.is_ascii_alnum(c) && !(c is '+' | '/' | '-' | '_') {
+            let at = text.floor_char_boundary(i)
+            fail Refused { why: "${spot(text, at)}: “${word_at(text, at)}” is never part of Base64." }
+        }
+        if padded { fail Refused { why: "${spot(text, i)}: Base64 can't go on after its closing “=”." } }
+        web = web || c is '-' | '_'
+        packed.push(c)
+    }
+    if packed.is_empty() { fail Refused { why: "There is no Base64 here, only empty text." } }
+    if packed.len() % 4 == 1 { fail Refused { why: "This Base64 is cut short: its last character stands alone." } }
+    let bytes = try { std.enc.base64_decode_vec_with(packed, if web { .UrlNoPad } else { .StandardNoPad }, .Lenient)? } catch {
+        std.Malformed { .. } => fail Refused { why: "This mixes the two Base64 alphabets: “+” and “/” with “-” and “_”." }
+    }
+    std.text.from_utf8(bytes) ?? fail Refused { why: "This is Base64, but the ${bytes.len()} bytes in it aren't text." }
+}
+
+/// Escapes everything that has a meaning in an address, so the text can be one part of it.
+pub fn url_encode(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// A `+` stays a `+`: only a form means a space by it.
+pub fn url_decode(text: str) -> str fails { Refused } {
+    let bytes = try { std.enc.percent_decode_bytes(text)? } catch {
+        std.Malformed { .. } => {
+            let at: u64 = 0
+            while at < text.len() {
+                if text.byte(at) == '%' && !(at + 2 < text.len() && std.text.is_ascii_hexdigit(text.byte(at + 1)) && std.text.is_ascii_hexdigit(text.byte(at + 2))) { break }
+                at += 1
+            }
+            fail Refused { why: "${spot(text, at)}: “%” needs two hex digits after it." }
+        }
+    }
+    std.text.from_utf8(bytes) ?? fail Refused { why: "The escapes in this don't spell text." }
+}
+
+/// A random UUID (version 4) from 16 random bytes.
+pub fn uuid(random: [u8]) -> str {
+    let (hi, lo): (u64, u64) = (0, 0)
+    for i in 0..8u64 { hi = hi << 8 | random[i].to_u64(); lo = lo << 8 | random[i + 8].to_u64() }
+    std.Uuid { hi: hi & 0xffff_ffff_ffff_0fff | 0x4000, lo: lo & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000 }.text()
+}

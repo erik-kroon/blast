@@ -1,0 +1,79 @@
+/// Small pictures of big images. macOS reads every format, and only as much of the file as it needs.
+namespace blast.mac.clipboard
+
+@target(os: "macos")
+pub shareable extern service Pics {
+    fn source(data: blast.mac.base.Ref, options: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> = "CGImageSourceCreateWithData"
+    fn about(source: blast.mac.base.Ref, i: u64, options: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> = "CGImageSourceCopyPropertiesAtIndex"
+    fn small(source: blast.mac.base.Ref, i: u64, options: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGImageSourceCreateThumbnailAtIndex"
+    fn width(image: blast.mac.base.Ref) -> u64 = "CGImageGetWidth"
+    fn height(image: blast.mac.base.Ref) -> u64 = "CGImageGetHeight"
+    fn space(name: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGColorSpaceCreateWithName"
+    fn canvas(memory: blast.mac.base.Ref, w: u64, h: u64, bits: u64, row: u64, space: blast.mac.base.Ref, layout: u32) -> Option<blast.mac.base.Ref> = "CGBitmapContextCreate"
+    fn draw(canvas: blast.mac.base.Ref, move to: blast.mac.base.Rect, image: blast.mac.base.Ref) = "CGContextDrawImage"
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> blast.mac.base.Ref
+    @objc("dictionary") fn dictionary(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("setObject:forKey:") fn put(d: blast.mac.base.Ref, value: blast.mac.base.Ref, key: blast.mac.base.Ref)
+    @objc("objectForKey:") fn value(d: blast.mac.base.Ref, key: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("NSNumber") fn number_class() -> blast.mac.base.Ref
+    @objc("numberWithLongLong:") fn number(c: blast.mac.base.Ref, n: i64) -> blast.mac.base.Ref
+    @objc("longLongValue") fn whole(n: blast.mac.base.Ref) -> i64
+}
+
+/// `kCGImageAlphaPremultipliedFirst` in little-endian order: blue, green, red, alpha.
+priv const BGRA: u32 = 2 | 2 << 12
+
+/// An image's size, and a picture of it with no side over `most` pixels: for a preview of a stored image.
+/// Nothing when the bytes aren't an image that macOS can read.
+pub fn picture_of(image: [u8], most: u64) -> Option<blast.clips.Picture> needs { blast.mac.base.Cf, Pb, Pics } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let data = Pb.new_data(.None, image)
+    defer blast.mac.base.Cf.release(data)
+    picture_in(data, most)
+}
+
+priv fn picture_in(data: blast.mac.base.Ref, most: u64) -> Option<blast.clips.Picture> needs { blast.mac.base.Cf, Pics } {
+    let .Some(source) = Pics.source(data, .None) else { return .None }
+    defer blast.mac.base.Cf.release(source)
+    let .Some(about) = Pics.about(source, 0, .None) else { return .None }
+    defer blast.mac.base.Cf.release(about)
+    let (w, h) = (number_in(about, "PixelWidth"), number_in(about, "PixelHeight"))
+    // From 5 on, the camera was held sideways.
+    let turned = number_in(about, "Orientation") >= 5
+    .Some(blast.clips.Picture { w: if turned { h } else { w }, h: if turned { w } else { h }, thumb: thumb_in(source, most) })
+}
+
+priv fn thumb_in(source: blast.mac.base.Ref, most: u64) -> Option<blast.clips.Thumb> needs { blast.mac.base.Cf, Pics } {
+    let options = Pics.dictionary(Pics.dictionary_class())
+    for (name, n) in [
+        ("kCGImageSourceCreateThumbnailFromImageAlways", 1i64)
+        ("kCGImageSourceCreateThumbnailWithTransform", 1)
+        ("kCGImageSourceThumbnailMaxPixelSize", most.to_i64())
+    ] {
+        let .Some(key) = blast.mac.base.string(name) else { continue }
+        Pics.put(options, Pics.number(Pics.number_class(), n), key)
+        blast.mac.base.Cf.release(key)
+    }
+    let .Some(image) = Pics.small(source, 0, options) else { return .None }
+    defer blast.mac.base.Cf.release(image)
+    let (w, h) = (Pics.width(image), Pics.height(image))
+    let .Some(name) = blast.mac.base.string("kCGColorSpaceSRGB") else { return .None }
+    defer blast.mac.base.Cf.release(name)
+    let .Some(space) = Pics.space(name) else { return .None }
+    defer blast.mac.base.Cf.release(space)
+    let memory = blast.mac.base.Cf.calloc(w * h, 4)
+    defer blast.mac.base.Cf.free(memory)
+    let .Some(canvas) = Pics.canvas(memory, w, h, 8, w * 4, space, BGRA) else { return .None }
+    defer blast.mac.base.Cf.release(canvas)
+    Pics.draw(canvas, blast.mac.base.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, image)
+    let out = std.bytes.Bytes.zeroed(w * h * 4)
+    let _ = blast.mac.base.Cf.get(mut out.slice_mut(0, w * h * 4), memory, w * h * 4)
+    .Some(blast.clips.Thumb { w: w.to_u32(), h: h.to_u32(), bgra: out.into_vec() })
+}
+
+priv fn number_in(d: blast.mac.base.Ref, name: str) -> u32 needs { blast.mac.base.Cf, Pics } {
+    let .Some(key) = blast.mac.base.string(name) else { return 0 }
+    defer blast.mac.base.Cf.release(key)
+    match Pics.value(d, key) { .Some(n) => Pics.whole(n).to_u32(), .None => 0 }
+}

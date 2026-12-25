@@ -1,0 +1,402 @@
+/// Checks and measurements that need the real clipboard service or a release build. Build it and run it
+/// outside any sandbox. The last two lines need no clipboard, and run anywhere:
+///
+///     blood build blast.mac.clipboard.main -o build/clips-live
+///     build/clips-live kinds
+///     build/clips-live make FOLDER && build/clips-live check FOLDER
+///     build/clips-live idle SECONDS & build/clips-live idle-own SECONDS & wait
+///     build/clips-live fill FOLDER & build/clips-live fill-long OTHER & wait
+///     build/clips-live search FOLDER && build/clips-live search OTHER
+///
+/// Every clipboard here is a new one that no app looks at. Only `idle-own` touches the person's own, and
+/// it reads nothing there but the change counter.
+namespace blast.mac.clipboard
+
+@target(os: "macos")
+pub shareable extern service Bench {
+    fn cpu(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn own_id() -> i32 = "getpid"
+    fn give_back(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief"
+    fn usage(id: i32, version: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage"
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: blast.mac.base.Ref, r: f64, g: f64, b: f64, a: f64) -> blast.mac.base.Ref
+    @objc("fileReferenceURL") fn by_number(u: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    provide { blast.mac.base.Cf, Pb, Pics, Naps, KeySys, Bench } { run(std.os.args())? }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, blast.mac.base.Cf, Pb, Pics, Naps, KeySys, Bench } fails { std.sys.IoError } {
+    let name: str = if args.is_empty() { "" } else { args[0].clone() }
+    let rest: str = if args.len() > 1 { args[1].clone() } else { "" }
+    // These need only the disk, so they run in a sandbox as well.
+    match name {
+        "fill" | "fill-long" => { let _ = history(rest, 10_000, name == "fill-long")?; return 0 }
+        "search" => return if search(rest)? == 0 { 0 } else { 1 }
+        _ => {}
+    }
+    let .Some(board) = Board.unique() else { std.sys.Stdio.eprintln("The clipboard service can't be reached. Is this in a sandbox?"); return 1 }
+    defer board.discard()
+    let failed: u64 = match name {
+        "kinds" => kinds(board)?
+        "make" => make(board, rest)?
+        "check" => check(board, rest)?
+        "idle" => idle(board, .None, std.num.parse_u64(rest) ?? 60)?
+        "idle-own" => idle(board, .Some(Board.general()), std.num.parse_u64(rest) ?? 60)?
+        _ => { std.sys.Stdio.eprintln("Say kinds, make FOLDER, check FOLDER, idle SECONDS, idle-own SECONDS, fill FOLDER, fill-long FOLDER or search FOLDER."); return 2 }
+    }
+    if failed == 0 { 0 } else { say("$failed failed")?; 1 }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// `runs` times in nanoseconds, as a median, a 99th percentile and a worst.
+priv fn spread(mut runs: Vec<u64>) -> str {
+    runs.sort()
+    "median ${micros(runs[runs.len() / 2])}, p99 ${micros(runs[runs.len() * 99 / 100])}, worst ${micros(runs[runs.len() - 1])}, ${runs.len()} runs"
+}
+priv fn micros(ns: u64) -> str { "${ns / 1000}.${ns / 100 % 10} µs" }
+
+priv const WORDS: [str; 40] = [
+    "the", "invoice", "for", "meeting", "server", "https", "error", "function", "return", "customer", "please", "find", "attached", "project"
+    "deadline", "let", "const", "Källa", "README", "docker", "compose", "up", "select", "from", "where", "order", "number", "address", "street"
+    "Stockholm", "schema", "migration", "token", "review", "branch", "commit", "launch", "window", "panel", "clipboard"
+]
+
+priv fn prose(mut r: std.rand.Rng, words: u64) -> str {
+    let out = ""
+    for i in 0..words {
+        if i > 0 { out.push(if r.below(12) == 0 { "\n" } else { " " }) }
+        out.push(WORDS[r.below(40)])
+        if r.below(6) == 0 { out.push_u64(r.below(100_000)) }
+    }
+    out
+}
+
+/// A history like a real one: mostly short texts, some links and files, and one text in twenty that is long.
+/// With `longest`, every text fills all that a search looks through.
+priv fn history(folder: str, items: u64, longest: bool) -> blast.clips.Store needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let r = std.rand.seeded(7)
+    let i: u64 = 0
+    let s = blast.clips.open(folder, blast.clips.Limits {}, 0)?
+    while s.items.len() < items {
+        i += 1
+        let pick = r.below(20)
+        let text = if longest { prose(mut r, 400) } else if pick < 13 { prose(mut r, 1 + r.below(30)) } else if pick == 13 { prose(mut r, 400) } else { "" }
+        let c = blast.clips.Copied.of(text)
+        if text.is_empty() {
+            let name = prose(mut r, 3).replace(" ", "-").replace("\n", "-")
+            c = if pick < 17 { blast.clips.Copied.of("https://example.com/$name?id=$i") } else {
+                blast.clips.Copied { pieces: [[blast.clips.Part { form: .File, bytes: blast.clips.address_of("/Users/someone/Documents/$name-$i.pdf") }]] }
+            }
+        }
+        c.app = blast.clips.App { id: "com.example.app${r.below(12)}", name: "App" }
+        let .Some(fresh) = blast.clips.stow(folder, move c, i.to_i64())? else { continue }
+        let _ = s.add(move fresh)?
+    }
+    s
+}
+
+/// Opens a filled history, and times searches in it as a person types them, letter by letter.
+priv fn search(folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Bench } fails { std.sys.IoError } {
+    let (started, bare) = (std.sys.Clock.now(), memory())
+    let s = blast.clips.open(folder, blast.clips.Limits {}, 10_000)?
+    let opening = std.sys.Clock.now() - started
+    say("${s.items.len()} items, log ${std.sys.Fs.stat("$folder/log")?.len / 1000} kB, opened in ${opening / 1_000_000} ms, taking ${memory() - bare} kB of memory")?
+    let _ = Bench.give_back(0, 0)
+    say("  after giving freed memory back: ${memory() - bare} kB")?
+    // A count that reads the disk and shares no code with the search.
+    let slow: u64 = 0
+    for i in 0..s.items.len() {
+        let t = std.text.lower(s.text(i) ?? "")
+        if t[..t.floor_char_boundary(std.num.min(t.len(), blast.clips.SEARCHED))].contains("invoice") { slow += 1 }
+    }
+    let quick = s.search(blast.clips.Ask { text: "invoice", most: 1_000_000 }).len()
+    say("  “invoice” is in $quick items, and a slow count from the disk says $slow")?
+    let queries: Vec<str> = [
+        "", "e", "i", "in", "inv", "invoice", "invoice cust", "invoice customer deadline", "källa", "readme", "zzzz", "q", "the", "https", "annual"
+        "docker compose up", "stockholm 12", "9", "server error where", "nothing like this at all"
+    ]
+    for round in 1..=5u64 {
+        let (runs, work): (Vec<u64>, Vec<u64>) = ([], [])
+        let (slowest, which): (u64, str) = (0, "")
+        for _ in 0..200u64 {
+            for q in queries {
+                let (worked, from) = (Bench.cpu(16), std.sys.Clock.now())
+                let hits = s.search(blast.clips.Ask { text: q.clone() })
+                let took = std.sys.Clock.now() - from
+                work.push(Bench.cpu(16) - worked)
+                if hits.len().black_box() > 500 { return 1 }
+                runs.push(took)
+                if took > slowest { slowest = took; which = q.clone() }
+            }
+        }
+        say("  round $round: ${spread(mut runs)}; slowest “$which”. CPU alone: ${spread(mut work)}")?
+    }
+    let adds: Vec<u64> = []
+    for n in 0..500i64 {
+        let .Some(fresh) = blast.clips.stow(folder, blast.clips.Copied.of("a new copy, number $n"), 20_000 + n)? else { continue }
+        let from = std.sys.Clock.now()
+        let _ = s.add(move fresh)?
+        adds.push(std.sys.Clock.now() - from)
+    }
+    say("  add a copy to this full history: ${spread(mut adds)}")?
+    if quick == slow { 0 } else { 1 }
+}
+
+/// This process's memory in kB, as Activity Monitor counts it. `proc_pid_rusage` puts it tenth.
+priv fn memory() -> u64 needs { Bench } {
+    let out: Vec<u64> = []
+    for _ in 0..12u64 { out.push(0) }
+    let _ = Bench.usage(Bench.own_id(), 0, mut out.items.slice_mut(0, 12))
+    out[9] / 1000
+}
+
+/// The parts on a clipboard, read back with no help from `Board.read`.
+priv fn pieces_on(b: Board) -> Vec<Vec<blast.clips.Part>> needs { blast.mac.base.Cf, Pb } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let out: Vec<Vec<blast.clips.Part>> = []
+    let .Some(items) = Pb.items(b.ref) else { return out }
+    for i in 0..Pb.count(items) {
+        let parts: Vec<blast.clips.Part> = []
+        for t in types_of(Pb.at(items, i)) {
+            let .Some(f) = blast.clips.form_of(t) else { continue }
+            if data_of(Pb.at(items, i), f) is .Some(d) { parts.push(blast.clips.Part { form: f, bytes: bytes_of(d) }) }
+        }
+        out.push(move parts)
+    }
+    out
+}
+
+/// Whether two lists of pieces hold the same parts. macOS may offer the forms in another order.
+priv fn alike(a: Vec<Vec<blast.clips.Part>>, b: Vec<Vec<blast.clips.Part>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for p in a[i] { if !b[i].contains(p) { return false } }
+    }
+    true
+}
+
+priv fn part(form: blast.clips.Form, text: str) -> blast.clips.Part { blast.clips.Part { form, bytes: std.bytes.of_str(text) } }
+
+/// A PNG of colored noise. The noise keeps it from packing small.
+priv fn png(seed: u64, w: u32, h: u32) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..h { raw.push_byte(0); for _ in 0..w * 3 { raw.push_byte(r.next().to_u8()) } }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_bytes(b"\x08\x02\x00\x00\x00")
+    push_chunk(mut out, "IHDR", head)
+    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    push_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+priv fn push_chunk(mut out: std.bytes.Bytes, name: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_str(name)
+    out.push_bytes(body)
+    let sum = std.hash.crc32(out.view_of()[from..])
+    out.push_u32_be(sum)
+}
+
+/// An uncompressed TIFF: a head, the pixels, and a list of eight facts about them.
+priv fn tiff(seed: u64, w: u32, h: u32) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
+    let size = w * h * 3
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"II*\x00")
+    out.push_u32_le(8 + size + size % 2)
+    for _ in 0..size + size % 2 { out.push_byte(r.next().to_u8()) }
+    out.push_u16_le(8)
+    // Width, height, bits, no compression, RGB, where the pixels are, three samples, and their size.
+    for (tag, n) in [(256u16, w), (257, h), (258, 8), (259, 1), (262, 2), (273, 8), (277, 3), (279, size)] {
+        out.push_u16_le(tag)
+        out.push_u16_le(4)
+        out.push_u32_le(1)
+        out.push_u32_le(n)
+    }
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+/// A color as another app puts it on a clipboard.
+priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast.clips.Part>> needs { blast.mac.base.Cf, Pb, Bench } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let list = Pb.array(Pb.array_class())
+    Pb.add(list, Bench.color(Pb.color_class(), red, green, blue, 1.0))
+    let _ = Pb.clear(b.ref)
+    let _ = Pb.write(b.ref, list)
+    pieces_on(b)
+}
+
+/// The `n`th of a hundred copies, eight kinds in turn, each with text of its own.
+priv fn sample(b: Board, n: u64) -> (blast.clips.Kind, Vec<Vec<blast.clips.Part>>) needs { blast.mac.base.Cf, Pb, Bench } {
+    match n % 8 {
+        0 => (.Text, [[part(.Text, "plain $n\r\n\tKälla ✓ 日本\u{0}after a null")]])
+        1 => (.Rich, [[part(.Text, "rich $n"), part(.Rtf, "{\\rtf1\\ansi {\\b rich $n}}"), part(.Html, "<b>rich $n</b>")]])
+        2 => (.Link, [[part(.Text, "https://example.com/$n?a=b#c")]])
+        3 => (.Link, [[part(.Url, "https://example.com/page/$n"), part(.UrlName, "Page number $n"), part(.Text, "https://example.com/page/$n")]])
+        4 => (.Files, [[part(.File, "file:///tmp/blast%20test/$n-$k.txt"), part(.Text, "$n-$k.txt")] for k in 0..1 + n % 3])
+        5 => (.Color, color_pieces(b, (n % 10).to_f64() / 10.0, 0.5, (n / 10).to_f64() / 10.0))
+        6 => (.Image, [[blast.clips.Part { form: .Png, bytes: png(n, 40 + n.to_u32(), 90) }]])
+        _ => (.Image, [[blast.clips.Part { form: .Tiff, bytes: tiff(n, 300, 200 + n.to_u32()) }]])
+    }
+}
+priv const COPIES: u64 = 100
+
+/// Copies a hundred things as other apps would, and keeps each one the way blast does.
+priv fn make(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+    let s = blast.clips.open(folder, blast.clips.Limits {}, 0)?
+    let app = blast.clips.App { id: "com.example.source", name: "Source" }
+    let failed: u64 = 0
+    let w = Watch.new(b, [])
+    let _ = look_with(mut w, app)
+    for n in 0..COPIES {
+        let (_, pieces) = sample(b, n)
+        try { put_on(b, pieces, [])? } catch { t => { say("copy $n: ${t.why()}")?; failed += 1; continue } }
+        match move look_with(mut w, app) {
+            .New(copied) => { if blast.clips.stow(folder, move copied, n.to_i64())? is .Some(fresh) { let _ = s.add(move fresh)? } else { failed += 1 } }
+            .Skipped(why) => { say("copy $n was skipped: ${why}")?; failed += 1 }
+            .Same => { say("copy $n wasn't noticed")?; failed += 1 }
+        }
+    }
+    say("kept ${s.items.len()} of $COPIES copies")?
+    failed
+}
+
+/// In a new process: finds all hundred, compares every byte, and writes each back to a clipboard.
+priv fn check(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+    let s = blast.clips.open(folder, blast.clips.Limits {}, 0)?
+    let (whole, back, failed): (u64, u64, u64) = (0, 0, 0)
+    for n in 0..COPIES {
+        let (kind, pieces) = sample(b, n)
+        let at = s.items.find_index { i => i.at == n.to_i64() }
+        let .Some(i) = at else { say("copy $n is missing")?; failed += 1; continue }
+        // It is found by searching, too.
+        let words: str = match n % 8 { 0 => "plain $n", 1 => "rich $n", 2 => "example.com/$n?a", 3 => "page number $n", 4 => "$n-0.txt", _ => "" }
+        let hit = false
+        for h in s.search(blast.clips.Ask { text: words, kind: .Some(kind), app: "com.example.source" }) { hit = hit || h.at.to_u64() == i }
+        let kept: Vec<Vec<blast.clips.Part>> = try { s.load(i)? } catch { blast.clips.Damaged { .. } => [], e => fail e }
+        if hit && s.items[i].kind == kind && alike(kept, pieces) { whole += 1 } else { say("copy $n (${kind.name()}) came back wrong")?; failed += 1 }
+        if kind == .Image && !kept.is_empty() {
+            let small = s.thumb(i) ?? .None
+            let large = picture_of(kept[0][0].bytes, 1000)
+            // The stored thumbnail, the stored size and the image itself have to agree.
+            let agree = small is .Some(t) && large is .Some(p) && std.num.max(t.w, t.h) == 64 && (p.w, p.h) == s.items[i].shape
+            if !agree { say("copy $n has the wrong thumbnail or size")?; failed += 1 }
+        }
+        try { b.write(kept)? } catch { t => say("copy $n: ${t.why()}")? }
+        if alike(pieces_on(b), pieces) { back += 1 } else { say("copy $n changed when it was written back")?; failed += 1 }
+    }
+    say("after a restart: $whole of $COPIES found with every byte, and $back of $COPIES the same when written back")?
+    failed
+}
+
+/// Each rule about what is read and what is left alone, on the real clipboard service.
+priv fn kinds(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, KeySys, Bench } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let app = blast.clips.App { id: "com.example.source", name: "Source" }
+    let w = Watch.new(b, ["com.example.vault"])
+    let _ = look_with(mut w, app)
+    let secret: Vec<Vec<blast.clips.Part>> = [[part(.Text, "swordfish")]]
+    let cases: Vec<(str, str, blast.clips.App, str)> = [
+        ("a password", "org.nspasteboard.ConcealedType", app.clone(), "Concealed")
+        ("a passing copy", "org.nspasteboard.TransientType", app.clone(), "Transient")
+        ("a generated copy", "org.nspasteboard.AutoGeneratedType", app.clone(), "Generated")
+        ("blast's own copy", OWN, app.clone(), "Own")
+        ("a copy from an excluded app", "", blast.clips.App { id: "com.example.vault", name: "Vault" }, "Excluded")
+        ("a copy made just before leaving an excluded app", "", app.clone(), "Excluded")
+        ("a usual copy", "", app.clone(), "new")
+    ]
+    for (what, mark, front, want) in cases {
+        try { put_on(b, secret, if mark.is_empty() { [] } else { [mark.clone()] })? } catch { t => say(t.why())? }
+        let got: str = match look_with(mut w, front) { .New(c) => if c.app == app { "new" } else { "new, but from ${c.app.name}" }, .Skipped(why) => "$why", .Same => "same" }
+        if !got.ends_with(want) { failed += 1 }
+        say("$what: $got")?
+    }
+    let again: str = match look_with(mut w, app) { .Same => "same", _ => "changed" }
+    say("nothing new: $again")?
+    if again != "same" { failed += 1 }
+    try { put_on(b, [[part(.Text, "from another Mac")]], [REMOTE])? } catch { t => say(t.why())? }
+    let remote: str = match b.read(app, 1000) { .Ok(c) => c.app.name.clone(), .Err(why) => "$why" }
+    say("a copy from the person's phone: $remote")?
+    if remote != "Another device" { failed += 1 }
+    try { put_on(b, [[part(.Text, "more than ten bytes")]], [])? } catch { t => say(t.why())? }
+    let big: str = match b.read(app, 10) { .Ok(_) => "read", .Err(why) => "$why" }
+    say("a copy over the limit: $big")?
+    if !big.ends_with("TooBig") { failed += 1 }
+    failed += file_by_number(b)?
+    let (_, orange) = (0u64, color_pieces(b, 1.0, 0.5, 0.0))
+    let color: str = match b.read(app, 10_000) { .Ok(c) => blast.clips.hex_of(c.color ?? 0), .Err(why) => "$why" }
+    say("a copied color, in ${orange.len()} piece: $color")?
+    if color != "#FF8000" { failed += 1 }
+    try { b.write_text("one")?; b.write_text("two")? } catch { t => say(t.why())? }
+    let mine = b.text()
+    say("blast's own text can be formatted again: ${mine == .Some("two")}")?
+    if mine != .Some("two") { failed += 1 }
+    say("macOS says about reading this clipboard: ${b.access()}")?
+    let v = code_typing('v') ?? USUAL_V
+    say("a paste would press: ${paste_presses(v)}")?
+    // With the permission this would press real keys, so it is only tried without.
+    if KeySys.trusted() != 0 { say("This program may press keys, so the refusal wasn't tried.")?; return failed }
+    let refusal = refused_paste()
+    say("a paste without the permission: $refusal")?
+    if !refusal.contains("Accessibility") { failed += 1 }
+    failed
+}
+
+priv fn refused_paste() -> str needs { blast.mac.base.Cf, KeySys } {
+    provide { Keys.Mac } { try { paste()?; "" } catch { t => t.why() } }
+}
+
+/// Finder names a copied file by a number. What blast keeps has to be its path.
+priv fn file_by_number(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+    let path = "${std.sys.Fs.resolve(std.sys.Env.var("TMPDIR") ?? "/tmp")?}/blast copy & test.txt"
+    std.sys.Fs.write(path, b"x")?
+    defer std.sys.Fs.remove_tree(path) ?? ()
+    let numbered = ""
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if blast.mac.base.string(std.text.from_utf8_lossy(blast.clips.address_of(path))) is .Some(text) {
+        if Pb.url(Pb.url_class(), text) is .Some(url) { if Bench.by_number(url) is .Some(r) { numbered = own(blast.mac.base.text_of(Pb.address(r))) } }
+        blast.mac.base.Cf.release(text)
+    }
+    try { put_on(b, [[part(.File, numbered)]], [])? } catch { t => say(t.why())? }
+    let paths: Vec<str> = match b.read(blast.clips.App {}, 10_000) { .Ok(c) => c.paths(), .Err(_) => [] }
+    let good = numbered.contains("/.file/id=") && paths == [path.clone()]
+    say("a file named by number (${numbered.contains("/.file/id=")}) is kept by its path: $good")?
+    if good { 0 } else { 1 }
+}
+
+/// Watches for `seconds` the way blast does, and gives the CPU time that this process used. On the
+/// person's `own` clipboard it reads only the counter and the front app, never a copy.
+priv fn idle(b: Board, person: Option<Board>, seconds: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics, Naps, Bench } fails { std.sys.IoError } {
+    if person is .Some(p) && p.count() == 0 { say("The person's clipboard can't be reached, so this would measure nothing.")?; return 1 }
+    let w = Watch.new(b, [])
+    let (looks, moved): (u64, u64) = (0, 0)
+    let costs: Vec<u64> = []
+    let before = Bench.cpu(12)
+    let from = std.sys.Clock.now()
+    while std.sys.Clock.now() - from < seconds * 1_000_000_000 {
+        nap(EVERY_MS, SLACK_MS)
+        let c = Bench.cpu(12)
+        if person is .Some(p) { let _ = front_app(); let _ = p.count() } else if !(look(mut w) is .Same) { moved += 1 }
+        costs.push(Bench.cpu(12) - c)
+        looks += 1
+    }
+    let (cpu, wall) = (Bench.cpu(12) - before, std.sys.Clock.now() - from)
+    let share = cpu.to_f64() * 100.0 / wall.to_f64()
+    let shown = ""
+    std.text.push_f64(mut shown, share, 5)
+    say("${if person is .Some(_) { "the person's clipboard, counter only" } else { "a private clipboard, the whole watcher" }}: $shown% of one core over ${wall / 1_000_000_000} s, $looks looks, ${micros(cpu / looks)} CPU each in all")?
+    say("  one look alone: ${spread(mut costs)}")?
+    if share > 0.02 || moved > 0 { 1 } else { 0 }
+}

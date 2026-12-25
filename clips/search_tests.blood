@@ -1,0 +1,137 @@
+/// What a search finds, and in what order.
+namespace blast.clips
+
+priv fn found(s: Store, ask: Ask) -> str {
+    let out: Vec<str> = []
+    for h in s.search(ask) { out.push(s.items[h.at.to_u64()].title.clone()) }
+    std.text.join(out, " | ")
+}
+
+/// A store in memory only, holding `copies` in order.
+priv fn holding(copies: Vec<Copied>) -> Store needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let s = open("/h", Limits {}, 0)?
+    for i in 0..copies.len() { let _ = put(mut s, copies[i].clone(), i.to_i64())? }
+    s
+}
+
+test "a search finds words in any order, in any case, the latest first" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = holding([Copied.of("Invoice for Källa"), Copied.of("nothing here"), Copied.of("källa\nsecond invoice"), Copied.of("invoices")])?
+        assert found(s, Ask {}) == "invoices | källa | nothing here | Invoice for Källa"
+        assert found(s, Ask { text: "invoice" }) == "invoices | källa | Invoice for Källa"
+        assert found(s, Ask { text: " KÄLLA  inv " }) == "källa | Invoice for Källa"
+        assert found(s, Ask { text: "invoice nothing" }) == ""
+    }
+}
+
+test "letters spread over a text are no match, but a file's name matches like other names" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let report = Copied { pieces: [[Part { form: .File, bytes: address_of("/Users/me/Work/annual-report.pdf") }]] }
+        let s = holding([Copied.of("all new reports"), report.clone()])?
+        assert found(s, Ask { text: "anrep" }) == "annual-report.pdf"
+        assert found(s, Ask { text: "report" }) == "annual-report.pdf | all new reports"
+        // Its folder finds it as well.
+        assert found(s, Ask { text: "work annual" }) == "annual-report.pdf"
+    }
+}
+
+test "a search can ask for one kind and one app" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let rich = Copied { pieces: [[Part { form: .Text, bytes: b"styled" }, Part { form: .Html, bytes: b"<i>styled</i>" }]] }
+        let s = holding([from("Mail", "one"), from("Notes", "https://a.b/one"), rich, image(1, 10), from("Mail", "#ff0000")])?
+        assert found(s, Ask { kind: .Some(.Text) }) == "styled | one"
+        assert found(s, Ask { kind: .Some(.Rich) }) == "styled"
+        assert found(s, Ask { kind: .Some(.Link) }) == "https://a.b/one"
+        assert found(s, Ask { kind: .Some(.Image) }) == "Image 640 × 480"
+        assert found(s, Ask { kind: .Some(.Color) }) == "#ff0000"
+        assert found(s, Ask { app: "com.Mail" }) == "#ff0000 | one"
+        assert found(s, Ask { text: "one", app: "com.Mail" }) == "one"
+        assert [a.name.clone() for a in s.apps()] == ["Mail", "Preview", "Notes"]
+    }
+}
+
+test "pinned items come first, and every match has a score" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = holding([Copied.of("old a"), Copied.of("mid a"), Copied.of("new a")])?
+        s.pin(1, true)?
+        assert found(s, Ask { text: "a" }) == "old a | new a | mid a"
+        for h in s.search(Ask { text: "a" }) { assert h.kind == blast.core.Kind.Clip && h.score > 0 }
+    }
+}
+
+test "a long text is found by its beginning" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let long = "start "
+        for _ in 0..1100u64 { long.push("é") }
+        long.push(" finish")
+        let s = holding([Copied.of(long)])?
+        assert s.search(Ask { text: "start" }).len() == 1
+        assert s.search(Ask { text: "finish" }).is_empty()
+        assert s.text(0)? == long
+    }
+}
+
+test "a row names its item for hotkeys and the command line" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = holding([from("Mail", "hello\nthere")])?
+        let r = s.row(0, 7_200_000)
+        assert r == blast.core.Row { kind: .Clip, key: "clip:1", title: "hello", detail: "Mail", side: "2h" }
+        assert id_of(r.key) == .Some(1u64)
+        assert id_of("app:1") is .None && id_of("clip:x") is .None
+        assert s.find(1) == .Some(0u64)
+    }
+    assert ago(-5) == "now" && ago(59_999) == "now" && ago(60_000) == "1m" && ago(86_400_000 * 3) == "3d"
+}
+
+test "the quick search agrees with a slow one" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let letters: Vec<str> = ["a", "b", "ä", "B", " ", "1", "-"]
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let texts: Vec<str> = []
+        for i in 0..40i64 {
+            let t = "x"
+            for _ in 0..r.below(12) { t.push(letters[r.below(7)]) }
+            if put(mut s, Copied.of(t), i)? > 0 { texts.push(t.clone()) }
+        }
+        for _ in 0..40u64 {
+            let q = ""
+            for _ in 0..1 + r.below(4) { q.push(letters[r.below(7)]) }
+            let want: Vec<str> = []
+            for back in 0..s.items.len() {
+                let t = std.text.lower(s.text(s.items.len() - 1 - back)?)
+                let all = true
+                for w in std.text.lower(q).split(" ") { if !w.is_empty() && !t.contains(w) { all = false } }
+                if all { want.push(s.items[s.items.len() - 1 - back].title.clone()) }
+            }
+            assert found(s, Ask { text: q.clone() }) == std.text.join(want, " | ")
+        }
+    }
+}
+
+test "a search reads the same items after moves, pins and removals" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = holding([Copied.of("n${i}x") for i in 0..12u64])?
+        s.raise(3, 100)?
+        s.forget(1)?
+        s.pin(5, true)?
+        s.forget(12)?
+        let _ = put(mut s, Copied.of("n6x"), 101)?
+        s.raise(5, 102)?
+        // This writes an old item at the end of the log, so the next open finds the log out of order.
+        s.pin(3, true)?
+        s.pin(8, true)?
+        let again = open("/h", Limits {}, 103)?
+        assert titles(again) == titles(s)
+        assert titles(s) == "n4x* | n6x | n2x* | n10x | n9x | n8x | n7x* | n5x | n3x | n1x"
+        for i in 0..12u64 {
+            let want: str = if i == 0 || i == 11 { "" } else { "n${i}x" }
+            assert found(s, Ask { text: "n${i}x" }) == want
+            assert found(again, Ask { text: "n${i}x" }) == want
+        }
+        assert found(s, Ask {}) == found(again, Ask {})
+        assert s.search(Ask { most: 3 }).len() == 3
+        // What a search reads is what the items say, with nothing left over.
+        assert s.index.text.len() == [i.title.len() for i in s.items].fold(0u64) { a, b => a + b }
+    }
+}
