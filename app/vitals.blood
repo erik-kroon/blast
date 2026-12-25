@@ -197,7 +197,7 @@ priv fn heat_text(celsius: f64, metric: bool) -> str { if metric { "${celsius.ro
 priv fn Blast.plain_line(b: Blast, v: blast.procs.Vital) -> str {
     let .Some(t) = b.mac.told else { return "" }
     match v {
-        .Cpu | .Memory => { let users = b.uses_most(v); if users.is_empty() { "" } else { "${users[0].0} uses most" } }
+        .Cpu | .Memory => { let users = b.uses_most(v); if users.is_empty() { "" } else if users[0].0 == THE_REST { "$THE_REST use most" } else { "${users[0].0} uses most" } }
         .Disk => match b.mac.space { .Some(s) => "${size_text(s.free)} free", .None => "" }
         .Network => match t.behind.link { .Some(l) => "${l.name}, ${l.address}", .None => "Not connected" }
         .Battery => match t.now.battery { .Some(p) => battery_line(p), .None => "" }
@@ -226,31 +226,35 @@ priv fn minutes_text(all: u64) -> str {
     if minutes == 0 { "$hours h" } else { "$hours h $minutes min" }
 }
 
-/// Said of all that runs in macOS's own name, whose parts it tells no program about.
-priv const MACOS_ITSELF: str = "macOS itself"
+/// What nobody can be named for. macOS lets blast see the person's own processes only, and one that starts and ends between two
+/// looks is never seen at all.
+priv const THE_REST: str = "macOS and others"
 
-/// Who uses most of it, most first, with how much of the whole. macOS lets blast see the person's own processes only. What
-/// those leave of the processor is macOS's own, and is said, because it is often the answer: a search index in the making, a
-/// backup.
+/// Who uses most of it, most first, with how much of the whole. Programs of one name are taken together: twelve compilers at
+/// once are one answer. What they all leave of the processor is said too, because it is often the answer: a search index in the
+/// making, a backup.
 priv fn Blast.work_out_users(b: Blast, v: blast.procs.Vital) -> Vec<(str, f64)> {
     let .Some(list) = b.procs.list else { return [] }
-    let order: blast.procs.Order = match v { .Memory => .Memory, .Disk => .Disk, _ => .Cpu }
-    let out: Vec<(str, f64)> = []
     let cores = match b.mac.told { .Some(t) => std.num.max(t.behind.cores, 1).to_f64(), .None => 1.0 }
-    for at in list.leads(order) {
-        if out.len() == 3 { break }
-        let p: view blast.procs.Process = list.all[at.to_u64()]
-        let much = match order { .Cpu => (p.whole.cpu ?? 0.0) / cores, .Memory => p.whole.memory.to_f64(), .Disk => p.whole.disk ?? 0.0, .Name => 0.0 }
-        if much > 0.0 { out.push((p.title(), much)) }
+    let (sums, known): (Map<str, f64>, f64) = (Map.new(), 0.0)
+    for p in list.all {
+        if p.helps is .Some(_) { continue }
+        let much = match v { .Memory => p.whole.memory.to_f64(), .Disk => p.whole.disk ?? 0.0, _ => (p.whole.cpu ?? 0.0) / cores }
+        if much <= 0.0 { continue }
+        known += much
+        let name = p.title()
+        let before = sums.lookup(name) ?? 0.0
+        sums.insert(name, before + much)
     }
-    if order == .Cpu && !out.is_empty() && b.mac.reading(.Cpu) is .Some(whole) {
-        let known: f64 = 0.0
-        for p in list.all { known += (p.cpu ?? 0.0) / cores }
-        out.push((MACOS_ITSELF.clone(), std.f64.max(whole - known, 0.0)))
-        out.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { .Equal } }
-    }
+    let out = sums.into_entries()
+    if v == .Cpu && !out.is_empty() && b.mac.reading(.Cpu) is .Some(whole) { out.push((THE_REST.clone(), std.f64.max(whole - known, 0.0))) }
+    out.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { x.0.cmp(y.0) } }
+    out.truncate(MOST_USERS)
     out
 }
+
+/// How many of them are worth keeping.
+priv const MOST_USERS: u64 = 3
 
 /// Those for `v`. What keeps the processor busy also empties the battery and warms the Mac.
 priv fn Blast.uses_most(b: Blast, v: blast.procs.Vital) -> Vec<(str, f64)> {
