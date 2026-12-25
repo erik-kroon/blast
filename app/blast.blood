@@ -32,6 +32,7 @@ pub struct Blast {
     priv unsaved: bool = false
 
     priv calculator: Option<blast.calc.Calculator> = .None
+    priv reckoned_at: i64 = 0
     priv money: Set<str>
     /// When rates were last downloaded and last asked for, in seconds since 1970.
     priv rates_at: u64 = 0
@@ -72,6 +73,8 @@ priv struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
 /// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
 /// from whatever the person does by then.
 priv const SOON: i64 = 3_000_000_000
+/// How old the calculator may be when blast opens: an hour.
+priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
@@ -201,6 +204,8 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(.Look { opening })
     b.jobs.push(.Front { opening })
     b.jobs.push(.Tabs(.List { turn: opening }))
+    // The person may have travelled: the calculator keeps the time zone it was built in.
+    if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
     if !b.news.is_empty() {
         b.said = std.text.join(b.news, " ")
         b.news = []
@@ -270,6 +275,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         }
         .Reckoned { calculator, at } => {
             b.calculator = .Some(calculator)
+            b.reckoned_at = b.now
             b.rates_at = at
             b.fetching = false
             b.catch_up()
@@ -332,7 +338,7 @@ priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move 
 /// Every command that has a row, and those that ask for something blast does not have yet.
 priv fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
-    if b.no_tabs is .Some(.NotAsked) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
+    if b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
     let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.commands.len())
     for c in b.commands {
@@ -341,6 +347,9 @@ priv fn Blast.list_commands(mut b: Blast) {
     }
     b.find.put(.Command, move entries)
 }
+
+/// Where the person can change which apps blast may control.
+pub const AUTOMATION: str = "pane:com.apple.settings.PrivacySecurity.extension?Privacy_Automation"
 
 pub const ALLOW_TABS: str = "allow.tabs"
 pub const ALLOW_WINDOWS: str = "allow.windows"
@@ -432,7 +441,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
             let line = match told.trouble.fix {
                 .Again => { b.press(told.line, told.verb); return true }
                 .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
-                .Automation => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Automation")
+                .Automation => b.line_for(AUTOMATION)
                 .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
             }
             b.press(line, blast.core.verbs(line.row.kind)[0])
@@ -453,8 +462,11 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
 
 /// Records a pick, unless it came from what the person had selected.
 priv fn Blast.learn(mut b: Blast, query: str, key: str) {
-    if b.picked() is .Some(l) && l.row.key == key && !l.learned { return }
-    b.find.history.learn(query, key, b.secs())
+    let line = b.line_picked(key)
+    if !line.learned { return }
+    // With nothing typed it counts as its name. As a pick for nothing it would jump to the top each time, and
+    // that list is ordered by use.
+    b.find.history.learn(if query.trim_view().is_empty() { line.row.title } else { query }, key, b.secs())
     b.save()
 }
 
