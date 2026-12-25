@@ -90,63 +90,60 @@ priv fn tight(title: str, move rows: Vec<blast.mac.settings.Row>) -> blast.mac.s
 priv fn press(id: str, title: str) -> blast.mac.settings.Control { .Press { id: id.clone(), title: title.clone() } }
 priv fn quiet(id: str, title: str, says: str) -> blast.mac.settings.Control { .Quiet { id: id.clone(), title: title.clone(), says: says.clone() } }
 
+/// What names the control of a setting: `set:windows.gap`.
+pub fn Definition.control(d: Definition) -> str { "set:${d.path()}" }
+
 /// A switch for a setting of the file.
-pub fn Blast.flag(b: Blast, table: str, name: str, title: str, detail: str) -> blast.mac.settings.Row {
-    row_of(title, detail, [.Switch { id: "set:$table.$name", on: b.settings.get(table, name) is .Flag(true), says: title.clone() }])
+pub fn Blast.flag(b: Blast, s: Setting, title: str, detail: str) -> blast.mac.settings.Row {
+    let d = s.definition()
+    row_of(title, detail, [.Switch { id: d.control(), on: d.holds.read(b.settings) is .Flag(true), says: title.clone() }])
 }
 
 /// What the choices for a setting are called, in the order in which they are offered.
-pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, str)> {
-    if table == "nothing" { let all = b.engines(); let now = b.settings.get(table, name); if !all.any({ o => o.0 == now }) { all.push((now.clone(), now.text())) }; return all }
-    if table == "return" && returns_for(name) is .Some(r) { return [(blast.toml.Value.Text(verb_word(d.0)), d.1.clone()) for d in r.does] }
-    let out: Vec<(blast.toml.Value, str)> = match "$table.$name" {
-        "look.appearance" => [(.Text("mac"), "Match Mac"), (.Text("dark"), "Dark"), (.Text("light"), "Light")]
-        "look.rows" => [(.Text("roomy"), "Roomy"), (.Text("compact"), "Compact")]
-        "look.icon" => [(blast.toml.Value.Text(n.id()), n.title()) for n in blast.icon.NAMES]
-        "look.row" => b.row_choices()
-        "look.settings" => [(.Text(w.0.clone()), w.2.clone()) for w in ROOM_LOOKS]
-        "look.row_strength" => [(.Text(w.0.clone()), w.2.clone()) for w in STRENGTHS]
-        "look.dots" => [(.Text(w.0.clone()), w.2.clone()) for w in DOTS]
-        "look.tiles" => [(.Text(w.0.clone()), w.2.clone()) for w in TILES]
-        "look.glass" => [(.Text(w.0.clone()), w.2.clone()) for w in GLASSES]
-        "opening.suggestions" => [(.Whole(3), "3"), (.Whole(5), "5"), (.Whole(8), "8"), (.Whole(12), "12")]
-        "processes.first" => [(.Text("cpu"), "Busiest first"), (.Text("memory"), "Most memory first")]
-        "calculator.currency" => b.currencies()
-        "calculator.units" => [(.Text(u.0.clone()), u.2.clone()) for u in UNITS_IN]
-        "search.positions" | "search.formats" => [(.Text("used"), "Those you use"), (.Text("all"), "All of them")]
-        "search.files" => [(.Whole(0), "Only behind Tab"), (.Whole(3), "Up to 3 among the results"), (.Whole(5), "Up to 5 among the results"), (.Whole(10), "Up to 10 among the results")]
-        // As one thinks of them, from short to tall.
-        "general.height" => [(.Text(HEIGHTS[i].0.clone()), HEIGHTS[i].2.clone()) for i in [1u64, 0, 2]]
-        "general.sits" => [(.Text(p.0.clone()), p.2.clone()) for p in PLACES_ON]
-        "general.opens_on" => [(.Text("pointer"), "Display with the pointer"), (.Text("main"), "Main display"), (.Text("front"), "Display with the front window")]
-        "general.keep_typed" => [(.Whole(0), "Clear it at once"), (.Whole(30), "30 seconds"), (.Whole(120), "2 minutes")]
-        "clipboard.days" => [(.Whole(30), "30 days"), (.Whole(7), "7 days"), (.Whole(90), "90 days"), (.Whole(365), "1 year")]
-        "clipboard.megabytes" => [(.Whole(500), "500 MB"), (.Whole(200), "200 MB"), (.Whole(2000), "2 GB")]
-        _ => {
-            // Any other setting with choices is a theme.
-            let names: Vec<(blast.toml.Value, str)> = []
-            for t in b.config.theme_names() { names.push((.Text(t.clone()), theme_title(t))) }
-            // One with a mistake is offered too, and says so. It cannot be picked.
-            if b.config.last is .Some(c) { for (t, _) in c.themes { if b.config.mistake_in(t) is .Some(_) { names.push((.Text(t.clone()), t.clone())) } } }
-            names
-        }
+pub fn Blast.choices(b: Blast, s: Setting) -> Vec<(blast.toml.Value, str)> { b.offered(s, s.definition()).0 }
+
+/// The choices for `s`, which `d` defines, and which of them it has now.
+pub fn Blast.offered(b: Blast, s: Setting, d: Definition) -> (Vec<(blast.toml.Value, str)>, u64) {
+    let (now, after) = (d.holds.read(b.settings), "")
+    let out: Vec<(blast.toml.Value, str)> = match d.holds {
+        // What the shapes are called depends on the theme, and the one that is the theme's own anyway is the theme's.
+        _ if s == .Row => { if b.settings.taste.row == b.own_row() { now = .Text("theme") }; b.row_choices() }
+        .One(words, _, _) | .Return(_, words) => [(blast.toml.Value.Text(w.0.clone()), w.1.clone()) for w in words]
+        .Whole { offers: .These(all, unit), .. } => { after = unit.clone(); [(blast.toml.Value.Whole(o.0), o.1.clone()) for o in all] }
+        .Theme(_, _) => b.theme_choices()
+        .Money(_, _) => b.currencies()
+        .Link(_, _) => b.engines()
+        // These have other controls.
+        .Flag(_, _) | .Asks(_) | .Whole { .. } | .Texts(_, _) | .Order(_, _, _) | .Rows(_, _) | .Keys(_) => []
     }
+    // As one thinks of them, from short to tall.
+    if s == .Height { out.swap(0, 1) }
     // The file can hold a value that the window does not offer.
-    let now = b.chosen(table, name)
-    if !out.any({ o => o.0 == now }) {
-        let n = if now is .Whole(w) { "$w" } else { now.text() }
-        out.push((now.clone(), match name { "keep_typed" => "$n seconds", "days" => "$n days", "megabytes" => "$n MB", _ => n }))
-    }
+    let at = out.find_index({ o => o.0 == now }) ?? out.len()
+    if at == out.len() { out.push((now.clone(), "${now.text()}$after")) }
+    (out, at)
+}
+
+/// The names of the themes. One with a mistake is offered too, and says so. It cannot be picked.
+priv fn Blast.theme_choices(b: Blast) -> Vec<(blast.toml.Value, str)> {
+    let out: Vec<(blast.toml.Value, str)> = [(.Text(t.clone()), theme_title(t)) for t in b.config.theme_names()]
+    if b.config.last is .Some(c) { for (t, _) in c.themes { if b.config.mistake_in(t) is .Some(_) { out.push((.Text(t.clone()), t.clone())) } } }
     out
 }
 
-pub fn Blast.choice(b: Blast, table: str, name: str, title: str, detail: str, segments: bool) -> blast.mac.settings.Row {
-    let all = b.choices(table, name)
-    let now = b.chosen(table, name)
-    let at = all.find_index({ o => o.0 == now }) ?? 0
-    let options = [o.1.clone() for o in all]
-    let id = "set:$table.$name"
+pub fn Blast.choice(b: Blast, s: Setting, title: str, detail: str, segments: bool) -> blast.mac.settings.Row {
+    let d = s.definition()
+    let (all, at) = b.offered(s, d)
+    let (id, options) = (d.control(), [o.1.clone() for o in all])
     row_of(title, detail, [if segments { .Segments { id, options, at, says: title.clone() } } else { .Choice { id, options, at, says: title.clone() } }])
+}
+
+/// A slider for a number, within what its definition offers.
+pub fn Blast.slider(b: Blast, s: Setting, title: str, detail: str) -> blast.mac.settings.Row {
+    let d = s.definition()
+    let .Whole { least, offers: .Slider { most, step }, get, .. } = d.holds else { return row_of(title, detail, []) }
+    let value = get(b.settings)
+    row_of(title, detail, [.Slider { id: d.control(), least: least.to_u64(), most: std.num.max(value, most), step, value, says: title.clone() }])
 }
 
 /// `⌃⌥←` as `⌃⌥ ←`, which is easier to read.
@@ -202,18 +199,18 @@ priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let more = b.opening_order()
     more.append_move(b.window_groups())
     more.push(b.measures_group())
-    more.push(group("Processes and ports", [b.choice("processes", "first", "In the list", "", true)]))
+    more.push(group("Processes and ports", [b.choice(.Busiest, "In the list", "", true)]))
     more.push(b.asks_group())
     b.with_more([
         group("", [row_of("", "", [.About { icon: b.settings.icon.id(), name: "blast", says: "Version $VERSION" }])])
         group("", [
             b.keys_row(OPEN, "Open blast", "Click, then press the keys you want.", false)
             row_of("Open at login", detail, [.Switch { id: "login", on: login is .On | .NeedsPerson, says: "Open at login" }])
-            b.flag("general", "menu_bar", "Show in the menu bar", "")
-            b.choice("general", "opens_on", "Opens on", "", false)
+            b.flag(.MenuBar, "Show in the menu bar", "")
+            b.choice(.OpensOn, "Opens on", "", false)
         ])
         b.opening_group()
-        group("When blast closes", [b.choice("general", "keep_typed", "Keep what you typed for", "", false)])
+        group("When blast closes", [b.choice(.KeepTyped, "Keep what you typed for", "", false)])
     ], more)
 }
 
@@ -268,13 +265,13 @@ priv fn Blast.search_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     for a in b.settings.aliases { aliases.push(row_of(b.line_for(a.key).row.title, "", [quiet("alias-drop:${a.key}", "Remove", "Remove the alias ${a.typed}"), .Chip(a.typed.clone())])) }
     aliases.append_move(b.form_or(.Alias, adds("Add an alias", press("form:Alias", "Add…"))))
     let more = b.more_kinds()
-    more.push(group("What Return does with", [b.return_row(r.word, r.title) for r in returns() if !(r.word is "clip" | "file" | "snippet")]))
+    more.push(group("What Return does with", [b.return_row(r.kind, r.title) for r in returns() if !(r.kind is .Clip | .File | .Snippet)]))
     b.with_more([
         b.kinds_group()
         b.nothing_group()
         group("What comes first", [
-            b.flag("search", "context", "Use what you’re working on", "Reads the front window’s folder and your selected text when blast opens. Never saved.")
-            b.flag("search", "learn", "Learn from what you pick", "Kept only on this Mac.")
+            b.flag(.Context, "Use what you’re working on", "Reads the front window’s folder and your selected text when blast opens. Never saved.")
+            b.flag(.Learn, "Learn from what you pick", "Kept only on this Mac.")
             row_of("Forget everything learned", "", [press("forget", "Forget…")])
         ])
         tight("Aliases", move aliases)
@@ -289,7 +286,7 @@ priv fn Blast.files_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     for f in b.settings.folders { folders.push(row_of(folder_name(f), "", [quiet("folder-drop:$f", "Remove", "Remove ${folder_name(f)}")])) }
     folders.push(adds("Add a folder", .Browse { id: "folder-add", title: "Choose…", apps: false }))
     let skip = b.form_or(.Skip, row_of("Folders and files named", "", [.Code(std.text.join(b.settings.skip, ", ")), press("form:Skip", "Edit…")]))
-    skip.push(b.flag("files", "hidden", "Include hidden files", ""))
+    skip.push(b.flag(.HiddenFiles, "Include hidden files", ""))
     let (name, detail): (str, str) = match b.room.facts.index {
         _ if b.files.is_making() => ("Being built", "This can take a few seconds.")
         .Some((bytes, at)) => match b.files.count() {
@@ -298,7 +295,7 @@ priv fn Blast.files_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         }
         .None => ("Not built yet", "blast builds it when you first search for files.")
     }
-    [group("", [b.return_row("file", "Return")]), tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])])]
+    [group("", [b.return_row(.File, "Return")]), tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])])]
 }
 
 priv fn written_ago(now: u64, at: u64) -> str {
@@ -313,14 +310,14 @@ priv fn Blast.clipboard_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     never.push(adds("Add an app", .Browse { id: "never-add", title: "Choose…", apps: true }))
     [
         group("", [
-            b.flag("clipboard", "keep", "Keep clipboard history", "Passwords that apps mark as private are never kept.")
+            b.flag(.Clips, "Keep clipboard history", "Passwords that apps mark as private are never kept.")
             b.keys_row("cmd:open.clipboard", "Open it with", "", false)
-            b.return_row("clip", "Return")
+            b.return_row(.Clip, "Return")
         ])
         group("Keep", [
-            b.choice("clipboard", "days", "Items for", "Pinned items stay.", false)
-            b.flag("clipboard", "images", "Images", "")
-            b.choice("clipboard", "megabytes", "Up to", "", false)
+            b.choice(.ClipDays, "Items for", "Pinned items stay.", false)
+            b.flag(.ClipImages, "Images", "")
+            b.choice(.ClipMegabytes, "Up to", "", false)
         ])
         tight("Never keep anything from", move never)
         group("", [
@@ -352,8 +349,8 @@ priv fn Blast.windows_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     layouts.append_move(b.form_or(.Layout, adds("Save the windows as they are now", press("form:Layout", "Save…"))))
     [
         group("", [
-            row_of("Gap between windows", if gap == 1 { "1 point" } else { "$gap points" }, [.Slider { id: "set:windows.gap", least: 0, most: std.num.max(gap, 24), step: 2, value: gap, says: "Gap between windows" }])
-            b.flag("windows", "cycle", "Repeat to change size", "Press Left Half again for two thirds, then one third.")
+            b.slider(.Gap, "Gap between windows", if gap == 1 { "1 point" } else { "$gap points" })
+            b.flag(.Cycle, "Repeat to change size", "Press Left Half again for two thirds, then one third.")
         ])
         tight("Hotkeys", move hotkeys)
         tight("Saved layouts", move layouts)
@@ -374,7 +371,7 @@ priv fn Blast.snippets_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let on = b.permits.allowed.expand
     let r = row_of("Expand keywords as you type", EXPAND_SAYS, [.Switch { id: "expand", on, says: "Expand keywords as you type" }])
     if on && !b.room.facts.accessibility { r.say = .Some(blast.mac.settings.Say { text: "It waits for the Accessibility permission.", button: .Some(blast.mac.settings.Button { id: "open:Accessibility", title: "Allow…" }) }) }
-    [group("", [b.return_row("snippet", "Return"), move r]), tight("Your snippets", move own)]
+    [group("", [b.return_row(.Snippet, "Return"), move r]), tight("Your snippets", move own)]
 }
 
 priv fn Blast.extensions_settings(b: Blast) -> Vec<blast.mac.settings.Group> {

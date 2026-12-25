@@ -432,11 +432,12 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U29 One definition for each setting
 
-- [ ] Needs: U26, U28
-- [ ] Edits: `app/config.blood`, `app/defaults.blood`, `app/settings_pages.blood`, `app/settings_window.blood`
-- [ ] Builds: a setting is named once, with its default, its limits, what is offered, and how it is read and written. The file, the schema, the check, `blast skill` and the window read that. Today one is spelled out in up to five places, and two of them disagree: the file takes a gap between windows of up to 64, and the slider stops at 24
-- [ ] First a proof with five settings of different kinds. If Blood does not let it come out shorter and safer than now, stop there and say so
-- [ ] Unit: the compiler or a test names a setting that is missing anywhere. The file, the schema and the skill come out the same as before, letter for letter
+- [x] Needs: U26, U28
+- [x] Edits: `app/config.blood`, `app/defaults.blood`, `app/settings_pages.blood`, `app/settings_window.blood`
+- [x] Builds: a setting is named once, with its default, its limits, what is offered, and how it is read and written. The file, the schema, the check, `blast skill` and the window read that. Today one is spelled out in up to five places, and two of them disagree: the file takes a gap between windows of up to 64, and the slider stops at 24
+- [x] First a proof with five settings of different kinds. If Blood does not let it come out shorter and safer than now, stop there and say so
+- [x] Unit: the compiler or a test names a setting that is missing anywhere. The file, the schema and the skill come out the same as before, letter for letter
+- [x] Result: 54 settings in one table in `app/definitions.blood`, and the three families that come from tables. A definition that is missing is named by the compiler, and a row or a name that is missing by a test
 
 ### U30 One module that knows a job, and one that knows a question
 

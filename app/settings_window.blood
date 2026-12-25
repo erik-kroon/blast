@@ -142,15 +142,15 @@ priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
         }
         .Switched { id, on } => { b.room.say = .None; b.switch(id, on) }
         .Chosen { id, at } => {
-            let (table, name) = setting_in(id)
-            let all = b.choices(table, name)
+            let .Some(s) = setting_in(id) else { return }
+            let all = b.choices(s)
             b.room.say = .None
             if at >= all.len() { return }
-            if table == "look" && name is "dark" | "light" && all[at].0 is .Text(theme) && b.config.mistake_in(theme) is .Some(why) { b.say_under(id, why, .None); return }
-            if table == "nothing" && all[at].0 is .Text(engine) { b.add_engine(engine) }
-            b.change([edit_setting(table, name, all[at].0)])
+            if s is .Dark | .Light && all[at].0 is .Text(theme) && b.config.mistake_in(theme) is .Some(why) { b.say_under(id, why, .None); return }
+            if s == .NothingWeb && all[at].0 is .Text(engine) { b.add_engine(engine) }
+            b.change([edit_setting(s, all[at].0)])
         }
-        .Slid { id, value } => { let (table, name) = setting_in(id); b.change([edit_setting(table, name, .Whole(value.to_i64()))]) }
+        .Slid { id, value } => if setting_in(id) is .Some(s) { b.change([edit_setting(s, .Whole(value.to_i64()))]) }
         .Typed { id, text } => if id == "filter" { b.room.filter = text.clone() } else { b.fill_field(id, text) }
         .Entered(id) => if id.starts_with("field:") { b.finish_form() }
         .Pressed(id) => b.press_in_settings(id)
@@ -165,18 +165,12 @@ priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
     }
 }
 
-/// `windows` and `gap` in `set:windows.gap`.
-priv fn setting_in(id: str) -> (str, str) {
-    match (try id["set:".len()..].split_once(".")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => ("", "") }
-}
+/// The setting whose control is called `id`.
+priv fn setting_in(id: str) -> Option<Setting> { every_setting().find { s => s.definition().control() == id } }
 
 priv fn Blast.switch(mut b: Blast, id: str, on: bool) {
     if id.starts_with("part:") { b.switch_part(id["part:".len()..].clone(), on); return }
-    if id.starts_with("set:") {
-        let (table, name) = setting_in(id)
-        b.change([edit_setting(table, name, .Flag(on))])
-        return
-    }
+    if setting_in(id) is .Some(s) { b.change([edit_setting(s, .Flag(on))]); return }
     b.room.asked = id.clone()
     if id.starts_with("plugin:") {
         let plugin = id["plugin:".len()..].clone()
@@ -215,12 +209,12 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
         "shelf" => if shelf_called(rest) is .Some(s) { b.room.shelves.push(s) }
         "up" => b.move_entry(rest, true)
         "down" => b.move_entry(rest, false)
-        "unpin" => b.change_list("opening", "pinned", rest, false)
+        "unpin" => b.change_list(.Pins, rest, false)
         "clear" => b.change([edit_hotkey(rest, "")])
         "alias-drop" => b.change([edit_item(rest, "alias", .None)])
-        "folder-drop" => b.change_list("files", "folders", rest, false)
-        "never-drop" => b.change_list("clipboard", "never", rest, false)
-        "rest-drop" => b.change_list("hotkeys", "not_in", rest, false)
+        "folder-drop" => b.change_list(.Folders, rest, false)
+        "never-drop" => b.change_list(.ClipNever, rest, false)
+        "rest-drop" => b.change_list(.NotIn, rest, false)
         "index" => b.jobs.push(.Files(.Rebuild))
         "layout-drop" => b.jobs.push(.Settings(.DropLayout(rest)))
         "link-drop" => b.jobs.push(.Settings(.DropLink(rest)))
@@ -236,11 +230,11 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
 priv fn Blast.ask_under(mut b: Blast, id: str, text: str, agree: str) { b.say_under(id, text, .Some(blast.mac.settings.Button { id: "$id:yes", title: agree.clone() })) }
 
 /// Adds an entry to a list of the settings, or takes it out.
-priv fn Blast.change_list(mut b: Blast, table: str, name: str, entry: str, add: bool) {
-    let .List(all) = b.settings.get(table, name) else { return }
+priv fn Blast.change_list(mut b: Blast, what: Setting, entry: str, add: bool) {
+    let .List(all) = b.settings.get(what) else { return }
     let new = [v.clone() for v in all if v != blast.toml.Value.Text(entry.clone())]
     if add { new.push(.Text(entry.clone())) }
-    b.change([edit_setting(table, name, .List(move new))])
+    b.change([edit_setting(what, .List(move new))])
 }
 
 // ---- hotkeys
@@ -320,7 +314,7 @@ priv fn Blast.finish_form(mut b: Blast) {
         .Skip => {
             let names: Vec<blast.toml.Value> = []
             for part in f.value("skip").split(",") { if !part.trim().is_empty() { names.push(.Text(part.trim())) } }
-            b.change([edit_setting("files", "skip", .List(move names))])
+            b.change([edit_setting(.Skip, .List(move names))])
             b.room.form = .None
             ""
         }
@@ -335,11 +329,11 @@ priv fn Blast.finish_form(mut b: Blast) {
 priv fn Blast.take_path(mut b: Blast, id: str, path: str) {
     if id == "folder-add" {
         let folder = if path == b.config.home { "~" } else if path.starts_with("${b.config.home}/") { "~${path[b.config.home.len()..]}" } else { path.clone() }
-        b.change_list("files", "folders", folder, true)
+        b.change_list(.Folders, folder, true)
         return
     }
     let .Some(app) = b.app_id_at(path) else { b.say_under(id, "blast doesn’t know that app.", .None); return }
-    if id == "rest-add" { b.change_list("hotkeys", "not_in", app, true) } else { b.change_list("clipboard", "never", app, true) }
+    if id == "rest-add" { b.change_list(.NotIn, app, true) } else { b.change_list(.ClipNever, app, true) }
 }
 
 // ---- what blast knows of apps
