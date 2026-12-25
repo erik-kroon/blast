@@ -1,6 +1,5 @@
+/// The keys, the actions and the hotkeys.
 namespace blast
-
-priv fn no_art() -> Art { Art { pictures: Map.new() } }
 
 /// A shown state with one row of `kind`.
 priv fn with_row(kind: blast.core.Kind, id: str) -> blast.core.State {
@@ -34,9 +33,10 @@ test "every line of the actions menu does what it says, by click and by hotkey" 
     }
 }
 
-test "no two actions of a kind share a hotkey, and none takes the menu's" {
+test "no two actions of a kind share a hotkey, and none takes one of blast's own" {
     for kind in blast.core.KINDS {
-        let seen: Set<str> = ["⌘K"]
+        let seen: Set<str> = ["⌘K", FORGET.clone()]
+        for n in 1..=9u64 { let _ = seen.insert("⌘$n") }
         for a in actions(kind) { assert seen.insert(a.keys.clone()) }
     }
 }
@@ -52,52 +52,47 @@ test "every question is a sentence that names the action and the thing" {
     assert question(.Trash, file).text == "Move “notes.txt” in /a to the Trash?"
 }
 
-test "a question takes only its answers, and typing goes back to the rows" {
+test "a question takes only its answers" {
     let s = with_row(.App, "x")
     assert verb_after(mut s, .Chord("⌘⌫")) == .Some(blast.core.Verb.Uninstall)
     assert events_for(.Key(.Down), s).is_empty()
+    assert events_for(.Chord("⌘1"), s).is_empty()
     assert events_for(.Click { on: .Item(0), twice: true }, s).is_empty()
-    assert view_of(s, .Roomy, no_art()).ask is .Some(_)
-    let back = s
-    for input in [blast.mac.panel.Input.Click { on: .Cancel, twice: false }] {
-        for event in move events_for(input, back) { let _ = blast.core.update(mut back, move event) }
-    }
-    assert back.phase is .Shown { .. }
-    assert view_of(back, .Roomy, no_art()).ask is .None
+    assert events_for(.Click { on: .Cancel, twice: false }, s).len() == 1
 }
 
-test "what is drawn while hidden is what the next press shows" {
-    let art = no_art()
+test "Command and a digit does that row, and does nothing without one" {
     let s = blast.core.State {}
-    let before = view_of(s, .Roomy, art)
-    assert advance(mut s, .Hotkey, art) == .Some(true)
-    assert view_of(s, .Roomy, art) == before
-}
-
-test "while hidden, only the hotkey does anything" {
-    let s = blast.core.State {}
-    for input in [blast.mac.panel.Input.Typed("x"), .Key(.Return), .Chord("⌘K"), .Click { on: .Menu, twice: false }, .Left, .Woken] {
-        assert events_for(input, s).is_empty()
+    let _ = blast.core.update(mut s, .Hotkey)
+    let turn = s.turn
+    let _ = blast.core.update(mut s, .Landed { turn, rows: [blast.core.Row { kind: .App, key: "app:$i", title: "$i" } for i in 1..=3u64] })
+    for n in 1..=9u64 {
+        let now = blast.core.State { phase: s.phase.clone(), rows: s.rows.clone(), turn }
+        let done: Vec<str> = []
+        for event in move events_for(.Chord("⌘$n"), now) { for e in blast.core.update(mut now, move event) { if e is .Do { key, .. } { done.push(key.clone()) } } }
+        assert done == (if n <= 3 { ["app:$n"] } else { [] })
     }
-    assert events_for(.Hotkey(SHOW), s).len() == 1
+    assert events_for(.Chord("⌘0"), s).is_empty()
+    assert events_for(.Chord("⌘⇧1"), s).is_empty()
 }
 
-test "Tab carries what was typed into file search" {
-    let art = no_art()
-    let s = blast.core.State {}
-    let _ = advance(mut s, .Hotkey, art)
-    let _ = advance(mut s, .Typed { text: "readme" }, art)
-    for event in move events_for(.Key(.Tab), s) { let _ = advance(mut s, move event, art) }
-    assert s.phase is .Shown { screen: .Files, query, .. } && query == "readme"
-}
-
-test "every screen draws in both themes and at both row heights" {
-    provide { blast.mac.panel.Native } {
-        for name in ["search", "files", "clipboard", "processes", "uninstall", "ask", "ask-files"] {
-            let .Some(s) = posed(name, no_art()) else { assert false; return }
-            for theme in [blast.mac.panel.DARK, blast.mac.panel.LIGHT] {
-                for rows in [blast.mac.panel.Density.Roomy, .Compact] { assert blast.mac.panel.snap(view_of(s, rows, no_art()), theme, 1.0) is .Some(_) }
-            }
-        }
+test "every hotkey that blast starts with is a chord, and no two are the same" {
+    let seen: Vec<blast.mac.panel.Chord> = []
+    for h in Settings.new().hotkeys {
+        let .Some(chord) = chord_of(h.keys) else { assert h.keys == ""; continue }
+        assert !seen.contains(chord)
+        // Without one of these a hotkey would take a letter away from every app.
+        assert chord.command || chord.option || chord.control
+        assert h.key == OPEN || blast.core.command(id_of(h.key)) is .Some(_)
+        seen.push(chord)
     }
+    assert chord_of("⌥Space") == .Some(blast.mac.panel.OPTION_SPACE)
+    assert chord_of("⌃⌥←") == .Some(blast.mac.panel.Chord { code: 123, control: true, option: true })
+    assert chord_of("⇧⌘F20") == .Some(blast.mac.panel.Chord { code: 90, shift: true, command: true })
+    for bad in ["", "⌥", "⌥é", "Hyper", "⌥ Space"] { assert chord_of(bad) is .None }
+}
+
+test "every command has a drawing of its own kind" {
+    for c in blast.core.commands() { if !(c.does is .Ask) { assert "${c.id} ${command_tile(c.id) == Tile.More.icon()}" == "${c.id} false" } }
+    assert command_tile("window.left-half") != command_tile("window.right-half")
 }

@@ -1,0 +1,235 @@
+/// `blast start --test`: the whole program off every display, with stand-ins for other apps, the clipboard and
+/// macOS, driven by steps on standard input. It lists the real apps of this Mac and changes nothing on it.
+/// `HELP_STEPS` names the steps.
+namespace blast
+
+/// What stands in for everything that `Job.reaches_out` to.
+pub struct Stand {
+    /// What would have been done, in words.
+    pub log: Vec<str> = []
+    pub app: str = "Editor"
+    pub folder: Option<str> = .None
+    pub selection: Option<str> = .None
+    pub allowed: bool = true
+    pub tabs: Vec<blast.mac.browser.Tab> = []
+    /// Why there are no tabs.
+    pub no_tabs: Option<blast.mac.browser.Trouble> = .None
+    /// What the next thing to do fails with.
+    pub refuse: Option<str> = .None
+    /// Answers wait in `late` while this is on.
+    pub slow: bool = false
+    priv late: Vec<Done> = []
+}
+
+pub fn Stand.new() -> Stand { Stand {} }
+
+/// `n` made-up tabs.
+pub fn made_up_tabs(n: u64) -> Vec<blast.mac.browser.Tab> {
+    let topics = ["Weather this week", "How to bake bread", "Train times", "Window management", "Release notes", "Garden plans", "A history of maps"]
+    [blast.mac.browser.Tab { at: blast.mac.browser.At { window: "w${i / 40}", tab: "t$i" }, title: "${topics[i % topics.len()]} $i", address: "https://www.example.com/pages/$i/${topics[i % topics.len()].lower().replace(" ", "-")}?from=blast", pinned: false, selected: false } for i in 0..n]
+}
+
+/// Answers `job` in the place of whatever it would have reached.
+pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
+    match job {
+        .Do { act, key } => {
+            s.log.push(act.words())
+            if std.mem.take(mut s.refuse) is .Some(why) { return .Did { key: key.clone(), said: .Err(Trouble { text: sentence(why) }) } }
+            if !s.allowed && act is .Place { .. } { return .Did { key: key.clone(), said: .Err(NOT_ALLOWED) } }
+            if act is .Paste(_) { return .Ready { key: key.clone() } }
+            .Did { key: key.clone(), said: .Ok(if act is .System(id) { "Done: $id" } else { "" }) }
+        }
+        .Look { opening } => {
+            let context = blast.core.Context { app: s.app.clone(), folder: s.folder.clone(), selection: s.selection.clone() }
+            .Seen { opening, offers: match s.selection { .Some(text) => offers(text), .None => [] }, seen: blast.mac.access.Seen { context, pid: .Some(1), trouble: if s.allowed { .None } else { .Some(.NotAllowed) } } }
+        }
+        .Front { opening } => .Front { opening, window: if s.allowed { .Some(blast.windows.WindowId { pid: 1, number: 7 }) } else { .None } }
+        .WindowOf { app, key } => .WindowOf { key: key.clone(), app: app.name.clone(), window: if s.allowed { .Ok(blast.windows.WindowId { pid: 2, number: 8 }) } else { .Err(NOT_ALLOWED) } }
+        .Tabs(what) => .Tabs(match what {
+            .List { turn } => .Listed { turn, tabs: match s.no_tabs { .Some(why) => .Err(why), .None => .Ok(s.tabs.clone()) } }
+            .Focus(at) => { s.log.push("show tab ${at.tab}"); .Focused { at: at.clone(), trouble: s.lost(at) } }
+            .Close(at) => {
+                s.log.push("close tab ${at.tab}")
+                let trouble = s.lost(at)
+                s.tabs.retain { t => t.at != at }
+                .Closed { at: at.clone(), trouble }
+            }
+            .Address(at) => { s.log.push("read the address of tab ${at.tab}"); .Address { at: at.clone(), address: if s.lost(at) is .Some(why) { .Err(why) } else { .Ok("https://example.com/${at.tab}") } } }
+            .Permission => .Permission(.Allowed)
+            .AskPermission => { s.log.push("ask about Ardia"); .Permission(.Allowed) }
+        })
+        .Fetch => { s.log.push("download the rates"); .NotFetched }
+        // The rest is not reaching out, and a worker does it.
+        _ => .Moved
+    }
+}
+
+priv fn Stand.lost(s: Stand, at: blast.mac.browser.At) -> Option<blast.mac.browser.Trouble> { if s.tabs.any({ t => t.at == at }) { .None } else { .Some(.Gone) } }
+
+/// What `a` does, for a test to read.
+pub fn Act.words(a: Act) -> str {
+    match a {
+        .Open(target) => "open $target"
+        .Reveal(path) => "show $path"
+        .Quit { app, force } => "${if force { "force quit" } else { "quit" }} ${app.name}"
+        .System(id) => "run $id"
+        .Place { id, on } => "$id on ${match on { .Some(w) => "window ${w.number}", .None => "the front window" }}"
+        .Format { id, text } => "$id on ${match text { .Some(t) => "“$t”", .None => "the clipboard" }}"
+        .Copy(text) => "copy “$text”"
+        .Paste(text) => "paste “$text”"
+        .AllowWindows => "ask about Accessibility"
+    }
+}
+
+/// Answers as a worker would: later, through the same queue.
+pub fn Running.stand_in(mut r: Running, move job: Job, lanes: Lanes) needs { blast.mac.panel.Native } {
+    let .Some(s) = std.mem.take(mut r.stand) else { return }
+    let done = s.answer(job)
+    if s.slow { s.late.push(move done) } else { lanes.answer(move done) }
+    r.stand = .Some(s)
+}
+
+pub const HELP_STEPS: str = """
+  open                    Press blast's own hotkey
+  hotkey KEY              Press the hotkey of a row, such as cmd:window.left-half
+  type TEXT               Type into the text box
+  press KEY...            up down left right pageup pagedown return escape tab delete, ⌘K, ⌘⇧C
+  hold ⌘|⌘⇧|nothing       Hold modifier keys, or let them go
+  click N, double N       Click the row with that number
+  in APP                  Which app is in front from the next opening on
+  select TEXT             The text that is selected there
+  tabs N                  How many made-up tabs Ardia has
+  no-tabs NotAsked|Slow   Why its tabs cannot be read
+  refuse TEXT             The next thing to do fails, and says this
+  forbid, allow           Whether Accessibility is granted
+  slow, late              Hold every answer back, and hand them over
+  crash                   Crash a worker
+  first, rows, said, asks, did    Print the first row, all rows, the line at the bottom, the question, and what
+                          would have been done
+  snap OUT.png [light]    Draw what the window shows into a file
+  wait SECONDS
+"""
+
+/// Takes steps until the input ends.
+pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Until the lists are in, a search would find nothing.
+    load_all(mut r, lanes)
+    while next_line() is .Some(line) {
+        if line.trim_view().is_empty() || line.starts_with("#") { continue }
+        let said = r.step(line, lanes)
+        settle(mut r, lanes)
+        if !said.is_empty() { say(said) }
+        if r.panel.has_keyboard() { std.sys.Stdio.eprintln("blast: the test window took the keyboard. It must not."); return }
+        if r.blast.quitting { return }
+    }
+}
+
+/// Lets everything under way come to rest.
+priv fn settle(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let quiet: u64 = 0
+    while quiet < 2 { quiet = if turn(mut r, lanes, .Some(0.02)) { 0 } else { quiet + 1 } }
+}
+
+/// One line of standard input, read a byte at a time so that a program started after a crash finds the rest.
+priv fn next_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut line, 1) ?? 0
+        if n == 0 { return if line.is_empty() { .None } else { .Some(line.to_str() ?? "") } }
+        if line.view_of()[line.len() - 1] == '\n' {
+            line.truncate(line.len() - 1)
+            return .Some(line.to_str() ?? "")
+        }
+    }
+}
+
+/// Does one step, and answers what it prints.
+priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, std.tasks.Tasks, std.sys.Fs } {
+    let (word, rest): (str, str) = match (try line.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (line.clone(), "") }
+    let .Some(s) = std.mem.take(mut r.stand) else { return "" }
+    let out = ""
+    match word {
+        "in" => s.app = rest.clone()
+        "select" => s.selection = if rest.is_empty() { .None } else { .Some(rest.clone()) }
+        "tabs" => { s.tabs = made_up_tabs(std.num.parse_u64(rest) ?? 0); s.no_tabs = .None }
+        "no-tabs" => s.no_tabs = .Some(if rest == "Slow" { .Slow } else { .NotAsked })
+        "refuse" => s.refuse = .Some(rest.clone())
+        "forbid" => s.allowed = false
+        "allow" => s.allowed = true
+        "slow" => s.slow = true
+        "late" => { s.slow = false; for done in move std.mem.take(mut s.late) { lanes.answer(move done) } }
+        "did" => out = std.text.join(std.mem.take(mut s.log), "\n")
+        _ => {}
+    }
+    r.stand = .Some(s)
+    let v = r.blast.view()
+    match word {
+        "open" => { let _ = r.panel.replay(.Hotkey(1)) }
+        "hotkey" => match r.blast.settings.hotkeys.find_index({ h => h.key == rest }) { .Some(i) => { let _ = r.panel.replay(.Hotkey(i.to_u32() + 1)) }, .None => out = "no hotkey for $rest" }
+        "type" => for c in rest.chars() {
+            let text = ""
+            text.push_char(c)
+            let _ = r.panel.replay(.Key { text })
+        }
+        "press" => for name in rest.split(" ") { if !r.press_key(name) { out = "no key called $name" } }
+        "hold" => { let _ = r.panel.replay(.Held { command: rest.contains("⌘"), shift: rest.contains("⇧") }) }
+        "click" | "double" => { let _ = r.blast.hear(.Click { on: .Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1), twice: word == "double" }) }
+        "crash" => scope { std.tasks.Task.join_ok(fork { crash() }) }
+        "first" => out = if v.item(0) is .Some(i) { i.row.title.clone() } else { "" }
+        "rows" => out = rows_text(v)
+        "said" => out = v.count.clone()
+        "asks" => out = if v.ask is .Some(q) { "${q.text} [${q.agree}]" } else { "nothing" }
+        "snap" => {
+            let parts = rest.split(" ")
+            let theme = if parts.len() > 1 && parts[1] == "light" { blast.mac.panel.LIGHT } else { blast.mac.panel.DARK }
+            let good = match blast.mac.panel.snap(v, theme, 2.0) { .Some(png) => (try std.sys.Fs.write(parts[0], png)) is .Ok(_), .None => false }
+            if !good { out = "no picture" }
+        }
+        "wait" => {
+            let end = std.perf.now_ns() + ((std.num.parse_f64(rest) ?? 0.0) * 1e9).to_u64()
+            while std.perf.now_ns() < end { let _ = r.panel.next(.Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
+        }
+        "in" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        _ => out = "no step called $word"
+    }
+    out
+}
+
+/// Every row under its heading, with the picked one marked.
+priv fn rows_text(v: blast.mac.panel.View) -> str {
+    if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${v.empty}${grouped(v)}" }
+    grouped(v)
+}
+
+priv fn grouped(v: blast.mac.panel.View) -> str {
+    let (out, at): (Vec<str>, u64) = ([], 0)
+    for g in v.groups {
+        out.push("== ${g.title}")
+        for i in g.items {
+            out.push("${if at == v.picked { ">" } else { " " }} ${i.row.title} | ${i.row.detail} | ${i.row.side}")
+            at += 1
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// What macOS sends for the keys that are not letters, and where they sit.
+priv const KEYS: [(str, str, u16); 13] = [
+    ("up", "\u{f700}", 126), ("down", "\u{f701}", 125), ("left", "\u{f702}", 123), ("right", "\u{f703}", 124), ("pageup", "\u{f72c}", 116), ("pagedown", "\u{f72d}", 121)
+    ("return", "\r", 36), ("escape", "\u{1b}", 53), ("tab", "\t", 48), ("delete", "\u{7f}", 51), ("↵", "\r", 36), ("⌫", "\u{7f}", 51), ("space", " ", 49)
+]
+
+/// Puts the key called `name` in the window's queue, `⌘` and `⇧` before it held.
+pub fn Running.press_key(r: Running, name: str) -> bool needs { blast.mac.panel.Native } {
+    let (rest, command, shift): (str, bool, bool) = (name.clone(), name.contains("⌘"), name.contains("⇧"))
+    rest = rest.replace("⌘", "").replace("⇧", "")
+    for (called, text, code) in KEYS { if called == rest { return r.panel.replay(.Key { text: text.clone(), code, command, shift }) } }
+    if !command { return false }
+    r.panel.replay(.Key { text: if shift { rest.clone() } else { rest.lower() }, command, shift })
+}
+
+/// Something impossible, as a fault in a worker would do.
+priv fn crash() -> () {
+    let none: Vec<u64> = []
+    let _ = none[none.len()].black_box()
+}

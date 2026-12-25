@@ -1,0 +1,75 @@
+/// The icons of apps and settings pages, ready to draw. A worker draws them, and nothing waits for one.
+namespace blast
+
+/// Memory for pixels. The format is that of the window's own surfaces, so drawing an icon only copies it.
+@target(os: "macos")
+pub shareable extern service Pixels {
+    fn space(name: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGColorSpaceCreateWithName"
+    fn canvas(data: Option<blast.mac.base.Ref>, w: u64, h: u64, bits: u64, stride: u64, space: blast.mac.base.Ref, info: u32) -> Option<blast.mac.base.Ref> = "CGBitmapContextCreate"
+    fn memory(canvas: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGBitmapContextGetData"
+    fn picture(canvas: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGBitmapContextCreateImage"
+}
+
+/// `icon` as a `CGImage`, which the caller releases. Any thread may call it.
+pub fn picture_of(icon: blast.mac.apps.Icon) -> Option<blast.mac.base.Ref> needs { Pixels, blast.mac.base.Cf } {
+    let side = icon.px.to_u64()
+    let .Some(name) = blast.mac.base.string("kCGColorSpaceSRGB") else { return .None }
+    defer blast.mac.base.Cf.release(name)
+    let .Some(space) = Pixels.space(name) else { return .None }
+    defer blast.mac.base.Cf.release(space)
+    let .Some(canvas) = Pixels.canvas(.None, side, side, 8, side * 4, space, 0x2002) else { return .None }
+    defer blast.mac.base.Cf.release(canvas)
+    let .Some(memory) = Pixels.memory(canvas) else { return .None }
+    let _ = blast.mac.base.Cf.put(memory, icon.pixels)
+    Pixels.picture(canvas)
+}
+
+@derive(Copy)
+priv struct Kept {
+    picture: Option<blast.mac.base.Ref>
+    /// A worker has been asked for it, and nothing says it has changed since.
+    asked: bool
+}
+
+pub struct Pictures {
+    priv kept: Map<str, Kept>
+    /// Pictures that nothing here holds any more. They can be released once the window has drawn again.
+    pub gone: Vec<blast.mac.base.Ref>
+}
+
+/// The most icons to hold: at 27 points on a 2x display, 5 MB of them.
+priv const MOST_KEPT: u64 = 450
+
+pub fn Pictures.new() -> Pictures { Pictures { kept: [], gone: [] } }
+
+pub fn Pictures.get(p: Pictures, path: str) -> Option<blast.mac.base.Ref> { match p.kept.get_view(path) { .Some(k) => k.picture, .None => .None } }
+
+/// Whether a worker has to draw it. True once.
+pub fn Pictures.wants(mut p: Pictures, path: str) -> bool {
+    let picture = p.get(path)
+    if p.kept.get_view(path) is .Some(k) && k.asked { return false }
+    p.kept.insert(path.clone(), Kept { picture, asked: true })
+    true
+}
+
+/// Takes what a worker drew. Nothing means there is no icon, and the last one stays.
+pub fn Pictures.keep(mut p: Pictures, path: str, picture: Option<blast.mac.base.Ref>) {
+    let .Some(new) = picture else { return }
+    if p.get(path) is .Some(old) { p.gone.push(old) }
+    p.kept.insert(path.clone(), Kept { picture: .Some(new), asked: true })
+}
+
+/// Apps were installed, updated or removed, so every icon is drawn again when it is next needed. Until then
+/// the old one shows.
+pub fn Pictures.doubt(mut p: Pictures) { p.kept.for_each_mut { _, mut k => k.asked = false } }
+
+/// Lets go of the icons that are not on `page` once there are too many.
+pub fn Pictures.trim(mut p: Pictures, page: Page) {
+    if p.kept.len() <= MOST_KEPT { return }
+    let on_page: Set<str> = []
+    for s in page.sections { for l in s.lines { if l.art is .Of(path) { let _ = on_page.insert(path.clone()) } } }
+    let gone: Vec<blast.mac.base.Ref> = []
+    p.kept.for_each { path, k => if !on_page.contains(path) && k.picture is .Some(old) { gone.push(old) } }
+    p.kept.retain { path, _ => on_page.contains(path) }
+    p.gone.append_move(move gone)
+}

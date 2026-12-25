@@ -1,55 +1,37 @@
-/// `blast snap`: a screen drawn into a file, with no window.
+/// `blast snap`: a screen drawn into a file, with no window. The search is the real one of this Mac, and the
+/// tool screens show the mockup's rows until each has its own.
 namespace blast
 
-/// The sample screen called `name`, as the mockup opens it.
-pub fn posed(name: str, art: Art) -> Option<blast.core.State> {
-    let (screen, query, down): (blast.core.Screen, str, i64) = match name {
-        "search" | "ask" => (.Search, "c", 0)
-        "files" | "ask-files" => (.Files, "readme", 0)
-        "clipboard" => (.Clipboard, "", 1)
-        "processes" => (.Processes, "", 0)
-        "uninstall" => (.Uninstall, "", 0)
-        _ => return .None
-    }
-    let s = blast.core.State {}
-    let _ = advance(mut s, .Go { screen }, art)
-    if query.len() > 0 { let _ = advance(mut s, .Typed { text: query }, art) }
-    let _ = advance(mut s, .Move { by: down }, art)
-    if name.starts_with("ask") {
-        // The last thing that can be done to an app or a file is to be rid of it, and that asks first.
-        let events: Vec<blast.core.Event> = [.Menu, .Move { by: 99 }, .Return]
-        for event in move events { let _ = advance(mut s, move event, art) }
-    }
-    .Some(s)
-}
+priv const SNAP_USAGE: str = "usage: blast snap search|ask|files|clipboard|processes|uninstall OUT.png [--dark|--light] [--menu] [--compact] [--1x] [--for TEXT]"
 
-priv const SNAP_USAGE: str = "usage: blast snap search|files|clipboard|processes|uninstall|ask|ask-files OUT.png [--dark|--light] [--menu] [--compact] [--1x]"
-
-pub fn snap(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blast.mac.panel.Native } fails { std.sys.IoError } {
-    let plain = [a.clone() for a in args if !a.starts_with("--")]
-    let art = load_art()
-    let state: Option<blast.core.State> = if plain.len() == 2 { posed(plain[0], art) } else { .None }
-    let .Some(s) = state else {
+pub fn snap(args: [str], home: str) -> u8 needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let (theme, scale, menu): (blast.mac.panel.Theme, f64, bool) = (blast.mac.panel.DARK, 2.0, false)
+    let settings = Settings.new()
+    let (plain, query): (Vec<str>, str) = ([], "c")
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--dark" => theme = blast.mac.panel.DARK
+            "--light" => theme = blast.mac.panel.LIGHT
+            "--compact" => settings.rows = .Compact
+            "--1x" => scale = 1.0
+            "--menu" => menu = true
+            "--for" if i + 1 < args.len() => { i += 1; query = args[i].clone() }
+            _ => plain.push(args[i].clone())
+        }
+        i += 1
+    }
+    let px = icon_px(settings.rows)
+    let b = Blast.new(move settings, px, std.time.wall_ns())
+    let known = plain.len() == 2 && !plain[1].starts_with("--") && b.pose(plain[0], query)
+    if !known {
         std.sys.Stdio.eprintln(SNAP_USAGE)
         return 2
     }
-    let (theme, rows, scale): (blast.mac.panel.Theme, blast.mac.panel.Density, f64) = (blast.mac.panel.DARK, .Roomy, 2.0)
-    for a in args {
-        if !a.starts_with("--") { continue }
-        match a {
-            "--dark" => theme = blast.mac.panel.DARK
-            "--light" => theme = blast.mac.panel.LIGHT
-            "--compact" => rows = .Compact
-            "--1x" => scale = 1.0
-            "--menu" => { let _ = advance(mut s, .Menu, art) }
-            _ => {
-                std.sys.Stdio.eprintln(SNAP_USAGE)
-                return 2
-            }
-        }
-    }
-    let v = view_of(s, rows, art)
-    if s.phase is .Shown { screen, .. } { v.actions = mockup_actions(screen) }
+    if menu { b.apply(.Menu) }
+    b.do_all(home)
+    let v = b.view()
+    if b.state.phase is .Shown { screen, .. } && screen != .Search { v.actions = mockup_actions(screen) }
     let .Some(png) = blast.mac.panel.snap(v, theme, scale) else {
         std.sys.Stdio.eprintln("blast: macOS could not draw the picture.")
         return 1
@@ -57,3 +39,44 @@ pub fn snap(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, b
     std.sys.Fs.write(plain[1], png)?
     0
 }
+
+/// Opens the screen called `name` as the mockup shows it. False when there is none.
+pub fn Blast.pose(mut b: Blast, name: str, query: str) -> bool {
+    let screen: blast.core.Screen = match name {
+        "search" | "ask" => .Search
+        "files" => .Files
+        "clipboard" => .Clipboard
+        "processes" => .Processes
+        "uninstall" => .Uninstall
+        _ => return false
+    }
+    b.apply(.Go { screen })
+    // The lists are read in here before the question is asked.
+    if screen == .Search {
+        b.apply(.Typed { text: query.clone() })
+        if name == "ask" { b.press(b.line_for("cmd:system.empty-trash"), .Run) }
+        return true
+    }
+    if screen == .Files { b.apply(.Typed { text: "readme" }) }
+    b.page = sample(screen)
+    let turn = b.state.turn
+    b.show_rows(turn)
+    if screen == .Clipboard { b.apply(.Move { by: 1 }) }
+    true
+}
+
+/// Does the jobs that only read, here and now, until none are left. The rest are dropped.
+priv fn Blast.do_all(mut b: Blast, home: str) needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let desk = Desk.new(home, folder_in(home), b.settings.gap)
+    while !b.jobs.is_empty() {
+        for job in move std.mem.take(mut b.jobs) {
+            // What the person picks is not in a picture that others may see.
+            if job.reaches_out() || job is .Recall | .Save(_) { continue }
+            // Drawing hundreds of icons ahead is no use to one picture.
+            if job is .Draw { path, .. } && !b.shows(path) { continue }
+            b.land(work(move job, mut desk, []))
+        }
+    }
+}
+
+priv fn Blast.shows(b: Blast, path: str) -> bool { b.page.sections.any({ s => s.lines.any({ l => l.art is .Of(p) && p == path }) }) }

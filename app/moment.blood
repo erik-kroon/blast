@@ -1,0 +1,63 @@
+/// What suits the moment: things to do with the text that was selected when blast opened.
+///
+/// The selected text is somebody's private text. It lives in rows that are never learned, their keys say
+/// nothing of it, and it is dropped when blast closes.
+namespace blast
+
+/// The key of a row that opens the link that was selected.
+pub const SELECTED_LINK: str = "link:selected"
+
+/// The title over these rows.
+pub const SELECTED: str = "Selected text"
+
+/// A longer selection is offered nothing that has to read all of it.
+priv const MOST_OFFERED: u64 = 200_000
+
+/// The most useful things to do with `selected`, best first. Formatting a long text takes a while, so call it
+/// on a worker.
+pub fn offers(selected: str) -> Vec<Line> {
+    let text = selected.trim()
+    let out: Vec<Line> = []
+    if text.is_empty() || text.len() > MOST_OFFERED { return out }
+    if blast.clips.is_link(text) {
+        let row = blast.core.Row { kind: .Link, key: SELECTED_LINK, title: "Open the Link", detail: blast.clips.first_line(text), side: "" }
+        out.push(Line { row, art: .Drawn(Tile.Link.icon()), gives: text.clone(), learned: false })
+    }
+    if text.starts_with("{") || text.starts_with("[") {
+        offer(mut out, "format.json-pretty", text, (try blast.clips.json_pretty(text)).ok())
+        offer(mut out, "format.json-compact", text, (try blast.clips.json_compact(text)).ok())
+    }
+    if out.is_empty() && looks_encoded(text) { offer(mut out, "format.base64-decode", text, (try blast.clips.base64_decode(text)).ok()) }
+    if text.contains("%") { offer(mut out, "format.url-decode", text, (try blast.clips.url_decode(text)).ok()) }
+    if out.is_empty() {
+        offer(mut out, "format.title", text, .Some(blast.clips.title(text)))
+        offer(mut out, "format.upper", text, .Some(blast.clips.upper(text)))
+        offer(mut out, "format.lower", text, .Some(blast.clips.lower(text)))
+    }
+    out
+}
+
+/// A row that gives `result`, unless that changes nothing.
+priv fn offer(mut out: Vec<Line>, id: str, text: str, move result: Option<str>) {
+    let .Some(gives) = move result else { return }
+    let .Some(command) = blast.core.command(id) else { return }
+    if gives == text { return }
+    let row = blast.core.Row { kind: .Answer, key: blast.core.key_of(.Answer, "selected/$id"), title: command.title.clone(), detail: brief(gives) }
+    out.push(Line { row, art: .Drawn(command_tile(id)), gives, learned: false })
+}
+
+/// `text` on one line, as far as that says anything: the first line of formatted JSON is a bracket.
+priv fn brief(text: str) -> str {
+    let lines = text.trim().split("\n").len()
+    if lines > 1 { "$lines lines" } else { blast.clips.first_line(text) }
+}
+
+/// Long enough and mixed enough to be Base64 and not a word that happens to decode.
+priv fn looks_encoded(text: str) -> bool {
+    let (upper, lower, other): (bool, bool, bool) = (false, false, false)
+    let bytes: [u8] = text
+    for c in bytes {
+        if c >= 'A' && c <= 'Z' { upper = true } else if c >= 'a' && c <= 'z' { lower = true } else if c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=' { other = true } else { return false }
+    }
+    bytes.len() >= 16 && bytes.len() % 4 == 0 && upper && lower && other
+}

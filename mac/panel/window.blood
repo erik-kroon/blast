@@ -19,6 +19,9 @@ pub enum Input {
     /// A key held with Command, spelled as `Action.keys` is: `⌘K`, `⌘⇧C`, `⌘⌫`. The text box has not
     /// seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
     Chord(str)
+    /// The keys now held that go before another, spelled as a chord with nothing after them: `⌘`, `⌘⇧`, or
+    /// nothing once all are let go.
+    Held(str)
     /// `twice` on the second click of two.
     Click { on: Spot, twice: bool }
     /// The person went to another window.
@@ -236,6 +239,8 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let hinted = view.hint != p.view.hint
+    // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
+    if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
     p.view = move view
     if hinted {
         p.put_hint()
@@ -249,7 +254,6 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
         Mac.set_text(p.field, ns(p.view.query))
         if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
     }
-    p.scroll.follow = true
     p.stale = true
     p.flush()
 }
@@ -327,6 +331,11 @@ priv fn Panel.find_screen(mut p: Panel) needs { Native } {
 /// Hides the window. The app that was in front gets the keyboard back.
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
+    if !p.scroll.follow {
+        // The next show starts at the top.
+        p.scroll = Scroll {}
+        p.stale = true
+    }
     Mac.away(p.window, .None)
     Mac.flush(Mac.c_commit())
     spare_surfaces(mut p.pool)
@@ -365,6 +374,7 @@ priv const NOTED: i16 = 1
 /// `NSEventType`.
 priv const MOUSE_DOWN: u64 = 1
 priv const KEY_DOWN: u64 = 10
+priv const KEYS_HELD: u64 = 12
 priv const APP_EVENT: u64 = 15
 priv const WHEEL: u64 = 22
 
@@ -422,6 +432,10 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             if p.chord is .Some(old) { blast.mac.base.Cf.release(old) }
             p.chord = .Some(blast.mac.base.Cf.retain(event))
             out.push(.Chord(chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")))
+        }
+        KEYS_HELD => {
+            if p.shown { out.push(.Held(chord_name(Mac.mods(event), ""))) }
+            Mac.send(p.app, event)
         }
         MOUSE_DOWN => {
             let at = Mac.pointer(event)
@@ -516,8 +530,8 @@ pub fn Panel.pass(mut p: Panel) needs { Native } {
 }
 
 /// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not
-/// letters.
-pub enum Replay { Hotkey(u32), Key { text: str, code: u16 = 0, command: bool = false } }
+/// letters. `Held` is Command and Shift going down or up by themselves.
+pub enum Replay { Hotkey(u32), Key { text: str, code: u16 = 0, command: bool = false, shift: bool = false }, Held { command: bool, shift: bool } }
 
 /// Puts an event at the end of this program's own queue, as macOS would, for tests and measurements. It
 /// presses no key, and no other program sees it.
@@ -526,14 +540,18 @@ pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     match what {
         .Hotkey(id) => replay_hotkey(id)
-        .Key { text, code, command } => {
-            let chars = ns(text)
-            let mods: u64 = if command { COMMAND } else { 0 }
-            let .Some(e) = Mac.key(Mac.c_event(), KEY_DOWN, point(0.0, 0.0), mods, 0.0, Mac.number(p.window), .None, chars, chars, 0, code) else { return false }
-            Mac.post(p.app, e, 0)
-            true
-        }
+        .Key { text, code, command, shift } => p.replay_key(KEY_DOWN, text, code, command, shift)
+        // Where the left Command key sits.
+        .Held { command, shift } => p.replay_key(KEYS_HELD, "", 55, command, shift)
     }
+}
+
+priv fn Panel.replay_key(p: Panel, kind: u64, text: str, code: u16, command: bool, shift: bool) -> bool needs { Native } {
+    let chars = ns(text)
+    let mods = (if command { COMMAND } else { 0 }) | (if shift { SHIFT } else { 0 })
+    let .Some(e) = Mac.key(Mac.c_event(), kind, point(0.0, 0.0), mods, 0.0, Mac.number(p.window), .None, chars, chars, 0, code) else { return false }
+    Mac.post(p.app, e, 0)
+    true
 }
 
 /// Whether macOS lists the window as on screen.

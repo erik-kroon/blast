@@ -1,43 +1,15 @@
-/// The mockup's rows. They stand in for real ones: U13 and U14 fill the same `View` from the sources
-/// they read, and delete this file and the `samples` folder.
+/// The mockup's rows for the tool screens, drawn by `blast snap` alone, so that their layout can be compared
+/// with the mockup. blast itself never shows them. The unit that builds a screen deletes its rows here.
 namespace blast
 
-/// The pictures the samples use, by name.
-pub struct Art { pictures: Map<str, blast.mac.base.Ref> }
-
-priv const PICTURES: [str; 14] = ["chrome", "calendar", "vscode", "settings", "f-md", "f-txt", "f-png", "f-folder", "f-pdf", "f-exec", "slack", "zed", "ghostty", "garage"]
-
-/// Reads the pictures from the `samples` folder beside `build`, or from here. One that is missing shows
-/// as a plain tile.
-pub fn load_art() -> Art needs { std.sys.Env, std.sys.Fs, blast.mac.panel.Native } {
-    let program = match std.os.argv0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }
-    let beside = std.path.join(std.path.parent(program) ?? ".", "../app/samples")
-    let folder: str = if std.sys.Fs.exists(beside) ?? false { beside } else { "app/samples" }
-    let art = Art { pictures: Map.new() }
-    for name in PICTURES { art.load(folder, name, 76.0) }
-    art.load(folder, "picture", 250.0)
-    art
-}
-
-priv fn Art.load(mut a: Art, folder: str, name: str, points: f64) needs { std.sys.Fs, blast.mac.panel.Native } {
-    let bytes = std.sys.Fs.read("$folder/$name.png") ?? []
-    if blast.mac.panel.picture(bytes, points) is .Some(p) { a.pictures.insert(name.clone(), p) }
-}
-
-priv fn Art.icon(a: Art, name: str) -> blast.mac.panel.Icon {
-    match a.pictures.get_cloned_str(name) { .Some(p) => .Picture(p), .None => Tile.More.icon() }
-}
-
-/// A screen with everything but what the person has done to it.
-pub struct Sample { pub view: blast.mac.panel.View, pub previews: Vec<blast.mac.panel.Preview> = [] }
-
-pub fn sample(screen: blast.core.Screen, query: str, art: Art) -> Sample {
+/// The screen with its sample rows.
+pub fn sample(screen: blast.core.Screen) -> Page {
     match screen {
-        .Files => files(art)
-        .Clipboard => clipboard(art)
-        .Processes => processes(art)
-        .Uninstall => uninstall(art)
-        _ => search(query, art)
+        .Files => sample_files()
+        .Clipboard => sample_clipboard()
+        .Processes => sample_processes()
+        .Uninstall => sample_uninstall()
+        _ => coming(screen)
     }
 }
 
@@ -49,27 +21,16 @@ pub fn mockup_actions(screen: blast.core.Screen) -> Vec<blast.mac.panel.Action> 
         .Clipboard => [action("Paste", "↵"), action("Copy only", "⌘C"), action("Pin", "⌘P"), harm("Delete", "⌘⌫")]
         .Processes => [action("Quit", "↵"), harm("Force quit", "⌘⌫"), action("Copy PID", "⌘C"), action("Show in Finder", "⌘↵")]
         .Uninstall => [harm("Move to Trash", "↵"), action("Select all", "⌘A"), action("Show in Finder", "⌘↵")]
-        _ => [action("Open", "↵"), action("Set hotkey", "⌘H"), action("Set alias", "⌘E"), harm("Uninstall", "⌘⌫")]
+        _ => []
     }
 }
 
-/// What the sources would have answered.
-pub fn Sample.rows(s: Sample) -> Vec<blast.core.Row> {
-    let out: Vec<blast.core.Row> = []
-    for g in s.view.groups { for i in g.items { out.push(i.row.clone()) } }
-    out
+priv fn sampled(kind: blast.core.Kind, id: str, tile: Tile, title: str, detail: str, side: str) -> Line {
+    Line { row: blast.core.Row { kind, key: blast.core.key_of(kind, id), title: title.clone(), detail: detail.clone(), side: side.clone() }, art: .Drawn(tile.icon()) }
 }
 
-priv fn item(kind: blast.core.Kind, id: str, icon: blast.mac.panel.Icon, title: str, detail: str, side: str) -> blast.mac.panel.Item {
-    blast.mac.panel.Item { row: blast.core.Row { kind, key: blast.core.key_of(kind, id), title: title.clone(), detail: detail.clone(), side: side.clone() }, icon: icon.clone() }
-}
-
-priv fn keyed(id: str, tile: Tile, title: str, keys: str) -> blast.mac.panel.Item {
-    blast.mac.panel.Item { keys: true, ..item(.Command, id, tile.icon(), title, "", keys) }
-}
-
-priv fn ticked(tick: blast.mac.panel.Tick, icon: blast.mac.panel.Icon, title: str, folder: str, size: str) -> blast.mac.panel.Item {
-    blast.mac.panel.Item { tick: .Some(tick), ..item(.File, "$folder/$title", icon, title, folder, size) }
+priv fn ticked(tick: blast.mac.panel.Tick, tile: Tile, title: str, folder: str, size: str) -> Line {
+    Line { tick: .Some(tick), ..sampled(.File, "$folder/$title", tile, title, folder, size) }
 }
 
 priv fn action(title: str, keys: str) -> blast.mac.panel.Action { blast.mac.panel.Action { title: title.clone(), keys: keys.clone() } }
@@ -79,133 +40,96 @@ priv fn facts(pairs: [(str, str)]) -> Vec<blast.mac.panel.Fact> { [blast.mac.pan
 
 priv fn text(body: str, pairs: [(str, str)]) -> blast.mac.panel.Preview { blast.mac.panel.Preview { body: .Text(body.clone()), facts: facts(pairs) } }
 
-priv fn about(icon: blast.mac.panel.Icon, title: str, note: str, pairs: [(str, str)]) -> blast.mac.panel.Preview {
-    blast.mac.panel.Preview { body: .About { icon: icon.clone(), title: title.clone(), note: note.clone() }, facts: facts(pairs) }
+priv fn about(tile: Tile, title: str, note: str, pairs: [(str, str)]) -> blast.mac.panel.Preview {
+    blast.mac.panel.Preview { body: .About { icon: tile.icon(), title: title.clone(), note: note.clone() }, facts: facts(pairs) }
 }
 
-priv fn pictured(art: Art, title: str, pairs: [(str, str)]) -> blast.mac.panel.Preview {
-    match art.pictures.get_cloned_str("picture") {
-        .Some(p) => blast.mac.panel.Preview { body: .Picture(p), facts: facts(pairs) }
-        .None => about(Tile.Picture.icon(), title, "", pairs)
-    }
-}
-
-priv fn search(query: str, art: Art) -> Sample {
-    let results: Vec<blast.mac.panel.Item> = [
-        item(.App, "com.google.Chrome", art.icon("chrome"), "Google Chrome", "", "App")
-        keyed("open.clipboard", .Clipboard, "Clipboard History", "⌥V")
-        item(.App, "com.apple.iCal", art.icon("calendar"), "Calendar", "", "App")
-        keyed("window.center", .Center, "Center Window", "⌃⌥C")
-        item(.App, "com.microsoft.VSCode", art.icon("vscode"), "Visual Studio Code", "", "App")
+priv fn sample_files() -> Page {
+    let items: Vec<Line> = [
+        sampled(.File, "~/blast/README.md", .Text, "README.md", "~/blast", "Today")
+        sampled(.File, "~/code/blood/README.md", .Text, "README.md", "~/code/blood", "Yesterday")
+        sampled(.File, "group:README.md", .More, "README.md in 14 other folders", "Older checkouts, grouped", "")
+        sampled(.File, "~/Documents/readme-draft.txt", .Text, "readme-draft.txt", "~/Documents", "12 Dec")
+        sampled(.File, "~/Pictures/readme-banner.png", .Picture, "readme-banner.png", "~/Pictures", "3 Dec")
+        sampled(.File, "~/Documents/site/readme-assets", .Folder, "readme-assets", "~/Documents/site", "28 Nov")
     ]
-    let panes: Vec<blast.mac.panel.Item> = [item(.Pane, "com.apple.ControlCenter-Settings.extension", art.icon("settings"), "Control Center", "", "Settings")]
-    let elsewhere: Vec<blast.mac.panel.Item> = [keyed("open.files", .Search, if query.is_empty() { "Search files" } else { "Search files for “$query”" }, "Tab")]
-    Sample { view: blast.mac.panel.View {
-        hint: "Search apps, files and commands"
-        count: "7 results"
-        groups: [
-            blast.mac.panel.Group { title: "Results", items: move results }
-            blast.mac.panel.Group { title: "System Settings", items: move panes }
-            blast.mac.panel.Group { title: "Elsewhere", items: move elsewhere }
-        ]
-    } }
-}
-
-priv fn files(art: Art) -> Sample {
-    let items: Vec<blast.mac.panel.Item> = [
-        item(.File, "~/blast/README.md", art.icon("f-md"), "README.md", "~/blast", "Today")
-        item(.File, "~/code/blood/README.md", art.icon("f-md"), "README.md", "~/code/blood", "Yesterday")
-        item(.File, "group:README.md", Tile.More.icon(), "README.md in 14 other folders", "Older checkouts, grouped", "")
-        item(.File, "~/Documents/readme-draft.txt", art.icon("f-txt"), "readme-draft.txt", "~/Documents", "12 Dec")
-        item(.File, "~/Pictures/readme-banner.png", art.icon("f-png"), "readme-banner.png", "~/Pictures", "3 Dec")
-        item(.File, "~/Documents/site/readme-assets", art.icon("f-folder"), "readme-assets", "~/Documents/site", "28 Nov")
-    ]
-    Sample {
-        view: blast.mac.panel.View {
-            layout: .Split { preview: blast.mac.panel.Preview {} }
-            crumb: "Files"
-            hint: "Name or folder"
-            groups: [blast.mac.panel.Group { title: "Files", items: move items }]
-        }
+    Page {
+        crumb: "Files"
+        hint: "Name or folder"
+        sections: [Section { title: "Files", lines: move items }]
         previews: [
             text("# blast\n\nA fast launcher for macOS.\n\n## Install\n\nOpen the app once to start it.\nPress ⌥Space from anywhere.", [("Where", "~/blast"), ("Changed", "Today, 10:42"), ("Size", "2 KB")])
             text("# Blood\n\nA self-hosting systems language.", [("Where", "~/code/blood"), ("Changed", "Yesterday")])
-            about(Tile.More.icon(), "README.md in 14 other folders", "Copies in checkouts you haven’t used lately stay in one row until you open it.", [])
+            about(.More, "README.md in 14 other folders", "Copies in checkouts you haven’t used lately stay in one row until you open it.", [])
             text("Notes for the next version.", [])
-            pictured(art, "readme-banner.png", [])
-            about(art.icon("f-folder"), "readme-assets", "Folder, 9 items", [])
+            about(.Picture, "readme-banner.png", "", [])
+            about(.Folder, "readme-assets", "Folder, 9 items", [])
         ]
     }
 }
 
-priv fn clipboard(art: Art) -> Sample {
-    let pinned: Vec<blast.mac.panel.Item> = [item(.Clip, "1", Tile.Text.icon(), "Kind regards, and thanks again", "Notes", "Pinned")]
-    let today: Vec<blast.mac.panel.Item> = [
-        item(.Clip, "2", Tile.Code.icon(), "const total = items.reduce(…)", "Zed", "Now")
-        item(.Clip, "3", Tile.Picture.icon(), "Screenshot, 1512 × 982", "Screenshot", "2 min")
-        item(.Clip, "4", Tile.Link.icon(), "example.com/docs/window-management", "Google Chrome", "9 min")
-        item(.Clip, "5", .Color(0xd97d4a), "#D97D4A", "Color", "24 min")
-        item(.Clip, "6", art.icon("f-pdf"), "quarterly-plan.pdf", "Finder", "1 h")
+priv fn sample_clipboard() -> Page {
+    let pinned: Vec<Line> = [sampled(.Clip, "1", .Text, "Kind regards, and thanks again", "Notes", "Pinned")]
+    let today: Vec<Line> = [
+        sampled(.Clip, "2", .Code, "const total = items.reduce(…)", "Zed", "Now")
+        sampled(.Clip, "3", .Picture, "Screenshot, 1512 × 982", "Screenshot", "2 min")
+        sampled(.Clip, "4", .Link, "example.com/docs/window-management", "Google Chrome", "9 min")
+        sampled(.Clip, "5", .Dropper, "#D97D4A", "Color", "24 min")
+        sampled(.Clip, "6", .Text, "quarterly-plan.pdf", "Finder", "1 h")
     ]
-    Sample {
-        view: blast.mac.panel.View {
-            layout: .Split { preview: blast.mac.panel.Preview {} }
-            crumb: "Clipboard"
-            hint: "Search what you copied"
-            groups: [blast.mac.panel.Group { title: "Pinned", items: move pinned }, blast.mac.panel.Group { title: "Today", items: move today }]
-        }
+    Page {
+        crumb: "Clipboard"
+        hint: "Search what you copied"
+        sections: [Section { title: "Pinned", lines: move pinned }, Section { title: "Today", lines: move today }]
         previews: [
             text("Kind regards, and thanks again", [("From", "Notes"), ("Type", "Text")])
             text("const total = items.reduce(\n  (sum, item) => sum + item.price,\n  0,\n);", [("From", "Zed"), ("Type", "Code, 4 lines"), ("Copied", "Just now")])
-            pictured(art, "Screenshot, 1512 × 982", [("From", "Screenshot"), ("Type", "Image")])
+            about(.Picture, "Screenshot, 1512 × 982", "", [("From", "Screenshot"), ("Type", "Image")])
             text("https://example.com/docs/window-management", [("From", "Google Chrome"), ("Type", "Link")])
-            about(.Color(0xd97d4a), "#D97D4A", "", [("Type", "Color"), ("RGB", "217, 125, 74")])
-            about(art.icon("f-pdf"), "quarterly-plan.pdf", "", [("From", "Finder"), ("Type", "File")])
+            about(.Dropper, "#D97D4A", "", [("Type", "Color"), ("RGB", "217, 125, 74")])
+            about(.Text, "quarterly-plan.pdf", "", [("From", "Finder"), ("Type", "File")])
         ]
     }
 }
 
-priv fn processes(art: Art) -> Sample {
-    let items: Vec<blast.mac.panel.Item> = [
-        item(.Process, "48213", art.icon("f-exec"), "node", "port 3000, ~/code/shop", "84%  ·  412 MB")
-        item(.Process, "2", art.icon("chrome"), "Google Chrome", "28 processes", "31%  ·  2.4 GB")
-        item(.Process, "3", art.icon("slack"), "Slack", "9 processes", "12%  ·  890 MB")
-        item(.Process, "4", art.icon("zed"), "Zed", "3 processes", "6%  ·  640 MB")
-        item(.Process, "5", art.icon("f-exec"), "postgres", "port 5432", "2%  ·  96 MB")
-        item(.Process, "6", art.icon("ghostty"), "Ghostty", "", "1%  ·  210 MB")
+priv fn sample_processes() -> Page {
+    let items: Vec<Line> = [
+        sampled(.Process, "48213", .Code, "node", "port 3000, ~/code/shop", "84%  ·  412 MB")
+        sampled(.Process, "2", .Link, "Google Chrome", "28 processes", "31%  ·  2.4 GB")
+        sampled(.Process, "3", .Hash, "Slack", "9 processes", "12%  ·  890 MB")
+        sampled(.Process, "4", .Code, "Zed", "3 processes", "6%  ·  640 MB")
+        sampled(.Process, "5", .Code, "postgres", "port 5432", "2%  ·  96 MB")
+        sampled(.Process, "6", .Code, "Ghostty", "", "1%  ·  210 MB")
     ]
-    Sample { view: blast.mac.panel.View {
+    Page {
         crumb: "Processes"
         hint: "Name, PID or :port"
         count: "6 results"
-        groups: [blast.mac.panel.Group { title: "By CPU", items: move items }]
-    } }
+        sections: [Section { title: "By CPU", lines: move items }]
+    }
 }
 
-priv fn uninstall(art: Art) -> Sample {
-    let certain: Vec<blast.mac.panel.Item> = [
-        ticked(.On, art.icon("garage"), "GarageBand.app", "/Applications", "1.1 GB")
-        ticked(.Locked, art.icon("f-folder"), "Containers", "~/Library/Containers", "340 MB")
-        ticked(.On, art.icon("f-folder"), "Application Support", "~/Library/Application Support", "86 MB")
-        ticked(.On, art.icon("f-folder"), "Caches", "~/Library/Caches", "42 MB")
-        ticked(.On, art.icon("f-txt"), "Preferences", "~/Library/Preferences", "12 KB")
+priv fn sample_uninstall() -> Page {
+    let certain: Vec<Line> = [
+        ticked(.On, .Sound, "GarageBand.app", "/Applications", "1.1 GB")
+        ticked(.Locked, .Folder, "Containers", "~/Library/Containers", "340 MB")
+        ticked(.On, .Folder, "Application Support", "~/Library/Application Support", "86 MB")
+        ticked(.On, .Folder, "Caches", "~/Library/Caches", "42 MB")
+        ticked(.On, .Text, "Preferences", "~/Library/Preferences", "12 KB")
     ]
-    let less: Vec<blast.mac.panel.Item> = [ticked(.Off, art.icon("f-folder"), "GarageBand", "~/Music", "2.8 GB")]
-    Sample {
-        view: blast.mac.panel.View {
-            layout: .Split { preview: blast.mac.panel.Preview {} }
-            crumb: "Uninstall GarageBand"
-            hint: "Filter files"
-            count: "4 items, 1.2 GB"
-            groups: [blast.mac.panel.Group { title: "Belongs to GarageBand", items: move certain }, blast.mac.panel.Group { title: "Less certain", items: move less }]
-        }
+    let less: Vec<Line> = [ticked(.Off, .Folder, "GarageBand", "~/Music", "2.8 GB")]
+    Page {
+        crumb: "Uninstall GarageBand"
+        hint: "Filter files"
+        count: "4 items, 1.2 GB"
+        sections: [Section { title: "Belongs to GarageBand", lines: move certain }, Section { title: "Less certain", lines: move less }]
         previews: [
-            about(art.icon("garage"), "GarageBand.app", "Everything ticked goes to the Trash, so you can put it back.", [("Goes to", "Trash"), ("Still needs access", "Containers, 340 MB")])
-            about(art.icon("f-folder"), "Containers", "Needs Full Disk Access before blast can move it.", [])
-            about(art.icon("f-folder"), "Application Support", "", [])
-            about(art.icon("f-folder"), "Caches", "", [])
-            about(art.icon("f-txt"), "Preferences", "", [])
-            about(art.icon("f-folder"), "GarageBand", "Your own projects may be in here, so it starts unticked.", [])
+            about(.Sound, "GarageBand.app", "Everything ticked goes to the Trash, so you can put it back.", [("Goes to", "Trash"), ("Still needs access", "Containers, 340 MB")])
+            about(.Folder, "Containers", "Needs Full Disk Access before blast can move it.", [])
+            about(.Folder, "Application Support", "", [])
+            about(.Folder, "Caches", "", [])
+            about(.Text, "Preferences", "", [])
+            about(.Folder, "GarageBand", "Your own projects may be in here, so it starts unticked.", [])
         ]
     }
 }

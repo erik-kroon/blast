@@ -1,0 +1,74 @@
+/// What each key and click means, as events for `blast.core.update`.
+namespace blast
+
+/// Forgets what was learned about the picked row.
+pub const FORGET: str = "⌘⇧⌫"
+
+/// What `input` means while blast is in state `s`. Nothing means that the text box may have it.
+pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State) -> Vec<blast.core.Event> {
+    if s.phase is .Asking { .. } {
+        return match input {
+            .Typed(text) => [.Typed { text: text.clone() }]
+            .Key(.Return) | .Click { on: .Agree, .. } => [.Return]
+            .Key(.Escape) | .Click { on: .Cancel, .. } => [.Escape]
+            .Left => [.Hotkey]
+            _ => []
+        }
+    }
+    let .Shown { screen, query, picked, menu } = s.phase else { return [] }
+    match input {
+        .Hotkey(_) | .Mode(_) | .Woken | .Held(_) => []
+        .Typed(text) => if text == query { [] } else { [.Typed { text: text.clone() }] }
+        .Key(key) => match key {
+            .Up => [.Move { by: -1 }]
+            .Down => [.Move { by: 1 }]
+            .PageUp => [.Move { by: -8 }]
+            .PageDown => [.Move { by: 8 }]
+            .Return => [.Return]
+            .Escape => [.Escape]
+            // The mockup's last row: go on in file search with what was typed.
+            .Tab => if screen == .Search { [.Go { screen: .Files }, .Typed { text: query.clone() }] } else { [] }
+        }
+        .Chord(name) => {
+            if name == "⌘K" { return [.Menu] }
+            if row_number(name) is .Some(at) { return if at < s.rows.len() { do_row(at, picked, menu) } else { [] } }
+            let .Some(row) = s.rows.get_view(picked) else { return [] }
+            match actions(row.kind).find_index({ a => a.keys == name }) { .Some(at) => do_action(at, menu), .None => [] }
+        }
+        .Click { on, twice } => match on {
+            .Menu => [.Menu]
+            .Item(at) => if twice { do_row(at, picked, menu) } else {
+                let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
+                out.push(.Move { by: at.to_i64() - picked.to_i64() })
+                out
+            }
+            .Action(at) => do_action(at, menu)
+            .Agree | .Cancel => []
+        }
+        // Someone clicked elsewhere, so the window goes, as it does for a second press of the hotkey.
+        .Left => [.Hotkey]
+    }
+}
+
+/// `⌘1` is the first row, and `⌘9` the ninth.
+priv fn row_number(chord: str) -> Option<u64> {
+    if !chord.starts_with("⌘") || chord.len() != "⌘".len() + 1 { return .None }
+    let digit = chord.byte("⌘".len())
+    if digit >= '1' && digit <= '9' { .Some((digit - '1').to_u64()) } else { .None }
+}
+
+/// Picks the row at `at` and does the first thing that can be done with it.
+priv fn do_row(at: u64, picked: u64, menu: Option<u64>) -> Vec<blast.core.Event> {
+    let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
+    out.push(.Move { by: at.to_i64() - picked.to_i64() })
+    out.push(.Return)
+    out
+}
+
+/// The actions menu, its line `at`, and Return, whether or not the menu was open already at `menu`.
+priv fn do_action(at: u64, menu: Option<u64>) -> Vec<blast.core.Event> {
+    let out: Vec<blast.core.Event> = if menu is .None { [.Menu] } else { [] }
+    out.push(.Move { by: at.to_i64() - (menu ?? 0).to_i64() })
+    out.push(.Return)
+    out
+}

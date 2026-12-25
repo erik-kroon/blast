@@ -1,0 +1,76 @@
+/// The calculator and its exchange rates. Downloading them is the only thing blast uses the network for: once
+/// a day at most, and only after the person has typed an amount of money.
+namespace blast
+
+/// Seconds between two downloads that worked, and after one that did not.
+pub const FRESH: u64 = 86_400
+pub const PATIENCE: u64 = 600
+
+/// A table has some 300 currencies in it. Anything much bigger is something else.
+priv const MOST_BYTES: u64 = 1_000_000
+
+/// What the person may call money.
+pub fn money_words() -> Set<str> {
+    let out: Set<str> = ["eur", "euro", "euros", "€"]
+    for code in blast.calc.CURRENCIES.split(" ") { let _ = out.insert(code.clone()) }
+    for s in blast.calc.SPELLINGS { for word in s.1.split(" ") { let _ = out.insert(word.clone()) } }
+    for c in blast.calc.COINS {
+        let _ = out.insert(c.0.clone())
+        for word in c.1.split(" ") { if !word.is_empty() { let _ = out.insert(word.clone()) } }
+    }
+    out
+}
+
+/// Whether `query` is about an amount of money: a number beside a currency, or one currency in another.
+/// Several codes are everyday words, such as `top` and `try`, so one alone is not enough.
+pub fn names_money(query: str, words: Set<str>) -> bool {
+    let (found, digit, word): (u64, bool, str) = (0, false, "")
+    for c in "${query.lower()} ".chars() {
+        let sign = c == '$' || c == 0x20ac || c == 0xa3 || c == 0xa5
+        if c >= '0' && c <= '9' { digit = true }
+        if c >= 'a' && c <= 'z' { word.push_char(c); continue }
+        if words.contains(word) { found += 1 }
+        word = ""
+        if sign { found += 1 }
+    }
+    found >= 2 || digit && found == 1
+}
+
+priv fn rates_path(folder: str) -> str { std.path.join(folder, "rates.json") }
+
+/// The calculator with the rates that were downloaded last, and when that was, in seconds since 1970.
+pub fn reckon(folder: str) -> (blast.calc.Calculator, u64) needs { std.sys.Fs } {
+    let path = rates_path(folder)
+    let rates: Option<blast.calc.Rates> = match (try std.sys.Fs.read(path)) { .Ok(bytes) => (try blast.calc.Rates.parse(bytes)).ok(), .Err(_) => .None }
+    let at: u64 = match (try std.sys.Fs.stat(path)) { .Ok(s) => if rates is .Some(_) { s.modified.ns.to_u64() / 1_000_000_000 } else { 0 }, .Err(_) => 0 }
+    (blast.calc.Calculator.new(zones(), move rates), at)
+}
+
+/// The time zones macOS keeps, at home in the one this Mac is set to.
+priv fn zones() -> blast.calc.Zones needs { std.sys.Fs } {
+    let files: Vec<blast.calc.ZoneFile> = []
+    let folders: Vec<str> = [""]
+    while folders.try_pop() is .Some(under) {
+        for e in std.sys.Fs.list("${blast.calc.ZONE_FOLDER}/$under") ?? [] {
+            if e.name.is_empty() || !(e.name.byte(0) >= 'A' && e.name.byte(0) <= 'Z') { continue }
+            let id = "$under${e.name}"
+            if e.kind is .Dir { folders.push("$id/") } else { files.push(blast.calc.ZoneFile { id, bytes: std.sys.Fs.read("${blast.calc.ZONE_FOLDER}/$id") ?? [] }) }
+        }
+    }
+    let home = blast.calc.zone_of_link(std.sys.Fs.read_link("/etc/localtime") ?? "")
+    blast.calc.Zones.new(files, home ?? "UTC")
+}
+
+/// Downloads today's rates and keeps them. A document that is no table of rates is dropped, so the last good
+/// one stays. False when neither address gave one.
+pub fn fetch(folder: str) -> bool needs { std.sys.Process, std.os.Libc } {
+    for address in blast.calc.RATE_ADDRESSES {
+        let cmd = std.sys.command("/usr/bin/curl")
+        for a in ["--silent", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "--max-filesize", "$MOST_BYTES", address.clone()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 20_000_000_000)
+        let .Ok(out) = (try std.sys.run_bytes(cmd, MOST_BYTES)) else { continue }
+        if !(out.status is .Code(0)) || out.truncated || !((try blast.calc.Rates.parse(out.stdout)) is .Ok(_)) { continue }
+        if (try std.os.save_atomic(rates_path(folder), out.stdout)) is .Ok(_) { return true }
+    }
+    false
+}
