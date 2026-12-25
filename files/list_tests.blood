@@ -1,0 +1,93 @@
+namespace blast.files
+
+/// What a fresh index of `in` holds.
+priv fn listed(home: str, s: Scope) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, Mac } fails { std.sys.IoError, Refused } {
+    let _ = build(s, "$home/index")?
+    let ix = Index.open("$home/index", s)?
+    let out = held_by(ix, home)
+    Index.close(move ix)
+    out
+}
+
+test "ignore files are honoured the way git and ripgrep do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        std.sys.Fs.make_dir_all("$home/in/repo/.git")?
+        put_file(home, "in/repo/.gitignore", "target/\n*.log\n!keep.log\n")?
+        for f in ["main.txt", "a.log", "keep.log", "target/x.o", "sub/b.log", "sub/c.txt"] { put_file(home, "in/repo/$f", "x")? }
+        put_file(home, "in/repo/sub/.gitignore", "c.txt\n")?
+        // Outside a repository git's own file means nothing, but `.ignore` does.
+        put_file(home, "in/plain/.gitignore", "*.txt\n")?
+        put_file(home, "in/plain/a.txt", "x")?
+        put_file(home, "in/tools/.ignore", "secret\n")?
+        put_file(home, "in/tools/secret/a.txt", "x")?
+        put_file(home, "in/tools/b.txt", "x")?
+        let s = Scope.of(["$home/in"])
+        assert listed(home, s)? == "in/plain/ in/plain/a.txt in/repo/ in/repo/keep.log in/repo/main.txt in/repo/sub/ in/tools/ in/tools/b.txt"
+        let all = listed(home, Scope { ignored: true, ..s.clone() })?
+        for f in ["repo/a.log", "repo/target/x.o", "repo/sub/c.txt", "tools/secret/a.txt"] { assert all.contains(f) }
+    }
+}
+
+test "hidden files and the user's Library are left out unless asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a.txt", "in/.env", "in/.config/b.txt", "in/Library/c.txt", "in/work/Library/d.txt"] { put_file(home, f, "x")? }
+        let s = Scope { home_library: "$home/in/Library", ..Scope.of(["$home/in"]) }
+        assert listed(home, s)? == "in/a.txt in/work/ in/work/Library/ in/work/Library/d.txt"
+        assert listed(home, Scope { hidden: true, ..s.clone() })?.contains("in/.config/b.txt")
+        assert listed(home, Scope { library: true, ..s.clone() })?.contains("in/Library/c.txt")
+        // Choosing the Library itself is asking for it.
+        assert listed(home, Scope { home_library: "$home/in/Library", ..Scope.of(["$home/in/Library"]) })?.contains("in/Library/c.txt")
+    }
+}
+
+test "links are listed and not followed, and a chosen folder inside another is listed once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a/b/c.txt", "in/a/d.txt"] { put_file(home, f, "x")? }
+        std.sys.Fs.symlink("$home/in/a", "$home/in/link")?
+        std.sys.Fs.symlink("$home/in", "$home/in/a/round")?
+        assert listed(home, Scope.of(["$home/in"]))? == "in/a/ in/a/b/ in/a/b/c.txt in/a/d.txt in/a/round in/link"
+        assert listed(home, Scope.of(["$home/in", "$home/in/a/b", "$home/nowhere"]))? == "in/a/ in/a/b/ in/a/b/c.txt in/a/d.txt in/a/round in/link"
+    }
+}
+
+test "another disk that is mounted inside a chosen folder is not gone into" {
+    provide { std.sys.Host, Mac } {
+        // `/dev` is a disk of its own on every Mac.
+        let buf = std.bytes.Bytes.new()
+        let enters = false
+        for mounts in [false, true] {
+            let held = list_folder(Scope { roots: ["/"], hidden: true, mounts }, b"/", b"", walk.RootIgnore.empty(), walk.DirIgnore.root(false), mut buf)?
+            enters = false
+            for i in held.items { if std.bytes.eq(held.name(i), b"dev") { enters = i.enter } }
+            assert enters == mounts
+        }
+    }
+}
+
+test "a folder that is only in the cloud is listed by name and not gone into" {
+    let files = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let h = Held {}
+    let s = Scope { roots: ["/r"] }
+    h.see(s, "here", .Dir, 1, 1, 0, 0, false, mut files)
+    h.see(s, "away", .Dir, 1, 1, 0, IN_CLOUD, false, mut files)
+    h.see(s, "away.txt", .File, 1, 1, 9, IN_CLOUD, false, mut files)
+    h.see(s, "unseen", .Dir, 1, 1, 0, FINDER_HIDES, false, mut files)
+    assert [std.text.from_utf8_lossy(h.name(i)) for i in h.items] == ["here", "away", "away.txt"]
+    assert [i.enter for i in h.items] == [true, false, false]
+}
+
+test "macOS agrees not to download" { provide { Policy } { assert never_download(.Thread) } }
+
+test "a scope says how to list it again" {
+    let s = Scope { roots: ["/a", "--b"], hidden: true, mounts: true }
+    assert s.args("/i") == ["/i", "--hidden", "--mounts", "--", "/a", "--b"]
+}

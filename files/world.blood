@@ -1,0 +1,133 @@
+/// A folder that changes at random, for tests and for `blast.index.proof`. The same seed changes it the
+/// same way every time.
+namespace blast.files
+
+pub struct World {
+    pub home: str
+    pub state: u64
+    /// Every folder and file under `in`, by its path there. Folders end in a slash.
+    pub folders: Vec<str> = ["in"]
+    pub files: Vec<str> = []
+    /// The folders whose contents changed.
+    pub touched: Vec<str> = []
+    made: u64 = 0
+}
+
+/// Writes a file without waiting for the disk, as an app that saves does. `std`'s own waits, which adds
+/// milliseconds to each of thousands.
+pub fn jot(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+@overflow(wrap) fn World.next(mut w: World, below: u64) -> u64 {
+    w.state += 0x9e37_79b9_7f4a_7c15
+    std.hash.mix64(w.state) % below
+}
+
+/// Few enough names that many files share one, as they do in old checkouts.
+fn World.name(mut w: World) -> str {
+    w.made += 1
+    match w.next(4) {
+        0 => "readme.md"
+        1 => "file${w.next(300)}.txt"
+        2 => "Ünïcode ${w.next(50)}.log"
+        _ => "only${w.made}.rs"
+    }
+}
+
+priv fn World.folder(mut w: World) -> str { w.folders[w.next(w.folders.len())].clone() }
+
+priv fn World.add_file(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let into = w.folder()
+    let path = "$into/${w.name()}"
+    if w.folders.contains(path) { return }
+    jot("${w.home}/$path", "x")?
+    if !std.sys.Fs.exists("${w.home}/$path")? { return }
+    w.files.push(move path)
+    w.touched.push(move into)
+}
+
+priv fn World.add_folder(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let into = w.folder()
+    w.made += 1
+    let path = "$into/dir${w.made}"
+    std.sys.Fs.make_dir_all("${w.home}/$path")?
+    w.folders.push(move path)
+    w.touched.push(move into)
+}
+
+/// Makes `count` files, one folder for every fifteen of them.
+pub fn World.fill(mut w: World, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${w.home}/in")?
+    for i in 0..count {
+        if i % 15 == 0 { w.add_folder()? }
+        w.add_file()?
+    }
+    w.touched.clear()
+}
+
+/// Makes one random change: create, write, rename, move or delete a file, or do that to a folder with
+/// everything in it, or change an ignore file.
+pub fn World.step(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let what = w.next(100)
+    if what < 30 { return w.add_file()? }
+    if what < 36 { return w.add_folder()? }
+    if what < 38 {
+        let into = w.folder()
+        jot("${w.home}/$into/.ignore", if w.next(3) == 0 { "" } else { "file${w.next(30)}*\n" })?
+        w.touched.push(move into)
+        return
+    }
+    if what < 88 {
+        if w.files.is_empty() { return }
+        let at = w.next(w.files.len())
+        let old = w.files[at].clone()
+        let from = std.path.parent(old) ?? "in"
+        // A folder that moved or went took this file along.
+        if !std.sys.Fs.exists("${w.home}/$old")? { let _ = w.files.swap_remove(at) ?? ""; return }
+        w.touched.push(from.clone())
+        if what < 50 { std.sys.Fs.remove("${w.home}/$old")?; let _ = w.files.swap_remove(at) ?? ""; return }
+        if what < 62 { jot("${w.home}/$old", "${w.made}")?; return }
+        let into = if what < 75 { from } else { w.folder() }
+        let new = "$into/${w.name()}"
+        if w.folders.contains(new) { return }
+        std.sys.Fs.rename("${w.home}/$old", "${w.home}/$new")?
+        w.files[at] = move new
+        w.touched.push(move into)
+        return
+    }
+    if w.folders.len() < 5 { return }
+    let at = 1 + w.next(w.folders.len() - 1)
+    let old = w.folders[at].clone()
+    let from = std.path.parent(old) ?? "in"
+    w.touched.push(from.clone())
+    if what < 91 {
+        std.sys.Fs.remove_tree("${w.home}/$old")?
+        w.moved(old, .None)
+        return
+    }
+    let into = w.folder()
+    if into == old || into.starts_with("$old/") { return }
+    w.made += 1
+    let new = "$into/moved${w.made}"
+    std.sys.Fs.rename("${w.home}/$old", "${w.home}/$new")?
+    w.touched.push(move into)
+    w.moved(old, .Some(new))
+}
+
+/// Everything under `old` is under `new` now, or gone.
+priv fn World.moved(mut w: World, old: str, new: Option<str>) {
+    w.folders = carried(w.folders, old, new)
+    w.files = carried(w.files, old, new)
+}
+
+priv fn carried(paths: [str], old: str, new: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if p != old && !p.starts_with("$old/") { out.push(p.clone()); continue }
+        if new is .Some(n) { out.push("$n${p[old.len()..]}") }
+    }
+    out
+}

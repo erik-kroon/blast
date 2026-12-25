@@ -1,0 +1,231 @@
+namespace blast.files
+
+/// An index of `in`, and what lists its folders again.
+priv fn opened(home: str) -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, Mac } fails { std.sys.IoError, Refused } {
+    let s = Scope.of(["$home/in"])
+    let _ = build(s, "$home/index")?
+    Index.open("$home/index", s)?
+}
+
+/// Takes in that `folders` changed, as macOS would tell it.
+fn tell(mut ix: Index, home: str, folders: [str]) needs { std.sys.Fs, std.sys.Env, Mac } {
+    let l = Lister { scope: Scope.of(ix.roots) }
+    let changed = [Changed { path: std.bytes.of_str("$home/$f"), all_under: false, lost: false } for f in folders]
+    let listings = l.look(changed) ?? []
+    for _ in 0u64..16 {
+        let more = ix.take(move listings)
+        listings = []
+        if more.is_empty() { return }
+        for f in more { l.list_all(f, mut listings) }
+    }
+    assert false
+}
+
+/// Whether `ix` holds just what a new index would, times included.
+priv fn check_like_new(ix: Index, home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, Mac, std.test.Asserts } fails { std.sys.IoError, Refused } {
+    let new = opened(home)?
+    defer Index.close(move new)
+    assert lines(ix) == lines(new)
+    assert ix.len() == new.len()
+}
+
+fn lines(ix: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    ix.each { path, time, folder => out.push("$path $time $folder") }
+    out.sort()
+    out
+}
+
+test "create, rename, move and delete each reach the index" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a/one.txt", "in/a/two.txt", "in/b/three.txt"] { put_file(home, f, "x")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        put_file(home, "in/a/new name.txt", "x")?
+        tell(mut ix, home, ["in/a"])
+        assert held_by(ix, home) == "in/a/ in/a/new name.txt in/a/one.txt in/a/two.txt in/b/ in/b/three.txt"
+        std.sys.Fs.rename("$home/in/a/one.txt", "$home/in/a/uno.txt")?
+        tell(mut ix, home, ["in/a"])
+        assert held_by(ix, home) == "in/a/ in/a/new name.txt in/a/two.txt in/a/uno.txt in/b/ in/b/three.txt"
+        std.sys.Fs.rename("$home/in/a/two.txt", "$home/in/b/two.txt")?
+        tell(mut ix, home, ["in/b", "in/a"])
+        assert held_by(ix, home) == "in/a/ in/a/new name.txt in/a/uno.txt in/b/ in/b/three.txt in/b/two.txt"
+        std.sys.Fs.remove("$home/in/b/three.txt")?
+        tell(mut ix, home, ["in/b"])
+        assert held_by(ix, home) == "in/a/ in/a/new name.txt in/a/uno.txt in/b/ in/b/two.txt"
+        check_like_new(ix, home)?
+    }
+}
+
+test "the same news twice, late, or about nothing changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        put_file(home, "in/a/one.txt", "x")?
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        put_file(home, "in/a/two.txt", "x")?
+        tell(mut ix, home, ["in/a"])
+        let (before, kept) = (lines(ix), ix.extras.len())
+        tell(mut ix, home, ["in/a", "in/a", "in", "in/nowhere", "in/a/one.txt", "", "elsewhere"])
+        assert lines(ix) == before
+        assert ix.extras.len() == kept
+        // Saving one file again and again takes no more room each time.
+        for i in 0u64..5 {
+            jot("$home/in/a/one.txt", "$i")?
+            tell(mut ix, home, ["in/a"])
+        }
+        assert ix.extras.len() <= kept + 1
+    }
+}
+
+test "a folder's own time follows what is in it, though only that folder is named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        put_file(home, "in/a/b/one.txt", "x")?
+        for f in ["in/a/b/one.txt", "in/a/b", "in/a"] { back_date("$home/$f")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        put_file(home, "in/a/b/two.txt", "x")?
+        tell(mut ix, home, ["in/a/b"])
+        check_like_new(ix, home)?
+    }
+}
+
+test "a folder comes, goes, moves and returns with everything in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for f in ["in/a/deep/one.txt", "in/a/deep/er/two.txt", "in/b/three.txt", "out/c/d/four.txt"] { put_file(home, f, "x")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        let before = lines(ix)
+        // macOS names only the folder it came into, not the ones inside it.
+        std.sys.Fs.rename("$home/out/c", "$home/in/c")?
+        tell(mut ix, home, ["in"])
+        check_like_new(ix, home)?
+        std.sys.Fs.rename("$home/in/a", "$home/in/c/a")?
+        tell(mut ix, home, ["in", "in/c"])
+        check_like_new(ix, home)?
+        assert !held_by(ix, home).contains("in/a/")
+        std.sys.Fs.rename("$home/in/c/a", "$home/in/a")?
+        tell(mut ix, home, ["in/c", "in"])
+        std.sys.Fs.remove_tree("$home/in/c")?
+        tell(mut ix, home, ["in/c/d", "in/c", "in"])
+        check_like_new(ix, home)?
+        assert [l.clone() for l in lines(ix) if l.contains(".txt")] == [l.clone() for l in before if l.contains(".txt")]
+        // A file where a folder was, and the other way round.
+        std.sys.Fs.remove_tree("$home/in/a")?
+        put_file(home, "in/a", "x")?
+        std.sys.Fs.remove("$home/in/b/three.txt")?
+        put_file(home, "in/b/three.txt/five.txt", "x")?
+        tell(mut ix, home, ["in", "in/a", "in/b"])
+        check_like_new(ix, home)?
+        assert held_by(ix, home) == "in/a in/b/ in/b/three.txt/ in/b/three.txt/five.txt"
+    }
+}
+
+test "a changed ignore file changes everything under it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        std.sys.Fs.make_dir_all("$home/in/repo/.git")?
+        for f in ["in/repo/a/x.log", "in/repo/a/y.txt", "in/repo/logs/z.txt"] { put_file(home, f, "x")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        put_file(home, "in/repo/.gitignore", "*.log\nlogs/\n")?
+        tell(mut ix, home, ["in/repo"])
+        assert held_by(ix, home) == "in/repo/ in/repo/a/ in/repo/a/y.txt"
+        // News from a folder that is left out now, or from inside one, is not taken in.
+        put_file(home, "in/repo/logs/more/w.txt", "x")?
+        tell(mut ix, home, ["in/repo/logs", "in/repo/logs/more", "in/repo/a"])
+        check_like_new(ix, home)?
+        std.sys.Fs.remove("$home/in/repo/.gitignore")?
+        tell(mut ix, home, ["in/repo"])
+        assert held_by(ix, home) == "in/repo/ in/repo/a/ in/repo/a/x.log in/repo/a/y.txt in/repo/logs/ in/repo/logs/more/ in/repo/logs/more/w.txt in/repo/logs/z.txt"
+        check_like_new(ix, home)?
+    }
+}
+
+test "what cannot be known asks for a new index" {
+    provide { std.sys.Host, Mac } {
+        let l = Lister { scope: Scope { roots: ["/a/b"] } }
+        let news: fn(str, bool, bool) -> Vec<Changed> = change
+        assert l.look(news("/a/b/c", false, true)) is .None
+        assert l.look(news("/a", true, false)) is .None
+        assert l.look(news("/a/b", true, false)) is .None
+        assert l.look(news("/elsewhere", false, false)) is .Some(none) && none.is_empty()
+        let now = Mark { event: 5000, record: 7, at: 1_800_000_000 }
+        assert !(Mark { event: 1, at: now.at - 86_400, ..now }).is_lost(now)
+        assert (Mark { at: now.at - LONGEST_GAP - 1, ..now }).is_lost(now)
+        assert (Mark { record: 8, ..now }).is_lost(now)
+        assert (Mark { event: 5001, ..now }).is_lost(now)
+        assert (Mark {}).is_lost(now)
+    }
+}
+
+test "a new file is found within two seconds, or macOS says it will not tell" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        put_file(home, "in/a/one.txt", "x")?
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        // Inside a sandbox there are no file events. A new index would not change that.
+        if now_mark(Scope.of(ix.roots)).event == 0 { assert refusal(Scope.of(ix.roots), ix.mark()) == .Some(Unfollowed.NotAllowed); return }
+        let l = Live.open(Scope.of(ix.roots), ix.mark())?
+        defer Live.close(move l)
+        put_file(home, "in/a/two.txt", "x")?
+        let begun = std.perf.now_ns()
+        while !held_by(ix, home).contains("two.txt") && std.perf.now_ns() - begun < 2_000_000_000 { assert ix.follow(mut l, 100) }
+        assert held_by(ix, home) == "in/a/ in/a/one.txt in/a/two.txt"
+    }
+}
+
+priv fn change(path: str, all_under: bool, lost: bool) -> Vec<Changed> { [Changed { path: std.bytes.of_str(path), all_under, lost }] }
+
+priv fn refusal(s: Scope, m: Mark) -> Option<Unfollowed> needs { std.sys.Clock, Mac } {
+    let got = try Live.open(s, m)
+    match move got {
+        .Ok(l) => {
+            Live.close(move l)
+            .None
+        }
+        .Err(why) => .Some(why)
+    }
+}
+
+fn back_date(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let then = std.os.Timespec { sec: 1_000_000_000, nsec: 0 }
+    std.os.utimens(path, std.os.FileTimes { access: then, modified: then }, 0)?
+}
+
+test "after a few hundred random changes the index is what a new one would be" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        let world = World { home: home.clone(), state: seed + 1 }
+        world.fill(150)?
+        // Long ago, so that a time which should have changed and did not is seen.
+        for f in world.files { back_date("$home/$f")? }
+        for f in world.folders { back_date("$home/$f")? }
+        let ix = opened(home)?
+        defer Index.close(move ix)
+        for _ in 0u64..6 {
+            world.touched.clear()
+            for _ in 0u64..30 { world.step()? }
+            tell(mut ix, home, world.touched)
+        }
+        check_like_new(ix, home)?
+    }
+}

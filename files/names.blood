@@ -1,0 +1,49 @@
+/// Distinct names, each stored once and numbered in the order they came.
+namespace blast.files
+
+struct Names {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: Vec<u32> = []
+    /// Open addressing, a power of two long: a name's number plus one, or 0.
+    slots: Vec<u32> = []
+}
+
+@inline fn Names.len(n: Names) -> u64 { n.ends.len() }
+
+@inline fn Names.get(n: Names, at: u32) -> [u8] {
+    let from: u64 = if at == 0 { 0 } else { n.ends[at - 1].to_u64() }
+    n.text.view_of()[from..n.ends[at].to_u64()]
+}
+
+/// Where `name` is, or the empty slot where it belongs.
+priv fn Names.slot(n: Names, name: [u8]) -> u64 {
+    let last = n.slots.len() - 1
+    let at = std.hash.xxh64(name, 0) & last
+    while n.slots[at] != 0 && !std.bytes.eq(n.get(n.slots[at] - 1), name) { at = (at + 1) & last }
+    at
+}
+
+fn Names.find(n: Names, name: [u8]) -> Option<u32> {
+    if n.slots.is_empty() { return .None }
+    let held = n.slots[n.slot(name)]
+    if held == 0 { .None } else { .Some(held - 1) }
+}
+
+/// The number of `name`, which is new when it was not here yet.
+fn Names.add(mut n: Names, name: [u8]) -> u32 {
+    if (n.ends.len() + 1) * 2 > n.slots.len() { n.grow() }
+    let at = n.slot(name)
+    if n.slots[at] != 0 { return n.slots[at] - 1 }
+    n.text.push_bytes(name)
+    n.ends.push(n.text.len().to_u32())
+    n.slots[at] = n.ends.len().to_u32()
+    n.slots[at] - 1
+}
+
+priv fn Names.grow(mut n: Names) {
+    n.slots = Vec.filled(std.num.max(n.slots.len() * 2, 64), 0)
+    for i in 0..n.ends.len() {
+        let at = n.slot(n.get(i.to_u32()))
+        n.slots[at] = i.to_u32() + 1
+    }
+}

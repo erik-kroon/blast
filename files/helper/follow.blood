@@ -1,0 +1,65 @@
+/// `blast.index.follow.main INDEX SECONDS FOLDER...`
+///
+/// What following real folders costs, and whether the index stays right: it follows for SECONDS, then
+/// lists everything again and counts the differences. Prints numbers only, because names are private.
+/// macOS refuses file events inside a sandbox, so this has to run outside one.
+namespace blast.index.follow
+
+@target(os: "macos")
+pub shareable extern service Used { fn clock(id: i32) -> u64 = "clock_gettime_nsec_np" }
+/// `CLOCK_PROCESS_CPUTIME_ID`: every thread of this program.
+priv const PROCESS: i32 = 12
+
+pub fn main() -> u8 fails { std.sys.IoError, blast.files.Refused, blast.files.Unfollowed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.files.Mac, Used } { run()? }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blast.files.Mac, Used } fails { std.sys.IoError, blast.files.Refused, blast.files.Unfollowed } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("usage: follow INDEX SECONDS FOLDER..."); return 2 }
+    let seconds = std.num.parse_u64(args[1]) ?? 30
+    let s = blast.files.Scope.of([args[i].clone() for i in 2..args.len()])
+    let ix = blast.files.Index.open(args[0], s)?
+    defer blast.files.Index.close(move ix)
+    let live = blast.files.Live.open(s, ix.mark())?
+    defer blast.files.Live.close(move live)
+    let (begun, ran) = (std.perf.now_ns(), Used.clock(PROCESS))
+    let lost = !ix.follow(mut live, 1000)
+    std.sys.Stdio.write_out("caught up with what changed since the index was made: ${(Used.clock(PROCESS) - ran) / 1_000_000} ms of processor time\n")?
+
+    let (steady, ran2, wakes, listed): (u64, u64, u64, u64) = (std.perf.now_ns(), Used.clock(PROCESS), 0, 0)
+    while !lost && std.perf.now_ns() - begun < seconds * 1_000_000_000 {
+        match live.next(1000) {
+            .Quiet => {}
+            .Lost => lost = true
+            .Folders(some) => {
+                wakes += 1
+                listed += some.len()
+                for f in ix.take(move some) { let more = live.list_under(f); listed += more.len(); let _ = ix.take(move more) }
+            }
+        }
+    }
+    let (wall, cost) = (std.perf.now_ns() - steady, Used.clock(PROCESS) - ran2)
+    std.sys.Stdio.write_out("followed for ${wall / 1_000_000_000} s: $wakes rounds, $listed folders listed, ${cost / 1_000_000} ms of processor time, ${cost * 100_000 / wall} thousandths of a percent of one core, macOS lost track: $lost\n")?
+    std.sys.Stdio.write_out("held in memory for the index: ${ix.held_bytes() / 1024} KB, whole program: ${(std.perf.rss_bytes() ?? 0) / 1024} KB with the mapped file\n")?
+
+    // Files change while they are listed, so take in the last changes on both sides of the listing.
+    let _ = ix.follow(mut live, 1000)
+    let _ = blast.files.build(s, "${args[0]}.new")?
+    let new = blast.files.Index.open("${args[0]}.new", s)?
+    defer blast.files.Index.close(move new)
+    let _ = ix.follow(mut live, 1000)
+    let known: Set<str> = []
+    let (missing, extra): (u64, u64) = (0, 0)
+    ix.each { path, _, folder => let _ = known.insert("$path $folder") }
+    let fresh: Set<str> = []
+    new.each { path, _, folder =>
+        let line = "$path $folder"
+        if !known.contains(line) { missing += 1 }
+        let _ = fresh.insert(move line)
+    }
+    known.for_each { line => if !fresh.contains(line) { extra += 1 } }
+    std.sys.Fs.remove("${args[0]}.new")?
+    std.sys.Stdio.write_out("against a new listing of ${new.len()} entries: $missing missing, $extra too many\n")?
+    0
+}

@@ -1,0 +1,150 @@
+/// `blast.index.proof.main BLAST-INDEX [FILES] [CHANGES] [SEED]`
+///
+/// The live check of unit U5, on a made-up folder in the temporary folder:
+/// 1. `blast-index` lists FILES files, 50,000 unless told otherwise.
+/// 2. CHANGES random changes are made, 1,000 unless told otherwise, while macOS reports them to an open
+///    index. Then the index is compared with the disk, read by code that shares nothing with it but the
+///    ignore rules: every path, every time.
+///    When macOS itself loses track of changes, a new index is built, as blast would.
+/// 3. The index is closed, more changes are made, and it is opened again. It has to catch up.
+/// 4. A new file has to be found within two seconds, twenty times over.
+/// 5. A damaged index is refused, and `blast-index` makes a good one.
+///
+/// macOS refuses file events inside a sandbox, so this has to run outside one.
+namespace blast.index.proof
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.files.Mac } { run()? }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blast.files.Mac } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln("usage: proof BLAST-INDEX [FILES] [CHANGES] [SEED]"); return 2 }
+    let numbers: Vec<u64> = [50_000, 1000, 1]
+    for i in 1..std.num.min(args.len(), 4) { numbers[i - 1] = std.num.parse_u64(args[i]) ?? numbers[i - 1] }
+    let t = std.r#test.TempDir.with_prefix("blast-proof")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let home = std.sys.pal_watch_darwin_canonical(t.path()) ?? ""
+    let ok = try { prove(args[0], home, numbers)? } catch {
+        std.sys.IoError { path, .. } => { say("FAIL: the disk said no: $path")?; false }
+        std.sys.Nonzero { .. } => { say("FAIL: blast-index did not finish")?; false }
+        blast.files.Refused.Missing | blast.files.Refused.NotAnIndex | blast.files.Refused.OtherVersion | blast.files.Refused.Short | blast.files.Refused.Damaged | blast.files.Refused.OtherScope => { say("FAIL: a new index was refused")?; false }
+        blast.files.Unfollowed.Lost | blast.files.Unfollowed.NotAllowed => { say("FAIL: macOS does not report changes here. Run this outside a sandbox.")?; false }
+    }
+    say(if ok { "PASS" } else { "FAIL" })?
+    if ok { 0 } else { 1 }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv fn ms(from: u64) -> u64 { (std.perf.now_ns() - from) / 1_000_000 }
+
+fn prove(helper: str, home: str, numbers: [u64]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, blast.files.Mac } fails { std.sys.IoError, std.sys.Nonzero, blast.files.Refused, blast.files.Unfollowed } {
+    let world = blast.files.World { home: home.clone(), state: numbers[2] }
+    world.fill(numbers[0])?
+    let s = blast.files.Scope.of(["$home/in"])
+    let path = "$home/index"
+    let t0 = std.perf.now_ns()
+    blast.files.rebuild(helper, s, path)?
+    say("blast-index listed ${world.files.len()} files in ${world.folders.len()} folders in ${ms(t0)} ms, start to exit")?
+    let ok = true
+
+    let ix = blast.files.Index.open(path, s)?
+    {
+        defer blast.files.Index.close(move ix)
+        let live = blast.files.Live.open(s, ix.mark())?
+        defer blast.files.Live.close(move live)
+        for i in 0..numbers[1] {
+            world.step()?
+            // Take changes in while more are made, as they would come.
+            if i % 100 == 99 { keep_up(mut ix, mut live, 0, helper, s, path)? }
+        }
+        let t1 = std.perf.now_ns()
+        ok = settled(mut ix, mut live, helper, s, path, home)? && ok
+        say("after ${numbers[1]} changes: ${verdict(ok)}, ${ix.len()} entries, ${ms(t1)} ms after the last change")?
+
+        let waits: Vec<u64> = []
+        for i in 0u64..20 {
+            let name = "brand-new-$i.txt"
+            let made = std.perf.now_ns()
+            blast.files.jot("$home/${world.folders[i * 7 % world.folders.len()]}/$name", "x")?
+            while ms(made) < 5000 {
+                keep_up(mut ix, mut live, 50, helper, s, path)?
+                let hits = ix.search(name, blast.files.Here {}, 1)
+                if hits.len() > 0 && ix.row(hits[0], "") is .Some(r) && r.title == name { break }
+            }
+            waits.push(ms(made))
+        }
+        waits.sort()
+        let quick = waits[19] < 2000
+        ok = quick && ok
+        say("a new file is found, 20 times: median ${waits[9]} ms, most ${waits[19]} ms: ${if quick { "in time" } else { "TOO LATE" }}")?
+    }
+
+    for _ in 0..numbers[1] / 4 { world.step()? }
+    let again = blast.files.Index.open(path, s)?
+    {
+        defer blast.files.Index.close(move again)
+        let live = blast.files.Live.open(s, again.mark())?
+        defer blast.files.Live.close(move live)
+        let t2 = std.perf.now_ns()
+        let caught = settled(mut again, mut live, helper, s, path, home)?
+        ok = caught && ok
+        say("opened again after changes nobody watched: ${verdict(caught)}, caught up in ${ms(t2)} ms")?
+    }
+
+    let bad = std.sys.Fs.read(path)?
+    let middle = bad.len() / 2
+    bad[middle] ^= 1
+    blast.files.jot(path, bad)?
+    let refused = blast.files.why_not(path, s) == .Some(blast.files.Refused.Damaged)
+    blast.files.rebuild(helper, s, path)?
+    let new = blast.files.Index.open(path, s)?
+    defer blast.files.Index.close(move new)
+    let good = refused && matches(new, home)
+    say("a damaged index is refused, and blast-index makes a good one: ${verdict(good)}")?
+    ok && good
+}
+
+priv fn verdict(ok: bool) -> str { if ok { "exact" } else { "WRONG" } }
+
+/// Follows changes until the index matches the disk, for ten seconds at most.
+fn settled(mut ix: blast.files.Index, mut live: blast.files.Live, helper: str, s: blast.files.Scope, path: str, home: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blast.files.Mac } fails { std.sys.IoError, std.sys.Nonzero, blast.files.Refused, blast.files.Unfollowed } {
+    let begun = std.perf.now_ns()
+    loop {
+        keep_up(mut ix, mut live, 200, helper, s, path)?
+        if matches(ix, home) { return true }
+        if ms(begun) > 10_000 { return false }
+    }
+}
+
+/// Takes in what changed, or builds a new index when macOS lost track, as blast does.
+fn keep_up(mut ix: blast.files.Index, mut live: blast.files.Live, wait: u64, helper: str, s: blast.files.Scope, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blast.files.Mac } fails { std.sys.IoError, std.sys.Nonzero, blast.files.Refused, blast.files.Unfollowed } {
+    if ix.follow(mut live, wait) { return }
+    let t = std.perf.now_ns()
+    blast.files.rebuild(helper, s, path)?
+    ix.reopen(path, s)?
+    live.restart(ix.mark())?
+    say("macOS lost track of changes: a new index was built in ${ms(t)} ms")?
+}
+
+/// Every file and folder under `in` with its time, read by `walk`'s one-at-a-time lister and `stat`.
+fn on_disk(home: str) -> Vec<str> needs { std.sys.Fs, blast.files.Mac } {
+    let out: Vec<str> = []
+    let w = walk.RawWalk.new(walk.RawOptions { sorted: false, ..walk.RawOptions.from_strs(["$home/in"]) })
+    while w.next() is .Some(e) {
+        if e.depth == 0 { continue }
+        let path = std.text.from_utf8_lossy(e.path.view_of())
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        out.push("$path ${st.modified.ns / 1_000_000_000} ${st.kind is .Dir}")
+    }
+    out.sort()
+    out
+}
+
+fn matches(ix: blast.files.Index, home: str) -> bool needs { std.sys.Fs, blast.files.Mac } {
+    let held: Vec<str> = []
+    ix.each { path, time, folder => held.push("$path $time $folder") }
+    held.sort()
+    held == on_disk(home)
+}
