@@ -280,13 +280,14 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U14 Tool screens
 
-- [ ] Needs: U13, U5, U7, U8, U10
-- [ ] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
-- [ ] Builds: the four tool screens with previews
-- [ ] Result: each screen matches the agreed mockup
-- [ ] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
-- [ ] Live: finish one whole task on each screen using only the keyboard, with test data
-- [ ] Perf: open each screen. Fails if the first rows take over 8 ms
+- [x] Needs: U13, U5, U7, U8, U10
+- [x] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
+- [x] Builds: the four tool screens with previews
+- [x] Result: each screen matches the agreed mockup
+- [x] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
+- [x] Live: finish one whole task on each screen using only the keyboard, with test data. Not yet by a person: the real Paste, Quick Look, and the permission questions
+- [x] Perf: open each screen. Fails if the first rows take over 8 ms
+- [ ] Memory: 36 MB hidden with everything loaded, and 49 MB after all four tools were used. The limit is 40. Fewer idle workers is the next thing to try, once U16 and U24 are in
 
 ### U15 Text and menu screens
 
