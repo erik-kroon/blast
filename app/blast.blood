@@ -76,6 +76,8 @@ pub struct Blast {
     priv front: Option<blast.windows.WindowId> = .None
     /// The app whose window the next window command moves, by name, and that window.
     priv moving: Option<Moving> = .None
+    /// The list of commands that shows in place of the search.
+    pub shelf: Option<OnShelf> = .None
 
     /// Command, or Command and Shift, while they are down.
     priv held: str = ""
@@ -183,6 +185,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         b.apply(.Typed { text: "" })
         return true
     }
+    if input is .Key(.Escape) && b.shelf is .Some(_) && b.extras.menu is .None && b.state.phase is .Shown { query: "", menu: .None, .. } { return b.leave_shelf() }
     if b.must_wait(input) { b.later.push(input.clone()); return true }
     if b.take_key(input) { return true }
     let events = events_for(input, b.state, b.settings)
@@ -248,7 +251,7 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             .Load { screen, query, turn } => {
                 b.leave_form()
                 b.extras.menu = .None
-                if screen != .Search { b.drop_layers() }
+                if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
                 b.awaits = .None
                 b.page = b.fill(screen, query)
@@ -315,6 +318,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.offers = []
     b.front = .None
     b.moving = .None
+    b.shelf = .None
     b.held = ""
     b.said = ""
     b.told = .None
@@ -489,11 +493,18 @@ pub fn Blast.put_panes(mut b: Blast) {
 /// Every command that has a row, and those that ask for something blast does not have yet.
 pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
+    b.commands.append_move(shelf_commands())
     if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
     let entries: Vec<blast.find.Entry> = []
-    if b.settings.find_commands { for c in b.commands { entries.push(b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)) } }
+    if b.settings.find_commands {
+        for c in b.commands {
+            let e = b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)
+            // With all of a shelf in the search, a row for it would be one too many.
+            entries.push(if shelf_called(c.id) is .Some(s) && b.settings.shows_of(s) == .All { blast.find.Entry { title: "", words: "", ..e } } else { e })
+        }
+    }
     b.find.put(.Command, move entries)
 }
 

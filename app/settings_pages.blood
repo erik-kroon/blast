@@ -105,6 +105,7 @@ pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, 
         "look.tiles" => [(.Text(w.0.clone()), w.2.clone()) for w in TILES]
         "look.glass" => [(.Text(w.0.clone()), w.2.clone()) for w in GLASSES]
         "opening.suggestions" => [(.Whole(3), "3"), (.Whole(5), "5"), (.Whole(8), "8"), (.Whole(12), "12")]
+        "search.positions" | "search.formats" => [(.Text("used"), "Those you use"), (.Text("all"), "All of them")]
         "search.files" => [(.Whole(0), "Only behind Tab"), (.Whole(3), "Up to 3 among the results"), (.Whole(5), "Up to 5 among the results"), (.Whole(10), "Up to 10 among the results")]
         "general.opens_on" => [(.Text("pointer"), "Display with the pointer"), (.Text("main"), "Main display"), (.Text("front"), "Display with the front window")]
         "general.keep_typed" => [(.Whole(0), "Clear it at once"), (.Whole(30), "30 seconds"), (.Whole(120), "2 minutes")]
@@ -207,6 +208,7 @@ priv const MOST_HOTKEYS: u64 = 120
 priv fn Blast.hotkeys_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let wanted = std.text.lower(b.room.filter.trim())
     let (first, rest): (Vec<blast.mac.settings.Row>, Vec<blast.mac.settings.Row>) = ([], [])
+    let shelved: Vec<(Shelf, blast.mac.settings.Row)> = []
     let seen: Set<str> = []
     for h in b.settings.hotkeys {
         let title = b.line_for(h.key).row.title
@@ -214,15 +216,22 @@ priv fn Blast.hotkeys_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         let _ = seen.insert(h.key.clone())
     }
     for (key, title) in b.nameable(!wanted.is_empty()) {
-        if seen.contains(key) || !std.text.lower(title).contains(wanted) || first.len() + rest.len() >= MOST_HOTKEYS { continue }
-        rest.push(b.keys_row(key, title, "", true))
+        if seen.contains(key) || !std.text.lower(title).contains(wanted) || first.len() + rest.len() + shelved.len() >= MOST_HOTKEYS { continue }
+        let on: Option<Shelf> = match blast.core.command(id_of(key)) { .Some(c) if key.starts_with("cmd:") => shelf_of(c), _ => .None }
+        if on is .Some(s) { shelved.push((s, b.keys_row(key, title, "", true))) } else { rest.push(b.keys_row(key, title, "", true)) }
     }
-    first.append_move(move rest)
-    if first.is_empty() { first.push(blast.mac.settings.Row { title: "Nothing is called “${b.room.filter}”", quiet: true }) }
-    b.with_more([
-        blast.mac.settings.Group { bare: true, rows: [row_of("", "", [.Field { id: "filter", text: b.room.filter.clone(), hint: "Filter", says: "Filter", wide: true, tall: false }])] }
-        tight("", move first)
-    ], [tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])])
+    let out: Vec<blast.mac.settings.Group> = [blast.mac.settings.Group { bare: true, rows: [row_of("", "", [.Field { id: "filter", text: b.room.filter.clone(), hint: "Filter", says: "Filter", wide: true, tall: false }])] }]
+    if first.is_empty() && rest.is_empty() && shelved.is_empty() { rest.push(blast.mac.settings.Row { title: "Nothing is called “${b.room.filter}”", quiet: true }) }
+    if !first.is_empty() { out.push(tight("", move first)) }
+    if !rest.is_empty() { out.push(tight(if wanted.is_empty() { "Without one" } else { "" }, move rest)) }
+    for (id, shelf, title, _) in SHELVES {
+        let rows = [r.1.clone() for r in shelved if r.0 == shelf]
+        if rows.is_empty() { continue }
+        // Whoever looks for one types its name, and the page stays short for everybody else.
+        let open = !wanted.is_empty() || b.room.shelves.contains(shelf)
+        out.push(tight(title, if open { rows } else { [adds("${rows.len()} without a hotkey", press("shelf:$id", "Show…"))] }))
+    }
+    b.with_more(move out, [tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])])
 }
 
 /// Everything that can have a hotkey or an alias, by key and title: the commands, and with `all` the apps and
@@ -231,6 +240,7 @@ pub fn Blast.nameable(b: Blast, all: bool) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for l in b.room.facts.layouts { out.push((blast.core.key_of(.Command, "$LAYOUT${l.name}"), l.name.clone())) }
     for c in blast.core.commands() { if !(c.does is .Ask) && c.id != "blast.show" { out.push((blast.core.key_of(.Command, c.id), b.settings.named(blast.core.key_of(.Command, c.id), c.title, "").0)) } }
+    for s in SHELVES { let key = blast.core.key_of(.Command, s.0); out.push((key, b.settings.named(key, "${s.2}…", "").0)) }
     for s in b.room.facts.snippets { out.push((blast.core.key_of(.Snippet, s.0), s.1.clone())) }
     if !all { return out }
     out.append_move(b.added_names())

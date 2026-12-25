@@ -1,0 +1,106 @@
+/// The commands that come by the dozen: which of them search shows, and the list of the rest.
+namespace blast
+
+priv fn searching(settings: str) -> Blast {
+    let b = ready()
+    b.wear(settings_from(settings))
+    open_it(mut b)
+    b
+}
+
+priv fn finds_keys(mut b: Blast, text: str) -> Vec<str> { type_text(mut b, text); keys_shown(b) }
+
+test "of window positions and text formats, search shows those in use and one row for the rest" {
+    let b = searching("")
+    // Two halves have hotkeys. The thirds and the quarters do not.
+    let left = finds_keys(mut b, "left")
+    assert left[0] == "cmd:window.left-half" && left.contains("cmd:open.positions")
+    assert left.filter({ k => k.starts_with("cmd:window.") }) == ["cmd:window.left-half"]
+    let case = finds_keys(mut b, "change case")
+    assert case.contains("cmd:open.formats") && !case.any({ k => k.starts_with("cmd:format.") })
+    // As many rows of the shelf as there are shelves, whatever finds it.
+    for text in ["window", "window pos", "third", "format", "clipboard", "text f"] { let all = finds_keys(mut b, text); for s in SHELVES { assert all.filter({ k => k == "cmd:${s.0}" }).len() <= 1 } }
+}
+
+test "the exact name of every one of them finds it, and so does an alias" {
+    let b = searching("[items.\"window.left-third\"]\nalias = \"l3\"\n")
+    for c in blast.core.commands() { if shelf_of(c) is .Some(_) { assert finds_keys(mut b, c.title)[0] == "cmd:${c.id}" } }
+    assert finds_keys(mut b, "l3")[0] == "cmd:window.left-third"
+}
+
+test "one that was used, pinned, named or given a hotkey shows from then on" {
+    for text in ["[items.\"window.left-third\"]\nhotkey = \"control+option+1\"\n", "[items.\"window.left-third\"]\ntitle = \"Left Third Please\"\n", "[opening]\npinned = [\"window.left-third\"]\n", ""] {
+        let b = searching(text)
+        if text.is_empty() {
+            assert !finds_keys(mut b, "thir").contains("cmd:window.left-third")
+            b.find.history.learn("left third", "cmd:window.left-third", b.secs())
+            type_text(mut b, "")
+        }
+        let all = finds_keys(mut b, "thir")
+        assert all.contains("cmd:window.left-third") && all.contains("cmd:open.positions") && !all.contains("cmd:window.right-third")
+    }
+}
+
+test "a single one stands for itself" {
+    let b = searching("")
+    let all = finds_keys(mut b, "minimi")
+    assert all.contains("cmd:window.minimize") && !all.contains("cmd:open.positions")
+}
+
+test "with all of them wanted, each shelf is as it was, and the other does not change" {
+    let b = searching("[search]\npositions = \"all\"\n")
+    let all = finds_keys(mut b, "third")
+    for id in ["left-third", "center-third", "right-third"] { assert all.contains("cmd:window.$id") }
+    assert !all.contains("cmd:open.positions") && finds_keys(mut b, "change case").contains("cmd:open.formats")
+}
+
+test "the row opens the list with what was typed, and Escape leads back to the search as it was" {
+    let b = searching("")
+    let _ = finds_keys(mut b, "thir")
+    b.pick("cmd:open.positions")
+    let _ = b.hear(.Key(.Return))
+    assert b.view().crumb == "Window Positions" && b.view().query == "thir" && b.page.rows().all({ r => r.title.contains("Third") })
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().crumb == "Window Positions" && b.view().query == "" && b.page.len() == 33
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().crumb == "" && b.view().query == "thir" && b.picked() is .Some(l) && l.row.key == "cmd:open.positions"
+    // Found by its own name, the list is whole.
+    let _ = finds_keys(mut b, "text formats")
+    let _ = b.hear(.Key(.Return))
+    assert b.view().crumb == "Text Formats" && b.view().query == "" && b.page.len() == 14
+}
+
+test "what is picked from the list is done, learned, and blast is gone" {
+    let b = searching("")
+    let _ = finds_keys(mut b, "window positions")
+    let _ = b.hear(.Key(.Return))
+    type_text(mut b, "center third")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["window.center-third on the front window"] && !b.is_open() && b.shelf is .None
+    open_it(mut b)
+    assert finds_keys(mut b, "thir").contains("cmd:window.center-third")
+}
+
+test "the command line still hears of every one" {
+    let b = ready()
+    let keys = [r.key.clone() for r in b.rows_for("third")]
+    assert keys.contains("cmd:window.left-third") && !keys.contains("cmd:open.positions")
+    assert b.settings.positions == .Used && b.settings.formats == .Used
+}
+
+test "the hotkeys page has those with a key first, and the two shelves shut until somebody looks for one" {
+    let b = at_page("hotkeys")
+    let v = b.settings_view(false)
+    assert [g.title.clone() for g in v.groups][1..5].to_vec() == ["", "Without one", "Window Positions", "Text Formats"]
+    for r in v.groups[1].rows { assert r.controls[r.controls.len() - 1] is .Keys { keys, .. } && !keys.is_empty() }
+    assert v.groups[3].rows.len() == 1 && v.groups[3].rows[0].title == "28 without a hotkey"
+    does(mut b, .Pressed("shelf:open.positions"))
+    assert b.settings_view(false).groups[3].rows.len() == 28
+    let c = at_page("hotkeys")
+    does(mut c, .Typed { id: "filter", text: "third" })
+    assert page_ids(c).contains("keys:cmd:window.left-third")
+    // Nothing is out of reach.
+    does(mut b, .Pressed("shelf:open.formats"))
+    let ids = page_ids(b)
+    for cmd in blast.core.commands() { if !(cmd.does is .Ask) { assert ids.contains("keys:cmd:${cmd.id}") } }
+}
