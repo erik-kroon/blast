@@ -197,13 +197,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U8 Clipboard
 
-- [ ] Needs: U1
-- [ ] Edits: `clips/`, `mac/clipboard/`
-- [ ] Builds: the watcher, the store, pinning, paste, and format tools for JSON, case, Base64, URLs, and UUIDs
-- [ ] Result: copied text, images, and files can be found again after a restart
-- [ ] Unit: concealed items are skipped, duplicates move to the top, old items expire, and each format tool round-trips
-- [ ] Live: on a private test clipboard, copy 100 mixed items, restart, and find all 100
-- [ ] Perf: watch for 10 minutes. Fails over 0.02% CPU. Search 10,000 items. Fails over 1 ms p99
+- [x] Needs: U1
+- [x] Edits: `clips/`, `mac/clipboard/`
+- [x] Builds: the watcher, the store, pinning, paste, and format tools for JSON, case, Base64, URLs, and UUIDs
+- [x] Result: copied text, images, and files can be found again after a restart
+- [x] Unit: concealed items are skipped, duplicates move to the top, old items expire, and each format tool round-trips
+- [x] Live: on a private test clipboard, copy 100 mixed items, restart, and find all 100
+- [x] Perf: watch for 10 minutes. Fails over 0.02% CPU. Search 10,000 items. Fails over 1 ms p99
 
 ### U9 Windows
 
@@ -301,7 +301,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [ ] Needs: U13
 - [ ] Edits: `app/settings.blood`, `app/config.blood`, `mac/login/`
-- [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions, themes, and opening at login
+- [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions (Accessibility, Full Disk Access, clipboard, and Automation), themes, and opening at login
 - [ ] The file: holds only what the user changed. An entry with a built-in command's name changes only the fields it gives, such as its title, words, or hotkey. blast writes a schema beside the file, and its own edits keep the user's comments and order
 - [ ] Themes: one small color file each. blast also reads Omarchy's `colors.toml`
 - [ ] Result: an edit in the window appears in the file, and the reverse
@@ -373,7 +373,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 1. Approve a signing certificate in the keychain. Without one, macOS can forget blast's permissions after each build.
 2. Grant Accessibility for window moves, pasting, menus, and reading the selected text. Grant Full Disk Access for all files and leftovers.
-3. Pick the hotkey. The plan uses Option-Space.
+3. Allow blast to read the clipboard. macOS asks before an app reads it in the background, and history stays empty until the answer is to always allow.
+4. Pick the hotkey. The plan uses Option-Space.
 
 ## Not proven yet
 
