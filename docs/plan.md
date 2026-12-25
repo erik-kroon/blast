@@ -290,9 +290,9 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, and U22 on scree
 
 - [ ] Needs: U13, U9, U12
 - [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`, `mac/menus/`
-- [ ] Builds: emoji, snippet, and note screens, and search over the front app's menus
-- [ ] Result: `export` finds and presses the front app's export item
-- [ ] Unit: a menu item that has gone is reported and nothing else is pressed
+- [ ] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
+- [ ] Result: `export` finds and presses the front app's export item. An app's menu bar icon opens from search
+- [ ] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
 - [ ] Live: press an item in a test app from its menu search
 - [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read
 
