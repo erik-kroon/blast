@@ -13,13 +13,17 @@ priv const BETWEEN: f64 = 10.0
 priv const FIELD_ROUND: f64 = 8.0
 /// From the edge of a box to its text.
 priv const FIELD_INSET: f64 = 10.0
-/// The least a long text gets. It takes all the room that is left.
+/// The least a long text gets. It takes all the room that is left, and makes do with less when that is what it takes
+/// for the whole form to show.
 priv const AREA: f64 = 112.0
+priv const AREA_SHORT: f64 = 80.0
 /// Longer labels than this go above their fields, and then all of them do.
 priv const LABEL_MOST: f64 = 132.0
 priv const LABEL_ABOVE: f64 = 21.0
 priv const CHIP: f64 = 30.0
 priv const CHIP_GAP: f64 = 6.0
+/// Between the title of an option and its detail.
+priv const DETAIL_GAP: f64 = 8.0
 /// From one line of a field's text to the next, as macOS sets it.
 priv const FIELD_LEADING: f64 = 17.0
 priv const TEXT_LINES: u64 = 8
@@ -57,7 +61,8 @@ priv fn fit_form(f: Form, mut s: Setter, text: f64) -> Fitting needs { Native } 
         chips.push(own)
     }
     fixed += std.num.max(f.fields.len(), 1).to_f64() * BETWEEN - BETWEEN
-    let area = std.f64.max(((FORM.h - fixed) / std.f64.max(areas, 1.0)).floor(), AREA)
+    let room = ((FORM.h - fixed) / std.f64.max(areas, 1.0)).floor()
+    let area = if room >= AREA_SHORT { room } else { AREA }
     let y = FORM_ABOVE + text
     for i in 0..f.fields.len() {
         let kind = f.fields[i].kind
@@ -76,8 +81,10 @@ priv fn fit_form(f: Form, mut s: Setter, text: f64) -> Fitting needs { Native } 
 priv fn chips_in(x: Field, mut s: Setter, left: f64, w: f64) -> Vec<blast.mac.base.Rect> needs { Native } {
     let out: Vec<blast.mac.base.Rect> = []
     let (at, y): (f64, f64) = (left, 0.0)
+    if x.is_fixed() { return out }
     for o in x.options {
-        let wide = std.f64.min(one_line(mut s, o, .Detail).width.ceil() + 22.0, w)
+        let more = if o.detail.is_empty() { 0.0 } else { one_line(mut s, o.detail, .Detail).width.ceil() + DETAIL_GAP }
+        let wide = std.f64.min(one_line(mut s, o.title, .Detail).width.ceil() + more + 22.0, w)
         if at > left && at + wide > left + w { at = left; y += CHIP + CHIP_GAP }
         out.push(rect(at, y, wide, CHIP))
         at += wide + CHIP_GAP
@@ -104,16 +111,27 @@ fn Page.put_form(mut p: Page, f: Form, mut s: Setter, scroll: Scroll, typed: boo
     if p.reach > 0.0 { p.marks.push(.Clip { at: FORM, round: 0.0 }) }
     for i in 0..lines.len() { p.say(lines[i], s, .Note, .Quiet, FORM_SIDE, down + FORM_ABOVE + (i.to_f64() + 0.5) * TEXT_LEADING) }
     if f.paper is .Some(paper) { p.put_paper(paper, mut s, .Quiet, down + FORM_ABOVE, FORM_LINES, TEXT_LEADING) }
+    let below: u64 = 0
     for i in 0..f.fields.len() {
         let slot = fit.slots[i].clone()
-        slot.label.y += down
-        slot.at.y += down
-        for c in mut slot.chips { c.y += down }
-        // One that is scrolled away still has its place, or macOS would leave its text where it was.
+        // Half a line at the edge says nothing, so a field shows from its first whole line on. One that is scrolled
+        // away still has a place, or macOS would leave its text where it was.
+        let line = std.f64.min(slot.at.h, FIELD)
+        let away = if slot.at.y + down + line > FORM.y + FORM.h + 0.5 { below += 1; FORM.h } else if slot.at.y + slot.at.h + down < FORM.y + line - 0.5 { -FORM.h } else { 0.0 }
+        slot.label.y += down + away
+        slot.at.y += down + away
+        for c in mut slot.chips { c.y += down + away }
         p.put_field(f.fields[i], mut s, slot, i, f.focus == i, fit.beside, typed)
     }
-    if p.reach > 0.0 { p.marks.push(.Unclip) }
-    p.put_form_foot(f, mut s)
+    if p.reach > 0.0 {
+        p.marks.push(.Unclip)
+        // The text above has a mark of its own at the same place.
+        if !(f.paper is .Some(x) && x.of > FORM_LINES) {
+            let thumb = std.f64.max(FORM.h * FORM.h / fit.tall, 24.0)
+            p.marks.push(.Box { at: rect(WIDTH - 9.0, FORM.y + 4.0 + (FORM.h - 8.0 - thumb) * p.top / p.reach, 4.0, thumb), round: 2.0, tint: .Hint })
+        }
+    }
+    p.put_form_foot(f, mut s, below)
 }
 
 priv fn Page.put_field(mut p: Page, x: Field, mut s: Setter, slot: Slot, i: u64, focused: bool, beside: bool, typed: bool) needs { Native } {
@@ -139,17 +157,28 @@ priv fn Page.put_field(mut p: Page, x: Field, mut s: Setter, slot: Slot, i: u64,
             p.say(words, s, .Name, .Text, at.x + tick + FIELD_INSET, middle)
             p.spots.push((rect(at.x, at.y, tick + FIELD_INSET + words.width + FIELD_INSET, at.h), .Field(i)))
         }
+        .Choice if x.is_fixed() => {
+            p.put_option(x.options[0], mut s, .Text, .Quiet, at.x, at.w, at.y + CHIP / 2.0)
+            p.spots.push((at, .Field(i)))
+        }
         .Choice => for o in 0..x.options.len() {
-            let (c, chosen) = (slot.chips[o], x.options[o] == x.value)
+            let (c, chosen) = (slot.chips[o], x.options[o].value == x.value)
             p.marks.push(.Box { at: c, round: 7.0, tint: if chosen { .Chosen } else { .Field } })
             // A line as well, for whoever does not see the color.
             if chosen { p.marks.push(.Ring { at: c, round: 7.0, wide: 1.0, tint: .ChosenEdge }) }
             if chosen && focused { p.marks.push(.Ring { at: rect(c.x - 3.0, c.y - 3.0, c.w + 6.0, c.h + 6.0), round: 10.0, wide: 1.0, tint: .Focus }) }
-            let words = fitted(mut s, x.options[o], .Detail, c.w - 16.0)
-            p.say(words, s, .Detail, if chosen { .OnChosen } else { .Quiet }, c.x + (c.w - words.width) / 2.0, c.y + c.h / 2.0)
+            p.put_option(x.options[o], mut s, if chosen { .OnChosen } else { .Quiet }, if chosen { .QuietChosen } else { .Hint }, c.x + 11.0, c.w - 22.0, c.y + c.h / 2.0)
             p.spots.push((c, .Option { field: i, at: o }))
         }
     }
+}
+
+/// The title of an option and what is said beside it, on at most `w` points from `x` on.
+priv fn Page.put_option(mut p: Page, o: FieldOption, mut s: Setter, title: Tint, detail: Tint, x: f64, w: f64, middle: f64) needs { Native } {
+    let words = fitted(mut s, o.title, .Detail, w)
+    let from = words.width + DETAIL_GAP
+    p.say(words, s, .Detail, title, x, middle)
+    if !o.detail.is_empty() && w - from > 10.0 { p.say(fitted(mut s, o.detail, .Detail, w - from), s, .Detail, detail, x + from, middle) }
 }
 
 /// The part of a box that macOS writes in. One line stands in the middle, and its height is macOS's own.
@@ -174,12 +203,12 @@ priv fn Page.put_typed(mut p: Page, x: Field, mut s: Setter, at: blast.mac.base.
     for i in 0..lines.len() { p.say(lines[i], s, .Name, tint, r.x, r.y + (i.to_f64() + 0.5) * FIELD_LEADING) }
 }
 
-/// What is wrong at the left, and at the right what can be done.
-priv fn Page.put_form_foot(mut p: Page, f: Form, mut s: Setter) needs { Native } {
+/// What is wrong at the left, or how many fields are further down, and at the right what can be done.
+priv fn Page.put_form_foot(mut p: Page, f: Form, mut s: Setter, below: u64) needs { Native } {
     let (y, middle, right) = (HEIGHT - 42.0, HEIGHT - 20.5, WIDTH - 10.0)
     p.marks.push(.Box { at: rect(0.0, y, WIDTH, 1.0), round: 0.0, tint: .Line })
     if f.busy.is_empty() { for i in 0..f.buttons.len() { right = p.put_button(mut s, f.buttons[i].title, f.buttons[i].keys, .Button(i), right, middle) - 8.0 } }
     right = p.put_button(mut s, "Cancel", "Esc", .Cancel, right, middle) - 8.0
-    let (words, tint): (str, Tint) = if f.trouble.is_empty() { (f.busy.clone(), .Quiet) } else { (f.trouble.clone(), .Danger) }
+    let (words, tint): (str, Tint) = if !f.trouble.is_empty() { (f.trouble.clone(), .Danger) } else if !f.busy.is_empty() || below == 0 { (f.busy.clone(), .Quiet) } else { ("$below more below", .Quiet) }
     p.say(fitted(mut s, words, .Foot, right - FORM_SIDE), s, .Foot, tint, FORM_SIDE, middle)
 }

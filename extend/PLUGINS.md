@@ -66,12 +66,12 @@ A function returns nothing, or exactly one of these. All of them may have `title
 | --- | --- |
 | `{ list: [row], search, empty }` | Rows. blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
 | `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. blast shows it as plain text, without the `\` that Markdown puts before a sign, and six facts at most |
-| `{ form: [field], text, submit: "save", with }` | A form. `submit` names the function that gets `input.values`. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
+| `{ form: [field], text, submit: "save", button: "Save Note", with }` | A form. `submit` names the function that gets `input.values`. `button` says what that does, and without it the button says `Continue`. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
 | `{ done: "Saved" }` | One line. The next Return or Escape closes blast. If it is closed already, it says the line when it next opens |
 
 - A row has `title`, and may have `detail`, `side` (at the right edge), `words` and `actions`.
 - An action has `title` and one of `open: "https://..."`, `copy: "text"`, `paste: "text"`, or `run: "function"` with an optional `with: anything`. Return does the first, and ⌘↵ the second. The rest are in the menu.
-- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice` (with `options`). `value`, `hint` and `needed` are optional. What the person typed is kept when they leave the form, until it is sent and the plugin says `done`, or they clear it. A `secret` is dropped when blast closes.
+- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice`, whose `options` are texts or `{ value, title, detail }`: `value` is what the function gets, and `detail` is shown beside the title in a quieter color. A choice with one option is shown as plain text. `value`, `hint` and `needed` are optional. What the person typed is kept when they leave the form, until it is sent and the plugin says `done`, or they clear it. A `secret` is dropped when blast closes. Put the fields that everyone needs first: the window has room for about seven, and scrolls to the rest.
 
 The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and blast shows it first while nothing is typed. blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press. It also keeps the moment when it asked, and says how old the rows are when that matters, so leave words such as "2 minutes ago" out of them.
 
@@ -174,6 +174,7 @@ exports.note = (input) => ({
     { id: "when", title: "Read it", type: "choice", options: ["Today", "Some day"], value: "Today" },
   ],
   submit: "keep",
+  button: "Keep It",
   with: input.with,
 });
 

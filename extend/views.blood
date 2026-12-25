@@ -55,7 +55,10 @@ pub enum Does {
 @derive(Copy, Eq, Show) pub enum FieldKind { Text, Area, Secret, Check, Choice }
 
 @derive(Eq, Show)
-pub struct PluginField { pub id: str, pub title: str, pub kind: FieldKind, pub value: str, pub hint: str, pub options: Vec<str>, pub needed: bool }
+pub struct PluginField { pub id: str, pub title: str, pub kind: FieldKind, pub value: str, pub hint: str, pub options: Vec<PluginOption>, pub needed: bool }
+
+/// One answer to a choice. `value` is what the plugin gets for it, and `detail` is shown beside the title.
+@derive(Eq, Show) pub struct PluginOption { pub value: str, pub title: str, pub detail: str }
 
 priv const ROWS: u64 = 1000
 priv const TEXT: u64 = 500
@@ -67,7 +70,7 @@ pub fn read_view(file: str, line: u64, json: str, functions: [str]) -> (Shown, V
     let out = Shown { view: .Nothing, title: "", replace: false }
     let .Some(n) = r.root() else { return (move out, move r.faults) }
     if n.kind is .Null { return (move out, []) }
-    if !r.object(n, "the view", ["title", "replace", "list", "search", "empty", "detail", "facts", "actions", "form", "text", "submit", "with", "done"]) { return (move out, move r.faults) }
+    if !r.object(n, "the view", ["title", "replace", "list", "search", "empty", "detail", "facts", "actions", "form", "text", "submit", "button", "with", "done"]) { return (move out, move r.faults) }
     out.title = r.text(n, "the view", "title", false, TEXT)
     out.replace = r.flag(n, "the view", "replace")
     let kinds: Vec<str> = []
@@ -152,23 +155,37 @@ priv fn Reader.function(mut r: Reader, n: Node, key: str, place: str, name: str,
 priv fn Reader.form(mut r: Reader, n: Node, functions: [str]) -> View {
     let name = r.text(n, "the view", "submit", true)
     r.function(n, "submit", "the view", name, functions)
-    let f = PluginForm { text: r.long_text(n), fields: [], submit: PluginAction { title: "Submit", does: .Run { name, with: r.with(n) } } }
+    let button = r.text(n, "the view", "button", false, TEXT)
+    let f = PluginForm { text: r.long_text(n), fields: [], submit: PluginAction { title: if button.is_empty() { "Continue" } else { button }, does: .Run { name, with: r.with(n) } } }
     let .Some(all) = r.list(n, "the view", "form", true) else { return .Form(move f) }
     for i in 0..all.items.len() {
         let c: view Node = all.items[i]
         let place = "form[$i]"
         if !r.object(c, place, ["id", "title", "type", "value", "hint", "options", "needed"]) { continue }
         let kind: FieldKind = match r.choice(c, place, "type", ["text", "area", "secret", "check", "choice"]) { "area" => .Area, "secret" => .Secret, "check" => .Check, "choice" => .Choice, _ => .Text }
-        let options: Vec<str> = []
-        if r.list(c, place, "options", kind == .Choice) is .Some(o) { for v in o.items { if v.kind is .Str { options.push(v.text.clone()) } else { r.note(.WrongType, v, "an option of $place must be text", "Put it in quotes") } } }
+        let options: Vec<PluginOption> = []
+        if r.list(c, place, "options", kind == .Choice) is .Some(o) { for j in 0..o.items.len() { if r.option(o.items[j], "$place.options[$j]") is .Some(one) { options.push(one) } } }
         let field = PluginField {
             id: r.text(c, place, "id", true), title: r.text(c, place, "title", true, TEXT), kind, hint: r.text(c, place, "hint", false, TEXT), options, needed: r.flag(c, place, "needed")
             value: if kind == .Check { if r.flag(c, place, "value") { "true" } else { "" } } else { r.text(c, place, "value", false, LONG) }
         }
+        // There is nothing else that it could be.
+        if field.options.len() == 1 && field.value.is_empty() { field.value = field.options[0].value.clone() }
         if f.fields.any({ o => o.id == field.id }) { r.note_at(.Duplicate, c, "id", "two fields are called `${field.id}`", "Give one of them another id") }
         f.fields.push(move field)
     }
     .Form(move f)
+}
+
+/// A text stands for itself. Otherwise it is an object with a title.
+priv fn Reader.option(mut r: Reader, c: Node, place: str) -> Option<PluginOption> {
+    if c.kind is .Str { return .Some(PluginOption { value: c.text.clone(), title: c.text.clone(), detail: "" }) }
+    if !(c.kind is .Object) { r.note(.WrongType, c, "$place must be text, or an object with a title", "Put it in quotes"); return .None }
+    if !r.object(c, place, ["value", "title", "detail"]) { return .None }
+    let title = r.text(c, place, "title", true, TEXT)
+    if title.is_empty() { return .None }
+    let value = r.text(c, place, "value", false, LONG)
+    .Some(PluginOption { value: if value.is_empty() { title.clone() } else { value }, title, detail: r.text(c, place, "detail", false, TEXT) })
 }
 
 /// The text above a form. The start of one that is too long is worth more than nothing, as long as it says so.

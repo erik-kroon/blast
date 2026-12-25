@@ -11,7 +11,7 @@ priv fn every_kind() -> Form {
             Field { value: "Email sign-off", ..field("name", "Name", .Text) }
             Field { hint: "Such as ;sig", ..field("keyword", "Keyword", .Text) }
             Field { value: "abc", ..field("secret", "Password", .Secret) }
-            Field { options: ["Work", "Home", "Somewhere else"], value: "Home", ..field("place", "Place", .Choice) }
+            Field { options: plain_options(["Work", "Home", "Somewhere else"]), value: "Home", ..field("place", "Place", .Choice) }
             Field { value: "true", ..field("sure", "Keep it for later", .Check) }
             Field { hint: "What it writes", ..field("text", "Text", .Area) }
         ]
@@ -78,8 +78,8 @@ test "a form too long for the panel follows the field that has the keyboard" {
 
 test "long labels go above their fields, and options that do not fit go on the next line" {
     provide { Native } {
-        let options: Vec<str> = ["Project number $i" for i in 0..12u64]
-        let f = Form { id: "x", title: "Start", fields: [Field { options, value: "Project number 3", ..field("p", "Which project should it work in from now on?", .Choice) }], buttons: [] }
+        let options = [FieldOption { value: "$i", title: "Project number $i" } for i in 0..12u64]
+        let f = Form { id: "x", title: "Start", fields: [Field { options, value: "3", ..field("p", "Which project should it work in from now on?", .Choice) }], buttons: [] }
         let p = laid_out(f, Scroll {})
         let .Some(first) = spot_of(p, .Option { field: 0, at: 0 }) else { assert false; return }
         assert first.x == FORM_SIDE && first.y >= FORM.y + FORM_ABOVE + LABEL_ABOVE
@@ -88,6 +88,58 @@ test "long labels go above their fields, and options that do not fit go on the n
             assert if a.y == b.y { b.x >= a.x + a.w } else { b.x == FORM_SIDE && b.y >= a.y + a.h }
             assert b.x + b.w <= WIDTH - FORM_SIDE + 0.01
         }
+    }
+}
+
+/// Every edge that a field shows, as `top..bottom`.
+priv fn field_edges(p: Page) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for m in p.marks { if m is .Box { at, tint: .Field, .. } && at.y < HEIGHT && at.y + at.h > 0.0 { out.push((at.y, at.y + at.h)) } }
+    out
+}
+
+test "nothing is cut in two at the edge, the mark at the side goes down with the form, and the end has nothing below" {
+    provide { Native } {
+        let f = Form { id: "long", title: "Long", fields: [field("f$i", "Field $i", .Text) for i in 0..20u64], buttons: [] }
+        let (scroll, last): (Scroll, f64) = (Scroll { follow: false }, 0.0)
+        for step in 0..12u64 {
+            scroll.top = step.to_f64() * 47.0
+            let p = laid_out(f.clone(), scroll)
+            for (top, bottom) in field_edges(p) { assert top >= FORM.y - 0.5 && bottom <= FORM.y + FORM.h + 0.5 }
+            let marks: Vec<f64> = []
+            for m in p.marks { if m is .Box { at, tint: .Hint, .. } { marks.push(at.y); assert at.y >= FORM.y && at.y + at.h <= FORM.y + FORM.h } }
+            assert marks.len() == 1 && marks[0] >= last
+            last = marks[0]
+        }
+        let short = laid_out(Form { id: "s", title: "Short", fields: [field("a", "A", .Text)], buttons: [] }, Scroll {})
+        assert !short.marks.any({ m => m is .Box { tint: .Hint, .. } })
+    }
+}
+
+test "a long text gives up some room when the whole form then shows, and none when it would scroll all the same" {
+    provide { Native } {
+        for (more, reach) in [(4u64, false), (5, false), (6, true)] {
+            let f = Form { id: "n", title: "Start", fields: [field("t", "Task", .Area)], buttons: [] }
+            for i in 0..more { f.fields.push(field("f$i", "Field $i", .Text)) }
+            let p = laid_out(f, Scroll {})
+            assert spot_of(p, .Field(0)) is .Some(r) && (if reach { r.h == AREA } else { r.h >= AREA_SHORT })
+            assert "$more ${p.reach > 0.0}" == "$more $reach"
+        }
+    }
+}
+
+test "a choice of one is words that cannot be pressed, and an option can say more in a quieter color" {
+    provide { Native } {
+        let one = Field { options: [FieldOption { value: "/w/garden", title: "garden", detail: "~/w/garden" }], value: "/w/garden", ..field("p", "Project", .Choice) }
+        let two = Field { options: [FieldOption { value: "a", title: "garden", detail: "~/a" }, FieldOption { value: "b", title: "garden", detail: "~/b" }], value: "b", ..field("q", "Project", .Choice) }
+        assert one.is_fixed() && !two.is_fixed() && two.chosen() == .Some(1) && one.says() == "garden, ~/w/garden"
+        let p = laid_out(Form { id: "x", title: "Start", fields: [one.clone(), two.clone()], buttons: [] }, Scroll {})
+        assert spot_of(p, .Option { field: 0, at: 0 }) is .None && spot_of(p, .Option { field: 1, at: 1 }) is .Some(_)
+        // The two with one title are told apart: only one has the line around it.
+        let (chosen, quiet): (u64, u64) = (0, 0)
+        for m in p.marks { if m is .Ring { tint: .ChosenEdge, .. } { chosen += 1 }; if m is .Text { tint: .QuietChosen | .Hint, .. } { quiet += 1 } }
+        assert chosen == 1 && quiet == 2
+        assert spoken_form(Form { id: "x", title: "Start", fields: [two], buttons: [] }) == "Project: garden, ~/b, left and right arrows change it"
     }
 }
 

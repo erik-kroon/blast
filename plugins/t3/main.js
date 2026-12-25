@@ -51,16 +51,19 @@ const WORKTREE = "A new worktree";
 const OWN = "The project's own";
 
 const startForm = (s) => ({
-  title: s.title, replace: s.again === true, submit: "launch", with: { ...s, again: true },
+  title: s.title, replace: s.again === true, submit: "launch", button: "Start Agent", with: { ...s, again: true },
   form: [
     { id: "task", title: "Task", type: "area", value: s.task, needed: true, hint: "What the agent should do" },
     ...(s.optional ? [{ id: "add", title: "Send the text below too", type: "check", value: s.add === true }] : []),
     ...(s.extra ? [{ id: "extra", title: s.about, type: "area", value: s.extra, hint: "Sent after the task and an empty line" }] : []),
-    ...(s.places.length ? [{ id: "project", title: "Project", type: "choice", options: s.places.map((p) => p.label), value: s.project }] : []),
-    { id: "place", title: s.places.length ? "Or another folder" : "Project folder", type: "text", value: s.place, needed: !s.places.length, hint: s.places.length ? "Used instead of the project above" : "A folder in one of T3 Code's projects" },
+    // What nearly everyone needs comes first, and short titles leave the form short enough to show whole.
+    s.places.length
+      ? { id: "project", title: "Project", type: "choice", options: s.places.map((p) => ({ value: p.folder, title: p.name, detail: atHome(p.folder) })), value: s.project }
+      : { id: "place", title: "Project folder", type: "text", value: s.place, needed: true, hint: "A folder in one of T3 Code's projects" },
     { id: "where", title: "Work in", type: "choice", options: [FOLDER, WORKTREE], value: s.where },
-    { id: "base", title: "Branch a new worktree starts from", type: "text", value: s.base },
     { id: "model", title: "Model", type: "choice", options: s.models.map((m) => m.label), value: s.model },
+    ...(s.places.length ? [{ id: "place", title: "Other folder", type: "text", value: s.place, hint: "Instead of the project above" }] : []),
+    { id: "base", title: "New worktree from", type: "text", value: s.base, hint: "The branch that a new worktree starts from" },
     { id: "show", title: "Show this project's threads in blast", type: "check", value: s.show !== false },
   ],
 });
@@ -74,13 +77,13 @@ const prepare = async (input, blast, near, form) => {
   const { provider, model, base } = blast.preferences;
   const own = provider && model ? [{ provider: provider.trim(), model: model.trim() }] : [];
   const models = [{ label: OWN }, ...own.concat(seen).map((m) => ({ ...m, label: modelName(m) })).filter((m, i, all) => all.findIndex((o) => o.label === m.label) === i)];
-  const places = projects.map((p) => ({ ...p, label: clip(p.name + " (" + atHome(p.folder) + ")", 400) }));
+  const places = projects.map((p) => ({ ...p }));
   const paths = near.filter(Boolean);
-  for (const path of paths) if (!holding(path, places)) places.push({ id: "", folder: path, name: lastPart(path), label: clip(lastPart(path) + " (" + atHome(path) + "), not in blast yet", 400) });
+  for (const path of paths) if (!holding(path, places)) places.push({ id: "", folder: path, name: lastPart(path) });
   const first = paths.map((path) => holding(path, projects)).find(Boolean);
   const chosen = first ? places.find((p) => p.folder === first.folder) : places.find((p) => p.folder === paths[0]) || places[0];
   return startForm({
-    task: "", extra: "", place: "", where: FOLDER, base: base || "main", places, models, project: chosen ? chosen.label : "", model: own.length ? models[1].label : OWN, ...form,
+    task: "", extra: "", place: "", where: FOLDER, base: base || "main", places, models, project: chosen ? chosen.folder : "", model: own.length ? models[1].label : OWN, ...form,
   });
 };
 
@@ -111,7 +114,7 @@ exports.again = (input) => startForm(input.with);
 exports.launch = async (input, blast) => {
   const s = { ...input.with, ...input.values };
   const typed = visible(s.place).trim();
-  const target = typed ? { folder: typed[0] === "-" ? "./" + typed : typed, name: lastPart(typed) } : s.places.find((p) => p.label === s.project);
+  const target = typed ? { folder: typed[0] === "-" ? "./" + typed : typed, name: lastPart(typed) } : s.places.find((p) => p.folder === s.project);
   const task = visible(s.task).trim();
   const more = s.extra && (!s.optional || s.add) ? visible(s.extra).trim() : "";
   const text = more ? task + "\n\n" + more : task;
@@ -261,7 +264,7 @@ exports.message = (input) => {
   const hint = card.live ? "The agent reads it when its turn is over" : "";
   return {
     text: card.last ? "The agent's last message:\n\n" + card.last : "",
-    title: clip((card.asks ? "Answer: " : "Message to: ") + card.title, 490), replace: card.text !== undefined, submit: "deliver", with: card,
+    title: clip((card.asks ? "Answer: " : "Message to: ") + card.title, 490), replace: card.text !== undefined, submit: "deliver", button: card.asks ? "Send Answer" : "Send Message", with: card,
     form: [{ id: "text", title: card.asks ? "Your answer" : "Your message", type: "area", value: card.text || "", hint, needed: true }],
   };
 };
@@ -315,7 +318,7 @@ exports.follow = async (input, blast) => {
   const kept = input.with || {};
   const front = kept.folder || (await allowed(blast.folder())) || "";
   return {
-    title: "Show a Project", replace: kept.folder !== undefined, submit: "keep",
+    title: "Show a Project", replace: kept.folder !== undefined, submit: "keep", button: "Show Project",
     form: [
       { id: "folder", title: "Its folder, as in T3 Code", type: "text", value: front, needed: true, hint: "Such as ~/code/garden" },
       { id: "name", title: "Its name in blast", type: "text", value: kept.name || "", hint: "Empty: the folder's name" },
