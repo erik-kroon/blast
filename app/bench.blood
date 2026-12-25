@@ -2,7 +2,7 @@
 /// every display, refuses the keyboard, and gets its keys from this program alone.
 namespace blast
 
-priv const BENCH_USAGE: str = "usage: blast bench keys|menus|show|replay|screens [emoji|snippets|notes]|files|clipboard|processes|uninstall|memory|extras"
+priv const BENCH_USAGE: str = "usage: blast bench keys|menus|show|replay|screens [emoji|snippets|notes]|files|clipboard|processes|uninstall|memory|extras [--with SETTINGS.toml]"
 priv const WORDS: [str; 6] = ["readme", "schema", "settings", "package", "12*4+3", "window"]
 priv const TABS: u64 = 200
 
@@ -16,9 +16,13 @@ pub shareable extern service Ticks {
 
 priv fn ran_ns() -> u64 needs { Ticks } { Ticks.read(16) }
 
-pub fn bench(args: [str], home: str) -> u8
+pub fn bench(given: [str], home: str) -> u8
     needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, blast.mac.settings.Keychain, std.sys.Unix, std.tasks.Tasks, Ticks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let args = given.to_vec()
     if args.len() == 3 && args[0] == "made-up" { write_tools(args[1], args[2])?; return 0 }
+    // How a person has it, in place of how blast comes.
+    let own_way: Option<str> = .None
+    if args.len() == 3 && args[1] == "--with" { own_way = .Some(std.sys.Fs.read_text(args[2]) ?? { std.sys.Stdio.eprintln("blast: ${args[2]} can't be read."); return 2 }); args.truncate(1) }
     let what: str = if args.len() == 1 || args.len() == 2 && args[0] == "screens" { args[0].clone() } else { "" }
     if !(what is "keys" | "menus" | "screens" | "show" | "replay" | "files" | "clipboard" | "processes" | "uninstall" | "memory" | "extras") {
         std.sys.Stdio.eprintln(BENCH_USAGE)
@@ -29,7 +33,12 @@ pub fn bench(args: [str], home: str) -> u8
     let at = Place { home: home.clone(), folder: temp.path().clone(), root: "${temp.path()}/config", plugins: own_plugins(), apart: true, environment: test_environment(temp.path()) }
     let own: Option<str> = .None
     let tool: Option<Tool> = match what { "files" => .Some(.One(.Files)), "clipboard" => .Some(.One(.Clipboard)), "processes" => .Some(.One(.Processes)), "uninstall" => .Some(.One(.Uninstall)), "memory" => .Some(.Memory), _ => .None }
-    if tool is .Some(_) {
+    if own_way is .Some(text) {
+        std.sys.Fs.make_dir_all(at.root)?
+        std.sys.write_text(settings_path(at.root), text)?
+    }
+    // With files among the results, the main search needs an index too.
+    if tool is .Some(_) || own_way is .Some(_) {
         at.home = "${temp.path()}/home"
         std.sys.Fs.make_dir_all(at.home)?
         at.home = std.sys.Fs.resolve(at.home)?
@@ -114,6 +123,7 @@ pub fn Timing.says(mut t: Timing, what: str) -> str {
 priv fn bench_keys(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
     let good = true
     load_all(mut r, lanes)
+    if r.blast.settings.files_among > 0 { say("up to ${r.blast.settings.files_among} files among the results, of ${r.blast.files.count() ?? 0}") }
     say("${r.blast.apps.len()} apps, ${r.blast.panes.len()} settings pages and places, ${r.blast.commands.len()} commands, $TABS made-up tabs, and the calculator")
     for gap in [0.016f64, 0.0] {
         let _ = r.panel.replay(.Hotkey(1))
