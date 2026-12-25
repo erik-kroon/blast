@@ -3,8 +3,8 @@
 namespace blast
 
 priv const MANIFEST: str = r#"{ "blast": 1, "name": "Demo", "commands": [{ "run": "list", "title": "Fruit List" }, { "run": "ask", "title": "Write to a Fruit", "text": "What about?" }],
-  "actions": [{ "run": "about", "title": "Tell Demo", "on": "selection" }, { "run": "fix", "title": "Fix This", "on": "selection", "when": "error" }, { "run": "about", "title": "Demo This File", "on": "file" }, { "run": "clip", "title": "Demo This Link", "on": "clip", "when": "link" }],
-  "permissions": ["copy", "open", "selection", "file", "clip"] }"#
+  "actions": [{ "run": "about", "title": "Tell Demo", "on": "selection" }, { "run": "fix", "title": "Fix This", "on": "selection", "when": "error" }, { "run": "about", "title": "Demo This File", "on": "file" }, { "run": "clip", "title": "Demo This Link", "on": "clip", "when": "link" }, { "run": "about", "title": "Demo This Process", "on": "process" }],
+  "permissions": ["copy", "open", "selection", "file", "clip", "process"] }"#
 
 priv fn demo() -> blast.extend.Plugin { blast.extend.read_manifest("demo", "plugin.json", MANIFEST).0 ?? blast.extend.Plugin { id: "", name: "", detail: "", commands: [], actions: [], rows: .None, permissions: [], preferences: [] } }
 
@@ -182,9 +182,11 @@ test "what was typed outlasts Escape, another screen and closing, but for the pa
             press(mut b, .Return)
             assert asks(mut b).filter({ a => a is .Run { .. } }).is_empty()
             assert b.form is .Some(f) && f.value(0) == "half a thought" && f.value(2) == (if closed { "" } else { "secret" })
-            // Cleared, it is gone.
+            // Cleared, it is gone, whatever is chosen.
             for at in [0u64, 2] { let _ = b.hear(.Filled { at, text: "" }) }
             let _ = b.hear(.Click { on: .Option { field: 1, at: 1 }, twice: false })
+            press(mut b, .Escape)
+            assert b.drafts.is_empty()
         }
     }
 }
@@ -416,6 +418,33 @@ test "an action on something else appears only when it fits" {
     }
 }
 
+test "a clip's action goes by the start of its text and gets all of it, and a process gives its number" {
+    provide { blast.mac.panel.Native } {
+        for (start, fits) in [("https://example.com/long", true), ("no link", false)] {
+            let b = with_demo("")
+            b.apply(.Go { screen: .Clipboard })
+            let turn = b.state.turn
+            b.land(.Clips(.Found { turn, sections: [Section { title: "Today", lines: [Line { art: .Drawn(Tile.Link.icon()), learned: false, row: blast.core.Row { kind: .Clip, key: "clip:7", title: "example" } }] }], more: false }))
+            assert !b.view().actions.any({ a => a.title == "Demo This Link" })
+            b.land(.Peeked(Peeked { key: "clip:7", preview: blast.mac.panel.Preview { body: .Text(start.clone()) } }))
+            let all = b.view().actions
+            assert all.any({ a => a.title == "Demo This Link" }) == fits && all[0].title == "Paste"
+            if !fits { continue }
+            b.jobs = []
+            let _ = b.hear(.Chord("⌘K"))
+            press(mut b, .PageDown)
+            press(mut b, .Return)
+            assert b.jobs.any({ j => j is .Clips(.Whole { key, run, .. }) && key == "clip:7" && run == "clip" })
+            b.land(.Clips(.Whole { plugin: "demo", run: "clip", title: "Demo This Link", text: .Some("https://example.com/long/and/longer") }))
+            assert asked_run(mut b).2.item == .Some(.Clip { text: "https://example.com/long/and/longer" })
+        }
+        let c = with_demo("")
+        let line = Line { art: .Drawn(Tile.Pulse.icon()), learned: false, row: blast.core.Row { kind: .Process, key: "proc:41-9", title: "node" } }
+        assert c.thing_of(line) == .Some(.Process { pid: 41, name: "node" })
+        assert c.actions_for(line).any({ a => a.title == "Demo This Process" }) && !c.actions_for(line).any({ a => a.title == "Demo This File" })
+    }
+}
+
 test "the question lists what the plugin asks for in blast's words, with nothing ticked, and Return is a no" {
     provide { blast.mac.panel.Native } {
         let b = with_demo("")
@@ -532,7 +561,7 @@ test "only what the person saw is allowed, and it is sealed" {
         assert g.covers("demo", "copy") && !g.covers("demo", "paste") && !g.covers("demo", "open")
         assert blast.extend.Grants.load(f, "key").covers("demo", "copy") && !blast.extend.Grants.load(f, "other").covers("demo", "copy")
         assert allow_plugin(f, "key", "gone", ["copy"]) is .Err(_)
-        assert [p.allowed for p in g.permissions(demo(), [])] == [true, false, false, false, false]
+        assert [p.allowed for p in g.permissions(demo(), [])] == [true, false, false, false, false, false]
     }
 }
 
