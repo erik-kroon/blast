@@ -8,6 +8,7 @@ A launcher for macOS, written in Blood. [`docs/plan.md`](docs/plan.md) has the g
 - The compiler is 0.0.19: `export PATH="$HOME/.blood/bin:$PATH"`.
 - While you work, run `blood test PACKAGE_FOLDER`. At the end, run `blood check`, `blood lint`, `blood test`, and `blood build blast.main -o build/blast`.
 - Several agents share one temporary folder. Make your own with `mktemp -d`, and never write to or remove a folder you did not make.
+- An Objective-C call written directly in `main` crashes when it runs (Blood 0.0.19). Put it in another function.
 - Tests sit beside the code as `*_tests.blood`. Test what a user of the code can observe.
 - Baseline on an Apple M6 with U4 and U12 merged: check and build take about 1 second each, and all tests take 6 seconds cold. If you double one of them, say why.
 
@@ -33,6 +34,7 @@ Ask before you change what a key does, hide something that was visible, or chang
 
 ## Rules for the code
 
+- `blast.core.update` decides what needs a yes from the person (`asks_first`). A package that acts, acts at once, so nothing but an `Effect.Do` may call it.
 - Blood only. No C, Objective-C, or Swift in the repository.
 - You may adapt MIT code from Blood Type and Psychoscript. Add the notice to `THIRD-PARTY.md`.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause). Do not open their source.

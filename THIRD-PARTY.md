@@ -7,6 +7,8 @@ When you adapt code from another project, add its name, link, license text, and 
 <https://github.com/ryanmiville/bloodtype>, MIT. The files here that hold code adapted from it:
 
 - `calc/`: its calculator (`libs/calc`) and the tables of its units, dates, percent, currency, spoken-math and finance plugins
+- `mac/apps/`: `apps.blood`, `icons.blood`, `running.blood`, `watch.blood`, `pipe.blood`, and the script and block parts of `system.blood` and `color.blood`
+- `remove/` and `mac/trash/trash.blood`: finding an app's files and moving them to the Trash
 - `texts/placeholders.blood` and `texts/emoji.blood`: the ideas and the syntax of its snippets and emoji plugins
 
 ```text

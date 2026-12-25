@@ -177,23 +177,23 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U6 Apps and system commands
 
-- [ ] Needs: U1
-- [ ] Edits: `mac/apps/`
-- [ ] Builds: apps, settings pages, icons, opening things, system commands, keep awake, and the color picker
+- [x] Needs: U1
+- [x] Edits: `mac/apps/`
+- [x] Builds: apps, settings pages, icons, opening things, system commands, keep awake, and the color picker
 - [ ] Result: `blast run system.keep-awake` keeps the Mac awake until it is turned off
-- [ ] Unit: apps with two copies, apps in subfolders, and names in the user's language
-- [ ] Live: the app list matches the app folders on this Mac. Keep awake shows in `pmset -g assertions` and goes away. Restart and shut down are only checked up to their confirmation
-- [ ] Perf: list all apps and settings pages. Fails over 150 ms cold, or if icons use over 4 MB
+- [x] Unit: apps with two copies, apps in subfolders, and names in the user's language
+- [x] Live: the app list matches the app folders on this Mac. Keep awake shows in `pmset -g assertions` and goes away. Restart and shut down are only checked up to their confirmation
+- [x] Perf: list all apps and settings pages. Fails over 150 ms cold, or if icons use over 4 MB
 
 ### U7 Processes and ports
 
-- [ ] Needs: U1
-- [ ] Edits: `procs/`
-- [ ] Builds: processes grouped by app, listening ports, CPU and memory totals, quit, and force quit
-- [ ] Result: `:3000` finds the process that listens on port 3000
-- [ ] Unit: grouping, port matching, and a process ID that was reused is never signalled
-- [ ] Live: start a test server, find it by port, and quit it. A second one that ignores quit is force quit. Memory is within 5% of `ps`
-- [ ] Perf: refresh the full list. Fails over 20 ms, or if anything refreshes while the screen is closed
+- [x] Needs: U1
+- [x] Edits: `procs/`
+- [x] Builds: processes grouped by app, listening ports, CPU and memory totals, quit, and force quit
+- [x] Result: `:3000` finds the process that listens on port 3000
+- [x] Unit: grouping, port matching, and a process ID that was reused is never signalled
+- [x] Live: start a test server, find it by port, and quit it. A second one that ignores quit is force quit. Memory is within 5% of `ps`
+- [x] Perf: refresh the full list. Fails over 20 ms, or if anything refreshes while the screen is closed
 
 ### U8 Clipboard
 
@@ -217,13 +217,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U10 Uninstall
 
-- [ ] Needs: U1
-- [ ] Edits: `remove/`, `mac/trash/`
-- [ ] Builds: finding what an app leaves behind, adapted from Blood Type, with sizes and reasons
-- [ ] Result: certain files start ticked, and uncertain ones do not
-- [ ] Unit: an app whose ID begins with another app's ID, a second copy of an app, a company-wide ID, and system apps
-- [ ] Live: install a made-up app with 12 files in a temporary home. All 12 are found, nothing else is, and all return from the Trash
-- [ ] Perf: scan for one app. Fails if the list takes over 200 ms. Sizes may arrive later
+- [x] Needs: U1
+- [x] Edits: `remove/`, `mac/trash/`
+- [x] Builds: finding what an app leaves behind, adapted from Blood Type, with sizes and reasons
+- [x] Result: certain files start ticked, and uncertain ones do not
+- [x] Unit: an app whose ID begins with another app's ID, a second copy of an app, a company-wide ID, and system apps
+- [x] Live: install a made-up app with 12 files in a temporary home. All 12 are found, nothing else is, and all return from the Trash
+- [x] Perf: scan for one app. Fails if the list takes over 200 ms. Sizes may arrive later
 
 ### U11 Scripts and plugins
 
@@ -283,7 +283,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
 - [ ] Builds: the four tool screens with previews
 - [ ] Result: each screen matches the agreed mockup
-- [ ] Unit: arrow keys, ticks, filters, and empty and error states on each screen
+- [ ] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
 - [ ] Live: finish one whole task on each screen using only the keyboard, with test data
 - [ ] Perf: open each screen. Fails if the first rows take over 8 ms
 
