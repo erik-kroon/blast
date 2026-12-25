@@ -1,0 +1,66 @@
+/// Lines that are more than plain words: how they are broken, read out, and drawn.
+namespace blast.mac.panel
+
+priv fn set_as(text: str) -> Vec<str> needs { Native } { let (all, places) = fold_marked(text); [all[p.0.to_u64()..p.1.to_u64()].clone() for p in places] }
+
+test "a line of every kind says what it is, and is read out as its mark and its words" {
+    for (kind, mark, words, said) in [(LineKind.Usual, "", "some ${STRONG}strong$USUAL words", "some strong words"), (.Large, "", "Title", "Title"), (.Small, "", "Less", "Less"), (.Block, "", "let x = 1", "let x = 1"), (.Rule, "", "", ""), (.Quote, "", "said", "said"), (.Item(2), "3.", "third", "3. third"), (.Item(0), "", "goes on", "goes on")] {
+        let line = marked_line(kind, mark, words)
+        assert kind_of(line).0 == kind && kind_of(line).1 == mark && bare(line) == said
+    }
+    assert kind_of(marked_line(.Item(40), BULLET, "x")).0 == .Item(DEEPEST)
+}
+
+test "a line that is too wide goes on below as what it was, and no word of it is lost" {
+    provide { Native } {
+        let long = std.text.repeat("wide 漢字 é 🎉 words ", 30)
+        for (kind, mark) in [(LineKind.Usual, ""), (.Large, ""), (.Small, ""), (.Block, ""), (.Quote, ""), (.Item(3), BULLET), (.Item(0), "1200.")] {
+            let parts = set_as(marked_line(kind, mark, "$long$STRONG$long$MONO$long$USUAL$long"))
+            assert parts.len() > 4
+            let (all, s): (str, Setter) = ("", new_setter())
+            for i in 0..parts.len() {
+                let (now, sign, from) = kind_of(parts[i])
+                assert now == kind && sign == (if i == 0 { mark } else { "" })
+                let words: str = parts[i][from..].clone()
+                all.push(bare(words))
+                // Drawn, each has the room that it was broken for.
+                assert marked_words(mut s, words, face_of(kind), 1e6).width - (if words.ends_with(" ") { 5.0 } else { 0.0 }) <= PAPER.w - places_of(kind).1
+            }
+            free_setter(move s)
+            assert all == std.text.repeat(long, 4)
+            // What was strong or code when the line ended still is.
+            assert parts.any({ x => x[kind_of(x).2..].starts_with(STRONG) }) && parts.any({ x => x[kind_of(x).2..].starts_with(MONO) })
+        }
+    }
+}
+
+test "short lines stay as they are, and an empty one stays one" {
+    provide { Native } {
+        assert set_as("a\n\n${marked_line(.Large, "", "b")}") == ["a", "", marked_line(.Large, "", "b")]
+        assert set_as("") == [""]
+    }
+}
+
+priv fn page_of_lines(lines: Vec<str>) -> Page needs { Native } { let of = lines.len(); page_of(View { reading: .Some(Reading { title: "A page", back: true, paper: Paper { lines: lines.clone(), of } }) }, Scroll {}) }
+
+test "lines of code lie on one ground, a quote has a line beside it, and a rule has no words" {
+    provide { Native } {
+        let code = marked_line(.Block, "", "x")
+        let p = page_of_lines(["a", "", code.clone(), code.clone(), code.clone(), "", marked_line(.Quote, "", "q"), marked_line(.Rule, "", ""), code])
+        let grounds: Vec<blast.mac.base.Rect> = []
+        for m in p.marks { if m is .Box { at, tint: .Field, .. } { grounds.push(at) } }
+        assert grounds.len() == 2 && grounds[0].h == PAPER_LEADING * 3.0 + BLOCK_OUT * 2.0 && grounds[1].h == PAPER_LEADING + BLOCK_OUT * 2.0
+        assert grounds[0].y == PAPER.y + PAPER_ABOVE + PAPER_LEADING * 2.0 - BLOCK_OUT
+        // A long one that goes on past the last line that shows has its ground up to there.
+        assert page_of_lines(["a"]).marks.len() + 1 == page_of_lines(["a", "b"]).marks.len()
+    }
+}
+
+test "something to read says how to go back, and VoiceOver hears its lines without a sign" {
+    provide { Native } {
+        assert page_of_lines(["a"]).spots.any({ s => s.1 == .Back })
+        let v = View { reading: .Some(Reading { title: "A page", paper: Paper { lines: [], of: 0 } }), empty: "It didn’t finish", more: "t3 took too long." }
+        assert spoken_pick(v) == "A page, It didn’t finish. t3 took too long."
+        assert spoken_nothing(View { empty: "Working…", more: "Escape stops it." }) == "Working… Escape stops it."
+    }
+}

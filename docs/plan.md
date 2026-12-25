@@ -450,14 +450,16 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U22 Design pass
 
-- [ ] Needs: every unit in waves 1 and 2
-- [ ] Edits: drawing and layout in `mac/panel/` and `app/`
-- [ ] Builds: a review of every screen with the `apple-design`, `emil-design-eng`, and `better-ui` skills, each read in full, and the fixes. Their web advice is carried over to blast's own drawing
-- [ ] Method: draw every screen in every state (empty, one row, full, long names, error, no permission), light and dark, Roomy and Compact, at 1x and 2x. List the findings by how much a user would notice them, fix them, and draw each one again
-- [ ] Result: before and after pictures of each fix
-- [ ] Unit: spacing, corner sizes, type sizes, and colors come from one table, with no loose numbers in the drawing code
+- [x] Needs: every unit in waves 1 and 2
+- [x] Edits: drawing and layout in `mac/panel/` and `app/`
+- [x] Builds: a review of every screen with the `apple-design`, `emil-design-eng`, and `better-ui` skills, each read in full, and the fixes. Their web advice is carried over to blast's own drawing
+- [x] Method: draw every screen in every state (empty, one row, full, long names, error, no permission), light and dark, Roomy and Compact, at 1x and 2x. List the findings by how much a user would notice them, fix them, and draw each one again
+- [x] Result: before and after pictures of each fix
+- [x] Unit: spacing, corner sizes, type sizes, and colors come from one table, with no loose numbers in the drawing code
 - [ ] Live: Erik compares the real screens with the agreed mockups. The layout and keys stay as agreed
-- [ ] Perf: all four limits still hold
+- [x] Perf: all four limits still hold
+- [ ] For Erik to decide: whether Return does nothing while a command runs, whether "Command" stays at the end of every command's row, whether the first action beside a list stays as strong as the picked row, and whether previews of Markdown files are drawn as pages too
+- [ ] Live, by Erik: the window on a display with its blur, and VoiceOver by ear
 
 ### U19 Proof and install
 

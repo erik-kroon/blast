@@ -65,7 +65,7 @@ A function returns nothing, or exactly one of these. All of them may have `title
 | Return | Shows |
 | --- | --- |
 | `{ list: [row], search, empty }` | Rows. blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
-| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. blast shows it as plain text, without the `\` that Markdown puts before a sign, and six facts at most |
+| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. blast draws its headings, strong words, code, lists, quotes and lines. Of a link it shows the words, of a picture nothing, and it fetches neither. Six facts at most |
 | `{ form: [field], text, submit: "save", button: "Save Note", summary, with }` | A form. `submit` names the function that gets `input.values`. `button` says what that does, and without it the button says `Continue`. With `summary`, fields that have `more: true` stay behind that one line until the person presses Change (⌘E or Tab): show what everyone needs, and say in the line what the rest is set to. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
 | `{ done: "Saved" }` | One line, for a second and a half, and then blast closes. A key before that keeps it. If blast is closed already, it says the line when it next opens. Throw an error for what went wrong: that stays until the person leaves |
 

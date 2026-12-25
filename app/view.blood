@@ -18,9 +18,10 @@ pub fn Blast.view(b: Blast) -> blast.mac.panel.View {
         layout: if b.page.grid { .Grid } else if b.page.beside || b.page.split || !b.page.previews.is_empty() { .Split { preview: b.preview_at(picked) } } else { .Column }
         rows: b.settings.rows, height: b.settings.height, sits: b.settings.sits, crumb: b.page.crumb.clone(), query, hint: b.page.hint.clone(), picked, menu
         count: if b.said.is_empty() { b.page.count.clone() } else { b.said.clone() }
-        groups: move groups, empty: b.page.empty.clone(), telling: !b.said.is_empty()
+        groups: move groups, empty: b.why_empty(), more: b.page.more.clone(), telling: !b.said.is_empty()
         form: match b.form { .Some(f) => .Some(f.form.clone()), .None => .None }
     }
+    if v.len() == 0 { v.sign = .Some(b.sign()) }
     if b.page.line(picked) is .Some(line) {
         v.actions = b.actions_for(line)
         name_held(mut v, picked, b.held)
@@ -31,8 +32,47 @@ pub fn Blast.view(b: Blast) -> blast.mac.panel.View {
         }
     }
     b.show_layer(mut v)
+    v.early = b.waits is .Some((_, since)) && b.now - since < NOTICED
     if b.told is .Some(t) { v.ask = .Some(blast.mac.panel.Question { text: t.trouble.text.clone(), icon: if t.trouble.fix == .Sure { b.icon_of(t.line.art) } else { Tile.Alert.icon() }, agree: t.trouble.fix.words() }) }
     v
+}
+
+/// Why there are no rows. A page can say so in the heading that they would have had.
+priv fn Blast.why_empty(b: Blast) -> str { if b.page.empty.is_empty() && b.page.len() == 0 && !b.page.sections.is_empty() { b.page.sections[0].title.clone() } else { b.page.empty.clone() } }
+
+/// What stands over the words when there are no rows: what the screen is about.
+priv fn Blast.sign(b: Blast) -> blast.mac.panel.Icon {
+    let t: Tile = if b.layer() is .Some(l) { if l.over is .Output(_) { .Terminal } else { .Plugin } } else {
+        match b.state.phase {
+            .Shown { screen, query, .. } | .Asking { screen, query, .. } => match screen {
+                .Search => if query.starts_with(">") { .Terminal } else { .Search }
+                .Files => .Search
+                .Clipboard => .Clipboard
+                .Processes => .Pulse
+                .Uninstall => .Trash
+                .Emoji => .Smile
+                .Snippets => .Text
+                .Notes => .Note
+                .Menus => .Menus
+            }
+            .Hidden => .Search
+        }
+    }
+    t.quiet()
+}
+
+/// How long something has to take before blast shows that it is at work, in nanoseconds. Most of it is over by then, and
+/// words that come and go at once are only a flicker.
+pub const NOTICED: i64 = 150_000_000
+
+/// Notes what the window waits for, and since when. The loop calls it before it draws.
+pub fn Blast.note_wait(mut b: Blast) {
+    let now: str = if !b.is_open() { "" } else if b.layer() is .Some(l) && l.over is .Output(id) {
+        // A command says something soon, or has a reason not to.
+        match b.run_at(id) { .Some(i) if b.extras.runs[i].now == .On && b.extras.runs[i].text.len() == 0 => "run $id", _ => "" }
+    } else if b.page.len() == 0 && b.why_empty().ends_with("…") { "${b.page.crumb}: ${b.why_empty()}" } else { "" }
+    if now.is_empty() { b.waits = .None; return }
+    if !(b.waits is .Some((what, _)) && what == now) { b.waits = .Some((now, b.now)) }
 }
 
 /// What shows beside the row at `picked`. The page has it made, a worker read it, or it is made now.
@@ -69,13 +109,17 @@ pub fn Fix.words(f: Fix) -> str {
     }
 }
 
-/// Where an icon will be, until a worker has drawn it.
-pub const BLANK: blast.mac.panel.Icon = .Color(0x8a8f96)
+/// What stands where the icon of `path` will be, until a worker has drawn it: a file, a folder or an app, so that nothing
+/// looks like an empty box.
+pub fn blank_for(path: str) -> blast.mac.panel.Icon {
+    let t: Tile = if path == FOLDER_ICON { .Folder } else if path == PROGRAM_ICON { .Terminal } else if path.starts_with(THUMB_OF) { .Picture } else if path.ends_with(".app") || path.ends_with(".appex") || path.starts_with("icon:") { .App } else { .Page }
+    t.quiet()
+}
 
 pub fn Blast.icon_of(b: Blast, art: Art) -> blast.mac.panel.Icon {
     match art {
-        .Drawn(.Glyph(glyph)) if b.glyphs.get_view(glyph) is .Some(.Some(_)) => match b.glyphs.get_view(glyph) { .Some(.Some(p)) => .Picture(p), _ => BLANK }
+        .Drawn(.Glyph(glyph)) if b.glyphs.get_view(glyph) is .Some(.Some(_)) => match b.glyphs.get_view(glyph) { .Some(.Some(p)) => .Picture(p), _ => Tile.Smile.quiet() }
         .Drawn(icon) => icon.clone()
-        .Of(path) => match b.pictures.get(path) { .Some(p) => .Picture(p), .None => BLANK }
+        .Of(path) => match b.pictures.get(path) { .Some(p) => .Picture(p), .None => blank_for(path) }
     }
 }

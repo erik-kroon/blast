@@ -45,6 +45,8 @@ pub struct ListScreen {
 pub struct PageScreen {
     pub title: str
     pub text: LongText
+    /// The same as it was written, for whoever copies it.
+    pub source: str = ""
     pub facts: Vec<(str, str)> = []
     pub actions: Vec<blast.extend.PluginAction> = []
     /// What to run once more when this says why it failed.
@@ -131,10 +133,10 @@ priv fn Blast.layer_page(b: Blast, l: Layer, query: str) -> Page {
         .Ask { line, title, hint } => {
             let text = query.trim()
             let row = blast.core.Row { detail: on_one_line(text), ..line.row.clone() }
-            Page { crumb: title.clone(), hint: hint.clone(), sections: [Section { title: "Return goes on with what you type", lines: [Line { row, gives: text, keys: false, ..line.clone() }] }] }
+            Page { crumb: title.clone(), hint: hint.clone(), sections: [Section { title: "Type, then press Return", lines: [Line { row, gives: text, keys: false, ..line.clone() }] }] }
         }
-        .Output(id) => match b.run_at(id) { .Some(i) => Page { crumb: b.extras.runs[i].title.clone(), hint: "", sections: [Section { title: "", lines: [run_line(b.extras.runs[i])] }] }, .None => Page { hint: "", empty: "That command is over." } }
-        .Working { title, .. } => Page { crumb: title.clone(), hint: "", empty: "Working… Escape stops it." }
+        .Output(id) => match b.run_at(id) { .Some(i) => Page { crumb: b.extras.runs[i].title.clone(), hint: "", sections: [Section { title: "", lines: [run_line(b.extras.runs[i])] }] }, .None => Page { hint: "", empty: "That command is over" } }
+        .Working { title, .. } => Page { crumb: title.clone(), hint: "", empty: "Working…", more: "Escape stops it." }
         .List(s) => list_page(s, l.plugin, b.plugin_name(l.plugin), query, b.secs())
         .Page(p) => subject_page(p.title)
         .Said { title, .. } => subject_page(title)
@@ -153,7 +155,8 @@ priv fn list_page(s: ListScreen, plugin: str, name: str, query: str, now: u64) -
         for h in s.index.search(blast.find.Query.new(query), now, MOST_MATCHES) { lines.push(item_line(plugin, h.at.to_u64(), s.items[h.at.to_u64()])) }
     }
     let n = lines.len()
-    out.count = if s.run is .Some(_) { "Looking…" } else if n == 1 { "1 row" } else { "$n rows" }
+    // With none, the middle of the window says so.
+    out.count = if s.run is .Some(_) { "Looking…" } else if n == 0 { "" } else if n == 1 { "1 item" } else { "$n items" }
     if n > 0 { out.sections.push(Section { title: name.clone(), lines: move lines }); return out }
     out.empty = if s.run is .Some(_) { "Looking…" } else if s.items.is_empty() || !s.search.is_empty() { if s.empty.is_empty() { "Nothing here" } else { s.empty.clone() } } else { "Nothing here is called “${on_one_line(query, 80)}”" }
     out
@@ -195,19 +198,42 @@ pub fn Blast.show_layer(b: Blast, mut v: blast.mac.panel.View) {
     match l.over {
         .Output(id) => if b.run_at(id) is .Some(i) {
             let r: view Started = b.extras.runs[i]
-            v.reading = .Some(blast.mac.panel.Reading { title: r.title.clone(), paper: r.text.paper(blast.mac.panel.reading_lines(0, b.settings.height)) })
-            v.empty = match r.now { .Never(why) => why.clone(), .On => "Nothing printed yet", .Stopping => "Stopping…", _ => "It printed nothing" }
-            if !v.telling { v.count = if r.text.cut { "${r.now.words()}${if r.now.is_over() { "." } else { "" }} The first lines were let go" } else { r.now.words() } }
+            v.reading = .Some(blast.mac.panel.Reading { title: r.title.clone(), back: true, paper: r.text.paper(blast.mac.panel.reading_lines(0, b.settings.height)) })
+            let (empty, more): (str, str) = match r.now {
+                .Never(why) => ("It didn’t start", why.clone())
+                .On => ("Nothing printed yet", "It keeps running if you go back.")
+                .Stopping => ("Stopping…", "")
+                .Over { how: .Well, .. } => ("Done", "It printed nothing.")
+                _ => (r.now.words(), "It printed nothing.")
+            }
+            v.empty = empty
+            v.more = more
+            v.sign = .Some(if r.now.failed() { Tile.Alert.icon() } else if r.now is .Over { how: .Well, .. } { Tile.Done.quiet() } else { Tile.Terminal.quiet() })
+            if !v.telling { v.count = if r.text.cut { "${r.now.words()}${if r.now.is_over() { "." } else { "" }} Only the last part is kept" } else { r.now.words() } }
             v.failed = r.now.failed() && !v.telling
+            // While it runs, stopping it is what matters. Return still copies: pressed twice by mistake, it must not stop it.
+            if !r.now.is_over() { v.lead = v.actions.find_index({ a => a.keys == STOP }) ?? 0 }
+            // With nothing to copy, trying again is what is left.
+            if r.now.is_over() && r.text.len() == 0 { v.lead = v.actions.find_index({ a => a.title == RUN_AGAIN }) ?? 0 }
         }
         .Page(p) => {
+            if p.failed {
+                // Why, in a few words. There is nothing to read.
+                v.reading = .Some(blast.mac.panel.Reading { title: p.title.clone(), back: true, paper: blast.mac.panel.Paper { lines: [], of: 0 } })
+                v.empty = "It didn’t finish"
+                v.more = p.source.clone()
+                v.sign = .Some(Tile.Alert.icon())
+                return
+            }
             let facts = [blast.mac.panel.Fact { name: f.0.clone(), value: f.1.clone() } for f in p.facts]
-            v.reading = .Some(blast.mac.panel.Reading { title: p.title.clone(), paper: p.text.paper(blast.mac.panel.reading_lines(facts.len(), b.settings.height)), facts })
-            v.empty = "Nothing here"
+            v.reading = .Some(blast.mac.panel.Reading { title: p.title.clone(), back: true, paper: p.text.paper(blast.mac.panel.reading_lines(facts.len(), b.settings.height)), facts })
+            v.empty = "This page is empty"
+            v.sign = .Some(Tile.Page.quiet())
         }
         .Said { title, text } => {
             v.reading = .Some(blast.mac.panel.Reading { title: title.clone(), paper: blast.mac.panel.Paper { lines: [], of: 0 } })
             v.empty = text.clone()
+            v.sign = .Some(Tile.Done.icon())
         }
         _ => {}
     }
@@ -237,7 +263,7 @@ pub fn Blast.hear_extra(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
     if b.layer() is .None { return false }
     let reads = b.layer() is .Some(l) && l.over is .Output(_) | .Page(_) | .Said { .. }
-    if input is .Key(.Escape) && query.is_empty() {
+    if (input is .Key(.Escape) || input is .Click { on: .Back, .. }) && query.is_empty() {
         let said = b.layer() is .Some(l) && l.over is .Said { .. }
         b.said = ""
         // There is nothing left to go back to.

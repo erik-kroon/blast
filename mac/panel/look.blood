@@ -19,11 +19,11 @@ pub fn rgb(hex: u32, a: f64) -> Color {
 @derive(Eq, std.Json)
 pub struct Theme {
     pub mode: Mode
-    /// A tick, and the caret unless it has its own.
+    /// The caret unless it has its own, and what `focus` and `chosen` leave open.
     pub accent: Color
     /// Behind whatever is picked.
     pub selection: Color
-    /// Hints, and the outline of an empty tick.
+    /// Hints, and the line around an empty tick.
     pub muted: Color
     /// Behind one column.
     pub background: Color
@@ -160,7 +160,7 @@ pub const PLAIN_DARK: Theme = Theme {
     mode: .Dark
     accent: rgb(0x2f7df0, 1.0)
     selection: rgb(0xffffff, 0.115)
-    muted: rgb(0xffffff, 0.42)
+    muted: rgb(0xffffff, 0.5)
     background: rgb(0x202124, 0.76)
     dark_background: rgb(0x1b1c1f, 0.84)
     darker_background: rgb(0x141517, 0.9)
@@ -169,19 +169,20 @@ pub const PLAIN_DARK: Theme = Theme {
     dark_foreground: rgb(0xffffff, 0.6)
     light_foreground: rgb(0xffffff, 0.97)
     bright_foreground: rgb(0xffffff, 1.0)
-    red: rgb(0xff7a6e, 1.0)
+    red: rgb(0xff8c82, 1.0)
     yellow: rgb(0xf2c14e, 1.0)
     green: rgb(0x6fcf7c, 1.0)
     cyan: rgb(0x5cc8d0, 1.0)
     blue: rgb(0x2f7df0, 1.0)
     magenta: rgb(0xd58cf0, 1.0)
+    selection_foreground: .Some(rgb(0xffffff, 0.78))
 }
 
 pub const PLAIN_LIGHT: Theme = Theme {
     mode: .Light
     accent: rgb(0x0a66d8, 1.0)
     selection: rgb(0, 0.075)
-    muted: rgb(0, 0.42)
+    muted: rgb(0, 0.56)
     background: rgb(0xfaf9f8, 0.8)
     dark_background: rgb(0xfaf9f8, 0.86)
     darker_background: rgb(0xefedeb, 0.9)
@@ -196,6 +197,7 @@ pub const PLAIN_LIGHT: Theme = Theme {
     cyan: rgb(0x0f7480, 1.0)
     blue: rgb(0x0a66d8, 1.0)
     magenta: rgb(0x9234b8, 1.0)
+    selection_foreground: .Some(rgb(0, 0.66))
 }
 
 /// What a color is for. `color_of` is the one place that says where in the theme it comes from.
@@ -220,8 +222,7 @@ priv enum Tint {
     Picked
     /// Behind a key.
     Cap
-    Accent
-    /// The check on a tick.
+    /// The words and the check on `Chosen`.
     OnAccent
     /// Around what has the keyboard.
     Focus
@@ -231,6 +232,13 @@ priv enum Tint {
     OnChosen
     /// The quieter words on it.
     QuietChosen
+    /// Behind a key on it.
+    CapChosen
+    /// Behind the answer that takes something away, and around it.
+    Warned
+    WarnedEdge
+    /// The mark that says how far down something is: as faint as can still be seen.
+    Thumb
     /// Behind the text of a field, which can be large.
     Field
     Danger
@@ -257,13 +265,17 @@ priv fn color_of(t: Tint, theme: Theme) -> Color {
         .Picked => theme.selection
         // A solid one would hide a key on the picked row.
         .Cap => if theme.cap is .Some(c) { c } else if theme.selection.a < 1.0 { theme.selection } else { faded(theme.foreground, 0.12) }
-        .Accent => theme.accent
         .OnAccent => rgb(if brightness(theme.accent) > 0.6 { 0 } else { 0xffffff }, 1.0)
         .Focus => theme.focus ?? theme.accent
         .ChosenEdge => faded(color_of(.Focus, theme), 0.45)
-        .Chosen => theme.chosen ?? theme.accent
+        // Words have to be read on it, and an accent was made to be seen.
+        .Chosen => match theme.chosen { .Some(c) => c, .None => { let ink = color_of(.OnAccent, theme); moved(theme.accent, against(ink), { c => contrast(ink, c) >= READ }) } }
         .OnChosen => if theme.chosen is .Some(_) { theme.foreground } else { color_of(.OnAccent, theme) }
         .QuietChosen => if theme.chosen is .Some(_) { color_of(.Quiet, theme) } else { color_of(.OnChosen, theme) }
+        .CapChosen => faded(against(color_of(.OnChosen, theme)), 0.22)
+        .Warned => { let card = color_of(.Menu, theme); moved(mixed(card, theme.red, 0.14), card, { c => contrast(theme.red, c) >= READ }) }
+        .WarnedEdge => faded(theme.red, 0.5)
+        .Thumb => { let (page, most) = (Color { a: 1.0, ..theme.background }, laid(theme.muted, theme.background)); moved(mixed(page, most, 0.5), most, { c => contrast(c, page) >= SEEN }) }
         .Field => faded(color_of(.Cap, theme), 0.6)
         .Danger => theme.red
         .Column => theme.background
@@ -275,6 +287,9 @@ priv fn color_of(t: Tint, theme: Theme) -> Color {
         .Plain(hex) => rgb(hex, 1.0)
     }
 }
+
+/// Black for a bright color, and white for a dark one.
+priv fn against(c: Color) -> Color { rgb(if brightness(c) > 0.5 { 0 } else { 0xffffff }, 1.0) }
 
 priv fn faded(c: Color, by: f64) -> Color { Color { a: c.a * by, ..c } }
 
@@ -290,9 +305,9 @@ priv fn over(top: Color, under: Color) -> Color {
 
 /// One use of type.
 @derive(Copy, Eq)
-priv enum Face { Query, Crumb, Heading, Name, Detail, Side, Key, Foot, FootAction, Menu, SplitName, SplitDetail, SplitSide, SmallName, SmallDetail, SmallSide, Title, Note, Code, Fact, FactValue, Act, FirstAct, Glyph, SmallGlyph }
+priv enum Face { Query, Crumb, Headline, Heading, Name, Detail, Side, Key, Foot, FootAction, Menu, SplitName, SplitDetail, SplitSide, SmallName, SmallDetail, SmallSide, Title, Note, Strong, Code, Fact, FactValue, Act, FirstAct, Glyph, SmallGlyph }
 
-priv const FACES: [Face; 25] = [.Query, .Crumb, .Heading, .Name, .Detail, .Side, .Key, .Foot, .FootAction, .Menu, .SplitName, .SplitDetail, .SplitSide, .SmallName, .SmallDetail, .SmallSide, .Title, .Note, .Code, .Fact, .FactValue, .Act, .FirstAct, .Glyph, .SmallGlyph]
+priv const FACES: [Face; 27] = [.Query, .Crumb, .Headline, .Heading, .Name, .Detail, .Side, .Key, .Foot, .FootAction, .Menu, .SplitName, .SplitDetail, .SplitSide, .SmallName, .SmallDetail, .SmallSide, .Title, .Note, .Strong, .Code, .Fact, .FactValue, .Act, .FirstAct, .Glyph, .SmallGlyph]
 
 @derive(Copy, Eq)
 priv enum Family { Text, Digits, Mono }
@@ -320,7 +335,10 @@ priv fn style_of(f: Face) -> Type {
         .SplitName => Type { size: 13.5 }
         .SplitDetail => Type { size: 11.5 }
         .SplitSide | .SmallSide | .FactValue => Type { family: .Digits, size: 12.0 }
+        // Large type stands closer.
+        .Headline => Type { size: 16.0, weight: SEMIBOLD, spread: -0.16 }
         .Title => Type { size: 15.0, weight: SEMIBOLD }
+        .Strong => Type { size: 12.5, weight: SEMIBOLD }
         .Code => Type { family: .Mono, size: 11.5 }
         .Glyph => Type { size: 30.0 }
         .SmallGlyph => Type { size: 21.0 }

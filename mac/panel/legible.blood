@@ -1,0 +1,65 @@
+/// How well everything can be read that a view shows, and what of it can be heard. Tests go by it, and so does the gallery.
+namespace blast.mac.panel
+
+/// One stretch of words: how far it stands out from what is behind it, as WCAG counts it, and where it begins.
+@derive(Copy, Eq)
+pub struct Legible { pub contrast: f64, pub x: f64, pub y: f64 }
+
+/// The words of `v` that are the hardest to read in `theme`. What steps back behind a question is left out: nobody has to
+/// read that. The desktop is not looked at, since the blur of macOS lies over it.
+pub fn hardest_to_read(v: View, theme: Theme) -> Legible needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let s = new_setter()
+    let p = arrange(v, mut s, Scroll {}, true)
+    let ground = Color { a: 1.0, ..theme.background }
+    let worst = Legible { contrast: 21.0, x: 0.0, y: 0.0 }
+    let faded = false
+    for i in 0..p.marks.len() {
+        if p.marks[i] is .Fade(left) { faded = left < 1.0 }
+        let .Text { x, base, tint, .. } = p.marks[i] else { continue }
+        if faded { continue }
+        for behind in grounds_at(p.marks.view_of()[..i], x + 1.0, base - 3.0, theme, ground) {
+            let c = contrast(laid(color_of(tint, theme), behind), behind)
+            if c < worst.contrast { worst = Legible { contrast: c, x, y: base } }
+        }
+    }
+    free_setter(move s)
+    worst
+}
+
+/// What can lie at a point: one color, or two where a picked row comes apart into dots.
+priv fn grounds_at(marks: [Mark], x: f64, y: f64, theme: Theme, ground: Color) -> Vec<Color> {
+    let (out, clips): (Vec<Color>, Vec<blast.mac.base.Rect>) = ([ground], [])
+    for m in marks {
+        if m is .Clip { at, .. } { clips.push(at) }
+        if m is .Unclip { let _ = clips.try_pop() }
+        // What is cut off there does not lie behind anything.
+        if clips.any({ c => !within(c, x, y) }) { continue }
+        match m {
+            .Box { at, tint, .. } if within(at, x, y) => out = [laid(color_of(tint, theme), c) for c in out]
+            .Plate { at, .. } if within(at, x, y) => if theme.plate is .Some(p) { out = [p.top, p.bottom] }
+            .Row { at, .. } if within(at, x, y) => out = match theme.burn {
+                .Some(b) => { let ash = laid(b.ash, out[0]); [ash, laid(b.ink, ash)] }
+                .None => [laid(color_of(.Picked, theme), c) for c in out]
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What VoiceOver reads out as `v` appears, then all that it finds in the window, in order and each with its place.
+pub fn heard(v: View) -> Vec<str> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let s = new_setter()
+    let p = arrange(v, mut s, Scroll {}, false)
+    free_setter(move s)
+    let out: Vec<str> = [spoken_pick(v)]
+    for x in p.said { out.push("${in_numbers(x.at)} ${if x.picked { "picked " } else { "" }}| ${x.words.replace("\n", " / ")}") }
+    if p.read is .Some(r) { out.push("${in_numbers(r.at)} | ${r.words.replace("\n", " / ")}") }
+    out
+}
+
+priv fn in_numbers(r: blast.mac.base.Rect) -> str { "${r.x.round().to_i64()} ${r.y.round().to_i64()} ${r.w.round().to_i64()} ${r.h.round().to_i64()}" }

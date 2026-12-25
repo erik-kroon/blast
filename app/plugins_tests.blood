@@ -86,8 +86,10 @@ test "a row has the actions that the plugin gave it, and one without any does no
         let (run, name, input) = asked_run(mut b)
         assert name == "page" && input.with == "1"
         gives(mut b, run, r#"{ "title": "Apple", "detail": "**bold** [x](https://e.com) <b>", "facts": [{ "title": "Kind", "value": "Fruit" }] }"#)
-        // Plain text: nothing in it means anything to blast.
-        assert b.view().reading is .Some(r) && r.paper.lines == ["**bold** [x](https://e.com) <b>"] && r.facts[0].value == "Fruit"
+        // Its words without their signs, and what is no Markdown stays as it is.
+        assert b.view().reading is .Some(r) && r.paper.lines == ["${blast.mac.panel.STRONG}bold${blast.mac.panel.USUAL} x <b>"] && r.facts[0].value == "Fruit"
+        // Whoever copies it gets it as it was written.
+        assert b.layer() is .Some(l) && l.over is .Page(p) && p.source == "**bold** [x](https://e.com) <b>"
         hit(mut b, .Escape)
         assert titles(b) == ["Apple", "Bad Pear"]
         hit(mut b, .Down)
@@ -128,14 +130,14 @@ test "a list that searches by itself keeps its rows until the new ones come, and
         gives(mut b, first, r#"{ "search": "find", "list": [{ "title": "Too Late" }] }"#)
         assert titles(b) == ["Old"]
         gives(mut b, second, r#"{ "search": "find", "list": [{ "title": "Pear" }, { "title": "Peach" }] }"#)
-        assert titles(b) == ["Pear", "Peach"] && b.view().query == "pe" && b.view().count == "2 rows"
+        assert titles(b) == ["Pear", "Peach"] && b.view().query == "pe" && b.view().count == "2 items"
     }
 }
 
 test "a form asks for what is needed, scrolls its text, and sends every value" {
     provide { blast.mac.panel.Native } {
         let b = in_form()
-        assert b.view().form is .Some(f) && f.title == "To the Fruit" && f.paper is .Some(p) && p.lines == ["It said:", "", "**hello**"] && f.focus == 0
+        assert b.view().form is .Some(f) && f.title == "To the Fruit" && f.paper is .Some(p) && [blast.mac.panel.bare(x) for x in p.lines] == ["It said:", "", "hello"] && f.focus == 0
         let _ = b.hear(.Chord("⌘↵"))
         assert asks(mut b).is_empty() && b.view().form is .Some(f) && f.trouble == "Fill in “Message” first."
         let _ = b.hear(.Filled { at: 0, text: "hello" })
@@ -310,7 +312,7 @@ test "a plugin that fails or hangs is said in words, with a way to try again, an
         assert b.view().query == "x"
         type_text(mut b, "")
         hear_news(mut b, .Failed { run, plugin: "demo", why: "the plugin stopped answering" })
-        assert b.view().reading is .Some(r) && r.paper.lines.contains("the plugin stopped answering.") && b.view().actions[0].title == "Try Again"
+        assert b.view().reading is .Some(r) && r.paper.of == 0 && b.view().empty == "It didn’t finish" && b.view().more == "the plugin stopped answering.\nFrom the plugin Demo." && b.view().actions[0].title == "Try Again"
         hit(mut b, .Return)
         let (again, name, _) = asked_run(mut b)
         assert again != run && name == "list" && b.view().empty.starts_with("Working…")
@@ -321,7 +323,7 @@ test "a mistake in a plugin is told, and the version before it goes on" {
     provide { blast.mac.panel.Native } {
         let b = with_demo("")
         hear_news(mut b, .Faulty { plugin: "demo", faults: [blast.extend.fault(.BadJavaScript, "/p/demo/main.js", 3, "the JavaScript does not start: Unexpected token", "Correct this line")], kept: true })
-        assert b.view().count == "“Demo” has a mistake in it. the JavaScript does not start: Unexpected token. The version before it goes on."
+        assert b.view().count == "“Demo” has a mistake in it. the JavaScript does not start: Unexpected token. The version before it keeps working."
         assert b.page.rows().any({ r => r.key.starts_with(FAULT) && r.title.starts_with("main.js, line 3") })
         type_text(mut b, "fruit list")
         assert keys_shown(b)[0] == "plugin:demo.list"
@@ -455,9 +457,10 @@ test "the question lists what the plugin asks for in blast's words, with nothing
         let all: Vec<blast.extend.Permission> = [blast.extend.Permission { asks: a.clone(), text: blast.extend.permission_text(a), allowed: a == "open" } for a in ["open", "copy", "run:t3=/opt/a/very/long/path/that/does/not/fit/on/a/line/of/the/form/at/all/t3"]]
         hear_news(mut b, .Asks { run, plugin: "demo", permission: "copy", all: all.clone() })
         let .Some(f) = b.view().form else { assert false; return }
-        assert f.fields[0].title == "Put text on the clipboard" && [x.value.clone() for x in f.fields] == ["", "true", ""] && f.buttons[0].title == "Allow 1 of 3"
-        // What is too long for its line is there in full.
-        assert f.text.contains("/opt/a/very/long/path/that/does/not/fit/on/a/line/of/the/form/at/all/t3")
+        assert f.fields[0].title == "Put text on the clipboard" && f.fields[0].side == "Needed now" && f.fields[1].side.is_empty() && [x.value.clone() for x in f.fields] == ["", "true", ""] && f.buttons[0].title == "Allow 1 of 3"
+        // Every word of it is there, the first part to stand out and the rest behind it.
+        assert f.fields[2].title == "Run the program /opt/a/very/long/path/that/does/not/fit/on/a/line/of/the/form/at/all/t3," && f.fields[2].detail == "which can do whatever you can do with it"
+        for i in 0..3u64 { assert [p.text.clone() for p in all].contains("${f.fields[i].title}${if f.fields[i].detail.is_empty() { "" } else { " ${f.fields[i].detail}" }}") }
         let _ = b.hear(.Chord("⌘↵"))
         assert asks(mut b)[0] is .Declined { plugin: "demo" } && !b.jobs.any({ j => j is .Settings(.Allow(_)) }) && b.form is .None
         // A no is no reason to be silent the next time.

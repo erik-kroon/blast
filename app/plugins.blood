@@ -72,13 +72,16 @@ pub enum Screened { Nothing, Said(str), List(ListScreen), Page(PageScreen), Form
 pub fn prepared(move n: blast.extend.PluginNews) -> PluginDone needs { blast.mac.panel.Native } {
     match move n {
         .Shown { run, shown, faults, .. } => {
-            let title: str = on_one_line(shown.title, 200)
+            let title: str = words_alone(on_one_line(shown.title, 200))
             let screen: Screened = match shown.view {
                 .Nothing => .Nothing
-                .Said(text) => .Said(on_one_line(text))
+                .Said(text) => .Said(words_alone(on_one_line(text)))
                 .List(l) => .List(list_screen(title, l))
-                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(unescaped(plain_text(d.markdown.clone())), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
-                .Form(f) => .Form { text: if f.text.is_empty() { Stretch {} } else { stretch_from(plain_text(f.text.clone()), false) }, form: f.clone() }
+                .Detail(d) => {
+                    let text = plain_text(d.markdown.clone())
+                    .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_marked(page_lines(text)), false), source: unescaped(text), facts: [(on_one_line(f.0, 80), words_alone(on_one_line(f.1))) for f in d.facts], actions: d.actions.clone() })
+                }
+                .Form(f) => .Form { text: stretch_marked(page_lines(plain_text(f.text.clone()))), form: f.clone() }
             }
             .Shown { run, title: title.clone(), replace: shown.replace, screen: move screen, faults }
         }
@@ -111,7 +114,7 @@ pub fn unescaped(text: str) -> str {
 priv fn is_letter_or_digit(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
 
 priv fn plain_item(i: blast.extend.PluginItem) -> blast.extend.PluginItem {
-    blast.extend.PluginItem { title: on_one_line(i.title), detail: on_one_line(i.detail), side: on_one_line(i.side, 80), actions: [blast.extend.PluginAction { title: on_one_line(a.title, 120), does: a.does.clone() } for a in i.actions], words: i.words.clone() }
+    blast.extend.PluginItem { title: words_alone(on_one_line(i.title)), detail: words_alone(on_one_line(i.detail)), side: words_alone(on_one_line(i.side, 80)), actions: [blast.extend.PluginAction { title: on_one_line(a.title, 120), does: a.does.clone() } for a in i.actions], words: i.words.clone() }
 }
 
 priv fn list_screen(title: str, l: blast.extend.PluginList) -> ListScreen {
@@ -364,7 +367,7 @@ priv fn Blast.land_news(mut b: Blast, move n: blast.extend.PluginNews) {
         .Faulty { plugin, faults, kept } => {
             let what: str = if faults.is_empty() { "" } else { " ${sentence(on_one_line(faults[0].what))}" }
             b.note_faults(plugin, faults)
-            b.report("“${b.plugin_name(plugin)}” has a mistake in it.$what${if kept { " The version before it goes on." } else { "" }}")
+            b.report("“${b.plugin_name(plugin)}” has a mistake in it.$what${if kept { " The version before it keeps working." } else { "" }}")
         }
         .Rows { plugin, rows, faults } => {
             b.note_faults(plugin, faults)
@@ -473,7 +476,7 @@ priv fn Blast.new_rows(mut b: Blast, move screen: Screened, name: str) {
 
 priv fn Blast.show_failure(mut b: Blast, r: PluginRun, why: str) {
     // Who was asked a moment ago need not be sent to the settings.
-    let words: str = if why.contains(" is not allowed yet: allow ") { "It needs something that you haven’t allowed. Look under What It May Do." } else { sentence(first_words(why)) }
+    let words: str = if why.contains(" is not allowed yet: allow ") { "It needs something you haven’t allowed. Look at What It May Do, under Actions." } else { sentence(first_words(why)) }
     // The mistake in the plugin's files that keeps it from running is said with its place and what to do.
     for (id, faults) in b.extras.plugins.faults { if id == r.plugin && faults.len() > 0 && why == faults[0].text() { words = "${fault_place(faults[0])}: ${sentence(on_one_line(faults[0].what))} ${sentence(on_one_line(faults[0].fix))}" } }
     if r.from is .Form(id) { b.form_failed(id, words); return }
@@ -486,29 +489,14 @@ priv fn Blast.show_failure(mut b: Blast, r: PluginRun, why: str) {
         return
     }
     if !b.waits_on(r.id) { return }
-    let text = "“${r.title}” didn’t finish.\n\n$words\n\nIt is part of the plugin ${b.plugin_name(r.plugin)}. The rest of blast is not affected."
-    b.replace_over(.Page(PageScreen { title: r.title.clone(), text: LongText.of(short_text(text), false), again: .Some(r.clone()), failed: true }), r.wrote, false)
+    let source = "$words\nFrom the plugin ${b.plugin_name(r.plugin)}."
+    b.replace_over(.Page(PageScreen { title: r.title.clone(), text: LongText {}, source, again: .Some(r.clone()), failed: true }), r.wrote, false)
 }
 
-/// A text of blast's own whose lines are short enough already.
-priv fn short_text(text: str) -> Stretch {
-    let (lines, from): (Vec<(u32, u32)>, u64) = ([], 0)
-    for l in text.split("\n") {
-        // As long as the width allows whatever the letters are. Words are not cut.
-        let at: u64 = 0
-        while l.len() - at > WORDS_ACROSS {
-            let end = l.floor_char_boundary(at + WORDS_ACROSS)
-            let cut = match (try l[at..end].clone().rfind(" ")) { .Ok(i) if i > 0 => at + i + 1, _ => end }
-            lines.push(((from + at).to_u32(), (from + cut).to_u32()))
-            at = cut
-        }
-        lines.push(((from + at).to_u32(), (from + l.len()).to_u32()))
-        from += l.len() + 1
-    }
-    Stretch { text: text.clone(), lines: move lines }
-}
-
-priv const WORDS_ACROSS: u64 = 92
+/// About as many letters as stand side by side in a form.
+priv const WORDS_ACROSS: u64 = 80
+/// How many lines a plugin's field for a longer text shows at the least.
+priv const AREA_LINES: u64 = 6
 
 /// Keeps an answer for when blast opens.
 priv fn Blast.keep_page(mut b: Blast, r: PluginRun, name: str, move screen: Screened, wrote: Vec<str>) {
@@ -595,7 +583,9 @@ priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: bla
         let kind: blast.mac.panel.FieldKind = match x.kind { .Text => .Text, .Area => .Area, .Secret => .Secret, .Check => .Check, .Choice => .Choice }
         let options = [blast.mac.panel.FieldOption { value: o.value.clone(), title: on_one_line(o.title, 200), detail: on_one_line(o.detail, 200) } for o in x.options]
         // The value of a choice is not for reading, so it stays as the plugin wrote it.
-        let field = blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: if kind == .Choice { x.value.clone() } else { plain_text(x.value.clone()) }, hint: on_one_line(x.hint, 200), options }
+        // Room for a few lines, and for what is in it already. More than that scrolls.
+        let lines: Option<u64> = if kind == .Area { .Some(std.num.clamp(x.value.split("\n").len() + x.value.len() / WORDS_ACROSS + 1, AREA_LINES, AREA_LINES * 2)) } else { .None }
+        let field = blast.mac.panel.Field { lines, id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: if kind == .Choice { x.value.clone() } else { plain_text(x.value.clone()) }, hint: on_one_line(x.hint, 200), options }
         if i < shown { fields.push(field) } else { rest.push(field) }
     }
     let focus = fields.find_index({ x => x.kind.is_text() && x.value.is_empty() && needed.contains(fields.find_index({ y => y.id == x.id }) ?? 0) }) ?? (fields.find_index({ x => x.kind.is_text() }) ?? 0)
@@ -607,6 +597,7 @@ priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: bla
     if !rest.is_empty() {
         made.note = on_one_line(form.summary, 300)
         made.buttons.push(blast.mac.panel.Action { title: CHANGE.0.clone(), keys: CHANGE.1.clone() })
+        made.beside_note = .Some(made.buttons.len() - 1)
     }
     let fill = PluginFill { plugin: r.plugin.clone(), submit: form.submit.clone(), fields: move all, function: r.function.clone(), input: r.input.clone(), wrote: wrote.clone() }
     // Words that were typed on the way here are in it, or behind it. They count as typed.
@@ -725,24 +716,30 @@ pub fn permission_form(plugin: str, name: str, permission: str, all: Vec<blast.e
     let sorted: Vec<blast.extend.Permission> = [p.clone() for p in all if p.asks == permission]
     for p in all { if p.asks != permission { sorted.push(p.clone()) } }
     let text = "By itself, “$name” can only keep notes of its own. Tick what else it may do."
-    if !permission.is_empty() { text.push(" It needs the first one now.") }
-    // A long path does not fit beside its tick, and no part of what is allowed may be hidden.
-    for p in sorted { if p.text.len() > FITS_A_TICK { text.push("\n${plain_text(p.text.clone())}") } }
-    let fields = [blast.mac.panel.Field { id: p.asks.clone(), title: on_one_line(p.text, 500), kind: .Check, value: if p.allowed { "true" } else { "" } } for p in sorted]
+    let fields: Vec<blast.mac.panel.Field> = []
+    for p in sorted {
+        let (what, rest) = halves(plain_text(p.text.clone()).replace("\n", " "))
+        fields.push(blast.mac.panel.Field { id: p.asks.clone(), title: what, detail: rest, side: if p.asks == permission { "Needed now" } else { "" }, kind: .Check, value: if p.allowed { "true" } else { "" } })
+    }
     let form = blast.mac.panel.Form { id: "permit:$plugin", title: "What “$name” may do", text, fields: move fields, buttons: [] }
     let f = Filling { purpose: .Permit { plugin: plugin.clone(), asks: [p.asks.clone() for p in sorted], before: [p.asks.clone() for p in sorted if p.allowed] }, form }
     f.name_permit()
     f
 }
 
-/// About what fits on one line of the form.
-priv const FITS_A_TICK: u64 = 84
+/// What a permission is, and the rest of its sentence, which says when or how. Not a word of it is left out: a form draws
+/// the second part in a quieter color, so that nine of them can be read at a glance.
+priv fn halves(text: str) -> (str, str) {
+    // From the end, so that no name or path of the plugin's can move the cut.
+    for (at, end, begin) in [(", which ", ",", "which "), (", until ", ",", "until "), (" when ", "", "when "), (" while ", "", "while "), (" in the app ", "", "in the app ")] { if (try text.rsplit_once(at)) is .Ok(cut) { return ("${cut.before}$end", "$begin${cut.after}") } }
+    (text.clone(), "")
+}
 
 /// Return does what the button says, so that says what is ticked. With nothing ticked it is a no.
 pub fn Filling.name_permit(mut f: Filling) {
     let n: u64 = 0
     for x in f.form.fields { if x.value == "true" { n += 1 } }
-    f.form.buttons = [blast.mac.panel.Action { title: if n == 0 { "Allow Nothing" } else if n == f.form.fields.len() { "Allow All of It" } else { "Allow $n of ${f.form.fields.len()}" }, keys: "⌘↵" }, blast.mac.panel.Action { title: if n == f.form.fields.len() { "Untick All" } else { "Tick All" }, keys: "⌘⇧A" }]
+    f.form.buttons = [blast.mac.panel.Action { title: if n == 0 { "Allow Nothing" } else if n == f.form.fields.len() { "Allow All" } else { "Allow $n of ${f.form.fields.len()}" }, keys: "⌘↵" }, blast.mac.panel.Action { title: if n == f.form.fields.len() { "Untick All" } else { "Tick All" }, keys: "⌘⇧A" }]
 }
 
 /// The person's answer: exactly the lines that were ticked, as the question had them.

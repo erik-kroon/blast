@@ -40,7 +40,7 @@ test "every field of a form has a place, below the one before it and inside the 
         for i in 0..6u64 {
             let at = if i == 3 { spot_of(p, .Option { field: 3, at: 0 }) } else { spot_of(p, .Field(i)) }
             let .Some(r) = at else { assert false; return }
-            assert r.y >= last && r.x >= FORM_SIDE && r.x + r.w <= WIDTH - FORM_SIDE + 0.01
+            assert r.y >= last && r.x >= SIDE && r.x + r.w <= WIDTH - SIDE + 0.01
             last = r.y + r.h
         }
         // Only what macOS writes in gets a text field.
@@ -82,11 +82,11 @@ test "long labels go above their fields, and options that do not fit go on the n
         let f = Form { id: "x", title: "Start", fields: [Field { options, value: "3", ..field("p", "Which project should it work in from now on?", .Choice) }], buttons: [] }
         let p = laid_out(f, Scroll {})
         let .Some(first) = spot_of(p, .Option { field: 0, at: 0 }) else { assert false; return }
-        assert first.x == FORM_SIDE && first.y >= FORM.y + FORM_ABOVE + LABEL_ABOVE
+        assert first.x == SIDE && first.y >= FORM.y + FORM_ABOVE + LABEL_ABOVE
         for i in 1..12u64 {
             let (.Some(a), .Some(b)) = (spot_of(p, .Option { field: 0, at: i - 1 }), spot_of(p, .Option { field: 0, at: i })) else { assert false; return }
-            assert if a.y == b.y { b.x >= a.x + a.w } else { b.x == FORM_SIDE && b.y >= a.y + a.h }
-            assert b.x + b.w <= WIDTH - FORM_SIDE + 0.01
+            assert if a.y == b.y { b.x >= a.x + a.w } else { b.x == SIDE && b.y >= a.y + a.h }
+            assert b.x + b.w <= WIDTH - SIDE + 0.01
         }
     }
 }
@@ -107,18 +107,18 @@ test "nothing is cut in two at the edge, the mark at the side goes down with the
             let p = laid_out(f.clone(), scroll)
             for (top, bottom) in field_edges(p) { assert top >= FORM.y - 0.5 && bottom <= FORM.y + FORM.h + 0.5 }
             let marks: Vec<f64> = []
-            for m in p.marks { if m is .Box { at, tint: .Hint, .. } { marks.push(at.y); assert at.y >= FORM.y && at.y + at.h <= FORM.y + FORM.h } }
+            for m in p.marks { if m is .Box { at, tint: .Thumb, .. } { marks.push(at.y); assert at.y >= FORM.y && at.y + at.h <= FORM.y + FORM.h } }
             assert marks.len() == 1 && marks[0] >= last
             last = marks[0]
         }
         let short = laid_out(Form { id: "s", title: "Short", fields: [field("a", "A", .Text)], buttons: [] }, Scroll {})
-        assert !short.marks.any({ m => m is .Box { tint: .Hint, .. } })
+        assert !short.marks.any({ m => m is .Box { tint: .Thumb, .. } })
     }
 }
 
 test "a long text gives up some room when the whole form then shows, and none when it would scroll all the same" {
     provide { Native } {
-        for (more, reach) in [(4u64, false), (5, false), (6, true)] {
+        for (more, reach) in [(4u64, false), (6, false), (7, true)] {
             let f = Form { id: "n", title: "Start", fields: [field("t", "Task", .Area)], buttons: [] }
             for i in 0..more { f.fields.push(field("f$i", "Field $i", .Text)) }
             let p = laid_out(f, Scroll {})
@@ -229,5 +229,46 @@ test "an emoji becomes a picture, and a symbol without a color stays text" {
             let side = (cells_for(rows).glyph + GLYPH_ROOM * 2.0) * 2.0
             for m in made { if m is .Some(p) { assert Mac.picture_w(p).to_f64() == side; blast.mac.base.Cf.release(p) } }
         }
+    }
+}
+
+test "every form has its fields at the same place, however short its labels are" {
+    provide { Native } {
+        for title in ["To", "Keyword", "New worktree from"] { assert spot_of(laid_out(Form { id: "x", title: "X", fields: [field("a", title, .Text)], buttons: [] }, Scroll {}), .Field(0)) is .Some(r) && r.x == FIELDS_AT }
+        assert spot_of(laid_out(Form { id: "x", title: "X", fields: [field("a", "Allow it", .Check)], buttons: [] }, Scroll {}), .Field(0)) is .Some(r) && r.x == SIDE
+    }
+}
+
+test "a field for a few lines is as tall as those, whatever is typed, and gives up room before anything scrolls" {
+    provide { Native } {
+        let f = Form { id: "x", title: "Start", fields: [Field { lines: .Some(6), ..field("t", "Task", .Area) }], buttons: [] }
+        for value in ["", "one line", std.text.repeat("a line\n", 40)] { f.fields[0].value = value.clone(); assert spot_of(laid_out(f.clone(), Scroll {}), .Field(0)) is .Some(r) && r.h == 6.0 * FIELD_LEADING + AREA_ABOVE * 2.0 }
+        for i in 0..6u64 { f.fields.push(field("f$i", "Field", .Text)) }
+        let p = laid_out(f, Scroll {})
+        assert p.reach == 0.0 && spot_of(p, .Field(0)) is .Some(r) && r.h >= AREA_SHORT && r.h < 100.0
+    }
+}
+
+test "not a word beside a tick is cut, and VoiceOver hears all of them" {
+    provide { Native } {
+        let x = Field { detail: "when you run one of its commands", side: "Needed now", ..field("a", "Read the front window's folder", .Check) }
+        let p = laid_out(Form { id: "x", title: "X", fields: [x.clone()], buttons: [] }, Scroll {})
+        assert spot_of(p, .Field(0)) is .Some(r) && r.h == TICK_ROW
+        assert spoken_form(Form { id: "x", title: "X", fields: [x.clone()], buttons: [] }) == "Read the front window's folder when you run one of its commands, Needed now, not ticked, Space changes it"
+        x.title = "Run the program ${std.text.repeat("/a/long/folder", 14)},"
+        let q = laid_out(Form { id: "x", title: "X", fields: [x], buttons: [] }, Scroll {})
+        assert spot_of(q, .Field(0)) is .Some(r) && r.h >= TICK_ROW + TEXT_LEADING * 2.0
+        // However long it is: a path can be a thousand letters, and the last of them may be what matters.
+        let long = laid_out(Form { id: "x", title: "X", fields: [field("a", "Run the program ${std.text.repeat("W", 2000)}", .Check)], buttons: [] }, Scroll {})
+        assert spot_of(long, .Field(0)) is .Some(r) && r.h >= TICK_ROW + TEXT_LEADING * 40.0 && long.reach > 0.0
+    }
+}
+
+test "the button that changes the line under the fields stands beside it" {
+    provide { Native } {
+        let f = Form { id: "x", title: "Start", note: "in ~/code/garden", fields: [field("t", "Task", .Text)], buttons: [Action { title: "Start", keys: "⌘↵" }, Action { title: "Change", keys: "⌘E" }], beside_note: .Some(1) }
+        let p = laid_out(f, Scroll {})
+        let (.Some(note), .Some(change), .Some(start)) = (spot_of(p, .Note), spot_of(p, .Button(1)), spot_of(p, .Button(0))) else { assert false; return }
+        assert (change.y + change.h / 2.0 - note.y - note.h / 2.0).abs() < 0.01 && change.x > note.x && start.y > note.y + note.h
     }
 }

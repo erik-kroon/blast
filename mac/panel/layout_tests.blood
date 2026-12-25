@@ -181,13 +181,18 @@ test "something to say shows beside a preview too, and is read out before the ro
 test "what is said in place of rows is never cut off" {
     provide { Native } {
         for split in [false, true] {
-            let empty = "Listing your files for the first time. It takes a few seconds, and a little longer with many."
-            let v = View { empty, layout: if split { beside() } else { .Column } }
-            let widest = if split { SPLIT.at.w } else { COLUMN.at.w }
-            let lines: u64 = 0
-            for mark in page_of(v, Scroll {}).marks { if mark is .Text { x, base, tint: .Quiet, .. } && base > 200.0 && base < 420.0 && x < widest { lines += 1; assert x >= 20.0 } }
-            // Two short lines read better than one across the whole window.
-            assert if split { lines >= 3 } else { lines == 2 }
+            let v = View { empty: "Nothing is called “a rather long name that nobody has ever given to any file”", more: "It takes a few seconds, and a little longer on a Mac with very many files in very many folders.", sign: .Some(.Quiet(Shape { lines: "M5 5l5 5" })), layout: if split { beside() } else { .Column } }
+            // Beside a list that is empty, the words are where the preview would be.
+            let (from, to): (f64, f64) = if split { (LIST_WIDE, WIDTH - EDGE) } else { (0.0, WIDTH) }
+            let (titles, notes): (Vec<f64>, Vec<f64>) = ([], [])
+            for mark in page_of(v, Scroll {}).marks {
+                if mark is .Text { x, base, tint, .. } && base > HEAD && base < HEIGHT - FOOT {
+                    // They are centered, so there is as much room at the right.
+                    assert x >= from + SIDE && x < (from + to) / 2.0
+                    if tint == .Text { titles.push(base) } else { notes.push(base) }
+                }
+            }
+            assert titles.len() == 2 && notes.len() == 2 && titles[1] < notes[0]
         }
     }
 }
@@ -223,5 +228,59 @@ test "a long menu beside a list in a short window takes the room of the preview,
         let actions = [Action { title: "Action $i", keys: "" } for i in 0..10u64]
         let v = View { height: .Short, menu: .Some(9), actions, ..listed(3, 0, beside()) }
         for s in page_of(v, Scroll {}).spots { if s.1 is .Action(_) { assert s.0.y >= 54.0 && s.0.y + s.0.h <= Height.Short.points() - 10.0 } }
+    }
+}
+
+test "of the two answers the one that Return gives looks so, and what takes something away has a color of its own" {
+    provide { Native } {
+        for harms in [false, true] {
+            let page = page_of(View { ask: .Some(Question { text: "Really?", icon: .Color(0), agree: "Yes", harms }), ..listed(3, 0, .Column) }, Scroll {})
+            let (no, yes) = (page.spots[0].0, page.spots[1].0)
+            let (grounds, lines): (Vec<Tint>, Vec<Tint>) = ([], [])
+            for m in page.marks { if m is .Box { at, tint, .. } && (at == no || at == yes) { grounds.push(tint) }; if m is .Ring { at, tint, .. } && (at == no || at == yes) { lines.push(tint) } }
+            assert grounds == [.Field, if harms { Tint.Warned } else { .Chosen }] && lines == [if harms { Tint.WarnedEdge } else { .ChosenEdge }]
+        }
+    }
+}
+
+test "every kind of words can be read on what lies behind it, in every look that ships" {
+    for t in [DARK, LIGHT, PLAIN_DARK, PLAIN_LIGHT] {
+        let page = Color { a: 1.0, ..t.background }
+        let card = color_of(.Menu, t)
+        for (name, ink, behind) in [
+            ("hint", Tint.Hint, page), ("hint in a field", .Hint, laid(color_of(.Field, t), page)), ("quiet in a field", .Quiet, laid(color_of(.Field, t), page))
+            ("a key", .Quiet, laid(color_of(.Cap, t), page)), ("a chosen option", .OnChosen, color_of(.Chosen, t)), ("its detail", .QuietChosen, color_of(.Chosen, t))
+            ("a key on it", .OnChosen, laid(color_of(.CapChosen, t), color_of(.Chosen, t))), ("the answer that takes away", .Danger, color_of(.Warned, t)), ("its key", .Text, laid(color_of(.Cap, t), color_of(.Warned, t)))
+            ("the quiet answer", .Quiet, laid(color_of(.Field, t), card)), ("its key", .QuietPicked, laid(color_of(.Cap, t), laid(color_of(.Field, t), card)))
+        ] { let c = contrast(laid(color_of(ink, t), behind), behind); assert "$name ${c >= READ}" == "$name true" }
+        for (name, mark) in [("the mark at the side", Tint.Thumb), ("the field with the keyboard", .Focus), ("an empty tick", .Hint)] { assert "$name ${contrast(laid(color_of(mark, t), page), page) >= SEEN}" == "$name true" }
+    }
+}
+
+priv fn words_on(p: Page) -> u64 { let n: u64 = 0; for m in p.marks { if m is .Text { .. } { n += 1 } }; n }
+
+test "what is over in a moment is said, but not drawn yet" {
+    provide { Native } {
+        let v = View { empty: "Working…", more: "Escape stops it.", early: true }
+        assert words_on(page_of(v, Scroll {})) + 2 == words_on(page_of(View { early: false, ..v.clone() }, Scroll {}))
+        assert spoken_pick(v) == "Working… Escape stops it."
+    }
+}
+
+test "a heading without words takes next to no room" {
+    provide { Native } {
+        let v = listed(3, 0, .Column)
+        let with = row_at(page_of(v, Scroll {}), 0)
+        v.groups[0].title = ""
+        assert with is .Some(a) && row_at(page_of(v, Scroll {}), 0) is .Some(b) && a.y - b.y == HEADING - HEADING_NONE
+    }
+}
+
+test "the bar at the bottom names what matters now, and the keys stay those of the action" {
+    provide { Native } {
+        let v = listed(3, 0, .Column)
+        assert page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(0) })
+        v.lead = 1
+        assert page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(1) }) && !page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(0) })
     }
 }
