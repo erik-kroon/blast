@@ -86,6 +86,9 @@ pub struct Panel {
     /// Where a long text is, and how far the wheel has turned over it since the last whole line.
     priv paper_at: blast.mac.base.Rect
     priv turned: f64
+    /// The same for a longer text beside the list, and how many lines of it show.
+    priv pane_at: blast.mac.base.Rect
+    priv read_lines: u64 = 0
     priv pool: Pool
     priv setter: Setter
     priv kept: Pictures
@@ -163,7 +166,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
         app, window, sheet, layer, field, seek, seek_at: rect(0.0, 0.0, 0.0, 0.0), caret_was: Span { at: 0, len: 0 }, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
-        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
+        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), pane_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
         pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
@@ -320,7 +323,9 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     let hinted = view.hint != p.view.hint
     // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
-    if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
+    if view.picked != p.view.picked || view.query != p.view.query { p.scroll = Scroll { follow: true, read: 0, ..p.scroll } }
+    // The preview of the picked row can come a moment later than the row.
+    if p.scroll.read > 0 && !same_beside(view, p.view) { p.scroll.read = 0 }
     p.view = move view
     p.fit()
     p.leave_menu()
@@ -353,7 +358,7 @@ priv fn Panel.put_query(p: Panel) needs { Native } {
 
 /// Puts the newest view on a free surface and hands it to the window server, together with whatever
 /// the text box has changed, so that both appear in one frame.
-priv fn Panel.flush(mut p: Panel) needs { Native } {
+fn Panel.flush(mut p: Panel) needs { Native } {
     let .Some(i) = free_surface(mut p.pool) else {
         p.drawn.waits += 1
         return
@@ -374,6 +379,9 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     p.drawn.frames += 1
     p.scroll.top = page.top
     p.paper_at = page.paper
+    p.pane_at = page.pane
+    p.scroll.read = page.read_from
+    p.read_lines = page.read_lines
     describe(mut p.voice, page)
     p.spots = move page.spots
     if p.shown { say_pick(mut p.voice, p.view, p.window) }
@@ -462,7 +470,7 @@ priv fn front_id() -> str needs { Native } {
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
     p.let_go()
-    if !p.scroll.follow {
+    if !p.scroll.follow || p.scroll.read > 0 {
         // The next show starts at the top.
         p.scroll = Scroll {}
         p.stale = true
@@ -618,7 +626,14 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
                 if lines != 0 { out.push(.Scrolled(lines)) }
                 return
             }
-            p.scroll = Scroll { top: p.scroll.top - by, follow: false }
+            if within(p.pane_at, at.x, p.pool.tall - at.y) {
+                p.turned -= by / CODE_LEADING
+                let lines = p.turned.to_i64()
+                p.turned -= lines.to_f64()
+                if lines != 0 { p.read_by(lines) }
+                return
+            }
+            p.scroll = Scroll { top: p.scroll.top - by, follow: false, ..p.scroll }
             p.stale = true
         }
         APP_EVENT => if Mac.subtype(event) == WOKEN { out.push(.Woken) }
@@ -728,12 +743,14 @@ pub struct With { pub command: bool = false, pub shift: bool = false, pub option
 
 /// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not Latin letters.
 /// `plain` is what it types with nothing held, where that is not `text`. `Held` is keys such as ⌘ going down or up by
-/// themselves. `Mouse` is an `NSEventType` at a point from the top left.
+/// themselves. `Mouse` is an `NSEventType` at a point from the top left. `Wheel` turns it there by so many points, down where
+/// `by` is more than 0.
 pub enum Replay {
     Hotkey(u32)
     Key { text: str, code: u16 = 0, with: With = With {}, plain: str = "", again: bool = false }
     Held(With)
     Mouse { kind: u64, x: f64, y: f64, clicks: i64 = 1 }
+    Wheel { by: i32, x: f64, y: f64 }
 }
 
 /// Where the caret is in the text box that has the keyboard, and how much is selected from there, in UTF-16 as macOS
@@ -767,6 +784,19 @@ pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
         .Held(with) => p.replay_key(KEYS_HELD, "", "", 55, with, false)
         .Mouse { kind, x, y, clicks } => {
             let .Some(e) = Mac.mouse_event(Mac.c_event(), kind, point(x, p.pool.tall - y), 0, 0.0, Mac.number(p.window), .None, 0, clicks, 1.0) else { return false }
+            Mac.post(p.app, e, 0)
+            true
+        }
+        .Wheel { by, x, y } => {
+            // 0 counts points.
+            let .Some(raw) = Mac.new_wheel(.None, 0, 1, -by, 0, 0) else { return false }
+            defer blast.mac.base.Cf.release(raw)
+            // It belongs to no window, so its place is one on the displays, which counts from the other end.
+            Mac.put_wheel(raw, point(0.0, 0.0))
+            let .Some(from) = Mac.event_of(Mac.c_event(), raw) else { return false }
+            let zero = Mac.pointer(from)
+            Mac.put_wheel(raw, point(x - zero.x, zero.y - (p.pool.tall - y)))
+            let .Some(e) = Mac.event_of(Mac.c_event(), raw) else { return false }
             Mac.post(p.app, e, 0)
             true
         }

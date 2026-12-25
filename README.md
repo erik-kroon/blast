@@ -80,6 +80,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do. Type to find one |
 | <kbd>⌘</kbd> <kbd>1</kbd> to <kbd>9</kbd> | do the main thing with that row. Hold <kbd>⌘</kbd> to see the numbers |
 | <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd>, <kbd>⌥</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | go to the last or the first row, and to the next group or the one before |
+| <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | read on in a long text beside the list, or go back. The wheel does it too |
 | <kbd>Esc</kbd> | go one step back |
 | <kbd>⌘</kbd> <kbd>W</kbd> | close blast |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
