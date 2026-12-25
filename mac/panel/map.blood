@@ -1,0 +1,102 @@
+/// A map of what something is made of: a square for each part, as large as its share, in dots that lie closer the bigger it
+/// is. Laid out as Bruls, Huizing and van Wijk do ("Squarified Treemaps"), so that the parts come out as square as can be.
+namespace blast.mac.panel
+
+/// A part of a map, counted in dots from the map's corner: where it is, how dense, and the room for its name, which has none.
+@derive(Copy, Eq)
+priv struct Cell { x: u64, y: u64, w: u64, h: u64, tone: f64, name_w: u64 = 0, name_h: u64 = 0 }
+
+/// Where each of `weights` goes in `at`, the heaviest first.
+pub fn squarified(weights: [f64], at: blast.mac.base.Rect) -> Vec<blast.mac.base.Rect> {
+    let (out, left, sum): (Vec<blast.mac.base.Rect>, blast.mac.base.Rect, f64) = (Vec.with_capacity(weights.len()), at, 0.0)
+    for w in weights { sum += w }
+    let from: u64 = 0
+    while from < weights.len() && sum > 0.0 && left.w > 0.0 && left.h > 0.0 {
+        let (wide, unit) = (left.w >= left.h, left.w * left.h / sum)
+        let side = if wide { left.h } else { left.w }
+        // As many go side by side as make the worst of them more square.
+        let (to, line, worst): (u64, f64, f64) = (from, 0.0, std.f64.INFINITY)
+        while to < weights.len() {
+            let next = line + weights[to] * unit
+            let deep = next / side
+            let bad: f64 = 1.0
+            for w in weights[from..to + 1] { let long = w * unit / deep; bad = std.f64.max(bad, std.f64.max(deep / long, long / deep)) }
+            if to > from && bad > worst { break }
+            worst = bad
+            line = next
+            to += 1
+        }
+        let (deep, along): (f64, f64) = (line / side, 0.0)
+        for w in weights[from..to] {
+            let long = w * unit / deep
+            out.push(if wide { rect(left.x, left.y + along, deep, long) } else { rect(left.x + along, left.y, long, deep) })
+            along += long
+            sum -= w
+        }
+        left = if wide { rect(left.x + deep, left.y, left.w - deep, left.h) } else { rect(left.x, left.y + deep, left.w, left.h - deep) }
+        from = to
+    }
+    // Whatever has no weight has no room either.
+    while out.len() < weights.len() { out.push(rect(left.x, left.y, 0.0, 0.0)) }
+    out
+}
+
+/// How many whole dots fit into `n` points.
+priv fn dots_in(n: f64) -> u64 { (n / MAP_DOT).to_u64() }
+
+/// How dense a part is that weighs so much of the heaviest one. The eye sees half as many dots as more than half as dark.
+priv fn tone_of(share: f64) -> f64 { std.f64.clamp(share.sqrt(), 0.125, 1.0) }
+
+/// The number and the words beside it, the map, and `say` under it.
+fn Page.put_map(mut p: Page, mut s: Setter, size: str, note: str, parts: Vec<Plot>, say: str, at: blast.mac.base.Rect) needs { Native } {
+    let figure = one_line(mut s, size, .Figure)
+    p.say(figure, s, .Figure, .Text, at.x, at.y + MAP_FIGURE)
+    let x = at.x + figure.width + MAP_NOTE_GAP
+    p.say(fitted(mut s, note, .Note, at.x + at.w - x), s, .Note, .Quiet, x, at.y + MAP_NOTE)
+    let lines = if say.is_empty() { [] } else { wrapped(mut s, say, .Note, at.w, 3) }
+    let under = if lines.is_empty() { 0.0 } else { lines.len().to_f64() * TEXT_LEADING + MAP_SAY }
+    let from = at.y + at.h - under + MAP_SAY
+    for i in 0..lines.len() { p.say(lines[i], s, .Note, .Quiet, at.x, from + (i.to_f64() + 0.5) * TEXT_LEADING) }
+    let map = rect(at.x, at.y + MAP_HEAD, dots_in(at.w).to_f64() * MAP_DOT, dots_in(at.h - under - MAP_HEAD).to_f64() * MAP_DOT)
+    if parts.is_empty() || map.h < MAP_LEAST_TALL { return }
+    let cells: Vec<Cell> = []
+    let places = squarified([m.weight for m in parts], rect(0.0, 0.0, map.w / MAP_DOT, map.h / MAP_DOT))
+    for i in 0..parts.len() {
+        // Every edge on a whole dot, and the same one for the parts on both its sides.
+        let r = places[i]
+        let (x0, y0, x1, y1) = (r.x.round(), r.y.round(), (r.x + r.w).round(), (r.y + r.h).round())
+        let (right, bottom) = (if x1 * MAP_DOT >= map.w { x1 } else { x1 - MAP_BETWEEN }, if y1 * MAP_DOT >= map.h { y1 } else { y1 - MAP_BETWEEN })
+        if right <= x0 || bottom <= y0 { continue }
+        let c = Cell { x: x0.to_u64(), y: y0.to_u64(), w: (right - x0).to_u64(), h: (bottom - y0).to_u64(), tone: tone_of(parts[i].weight / parts[0].weight) }
+        let (w, h) = (c.w.to_f64() * MAP_DOT, c.h.to_f64() * MAP_DOT)
+        if w >= MAP_LEAST_WIDE && h >= MAP_LEAST_TALL && !parts[i].title.is_empty() {
+            let (title, side) = (fitted(mut s, parts[i].title, .SplitDetail, w - MAP_LABEL_IN * 2.0), fitted(mut s, parts[i].side, .SplitDetail, w - MAP_LABEL_IN * 2.0))
+            let (left, top) = (map.x + x0 * MAP_DOT + MAP_LABEL_IN, map.y + y0 * MAP_DOT + MAP_LABEL_IN / 2.0)
+            p.say(title, s, .SplitDetail, .Text, left, top + MAP_LABEL_LINE * 0.5)
+            p.say(side, s, .SplitDetail, .Quiet, left, top + MAP_LABEL_LINE * 1.5)
+            // Words over dots are hard to read, so there are none behind them.
+            c.name_w = std.num.min(dots_in(std.f64.max(title.width, side.width) + MAP_LABEL_IN * 2.0) + 1, c.w)
+            c.name_h = std.num.min(dots_in(MAP_LABEL_LINE * 2.0 + MAP_LABEL_IN) + 1, c.h)
+        }
+        cells.push(c)
+    }
+    p.marks.push(.Map { at: map, cells: move cells })
+}
+
+/// Draws the dots of `cells` on a canvas that is `h` pixels tall.
+priv fn paint_cells(canvas: blast.mac.base.Ref, cells: [Cell], ink: Color, h: f64, scale: f64) needs { Native } {
+    fill_with(canvas, ink)
+    let side = dot_side(MAP_DOT, scale)
+    // On a sharp display each dot stands by itself.
+    let dot = if side > 3.0 { side - 1.0 } else { side }
+    for c in cells {
+        let all: Vec<blast.mac.base.Rect> = []
+        for j in c.y..c.y + c.h {
+            for i in c.x..c.x + c.w {
+                if i < c.x + c.name_w && j < c.y + c.name_h { continue }
+                if c.tone > ordered(i, j) { all.push(rect(i.to_f64() * side, h - (j + 1).to_f64() * side, dot, dot)) }
+            }
+        }
+        if !all.is_empty() { Mac.fill_rects(canvas, all, all.len()) }
+    }
+}
