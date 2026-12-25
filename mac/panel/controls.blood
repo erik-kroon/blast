@@ -1,0 +1,275 @@
+/// What the controls of the settings window look like, made of the same dots as the picked row. Each function draws one
+/// moment of one control. macOS's own control stays behind the picture and does everything but show itself.
+///
+/// The caller releases what it gets.
+namespace blast.mac.panel
+
+/// Dots in `ink` with `ash` between them. Without `dots` it is `ink` alone.
+@derive(Copy, Eq)
+pub struct Speckle { pub ink: Color, pub ash: Color, pub dots: bool }
+
+@derive(Eq)
+pub struct SwitchInks {
+    pub off: Color
+    pub on: Speckle
+    pub knob_off: Color
+    pub knob_on: Color
+    /// Around the whole control, where its ground alone would not do.
+    pub line: Option<Color>
+    /// Says that it is on to whoever does not see colors.
+    pub mark: Option<Color>
+}
+
+@derive(Eq)
+pub struct PieceInks { pub track: Color, pub line: Option<Color>, pub piece: Speckle, pub edge: Color, pub words: Color, pub on_piece: Color }
+
+@derive(Eq)
+pub struct SliderInks { pub track: Color, pub line: Option<Color>, pub fill: Speckle, pub knob: Color, pub rim: Option<Color> }
+
+@derive(Eq)
+pub struct MenuInks { pub ground: Color, pub line: Color, pub words: Color, pub sign: Color }
+
+/// On a 2x display each of these holds whole dots.
+pub const SWITCH: blast.mac.base.Point = blast.mac.base.Point { x: 36.0, y: 21.0 }
+pub const PIECES_TALL: f64 = 28.0
+pub const SLIDER: blast.mac.base.Point = blast.mac.base.Point { x: 150.0, y: 22.0 }
+pub const MENU_TALL: f64 = 26.0
+/// The knob of a switch with the room around it, and the knob of a slider with its bar.
+priv const KNOB: f64 = 17.0
+priv const KNOB_IN: f64 = 2.0
+priv const GRIP: f64 = 18.0
+priv const BAR: f64 = 6.0
+/// The side of a dot, in points.
+priv const FINE: f64 = 1.5
+
+/// Draws for a display with `scale` pixels to a point, and keeps its fonts from one picture to the next.
+pub struct Painter { priv setter: Setter, pub scale: f64 }
+
+pub fn Painter.new(scale: f64) -> Painter needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    Painter { setter: new_setter(), scale }
+}
+
+pub fn Painter.free(move p: Painter) needs { Native } { free_setter(move p.setter) }
+
+/// How wide each of `options` is as a choice.
+pub fn Painter.widths(mut p: Painter, options: [str]) -> Vec<f64> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    [one_line(mut p.setter, o, .Foot).width.ceil() + 26.0 for o in options]
+}
+
+/// How wide a menu is that can show any of `options`, but no wider than `most`.
+pub fn Painter.menu_wide(mut p: Painter, options: [str], most: f64) -> f64 needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let wide = 0.0
+    for o in options { wide = std.f64.max(wide, one_line(mut p.setter, o, .Foot).width) }
+    std.f64.min(wide.ceil() + 40.0, most)
+}
+
+// ---- a canvas that counts in points from its top left
+
+@derive(Copy)
+priv struct Sheet { c: blast.mac.base.Ref, h: f64, scale: f64 }
+
+/// A picture `w` by `h` points of what `work` draws.
+priv fn pictured(scale: f64, w: f64, h: f64, work: Sheet -> () from { work }) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(c) = new_canvas(.None, (w * scale + 0.5).to_u64(), (h * scale + 0.5).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    work(Sheet { c, h, scale })
+    Mac.picture_of(c)
+}
+
+/// `at` in pixels from the bottom left, with every edge on a whole one.
+priv fn Sheet.pixels(s: Sheet, at: blast.mac.base.Rect) -> blast.mac.base.Rect {
+    let (x, y) = ((at.x * s.scale + 0.5).floor(), ((s.h - at.y - at.h) * s.scale + 0.5).floor())
+    rect(x, y, ((at.x + at.w) * s.scale + 0.5).floor() - x, ((s.h - at.y) * s.scale + 0.5).floor() - y)
+}
+
+priv fn Sheet.fill(s: Sheet, at: blast.mac.base.Rect, round: f64, color: Color) needs { Native } {
+    fill_with(s.c, color)
+    add_rounded(s.c, s.pixels(at), round * s.scale)
+    Mac.fill(s.c)
+}
+
+/// A line just inside `at`.
+priv fn Sheet.line(s: Sheet, at: blast.mac.base.Rect, round: f64, points: f64, color: Color) needs { Native } {
+    let (r, wide) = (s.pixels(at), std.f64.max((points * s.scale + 0.5).floor(), 1.0))
+    Mac.line_color(s.c, color.r, color.g, color.b, color.a)
+    Mac.line_width(s.c, wide)
+    add_rounded(s.c, rect(r.x + wide / 2.0, r.y + wide / 2.0, r.w - wide, r.h - wide), round * s.scale - wide / 2.0)
+    Mac.stroke(s.c)
+}
+
+/// Dots in a box, as many as `tone` says for a point that counts from the box's top left.
+priv fn Sheet.speckle(s: Sheet, at: blast.mac.base.Rect, round: f64, k: Speckle, dot: f64, tone: (f64, f64) -> f64) needs { Native } {
+    if !k.dots { s.fill(at, round, k.ink); return }
+    s.fill(at, round, k.ash)
+    let (r, scale) = (s.pixels(at), s.scale)
+    Mac.save(s.c)
+    add_rounded(s.c, r, round * scale)
+    Mac.clip(s.c)
+    Mac.shift(s.c, r.x, r.y)
+    fill_with(s.c, k.ink)
+    paint_dots(s.c, r.w, r.h, dot_side(dot, scale)) { x, y => tone(x / scale, y / scale) }
+    Mac.restore(s.c)
+}
+
+/// `words` with their middle at `middle`.
+priv fn Sheet.say(s: Sheet, words: Words, x: f64, middle: f64, drop: f64, color: Color) needs { Native } {
+    Mac.save(s.c)
+    Mac.scale(s.c, s.scale, s.scale)
+    fill_with(s.c, color)
+    Mac.text_at(s.c, (x * s.scale + 0.5).floor() / s.scale, ((s.h - middle - drop) * s.scale + 0.5).floor() / s.scale)
+    Mac.draw_line(words.line, s.c)
+    Mac.restore(s.c)
+}
+
+priv fn Sheet.knob(s: Sheet, x: f64, y: f64, wide: f64, color: Color, rim: Option<Color>) needs { Native } {
+    let at = rect(x, y, wide, wide)
+    Mac.save(s.c)
+    Mac.shadow(s.c, point(0.0, 0.0 - s.scale), 2.0 * s.scale, .Some(pooled(Mac.color(srgb(), [0.0, 0.0, 0.0, 0.35]))))
+    s.fill(at, wide / 2.0, color)
+    Mac.restore(s.c)
+    if rim is .Some(l) { s.line(at, wide / 2.0, 1.0, l) }
+}
+
+// ---- the controls
+
+/// How much ink there is in a stretch that ends at a knob, `far` points from its edge, where it is `long`: dense beside
+/// the knob and thin at the other end. `v` is -1 at the top and 1 at the bottom, and has it lean like the picked row.
+priv fn beside_knob(far: f64, long: f64, v: f64) -> f64 { std.f64.clamp(1.06 - (far + v * 2.4) / long, 0.06, 1.0) }
+
+/// A switch on its way: `at` is 0 when it is off and 1 when it is on. The dots come one after another in the order of
+/// their grid, behind the knob, until the track is full of them.
+pub fn Painter.switch(p: Painter, k: SwitchInks, at: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let (w, h) = (SWITCH.x, SWITCH.y)
+    let all = rect(0.0, 0.0, w, h)
+    let x = ((KNOB_IN + (w - KNOB_IN * 2.0 - KNOB) * at) * p.scale + 0.5).floor() / p.scale
+    pictured(p.scale, w, h) { s =>
+        if k.on.dots {
+            s.speckle(all, h / 2.0, Speckle { ink: k.on.ink, ash: mixed(k.off, k.on.ash, at), dots: at > 0.0 || k.off == k.on.ink }, FINE) { px, py => if px > x + KNOB / 2.0 { at } else { std.f64.min(beside_knob(x + 1.0 - px, x + 1.0, py / h * 2.0 - 1.0), at) } }
+            if at == 0.0 { s.fill(all, h / 2.0, k.off) }
+        } else { s.fill(all, h / 2.0, mixed(k.off, k.on.ink, at)) }
+        if k.line is .Some(l) { s.line(all, h / 2.0, 1.0, l) }
+        if k.mark is .Some(m) { if at > 0.5 { s.fill(rect(8.0, 6.5, 2.0, 8.0), 1.0, m) } }
+        s.knob(x, KNOB_IN, KNOB, mixed(k.knob_off, k.knob_on, at), .None)
+    }
+}
+
+/// Where the choice at `at` begins, and how wide it is.
+priv fn piece_place(widths: [f64], at: u64) -> (f64, f64) {
+    let x = 2.0
+    for i in 0..at { x += widths[i] }
+    (x, widths[at])
+}
+
+/// How wide a row of choices is.
+pub fn pieces_wide(widths: [f64]) -> f64 { let (x, w) = piece_place(widths, widths.len() - 1); x + w + 2.0 }
+
+/// Which choice is `x` points from the left.
+pub fn piece_under(widths: [f64], x: f64) -> u64 {
+    for i in 0..widths.len() { let (from, wide) = piece_place(widths, i); if x < from + wide { return i } }
+    widths.len() - 1
+}
+
+/// How much ink the chosen piece has: whole under its words, and apart toward its lower right.
+priv fn piece_tone(x: f64, y: f64, w: f64, h: f64) -> f64 {
+    let way = 1.0 - (w - x) / 14.0 + (y / h - 0.5) * 0.8
+    std.f64.clamp(1.0 - way, 0.0, 1.0)
+}
+
+/// Choices side by side, with the chosen piece `way` along from the choice `from` to the choice `to`.
+pub fn Painter.pieces(mut p: Painter, options: [str], widths: [f64], from: u64, to: u64, way: f64, k: PieceInks) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (w, h) = (pieces_wide(widths), PIECES_TALL)
+    let lines = [one_line(mut p.setter, o, .Foot) for o in options]
+    let drop = p.setter.drops[slot_of(.Foot)]
+    let ((x0, w0), (x1, w1)) = (piece_place(widths, from), piece_place(widths, to))
+    let (x, wide) = (x0 + (x1 - x0) * way, w0 + (w1 - w0) * way)
+    pictured(p.scale, w, h) { s =>
+        s.fill(rect(0.0, 0.0, w, h), 8.0, k.track)
+        if k.line is .Some(l) { s.line(rect(0.0, 0.0, w, h), 8.0, 1.0, l) }
+        let at = rect(x, 2.0, wide, h - 4.0)
+        s.speckle(at, 6.0, k.piece, FINE) { px, py => piece_tone(px, py, wide, h - 4.0) }
+        s.line(at, 6.0, if k.line is .Some(_) { 1.0 } else { 0.5 }, k.edge)
+        for i in 0..lines.len() {
+            let (left, own) = piece_place(widths, i)
+            // The words take the color of the piece as it comes to lie under them.
+            let under = std.f64.clamp((std.f64.min(left + own, x + wide) - std.f64.max(left, x)) / own, 0.0, 1.0)
+            s.say(lines[i], left + (own - lines[i].width) / 2.0, h / 2.0, drop, mixed(k.words, k.on_piece, under))
+        }
+    }
+}
+
+/// How far the knob of a slider goes.
+pub const SLIDE: f64 = SLIDER.x - GRIP
+
+/// A slider with its knob `share` along.
+pub fn Painter.slider(p: Painter, share: f64, k: SliderInks) -> Option<blast.mac.base.Ref> needs { Native } {
+    let (w, h) = (SLIDER.x, SLIDER.y)
+    let x = (SLIDE * std.f64.clamp(share, 0.0, 1.0) * p.scale + 0.5).floor() / p.scale
+    let bar = rect(0.0, (h - BAR) / 2.0, w, BAR)
+    pictured(p.scale, w, h) { s =>
+        s.fill(bar, BAR / 2.0, k.track)
+        let filled = x + GRIP / 2.0
+        Mac.save(s.c)
+        Mac.clip_rect(s.c, s.pixels(rect(0.0, 0.0, filled, h)))
+        s.speckle(bar, BAR / 2.0, k.fill, FINE) { px, py => beside_knob(x - px, std.f64.max(filled, 40.0), py / BAR * 2.0 - 1.0) * 0.8 + 0.2 }
+        Mac.restore(s.c)
+        if k.line is .Some(l) { s.line(bar, BAR / 2.0, 1.0, l) }
+        s.knob(x, (h - GRIP) / 2.0, GRIP, k.knob, k.rim)
+    }
+}
+
+/// A menu that shows `text`, with the sign that there are more.
+pub fn Painter.menu(mut p: Painter, text: str, w: f64, k: MenuInks) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let h = MENU_TALL
+    let words = fitted(mut p.setter, text, .Foot, w - 36.0)
+    let drop = p.setter.drops[slot_of(.Foot)]
+    pictured(p.scale, w, h) { s =>
+        s.fill(rect(0.0, 0.0, w, h), 7.0, k.ground)
+        s.line(rect(0.0, 0.0, w, h), 7.0, 0.5, k.line)
+        s.say(words, 11.0, h / 2.0, drop, k.words)
+        Mac.save(s.c)
+        Mac.scale(s.c, s.scale, s.scale)
+        // `paint_shape` counts down from the panel's top.
+        paint_shape(s.c, rect(w - 22.0, HEIGHT - h + 5.0, 16.0, 16.0), 2.4, Shape { lines: "M8 9.500l4-4 4 4M8 14.500l4 4 4-4" }, k.sign)
+        Mac.restore(s.c)
+    }
+}
+
+/// The picked row of `theme`, `w` by `h` points, as blast's own window draws it. It lets its ground through.
+pub fn Painter.picked(p: Painter, theme: Theme, w: f64, h: f64, round: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    pictured(p.scale, w, h) { s => paint_row(s, theme, [.Row { at: rect(0.0, 0.0, w, h), round }]) }
+}
+
+/// Draws marks of blast's own window, which count down from the panel's top.
+priv fn paint_row(s: Sheet, theme: Theme, move marks: Vec<Mark>) needs { Native } {
+    Mac.shift(s.c, 0.0, (s.h - HEIGHT) * s.scale)
+    let kept = Pictures {}
+    paint(s.c, Page { marks: move marks, spots: [], field: rect(0.0, 0.0, 0.0, 0.0) }, theme, s.scale, mut kept)
+    free_kept(kept)
+}
+
+/// One of blast's own tiles, `points` wide, as `theme` has them, with `room` empty points at its right.
+pub fn Painter.tile(p: Painter, shape: Shape, color: u32, theme: Theme, points: f64, room: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let (at, inside) = (rect(0.0, 0.0, points, points), points * TILE_DRAWING)
+    let left = (points - inside) / 2.0
+    pictured(p.scale, points + room, points) { s => paint_row(s, theme, [.Plate { at, color }, .Drawing { at: rect(left, left, inside, inside), wide: 2.2, shape: shape.clone(), tint: .OnPlate }]) }
+}
+
+/// The ground of a box `w` by `h` points that is whole up to `whole` points from its left, and then comes apart.
+pub fn Painter.ground(p: Painter, k: Speckle, dot: f64, w: f64, h: f64, round: f64, whole: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    pictured(p.scale, w, h) { s => s.speckle(rect(0.0, 0.0, w, h), round, k, dot) { x, y => std.f64.pow(std.f64.clamp(1.0 - (x - whole) / ((w - whole) * 0.92) - (y / h - 0.5) * 0.3, 0.0, 1.0), 1.15) } }
+}
+
+/// Stands where a picture will be in a moment.
+pub fn blank_picture(color: Color, w: f64, h: f64) -> Option<blast.mac.base.Ref> needs { Native } { pictured(2.0, w, h) { s => s.fill(rect(0.0, 0.0, w, h), 0.0, color) } }

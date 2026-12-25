@@ -375,15 +375,16 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U27 Settings in dots
 
-- [ ] Needs: U25
-- [ ] Edits: `mac/settings/`, `mac/panel/` for shared drawing, the look settings in `app/`
-- [ ] Builds: Settings wears the person's theme, ground to text, and its controls are made of the same dots as the picked row: the open page, switches, choices side by side, sliders. Erik chose "Controls too", without dots in the header
-- [ ] It follows at once when the theme, the shape, the strength or the dots change, so the window is its own preview
-- [ ] The person can have it with dots, without, or in macOS's own look
-- [ ] Quieter: an empty hotkey is a word and not a box, and the shapes of the row take a third of the room they did
-- [ ] Unit: every word can be read and every control told from its ground, in each theme that ships and in odd theme files. With Increase Contrast, no dots. With Reduce Motion, nothing moves
-- [ ] Live: every control by mouse, by keyboard and as VoiceOver hears it, the same as before
-- [ ] Perf: a page change under 16 ms of its main thread, and a slider under 4 ms for each step
+- [x] Needs: U25
+- [x] Edits: `mac/settings/`, `mac/panel/` for shared drawing, the look settings in `app/`
+- [x] Builds: Settings wears the person's theme, ground to text, and its controls are made of the same dots as the picked row: the open page, switches, choices side by side, sliders. Erik chose "Controls too", without dots in the header
+- [x] It follows at once when the theme, the shape, the strength or the dots change, so the window is its own preview
+- [x] The person can have it with dots, without, or in macOS's own look
+- [x] Quieter: an empty hotkey is a word and not a box, and the shapes of the row take a third of the room they did
+- [x] Unit: every word can be read and every control told from its ground, in each theme that ships and in odd theme files. With Increase Contrast, no dots. With Reduce Motion, nothing moves
+- [x] Live: every control by mouse, by keyboard and as VoiceOver hears it, the same as before, in the real window off screen
+- [ ] Live, by Erik: how it looks and moves on a display. The open list of a menu is macOS's own and keeps the accent color of the Mac
+- [x] Perf: a page change under 16 ms of its main thread, and a slider under 4 ms for each step. Measured: 2 to 6 ms at the median, Appearance 4.6 where it was 39.9, and 0.35 ms for a step
 
 ### U28 A theme of your own
 
@@ -393,6 +394,10 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
 - [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
 - [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
+- [ ] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
+- [ ] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
+- [ ] Its light or dark side is made with it, and each is put to use where it belongs
+- [ ] A theme without a color for chosen options gets a quiet one, and not its full accent
 
 ### U26 Your own way
 

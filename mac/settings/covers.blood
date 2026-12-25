@@ -1,0 +1,113 @@
+/// Pictures in front of controls. A switch, a row of choices, a slider and a menu are macOS's own: they hold the value,
+/// take the keyboard and speak to VoiceOver, but are not seen. What is seen is a picture, which follows the control
+/// wherever its value comes from.
+///
+/// macOS takes about a millisecond to make one control. So a page is shown with its pictures, and the controls come behind
+/// them right after, before anything that the person does is looked at.
+namespace blast.mac.settings
+
+struct Cover {
+    id: str
+    /// The control, once it is there, and the view in front of it.
+    ref: Option<blast.mac.base.Ref> = .None
+    view: blast.mac.base.Ref
+    at: blast.mac.base.Rect
+    /// What the control is made from.
+    from_view: Control
+    kind: Kind
+    /// What the control held when this was last looked at.
+    value: f64
+    motion: Motion
+    /// Where the chosen piece of a row of choices comes from.
+    from: u64 = 0
+    /// The picture is as it should be, unless something moves.
+    good: bool = false
+}
+
+@derive(Eq)
+enum Kind {
+    Switch
+    Pieces { options: Vec<str>, widths: Vec<f64> }
+    Slider { least: f64, most: f64, step: f64 }
+    Menu { options: Vec<str>, wide: f64 }
+}
+
+/// What a control holds, whatever it is.
+priv fn held_by(ref: blast.mac.base.Ref, k: Kind) -> f64 needs { Native } {
+    match k {
+        .Switch => if Ui.state(ref) != 0 { 1.0 } else { 0.0 }
+        .Pieces { .. } => std.num.max(Ui.picked_segment(ref), 0).to_f64()
+        .Menu { .. } => std.num.max(Ui.chosen(ref), 0).to_f64()
+        .Slider { .. } => Ui.value(ref)
+    }
+}
+
+/// The same as the view has it.
+priv fn told_by(c: Control) -> f64 {
+    match c { .Switch { on, .. } => if on { 1.0 } else { 0.0 }, .Segments { at, .. } | .Choice { at, .. } => at.to_f64(), .Slider { value, .. } => value.to_f64(), _ => 0.0 }
+}
+
+/// How large the picture of a control is.
+fn Kind.size(k: Kind) -> Size {
+    match k {
+        .Switch => Size { w: blast.mac.panel.SWITCH.x, h: blast.mac.panel.SWITCH.y }
+        .Pieces { widths, .. } => Size { w: blast.mac.panel.pieces_wide(widths), h: blast.mac.panel.PIECES_TALL }
+        .Slider { .. } => Size { w: blast.mac.panel.SLIDER.x, h: blast.mac.panel.SLIDER.y }
+        .Menu { wide, .. } => Size { w: wide, h: blast.mac.panel.MENU_TALL }
+    }
+}
+
+/// How round the picture is, for the line around the control that has the keyboard.
+fn Kind.round(k: Kind) -> f64 { match k { .Switch => 10.5, .Slider { .. } => 11.0, .Pieces { .. } => 8.0, .Menu { .. } => 7.0 } }
+
+/// A view that shows a picture and is not there for the pointer or for VoiceOver.
+priv fn new_cover(at: blast.mac.base.Rect) -> blast.mac.base.Ref needs { Native } {
+    let v = Ui.later(Ui.framed(Run.alloc(Ui.find_class(c"BlastCover") ?? Ui.c_view()), at))
+    Ui.layered(v, 1)
+    // `NSViewLayerContentsRedrawNever`: the picture is ours to change.
+    Ui.redraws(v, 0)
+    v
+}
+
+/// Has a view show `picture`, and releases it.
+priv fn show_picture(view: blast.mac.base.Ref, picture: Option<blast.mac.base.Ref>) needs { Native } {
+    let .Some(p) = picture else { return }
+    if Ui.layer(view) is .Some(l) { Ui.contents(l, .Some(p)) }
+    blast.mac.base.Cf.release(p)
+}
+
+/// Takes over what the control holds now. `slides` is for a piece that the pointer has sent on its way.
+fn Cover.follow(mut c: Cover, now: u64, still: bool, slides: bool) needs { Native } {
+    let .Some(ref) = c.ref else { return }
+    let value = held_by(ref, c.kind)
+    if value == c.value { return }
+    match c.kind {
+        .Switch => c.motion = if still { Motion.rest(value) } else { c.motion.turned(value, now, KNOB_NS) }
+        .Pieces { .. } => {
+            c.from = c.value.to_u64()
+            c.motion = if still || !slides { Motion.rest(1.0) } else { Motion.rest(0.0).turned(1.0, now, PIECE_NS) }
+        }
+        _ => {}
+    }
+    c.value = value
+    c.good = false
+}
+
+/// Draws it as it is `now`. Afterwards it is good until its control changes, or for as long as nothing moves.
+fn Cover.paint(mut c: Cover, mut p: blast.mac.panel.Painter, colors: Colors, now: u64) needs { Native } {
+    if c.good { return }
+    c.good = c.motion.is_over(now)
+    let at = c.motion.at(now)
+    show_picture(c.view, match c.kind {
+        .Switch => p.switch(colors.switch, at)
+        .Pieces { options, widths } => p.pieces(options, widths, c.from, c.value.to_u64(), at, colors.pieces)
+        .Slider { least, most, .. } => p.slider((c.value - least) / std.f64.max(most - least, 1.0), colors.slider)
+        .Menu { options, wide } => { let i = c.value.to_u64(); p.menu(if i < options.len() { options[i].clone() } else { "" }, wide, colors.menu) }
+    })
+}
+
+/// The value of a slider with its knob's middle `x` points along, on one of its steps.
+priv fn slid_to(x: f64, least: f64, most: f64, step: f64) -> f64 {
+    let share = std.f64.clamp((x - 9.0) / blast.mac.panel.SLIDE, 0.0, 1.0)
+    std.f64.min(least + ((most - least) * share / step + 0.5).floor() * step, most)
+}

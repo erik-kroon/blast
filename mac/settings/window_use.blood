@@ -4,13 +4,14 @@ namespace blast.mac.settings
 
 /// `how` is `on` or `off` for a switch, the place of a choice or a card, a number for a slider, the text of a field, or
 /// `code control option shift command` for a hotkey, whose control has been pressed before. `close` closes the window.
-pub fn Window.use_control(w: Window, id: str, how: str) needs { Native } {
+pub fn Window.use_control(mut w: Window, id: str, how: str) needs { Native } {
     if w.stage != .Away { return }
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     if id == "close" { Ui.close(w.window, .None); return }
     if id == "key" { w.press_key(how); return }
-    if id.starts_with("tab:") { for t in w.tabs { if t.id == id { Ui.click(t.ref, .None) } }; return }
+    w.go_on(.None)
+    if id.starts_with("tab:") { for t in w.tabs { if t.part.id == id { Ui.click(t.part.ref, .None) } }; return }
     let .Some(view) = w.view else { return }
     if w.part("$id#$how") is .Some(card) { Ui.click(card, .None); return }
     let .Some(ref) = w.part(id) else { return }
@@ -36,30 +37,143 @@ pub fn Window.use_control(w: Window, id: str, how: str) needs { Native } {
     Ui.click(ref, .None)
 }
 
-/// Has a control tell its target, as it does once the person has chosen.
-priv fn Window.act(w: Window, ref: blast.mac.base.Ref) needs { Native } { let _ = Ui.send_action(ref, Run.selector(c"blastActed:"), .Some(w.hand)) }
-
 /// Puts a key in this program's own queue. No other program sees it.
 priv fn Window.press_key(w: Window, how: str) needs { Native } {
     let parts = how.split(" ")
     let mods: u64 = 0
     for (name, bit) in [("control", CONTROL), ("option", OPTION), ("shift", SHIFT), ("command", COMMAND)] { if parts.contains(name) { mods |= bit } }
     let code = (std.num.parse_u64(parts[0]) ?? 0).to_u16()
-    if Ui.key_event(Run.c_event(), KEY_DOWN, blast.mac.base.Point { x: 0.0, y: 0.0 }, mods, 0.0, 0, .None, ns("x"), ns("x"), 0, code) is .Some(e) { Run.post(w.app, e, 0) }
+    let types: str = match code { 49 => " ", 48 => "\t", 36 => "\r", 53 => "\u{1b}", 123 => "\u{f702}", 124 => "\u{f703}", 125 => "\u{f701}", 126 => "\u{f700}", _ => "x" }
+    if Ui.key_event(Run.c_event(), KEY_DOWN, blast.mac.base.Point { x: 0.0, y: 0.0 }, mods, 0.0, Ui.number_of(w.window), .None, ns(types), ns(types), 0, code) is .Some(e) { Run.post(w.app, e, 0) }
+}
+
+/// Puts the pointer's button in this program's own queue: `down`, `drag` or `up`, over the control `id`, `x` points from
+/// the left of what is seen of it.
+pub fn Window.point(mut w: Window, id: str, x: f64, how: str) needs { Native } {
+    if w.stage != .Away { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    w.go_on(.None)
+    let kind = match how { "down" => MOUSE_DOWN, "up" => MOUSE_UP, _ => MOUSE_DRAGGED }
+    for b in w.built {
+        for p in b.parts {
+            if p.id != id { continue }
+            // Where that is in the window, by way of the window's own corner.
+            let corner = Ui.within(b.box, blast.mac.base.Point { x: 0.0, y: 0.0 }, .None)
+            let at = blast.mac.base.Point { x: p.at.x + x - corner.x, y: corner.y - p.at.y - p.at.h / 2.0 }
+            if Ui.mouse_event(Run.c_event(), kind, at, 0, 0.0, Ui.number_of(w.window), .None, 0, 1, 1.0f32) is .Some(e) { Run.post(w.app, e, 0) }
+        }
+    }
+}
+
+/// Takes the pointer to the name of the hotkey called `id`, at the left of its row, and answers whose box shows then.
+pub fn Window.hover(mut w: Window, id: str) -> str needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    w.go_on(.None)
+    w.over = ""
+    for b in w.built {
+        for p in b.parts {
+            if p.id != id { continue }
+            let corner = Ui.within(b.box, blast.mac.base.Point { x: 0.0, y: 0.0 }, .None)
+            w.over = w.key_box_at(blast.mac.base.Point { x: 30.0 - corner.x, y: corner.y - p.at.y - p.at.h / 2.0 })
+        }
+    }
+    w.show_boxes(false)
+    w.over.clone()
+}
+
+/// Shows that the control called `id` has the keyboard, as after a key.
+pub fn Window.show_focus(mut w: Window, id: str) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    w.by_key = true
+    w.focus_on(id)
+    w.mark_focus()
+}
+
+/// Has the window draw everything that has changed, as macOS does before the next refresh, and how much time this
+/// thread has worked so far, in nanoseconds.
+pub fn Window.settle(w: Window) -> u64 needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    Ui.lay_out(Ui.above(Ui.content(w.window)) ?? Ui.content(w.window))
+    Ui.display(w.window)
+    Ui.flush(Ui.c_commit())
+    // `CLOCK_THREAD_CPUTIME_ID`.
+    Ui.worked(16)
+}
+
+/// Has nothing move from now on, as with Reduce Motion.
+pub fn Window.hold_still(mut w: Window, still: bool) { w.needs.still = still }
+
+/// Turns the switch called `id` on without telling anyone, and shows it `share` of the way there.
+pub fn Window.switch_on(w: Window, id: str) needs { Native } { if w.part(id) is .Some(ref) { Ui.set_state(ref, 1) } }
+pub fn Window.see_moment(mut w: Window, id: str, share: f64) needs { Native } {
+    for b in mut w.built {
+        for c in mut b.covers {
+            if c.id != id { continue }
+            c.value = 1.0
+            c.motion = Motion.rest(share)
+            c.good = false
+            c.paint(mut w.painter, w.colors, 0)
+        }
+    }
+}
+
+/// Whether anything in the window is moving.
+pub fn Window.is_moving(w: Window) -> bool { w.moves(std.perf.now_ns()) }
+
+/// How far the page is scrolled, and scrolling it.
+pub fn Window.scrolled(w: Window) -> f64 needs { Native } { Ui.seen(w.scroll).y }
+pub fn Window.scroll_to(mut w: Window, y: f64) needs { Native } {
+    w.go_on(.None)
+    Ui.scroll(w.sheet, blast.mac.base.Point { x: 0.0, y })
+}
+
+/// Makes the window's contents `tall` points tall.
+pub fn Window.size(w: Window, tall: f64) needs { Native } { Ui.content_size(w.window, Size { w: WIDE, h: tall }) }
+
+/// Everything in the window as VoiceOver meets it, in its order: what it is, what it is called, what it holds, and
+/// whether it can be used. The bars for scrolling are left out, since they follow the height of a page.
+pub fn Window.heard(mut w: Window) -> Vec<str> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    w.go_on(.None)
+    let out: Vec<str> = []
+    hear(Ui.content(w.window), 0, mut out)
+    out
+}
+
+priv fn hear(o: blast.mac.base.Ref, deep: u64, mut out: Vec<str>) needs { Native } {
+    let role = said(Ui.role_of(o))
+    if deep > 12 || role == "AXScrollBar" { return }
+    // What only holds other things says nothing itself.
+    if role != "" && role != "AXUnknown" { out.push("$role ${said(Ui.subrole_of(o))} “${said(Ui.label_of(o))}” “${said(Ui.title_of(o))}” = ${said(Ui.value_of(o))}, ${said(Ui.help_of(o))}${if Ui.enabled(o) == 0 { " (off)" } else { "" }}") }
+    let .Some(all) = Ui.heard_in(o) else { return }
+    for i in 0..Ui.count(all) { hear(Ui.at(all, i), deep + 1, mut out) }
+}
+
+/// Text or a number as text. Anything else is only there.
+priv fn said(o: Option<blast.mac.base.Ref>) -> str needs { Native } {
+    let .Some(x) = o else { return "" }
+    let t = blast.mac.base.text_of(Ui.described(x)) ?? ""
+    if t.starts_with("<") { "something" } else { t }
 }
 
 /// Each control of the page as someone meets it who uses no pointer: the focus is moved as the Tab key moves it,
 /// from the first page's button until it is there again. With each go its role and what VoiceOver says.
-pub fn Window.tab_order(w: Window) -> Vec<(str, str, str)> needs { Native } {
+pub fn Window.tab_order(mut w: Window) -> Vec<(str, str, str)> needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let out: Vec<(str, str, str)> = []
     if w.tabs.is_empty() { return out }
-    let _ = Ui.focus(w.window, .Some(w.tabs[0].ref))
+    w.go_on(.None)
+    let _ = Ui.focus(w.window, .Some(w.tabs[0].part.ref))
     for _ in 0..1000u64 {
         let id = w.focused_id()
         if out.len() > 0 && id == out[0].0 { break }
-        for p in w.tabs { if p.id == id { out.push(described(p)) } }
+        for t in w.tabs { if t.part.id == id { out.push(described(t.part)) } }
         for b in w.built { for p in b.parts { if p.id == id { out.push(described(p)) } } }
         // In a text box the key belongs to its editor.
         match w.editor_of(id) { .Some(e) => Ui.tab_out(e, .None), .None => Ui.tab_on(w.window, .None) }

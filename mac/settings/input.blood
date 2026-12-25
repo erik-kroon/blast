@@ -1,0 +1,389 @@
+/// What the person does in the window: the keyboard, the pointer, and what the controls tell.
+///
+/// The pointer goes through here for the controls that are seen as pictures. macOS would hold on to the program until
+/// the button is let go, and the picture could not follow.
+namespace blast.mac.settings
+
+// ---- who has the keyboard
+
+/// The control with the keyboard. A text box lends it to its editor.
+pub fn Window.focused_id(w: Window) -> str needs { Native } {
+    let .Some(now) = Ui.focused(w.window) else { return "" }
+    for t in w.tabs { if t.part.ref == now { return t.part.id.clone() } }
+    let inner = Ui.is_view(now, Run.selector(c"isDescendantOf:")) != 0
+    for b in w.built { for p in b.parts { if p.ref == now || inner && Ui.inside(now, p.ref) != 0 { return p.id.clone() } } }
+    ""
+}
+
+pub fn Window.part(w: Window, id: str) -> Option<blast.mac.base.Ref> {
+    for b in w.built { for p in b.parts { if p.id == id { return .Some(p.ref) } } }
+    .None
+}
+
+fn Window.focus_on(mut w: Window, id: str) needs { Native } {
+    if w.part(id) is .None { w.go_on(.None) }
+    let .Some(ref) = w.part(id) else { return }
+    w.stop_at(id)
+    let _ = Ui.focus(w.window, .Some(ref))
+    // Text that comes back is not to be typed over.
+    if Ui.editor(ref) is .Some(e) { Ui.to_end(e, .None) }
+}
+
+/// How far the line around a control is from it, and how wide it is.
+priv const RING: f64 = 1.5
+priv const RING_OUT: f64 = 2.0
+
+/// Has whatever has the keyboard show it, and what had it before no longer. A text box always does. The others do once
+/// the person has used a key, as macOS and browsers have it.
+fn Window.mark_focus(mut w: Window) needs { Native } {
+    let now = w.focused_id()
+    w.mark_card(now)
+    w.show_boxes(false)
+    let shown = false
+    if !w.native && !now.is_empty() && place_in(now) is .None {
+        for t in w.tabs { if t.part.id == now && w.by_key { w.ring_around(w.side, t.part); shown = true } }
+        for b in w.built {
+            for p in b.parts {
+                if p.id != now { continue }
+                let editor: Option<blast.mac.base.Ref> = if Ui.is_a(p.ref, Ui.c_text()) != 0 { Ui.editor(p.ref) } else { .None }
+                if editor is .Some(e) { w.dress_editor(e) }
+                if editor is .Some(_) || w.by_key { w.ring_around(b.box, p); shown = true }
+            }
+        }
+    }
+    if !shown { Ui.remove(w.ring) }
+}
+
+priv fn Window.ring_around(w: Window, holder: blast.mac.base.Ref, p: Part) needs { Native } {
+    let out = RING + RING_OUT
+    if Ui.above(w.ring) != .Some(holder) { Ui.add(holder, w.ring) }
+    Ui.set_frame(w.ring, rect(p.at.x - out, p.at.y - out, p.at.w + out * 2.0, p.at.h + out * 2.0))
+    if Ui.layer(w.ring) is .Some(l) { Ui.round(l, p.round + out) }
+}
+
+/// The caret and the selected text in the colors of the theme.
+priv fn Window.dress_editor(w: Window, e: blast.mac.base.Ref) needs { Native } {
+    Ui.caret(e, ns_color(w.colors.caret))
+    let look = Ui.later(Run.init(Run.alloc(Ui.c_dict())))
+    Ui.put(look, ns_color(w.colors.selected), ns("NSBackgroundColor"))
+    Ui.put(look, ns_color(w.colors.text), ns("NSColor"))
+    Ui.selected_look(e, look)
+}
+
+// ---- events
+
+/// `NSEventModifierFlag`.
+priv const SHIFT: u64 = 1 << 17
+priv const CONTROL: u64 = 1 << 18
+priv const OPTION: u64 = 1 << 19
+priv const COMMAND: u64 = 1 << 20
+/// `NSEventType`.
+priv const MOUSE_DOWN: u64 = 1
+priv const MOUSE_UP: u64 = 2
+priv const MOUSE_DRAGGED: u64 = 6
+priv const KEY_DOWN: u64 = 10
+
+/// How long to wait for the next picture of something that moves, in seconds, and how long the rows that nobody sees
+/// yet may take at a time.
+priv const FRAME: f64 = 1.0 / 120.0
+priv const SLICE_NS: u64 = 5_000_000
+
+/// Waits until the person does something, or `seconds` are over, or `wake_window` was called. Then nothing may
+/// have happened.
+pub fn Window.next(mut w: Window, seconds: Option<f64>) -> Vec<Input> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let wait = seconds
+    let least: Option<f64> = if !w.is_whole() || !w.is_ready { .Some(0.0) } else if w.moves(std.perf.now_ns()) { .Some(FRAME) } else if !w.hopes.is_empty() { .Some(0.1) } else { .None }
+    if least is .Some(l) { wait = .Some(match seconds { .Some(s) => std.f64.min(s, l), .None => l }) }
+    let until = match wait { .Some(s) => Ui.soon(Ui.c_date(), s), .None => Ui.never(Ui.c_date()) }
+    let out: Vec<Input> = []
+    let event = Ui.next(w.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1)
+    // The rest of a page waits for the person.
+    if event is .None {
+        if !w.is_whole() { w.go_on(.Some(std.perf.now_ns() + SLICE_NS)) } else if !w.is_ready { w.is_ready = !w.draw_ahead() }
+    }
+    if event is .Some(e) { if !w.takes(e, mut out) { Ui.send(w.app, e) } }
+    for note in w.notes() { if w.input_of(note) is .Some(i) { out.push(move i) } }
+    let now = std.perf.now_ns()
+    w.give_up_hopes(now)
+    w.follow(now, false)
+    w.look_under_pointer()
+    w.mark_focus()
+    out
+}
+
+/// Whether anything is on its way.
+fn Window.moves(w: Window, now: u64) -> bool { w.built.any({ b => b.covers.any({ c => !c.good || !c.motion.is_over(now) }) }) }
+
+/// Has every picture show what its control holds `now`. `slides` when the pointer changed one.
+pub fn Window.follow(mut w: Window, now: u64, slides: bool) needs { Native } {
+    let gripped: str = if w.grip is .Some(g) && g.drags { g.id.clone() } else { "" }
+    for b in mut w.built {
+        for c in mut b.covers {
+            if c.id != gripped { c.follow(now, w.needs.still, slides) }
+            c.paint(mut w.painter, w.colors, now)
+        }
+    }
+}
+
+/// When blast has not taken up a choice for a while, the control goes back to what is so.
+priv fn Window.give_up_hopes(mut w: Window, now: u64) needs { Native } {
+    let late = [h.id.clone() for h in w.hopes if h.until <= now]
+    if late.is_empty() { return }
+    w.hopes.retain { h => h.until > now }
+    for i in 0..w.built.len() {
+        let group = w.built[i].group.clone()
+        for r in group.rows { for c in r.controls { if late.contains(c.id()) { if w.part(c.id()) is .Some(ref) { w.bring_to(ref, c) } } } }
+    }
+}
+
+/// Whether `e` means something to the window itself. While it waits for a hotkey, all keys do.
+priv fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> bool needs { Native } {
+    if w.view is .None { return false }
+    let kind = Ui.kind(e)
+    if kind is MOUSE_DOWN | MOUSE_UP | MOUSE_DRAGGED {
+        if kind == MOUSE_DOWN {
+            w.go_on(.None)
+            w.by_key = false
+            if !w.recording.is_empty() { out.push(.Gave(w.recording.clone())) }
+        }
+        return w.takes_pointer(kind, Ui.place(e), std.perf.now_ns())
+    }
+    if kind != KEY_DOWN { return false }
+    // Tab has to know every control there is.
+    w.go_on(.None)
+    w.by_key = true
+    let (code, mods) = (Ui.key_code(e).to_u32(), Ui.mods(e))
+    if !w.recording.is_empty() {
+        // Escape alone.
+        if code == 53 && mods & (COMMAND | OPTION | CONTROL) == 0 { out.push(.Gave(w.recording.clone())); return true }
+        out.push(.Recorded { id: w.recording.clone(), code, control: mods & CONTROL != 0, option: mods & OPTION != 0, shift: mods & SHIFT != 0, command: mods & COMMAND != 0 })
+        return true
+    }
+    if mods & (COMMAND | OPTION | CONTROL) == 0 && (w.takes_for_card(code, mut out) || w.takes_arrow(code) || w.takes_space(code)) { return true }
+    // ⌘1 to ⌘9 are the pages, and the arrows go through them.
+    if mods & COMMAND != 0 && mods & (OPTION | CONTROL | SHIFT) == 0 {
+        for i in 0..NUMBERS.len() { if NUMBERS[i] == code && i + 1 < w.tabs.len() { out.push(.Tab(i)); return true } }
+        return false
+    }
+    if (code == DOWN || code == UP) && w.focused_id().starts_with("tab:") {
+        let (pages, at) = (w.tabs.len() - 1, w.open_tab())
+        out.push(.Tab(if code == DOWN { std.num.min(at + 1, pages - 1) } else { at - std.num.min(at, 1) }))
+        return true
+    }
+    false
+}
+
+/// Where 1 to 9 sit, and the arrows.
+priv const NUMBERS: [u32; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+priv const LEFT: u32 = 123
+priv const RIGHT: u32 = 124
+priv const DOWN: u32 = 125
+priv const UP: u32 = 126
+
+/// Where an arrow leads from the choice at `at` of `count`. None for another key.
+priv fn choice_beside(code: u32, at: u64, count: u64) -> Option<u64> {
+    match code { LEFT | UP => .Some(at - std.num.min(at, 1)), RIGHT | DOWN => .Some(std.num.min(at + 1, count - 1)), _ => .None }
+}
+
+/// The value of a slider one step on. It lands on a step, wherever it was.
+priv fn step_beside(code: u32, value: f64, least: f64, most: f64, step: f64) -> Option<f64> {
+    let at = (value - least) / step
+    match code {
+        LEFT | DOWN => .Some(std.f64.max(least + (std.f64.ceil(at) - 1.0) * step, least))
+        RIGHT | UP => .Some(std.f64.min(least + (std.f64.floor(at) + 1.0) * step, most))
+        _ => .None
+    }
+}
+
+/// An arrow while a row of choices or a slider has the keyboard.
+priv fn Window.takes_arrow(w: Window, code: u32) -> bool needs { Native } {
+    if !(code is LEFT | RIGHT | DOWN | UP) { return false }
+    let id = w.focused_id()
+    let (.Some(ref), .Some(c)) = (w.part(id), w.control(id)) else { return false }
+    match c {
+        .Segments { options, .. } => {
+            let at = std.num.max(Ui.picked_segment(ref), 0).to_u64()
+            if choice_beside(code, at, options.len()) is .Some(to) && to != at { Ui.pick_segment(ref, to.to_i64()); w.act(ref) }
+            true
+        }
+        .Slider { least, most, step, .. } => {
+            if step_beside(code, Ui.value(ref), least.to_f64(), most.to_f64(), step.to_f64()) is .Some(to) && to != Ui.value(ref) { Ui.set_value(ref, to); w.act(ref) }
+            true
+        }
+        // The arrows open a menu, and then go through it.
+        .Choice { .. } if code is DOWN | UP => { Ui.click(ref, .None); true }
+        _ => false
+    }
+}
+
+/// Space presses whatever has the keyboard. Without Keyboard Navigation in System Settings, macOS's own controls let it
+/// pass, though Tab reaches them here.
+priv fn Window.takes_space(w: Window, code: u32) -> bool needs { Native } {
+    if code != 49 { return false }
+    let id = w.focused_id()
+    for t in w.tabs { if t.part.id == id { Ui.click(t.part.ref, .None); return true } }
+    let .Some(ref) = w.part(id) else { return false }
+    if Ui.is_a(ref, Ui.c_text()) != 0 || Ui.is_a(ref, Ui.c_slider()) != 0 || Ui.is_a(ref, Ui.c_segments()) != 0 { return false }
+    Ui.click(ref, .None)
+    true
+}
+
+/// Has a control tell its target, as it does once the person has chosen.
+fn Window.act(w: Window, ref: blast.mac.base.Ref) needs { Native } { let _ = Ui.send_action(ref, Run.selector(c"blastActed:"), .Some(w.hand)) }
+
+/// The control called `id` as the page has it.
+priv fn Window.control(w: Window, id: str) -> Option<Control> {
+    for b in w.built { if control_in(b.group, id) is .Some(c) { return .Some(c) } }
+    .None
+}
+
+// ---- the pointer
+
+/// A control that the pointer holds: where it was taken, what it held, and whether it has been moved since.
+priv struct Grip { id: str, from: f64, value: f64, drags: bool = false }
+
+/// How far the pointer goes, in points, before it drags and does not click.
+priv const DRAGS: f64 = 3.0
+
+/// The pointer at `at` in the window. True when that was all there is to it.
+priv fn Window.takes_pointer(mut w: Window, kind: u64, at: blast.mac.base.Point, now: u64) -> bool needs { Native } {
+    if w.native { return false }
+    if kind == MOUSE_DOWN {
+        w.grip = .None
+        // The click that brings the window to the front does nothing else.
+        if Ui.is_key(w.window) == 0 { return false }
+        let .Some(under) = Ui.hit(Ui.above(Ui.content(w.window)) ?? Ui.content(w.window), at) else { return false }
+        for b in w.built {
+            for c in b.covers {
+                let .Some(ref) = c.ref else { continue }
+                if c.kind is .Menu { .. } || under != ref && Ui.inside(under, ref) == 0 { continue }
+                w.grip = .Some(Grip { id: c.id.clone(), from: Ui.within(c.view, at, .None).x, value: c.value })
+            }
+        }
+        if w.grip is .None { return w.focus_field_at(under) }
+    }
+    let .Some(g) = std.mem.take(mut w.grip) else { return false }
+    w.move_grip(mut g, kind, at, now)
+    if kind != MOUSE_UP { w.grip = .Some(move g) }
+    true
+}
+
+/// A field begins where its box does.
+priv fn Window.focus_field_at(mut w: Window, under: blast.mac.base.Ref) -> bool needs { Native } {
+    let id = ""
+    for b in w.built { for u in b.unders { if u.0 == under { id = u.1.clone() } } }
+    if id.is_empty() { return false }
+    w.focus_on(id)
+    true
+}
+
+priv fn Window.move_grip(mut w: Window, mut g: Grip, kind: u64, at: blast.mac.base.Point, now: u64) needs { Native } {
+    let used: Option<blast.mac.base.Ref> = .None
+    for b in mut w.built {
+        for c in mut b.covers {
+            if c.id != g.id { continue }
+            let .Some(ref) = c.ref else { continue }
+            let place = Ui.within(c.view, at, .None)
+            if (place.x - g.from).abs() > DRAGS { g.drags = true }
+            let kind_of = c.kind.clone()
+            match kind_of {
+                .Pieces { widths, .. } => {
+                    // It is chosen where the button goes down, as in a list.
+                    let to = blast.mac.panel.piece_under(widths, place.x)
+                    if kind == MOUSE_DOWN && to.to_f64() != c.value { Ui.pick_segment(ref, to.to_i64()); used = .Some(ref) }
+                }
+                .Slider { least, most, step } => {
+                    let to = slid_to(place.x, least, most, step)
+                    if to != Ui.value(ref) { Ui.set_value(ref, to) }
+                    if to != c.value { c.value = to; c.good = false }
+                    // blast hears of it once, at the end.
+                    if kind == MOUSE_UP && to != g.value { used = .Some(ref) }
+                }
+                .Switch => {
+                    let along = std.f64.clamp((if c.value > 0.5 { 1.0 } else { 0.0 }) + (place.x - g.from) / 15.0, 0.0, 1.0)
+                    if g.drags { c.motion = Motion.rest(along); c.good = false }
+                    if kind == MOUSE_UP {
+                        let on = if g.drags { along > 0.5 } else { c.value < 0.5 }
+                        let inside = g.drags || place.x >= -4.0 && place.x <= blast.mac.panel.SWITCH.x + 4.0 && place.y >= -6.0 && place.y <= blast.mac.panel.SWITCH.y + 6.0
+                        if on != (c.value > 0.5) && inside { Ui.set_state(ref, if on { 1 } else { 0 }); used = .Some(ref) } else { c.motion = c.motion.turned(c.value, now, KNOB_NS); c.good = false }
+                    }
+                }
+                .Menu { .. } => {}
+            }
+        }
+    }
+    if used is .Some(ref) { w.act(ref) }
+    w.follow(now, true)
+}
+
+/// A hotkey without keys shows its box while the pointer is over its row.
+priv fn Window.look_under_pointer(mut w: Window) needs { Native } {
+    if w.stage == .Away { return }
+    let at = Ui.pointer(w.window)
+    let seen = Ui.within(w.scroll, at, .None)
+    let room = Ui.bounds(w.scroll)
+    w.over = if Ui.is_key(w.window) == 0 || seen.x < 0.0 || seen.x > room.w || seen.y < 0.0 || seen.y > room.h { "" } else { w.key_box_at(at) }
+}
+
+/// The hotkey without keys in the row at `at`.
+fn Window.key_box_at(w: Window, at: blast.mac.base.Point) -> str needs { Native } {
+    for b in w.built {
+        if b.keys.is_empty() { continue }
+        let p = Ui.within(b.box, at, .None)
+        if p.x < 0.0 || p.x > PAGE { continue }
+        for k in b.keys { if p.y >= k.from && p.y < k.to && k.keys.is_empty() { return k.id.clone() } }
+    }
+    ""
+}
+
+// ---- what the controls tell
+
+/// What a note means.
+priv fn Window.input_of(mut w: Window, note: (u64, i64)) -> Option<Input> needs { Native } {
+    let (what, tag) = note
+    if what == CLOSED { return .Some(.Closed) }
+    if what == NEEDS { w.serve(needs_now()); return .None }
+    for i in 0..w.tabs.len() { if w.tabs[i].part.tag == tag { return .Some(.Tab(i)) } }
+    let found: Option<(str, blast.mac.base.Ref)> = .None
+    for b in w.built { for p in b.parts { if p.tag == tag { found = .Some((p.id.clone(), p.ref)) } } }
+    let .Some((id, ref)) = found else { return .None }
+    if place_in(id) is .Some((cards, at)) { return .Some(.Chosen { id: cards, at }) }
+    // The button of what is said under a row is in no row.
+    let .Some(c) = w.control(id) else { return .Some(.Pressed(id)) }
+    if c is .Switch { .. } | .Segments { .. } | .Choice { .. } | .Slider { .. } {
+        w.hopes.retain { h => h.id != id }
+        w.hopes.push(Hope { id: id.clone(), until: std.perf.now_ns() + HOPE_NS })
+    }
+    match c {
+        .Switch { .. } => .Some(.Switched { id, on: Ui.state(ref) != 0 })
+        .Segments { .. } => .Some(.Chosen { id, at: std.num.max(Ui.picked_segment(ref), 0).to_u64() })
+        .Choice { .. } => .Some(.Chosen { id, at: std.num.max(Ui.chosen(ref), 0).to_u64() })
+        .Slider { least, step, .. } => {
+            let steps = ((Ui.value(ref) - least.to_f64()) / step.to_f64() + 0.5).to_u64()
+            .Some(.Slid { id, value: least + steps * step })
+        }
+        .Browse { apps, .. } => match w.browse(apps) { .Some(path) => .Some(.Picked { id, path }), .None => .None }
+        .Field { .. } => if what == ENTERED { .Some(.Entered(id)) } else if what == TYPED { .Some(.Typed { id, text: blast.mac.base.text_of(Ui.text(ref)) ?? "" }) } else { .None }
+        _ => .Some(.Pressed(id))
+    }
+}
+
+/// macOS's own panel for choosing a folder or an app. `None` when the person thinks better of it.
+priv fn Window.browse(w: Window, apps: bool) -> Option<str> needs { Native } {
+    if w.stage == .Away { return .None }
+    let p = Ui.open_panel(Ui.c_open())
+    Ui.takes_folders(p, if apps { 0 } else { 1 })
+    Ui.takes_files(p, if apps { 1 } else { 0 })
+    if apps {
+        let kinds = Ui.later(Run.init(Run.alloc(Ui.c_array())))
+        Ui.push(kinds, ns("app"))
+        Ui.takes(p, kinds)
+        Ui.begins_in(p, Ui.url(Ui.c_url(), ns("/Applications")))
+    }
+    // `NSModalResponseOK`.
+    if Ui.ask(p) != 1 { return .None }
+    match Ui.answer(p) { .Some(u) => blast.mac.base.text_of(Ui.path(u)), .None => .None }
+}
+
