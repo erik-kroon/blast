@@ -1,0 +1,298 @@
+/// The Disk Space screen with a made-up disk, and then its worker on a folder of the test's own.
+namespace blast
+
+/// blast on the screen, with the disk of the samples told.
+priv fn in_space() -> Blast {
+    let b = ready()
+    b.config.home = "/home"
+    b.apply(.Go { screen: .Disk })
+    b.land(.Space(.Told(sample_disk(false))))
+    b.jobs = []
+    b
+}
+
+priv fn looks(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs { if j is .Space(.Look { path, .. }) { out.push(path.clone()) } }
+    out
+}
+
+priv fn titles_over(b: Blast) -> Vec<str> { [g.title.clone() for g in b.view().groups] }
+priv fn names_shown(b: Blast) -> Vec<str> { [r.title.clone() for r in b.page.rows()] }
+priv fn ticks(b: Blast) -> Vec<str> { let out: Vec<str> = []; for g in b.view().groups { for i in g.items { if i.tick == .Some(.On) { out.push(i.row.title.clone()) } } }; out }
+
+test "each word for it finds the screen" {
+    for words in ["disk space", "storage", "free up", "what takes space", "clean"] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, words)
+        assert "$words: ${b.page.rows().any({ r => r.key == "cmd:open.disk" })}" == "$words: true"
+    }
+}
+
+test "the disk is read only while the screen shows" {
+    let b = ready()
+    open_it(mut b)
+    assert !b.jobs.any({ j => j is .Space(_) })
+    b.apply(.Go { screen: .Disk })
+    assert b.jobs.any({ j => j is .Space(.Open) }) && looks(b) == [""] && b.view().empty.ends_with("…")
+    b.jobs = []
+    let _ = b.hear(.Left)
+    assert b.jobs.any({ j => j is .Space(.Close) }) && !b.is_open()
+    // What was on its way is let go.
+    b.land(.Space(.Told(sample_disk(false))))
+    assert b.space.told is .None
+}
+
+test "what can go comes first with its sum, then the biggest folders, then what stays closed" {
+    let b = in_space()
+    assert titles_over(b) == ["Safe to clear, 59.2 GB", "Biggest folders", "Not looked in"]
+    assert names_shown(b)[..7].to_vec() == ["node_modules", "Build files", "App caches", "Package downloads", "Old installers", "Trash", "Library"]
+    assert b.view().item(0) is .Some(i) && i.row.side == "22 GB" && i.row.detail == "In 4 resting projects" && i.tick is .None
+    b.pick("choice:$CLOSED_FOLDERS")
+    assert b.picked() is .Some(l) && l.row.title == "3 folders" && l.note.contains("may not look into ~/Library/Mail, ~/Library/Messages, ~/Library/Safari")
+}
+
+test "Return goes in, Escape comes back to the same row, and typing filters" {
+    let b = in_space()
+    b.pick("disk:/home/code")
+    let _ = b.hear(.Key(.Return))
+    assert looks(b) == ["/home/code"] && b.view().crumb == "code"
+    // Of a folder that shows no more, nobody wants to hear.
+    b.land(.Space(.Told(sample_disk(false))))
+    b.land(.Space(.Told(sample_inside())))
+    assert names_shown(b)[..2].to_vec() == ["shop", "blast"] && b.view().picked == 0
+    type_text(mut b, "note")
+    assert names_shown(b) == ["notes"] && b.view().crumb == "code"
+    let _ = b.hear(.Key(.Escape))
+    let _ = b.hear(.Key(.Escape))
+    b.land(.Space(.Told(sample_disk(false))))
+    assert b.picked() is .Some(l) && l.row.key == "disk:/home/code" && b.view().crumb == "Disk Space"
+    let _ = b.hear(.Key(.Escape))
+    assert b.on(.Search)
+}
+
+test "a sort opens without asking anybody, and Escape comes back to it" {
+    let b = in_space()
+    let _ = b.hear(.Key(.Down))
+    let _ = b.hear(.Key(.Return))
+    assert looks(b).is_empty() && names_shown(b) == ["engine", "Pen", "Blood’s cache"] && titles_over(b) == ["19 GB come free with all of them"]
+    let _ = b.hear(.Key(.Escape))
+    assert b.picked() is .Some(l) && l.row.title == "Build files"
+    let _ = b.hear(.Key(.Up))
+    let _ = b.hear(.Key(.Return))
+    // Two are in use, and it says so in place of offering them.
+    assert titles_over(b) == ["22 GB come free with all of them. 2 more are open now"]
+}
+
+test "while it reads, the biggest so far come first, until the person touches the list" {
+    let b = ready()
+    b.apply(.Go { screen: .Disk })
+    b.land(.Space(.Told(sample_disk(true))))
+    assert titles_over(b)[1] == "Biggest folders so far" && b.view().picked == 0
+    let other = sample_disk(true)
+    other.inside.items.swap(0, 2)
+    b.land(.Space(.Told(other)))
+    assert names_shown(b)[6] == "Movies"
+    // From now on no row moves. A new one comes below, and sizes change where they are.
+    let _ = b.hear(.Key(.Down))
+    let before = names_shown(b)
+    let last = sample_disk(false)
+    last.inside.items.insert(0, blast.space.Item { name: "new", path: "/home/new", folder: true, weight: .Some(blast.space.Weight { bytes: 900_000_000_000 }) })?
+    b.land(.Space(.Told(last)))
+    let after = names_shown(b)
+    assert after[..before.len()].to_vec() == before && after.contains("new")
+    assert b.view().item(6) is .Some(i) && i.row.title == "Movies" && i.row.side == "88 GB"
+    assert titles_over(b)[1] == "Biggest folders" && titles_over(b)[0] == "Safe to clear, 59.2 GB"
+    // Whoever types asks for the order.
+    type_text(mut b, "n")
+    assert b.view().groups[1].items[0].row.title == "new"
+}
+
+test "Space ticks, the sum shows, and one question names the size and the place" {
+    let b = in_space()
+    for key in ["disk:/home/code", "disk:/home/Movies"] { b.pick(key); let _ = b.hear(.Typed(" ")) }
+    // Movies is a folder that a Mac needs, and what is in it may go.
+    assert ticks(b) == ["code"] && b.view().count.contains("has to stay")
+    b.pick("disk:/home/holiday.mov")
+    let _ = b.hear(.Typed(" "))
+    assert ticks(b) == ["code", "holiday.mov"] && b.view().count == "2 ticked, 125 GB" && b.view().query == ""
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert acts(b).is_empty() && b.view().ask is .Some(q) && q.text == "Move 2 things (125 GB) in ~ to the Trash? The space comes back once you empty it."
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["clear /home/code, /home/holiday.mov"]
+}
+
+test "a sort is ticked with all its places, and what lies in something ticked counts once" {
+    let b = in_space()
+    let _ = b.hear(.Typed(" "))
+    assert ticks(b) == ["node_modules"] && b.view().count == "4 ticked, 22 GB"
+    b.pick("disk:/home/code")
+    let _ = b.hear(.Typed(" "))
+    assert b.view().count == "1 ticked, 121 GB"
+    let _ = b.hear(.Typed(" "))
+    // One of them less, and the sort is ticked no more.
+    b.pick("disk:~0")
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Typed(" "))
+    assert ticks(b) == ["photos-app", "site", "old"] && b.view().count == "3 ticked, 12.9 GB"
+    let _ = b.hear(.Chord("⌘A"))
+    assert b.view().count == "4 ticked, 22 GB"
+    let _ = b.hear(.Chord("⌘A"))
+    assert ticks(b).is_empty() && b.view().count == ""
+}
+
+test "a sort asks with its name, and one place with its own" {
+    let b = in_space()
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert b.view().ask is .Some(q) && q.text.starts_with("Move node_modules from 4 places (22 GB) to the Trash?")
+    let _ = b.hear(.Key(.Escape))
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert b.view().ask is .Some(q) && q.text.starts_with("Move “node_modules” (9.1 GB) in ~/code/shop to the Trash?")
+}
+
+test "moved, it is off the list at once, and ⌘Z brings it back" {
+    let b = in_space()
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Chord("⌘⌫"))
+    let _ = b.hear(.Key(.Return))
+    let shop = "/home/code/shop/node_modules"
+    assert acts(b) == ["clear $shop"]
+    b.jobs = []
+    b.land(.Space(.Moved { key: "disk:$shop", out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: shop.clone(), to: "/T/n" }] }) }))
+    assert names_shown(b) == ["photos-app", "site", "old", "Trash"] && b.view().count.contains("Empty the Trash to free the space")
+    assert b.jobs.any({ j => j is .Space(.Went(all)) && all[0].0 == shop && all[0].1 == 9_100_000_000 })
+    let _ = b.hear(.Chord("⌘Z"))
+    assert acts(b) == ["put back $shop"]
+    b.land(.Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: "/T/n", to: shop.clone() }] }))
+    assert b.jobs.any({ j => j is .Space(.Back(all)) && all[0] == shop }) && b.view().count == "“node_modules” is back where it was"
+}
+
+test "after the last one has gone, Return does not come to rest on the Trash by itself" {
+    let b = in_space()
+    let _ = b.hear(.Key(.Down))
+    let _ = b.hear(.Key(.Return))
+    for _ in 0..2u64 { let _ = b.hear(.Key(.Down)) }
+    let cache = "/home/.cache/blood"
+    let _ = b.hear(.Chord("⌘⌫"))
+    let _ = b.hear(.Key(.Return))
+    b.land(.Space(.Moved { key: "disk:$cache", out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: cache.clone(), to: "/T/b" }] }) }))
+    assert b.picked() is .Some(l) && l.row.title == "Pen"
+}
+
+test "what is open stays where it is, and says who has it" {
+    let b = in_space()
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Chord("⌘⌫"))
+    let _ = b.hear(.Key(.Return))
+    b.land(.Space(.Moved { key: "disk:/home/code/shop/node_modules", out: .Err(Trouble { text: "node has “shop” open, so nothing was moved. Quit it first." }) }))
+    assert b.view().ask is .Some(q) && q.text.starts_with("node has") && q.agree == "Try Again" && names_shown(b).len() == 4
+}
+
+test "a folder that a Mac needs is never offered to the Trash, and a file has no way in" {
+    let b = in_space()
+    for (key, first, goes) in [("disk:/home/Library", "Go In", false), ("disk:/home/code", "Go In", true), ("disk:/home/holiday.mov", "Show in Finder", true), ("disk:/home/Applications", "Go In", false)] {
+        b.pick(key)
+        assert b.view().actions[0].title == first && b.view().actions.any({ a => a.keys == "⌘⌫" }) == goes
+    }
+}
+
+test "the Trash asks before it is emptied, and the sizes hear of it" {
+    let b = in_space()
+    b.pick(EMPTY_TRASH)
+    assert b.view().actions.len() == 1 && b.view().actions[0].title == "Empty Trash"
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.view().ask is .Some(q) && q.text.contains("for good")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["run system.empty-trash"]
+    b.land(.Did { key: EMPTY_TRASH, said: .Ok("The Trash is empty") })
+    assert b.jobs.any({ j => j is .Space(.Emptied) })
+}
+
+test "beside a sort stands what it is and what happens after" {
+    let b = in_space()
+    let v = b.view()
+    assert v.layout is .Split { preview } && preview.body is .Map { size, note, parts, say } && size == "22 GB" && note == "4 places" && parts.len() == 4 && say.contains("next install")
+    assert !b.jobs.any({ j => j is .Space(.Map { .. }) })
+    b.pick("disk:/home/code")
+    assert b.jobs.any({ j => j is .Space(.Map { path, .. }) && path == "/home/code" }) || b.peek.asked is .Some(_)
+}
+
+// The worker.
+
+priv fn put_file(path: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, Vec.filled(bytes, 3))?
+}
+
+/// Every answer until one is about `path` and says that all is read.
+priv fn told_whole(done: std.sync.Channel<Done>, path: str) -> Option<SpaceNews> {
+    let end = std.perf.now_ns() + 20_000_000_000
+    while std.perf.now_ns() < end {
+        let .Ok(d) = move done.recv_timeout(end - std.perf.now_ns()) else { return .None }
+        if move d is .Space(s) { if move s is .Told(t) { if t.path == path && !t.inside.busy && (!path.is_empty() || !t.clearing.free.is_empty()) { return .Some(move t) } } }
+    }
+    .None
+}
+
+test "the surveyor reads a home folder, answers for a folder in it, and stops when it is told to" {
+    provide { std.sys.Host, blast.mac.settings.Native, Hands, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        put_file("$home/rust/Cargo.toml", 5)?
+        put_file("$home/rust/target/debug/app", 3_000_000)?
+        put_file("$home/work/target/thesis", 2_000_000)?
+        put_file("$home/work/small/a", 5000)?
+        let (jobs, done): (std.sync.Channel<SpaceJob>, std.sync.Channel<Done>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        let to = done.sink()
+        let (first, inside): (Option<SpaceNews>, Option<SpaceNews>) = (.None, .None)
+        scope {
+            let t = fork { serve_space(jobs, to, home, []) }
+            let _ = jobs.try_send(.Open)
+            let _ = jobs.try_send(.Look { path: "", most: 50 })
+            first = told_whole(done, "")
+            let _ = jobs.try_send(.Look { path: "$home/work", most: 50 })
+            inside = told_whole(done, "$home/work")
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert first is .Some(t) && [i.name.clone() for i in t.inside.items] == ["rust", "work"] && t.days[0] == "Today"
+        assert first is .Some(t) && [p.path.clone() for p in t.clearing.all] == ["$home/rust/target"] && t.clearing.free[1] >= 3_000_000
+        assert inside is .Some(t) && [i.name.clone() for i in t.inside.items] == ["target", "small"]
+        std.sync.Sink.release(move to)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
+
+test "nothing moves while a program works in the project, and all of it once that is over" {
+    provide { std.sys.Host, blast.mac.settings.Native, Hands, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let at = std.sys.Fs.resolve(temp.path())?
+        let (home, packages) = ("$at/home", "$at/home/shop/node_modules")
+        put_file("$packages/left/index.js", 5000)?
+        put_file("$home/shop/src/log", 5)?
+        let desk = Desk.new(home, "$at/blast", 0.0)
+        assert desk.bin is .Some(_)
+        let cmd = std.sys.command("/usr/bin/tail")
+        for a in ["-f", "$home/shop/src/log"] { std.sys.arg(mut cmd, a) }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let (said, tries): (Option<str>, u64) = (.None, 0)
+        while said is .None && tries < 100 {
+            std.sys.Clock.sleep(std.time.millis(20))
+            if who_uses(home).who("$home/shop") is .Some(_) { said = match move (try clear_out([packages.clone()], desk)) { .Ok(_) => .Some("moved"), .Err(why) => .Some(why.text) } }
+            tries += 1
+        }
+        std.sys.IoChild.abort(move child)
+        assert said == .Some("tail has “shop” open, so nothing was moved. Quit it first.") && std.sys.Fs.exists("$packages/left/index.js")?
+        let out = clear_out([packages.clone()], desk) catch { Trouble { .. } => blast.mac.trash.Outcome {} }
+        assert out.moved.len() == 1 && !std.sys.Fs.exists(packages)? && std.sys.Fs.exists("${out.moved[0].to}/left/index.js")?
+        // And back again, with everything in it.
+        assert blast.mac.trash.put_back(out.moved).moved.len() == 1 && std.sys.Fs.exists("$packages/left/index.js")?
+        // What a Mac needs does not go, whoever asks.
+        assert (try clear_out([home], desk)) is .Err(why) && why.text.contains("has to stay")
+    }
+}

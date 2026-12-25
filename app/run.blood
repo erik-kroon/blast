@@ -32,6 +32,7 @@ pub linear struct Lanes {
     priv finder: std.sync.Sink<FileJob>
     priv clips: std.sync.Sink<ClipJob>
     priv gauge: std.sync.Sink<ProcJob>
+    priv space: std.sync.Sink<SpaceJob>
     priv extras: std.sync.Sink<ExtraWork>
     /// For the watcher of the clipboard.
     priv rules: std.sync.Sink<ClipRules>
@@ -147,7 +148,7 @@ pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
     let .Some(s) = r.stand else { return false }
     if job is .Do { act, .. } && s.refuse is .None && s.may_do(act) { return false }
     // The person's own files are no test's business.
-    job.reaches_out() || job is .Files(_) | .Remove(_) | .Peek(.File { .. }) | .Openers(_) && s.own is .None
+    job.reaches_out() || job is .Files(_) | .Remove(_) | .Space(_) | .Peek(.File { .. }) | .Openers(_) && s.own is .None
 }
 
 /// Whether a job looks at or changes anything of the person's beyond the lists of apps and blast's own files. In a
@@ -172,7 +173,7 @@ pub fn Job.reaches_out(j: Job) -> bool {
         // These have a clipboard and a history of the test's own: see `Running.own_board`.
         .Clips(_) => false
         // `stands_in_for` lets these through only for a home folder of the test's own.
-        .Files(_) | .Remove(_) | .Peek(_) | .Openers(_) => false
+        .Files(_) | .Remove(_) | .Space(_) | .Peek(_) | .Openers(_) => false
         // These only look at which programs run. Ending one is a `Do`.
         .Procs(_) => false
         // The dictionary is macOS's own, and the word is the test's.
@@ -191,6 +192,7 @@ pub fn Lanes.send(l: Lanes, move job: Job, s: Settings) needs { blast.mac.access
             let _ = l.clips.try_send(move what)
         }
         .Procs(what) => { let _ = l.gauge.try_send(move what) }
+        .Space(what) => { let _ = l.space.try_send(move what) }
         .Extra(what) => { let _ = l.extras.try_send(.Job(move what)) }
         .Settings(.Show(order)) => { let _ = l.room.try_send(order.clone()) }
         .Hook(what) => { let _ = blast.extend.happened(l.hooks, move what) }
@@ -237,12 +239,13 @@ pub fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.finder)
     std.sync.Sink.close(l.clips)
     std.sync.Sink.close(l.gauge)
+    std.sync.Sink.close(l.space)
     std.sync.Sink.close(l.extras)
     std.sync.Sink.close(l.rules)
 }
 
 pub fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, room, hooks, finder, clips, gauge, rules, extras, done } = move l
+    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, room, hooks, finder, clips, gauge, rules, space, extras, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
@@ -257,6 +260,7 @@ pub fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move finder)
     std.sync.Sink.release(move clips)
     std.sync.Sink.release(move gauge)
+    std.sync.Sink.release(move space)
     std.sync.Sink.release(move extras)
     std.sync.Sink.release(move rules)
     std.sync.Channel.release(move done)
@@ -369,7 +373,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let room: std.sync.Channel<blast.mac.settings.Order> = std.sync.Channel.unbounded()
     let hooks: std.sync.Channel<blast.extend.Happened> = std.sync.Channel.new(blast.extend.HOOKS_WAITING)
     let keepers = Keepers.new()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), room: room.sink(), hooks: hooks.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), rules: keepers.rules.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), room: room.sink(), hooks: hooks.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), rules: keepers.rules.sink(), space: keepers.surveys.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }

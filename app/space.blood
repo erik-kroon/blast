@@ -1,0 +1,613 @@
+/// Disk Space: what takes the room, and what can go without harm. A worker, the surveyor, reads the disk while the screen
+/// shows, tells several times a second what it knows by then, and stops when the window goes. For a few minutes it keeps
+/// what it found, and goes on from there.
+///
+/// The order of the rows is made when the person asks: when they come to a folder, and as they type. While nobody has
+/// touched anything the biggest so far come first. After that no row moves: sizes change where they stand, and new rows
+/// come below.
+namespace blast
+
+/// For the surveyor.
+pub enum SpaceJob {
+    /// The screen opened, and closed.
+    Open, Close
+    /// What is in this folder, the `most` biggest. Nothing stands for the first page. It is told again as more is read.
+    Look { path: str, most: u64 }
+    /// What stands beside the row with `key`: a map of the folder at `path`.
+    Map { key: str, path: str }
+    /// These went to the Trash, with what each of them took, or came back from there.
+    Went(Vec<(str, u64)>), Back(Vec<str>)
+    Emptied
+}
+
+pub enum SpaceDone {
+    Told(SpaceNews)
+    /// What came of moving something to the Trash, or why nothing was moved.
+    Moved { key: str, out: Result<blast.mac.trash.Outcome, Trouble> }
+}
+
+/// What the surveyor knows about the folder that shows.
+pub struct SpaceNews {
+    /// As it was asked for.
+    pub path: str
+    pub inside: blast.space.Inside
+    /// Only for the first page.
+    pub clearing: blast.space.Clearing
+    pub trash: u64 = 0
+    /// Whether that is all there is in the Trash.
+    pub trash_known: bool = false
+    /// Folders that macOS keeps closed: how many, and the first of them.
+    pub closed: u64 = 0
+    pub names: Vec<str> = []
+    pub home: str = ""
+    /// When each of the items last changed, as a day.
+    pub days: Vec<str> = []
+}
+
+/// Nothing, for a test that has no home folder of its own.
+pub fn SpaceNews.none(path: str) -> SpaceNews { SpaceNews { path: path.clone(), inside: blast.space.Inside { path: path.clone(), whole: blast.space.Weight {} }, clearing: blast.space.Clearing {} } }
+
+/// Which page shows.
+@derive(Eq)
+priv enum SpaceAt { First, Folder(str), Sort(blast.space.Sort) }
+
+@derive(Eq)
+priv struct SpaceStep { at: SpaceAt, query: str, key: str }
+
+/// What the main thread knows of the disk.
+pub struct Space {
+    priv at: SpaceAt = .First
+    priv steps: Vec<SpaceStep> = []
+    /// The last answer for the folder that shows.
+    priv told: Option<SpaceNews> = .None
+    /// What is ticked, by path, with what comes free or what it takes.
+    priv ticked: Map<str, u64>
+    /// The person has done something since the rows came.
+    priv touched: bool = false
+    priv most: u64 = SPACE_ROWS
+    /// Something went to the Trash from here, so that emptying it is worth a word.
+    priv moved: bool = false
+}
+
+pub fn Space.new() -> Space { Space { ticked: Map.new() } }
+
+priv const SPACE_ROWS: u64 = 200
+
+/// Before the name of a sort, in the key of its row.
+priv const SORT_KEY: str = "~"
+pub const MORE_SPACE: str = "more-space"
+priv const EMPTY_TRASH: str = "cmd:system.empty-trash"
+
+priv const SAFE: str = "Safe to clear"
+priv const BIGGEST: str = "Biggest folders"
+
+// ---- words
+
+/// What a sort is called, and how many of its places are said.
+priv fn sort_words(s: blast.space.Sort) -> (str, Tile) {
+    match s { .Modules => ("node_modules", .Code), .Builds => ("Build files", .Gear), .Caches => ("App caches", .Restart), .Packages => ("Package downloads", .Box), .Installers => ("Old installers", .Eject) }
+}
+
+priv fn spot_title(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// What it is and what happens after it is cleared.
+priv fn sort_says(s: blast.space.Sort) -> str {
+    match s {
+        .Modules => "Packages of projects that nobody touched for a month. The next install in a project brings its own back."
+        .Builds => "What Xcode, Rust and Blood made from your code. The next build makes it again, and takes longer."
+        .Caches => "What apps keep so that they are faster. They make it again as you use them."
+        .Packages => "What npm, pnpm, Homebrew and pip downloaded. They download again what they need."
+        .Installers => "You downloaded them over a month ago. What they installed stays."
+    }
+}
+
+priv fn sort_detail(s: blast.space.Sort, n: u64) -> str {
+    match s {
+        .Modules => if n == 1 { "In 1 resting project" } else { "In $n resting projects" }
+        .Builds => "Xcode, Rust and Blood"
+        .Caches => if n == 1 { "Of 1 app" } else { "Of $n apps" }
+        .Packages => "npm, pnpm, Homebrew, pip"
+        .Installers => if n == 1 { "1 file in Downloads" } else { "$n files in Downloads" }
+    }
+}
+
+priv fn sort_place(s: blast.space.Sort) -> u64 { blast.space.SORTS.find_index({ o => o == s }) ?? 0 }
+
+priv fn sort_key(s: blast.space.Sort) -> str { blast.core.key_of(.Disk, "$SORT_KEY${sort_place(s)}") }
+
+priv fn sort_of(key: str) -> Option<blast.space.Sort> {
+    let id = id_of(key)
+    if !id.starts_with(SORT_KEY) { return .None }
+    let at = std.num.parse_u64(id[SORT_KEY.len()..]) ?? return .None
+    if at < blast.space.SORTS.len() { .Some(blast.space.SORTS[at]) } else { .None }
+}
+
+/// What a place is called on the page of its sort. Every `node_modules` is called that, and a project has a name.
+priv fn spot_name(s: blast.space.Safe) -> str {
+    let name = std.path.file_name(s.path) ?? s.path.clone()
+    match s.sort {
+        .Modules => std.path.file_name(std.path.parent(s.path) ?? "") ?? name
+        .Builds => if name == "target" { std.path.file_name(std.path.parent(s.path) ?? "") ?? name } else if name == "blood" { "Blood’s cache" } else { match (try name.rsplit_once("-")) { .Ok(p) if p.after.len() == 28 => p.before.clone(), _ => name } }
+        .Packages => if name == "_cacache" { "npm" } else if name == "store" { "pnpm" } else { name }
+        .Caches | .Installers => name
+    }
+}
+
+priv fn files_text(n: u64) -> str {
+    if n == 1 { return "1 file" }
+    if n < 1_000_000 { return "${counted_text(n)} files" }
+    let tenths = n / 100_000
+    "${tenths / 10}.${tenths % 10} million files"
+}
+
+priv fn times(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "${counted_text(n)} $many" } }
+
+// ---- the pages
+
+/// The page for `query`, in its order. A folder that is not known yet is asked for, and the rows of before stay until then.
+pub fn Blast.fill_space(mut b: Blast, query: str) -> Page {
+    b.space.touched = false
+    let path = b.space.path()
+    if b.space.told is .Some(t) && t.path == path { return b.space_page(query) }
+    b.jobs.push(.Space(.Look { path, most: b.space.most }))
+    b.awaits = .Some(b.state.turn)
+    let out = b.space_page(query)
+    if b.space.told is .Some(_) { out.sections = [s.clone() for s in b.page.sections] }
+    out
+}
+
+/// What a worker is to look at for the row of a folder or a file. A sort needs nobody: see `beside_disk`.
+pub fn Blast.peek_on_disk(b: Blast, line: Line) -> Option<Job> {
+    let (key, path) = (line.row.key.clone(), id_of(line.row.key))
+    if sort_of(key) is .Some(_) { return .None }
+    let .Some(t) = b.space.told else { return .None }
+    let file = t.inside.items.any({ i => i.path == path && !i.folder }) || t.clearing.all.any({ p => p.path == path && p.sort == .Installers })
+    .Some(if file { .Peek(.File { key, path }) } else { .Space(.Map { key, path }) })
+}
+
+/// The folder that the surveyor is asked about.
+priv fn Space.path(s: Space) -> str { match s.at { .Folder(path) => path.clone(), .First | .Sort(_) => "" } }
+
+pub fn Blast.space_page(b: Blast, query: str) -> Page {
+    let s: view Space = b.space
+    let out = Page { crumb: "Disk Space", hint: "Name or folder", beside: true }
+    match s.at {
+        .Folder(path) => out.crumb = std.path.file_name(path) ?? path.clone()
+        .Sort(k) => out.crumb = sort_words(k).0
+        .First => {}
+    }
+    let .Some(t) = s.told else { out.empty = "Looking at what takes the space…"; return out }
+    if t.path != s.path() { return out }
+    let (sought, lines): (blast.find.Sought, Vec<Line>) = (blast.find.Sought.new(query), [])
+    match s.at {
+        .Sort(k) => {
+            for p in t.clearing.all { if p.sort == k && sought.is_in("${spot_name(p)} ${p.path}") && lines.len() < s.most { lines.push(s.place_line(p, t)) } }
+            let used = t.clearing.used.get_cloned(sort_place(k)) ?? 0
+            let title = "${size_text(t.clearing.free.get_cloned(sort_place(k)) ?? 0)} come free with all of them"
+            if used > 0 { title = "$title. ${times(used, "more is", "more are")} open now" }
+            if !lines.is_empty() { out.sections.push(Section { title, lines: move lines }) }
+        }
+        .First | .Folder(_) => {
+            if s.at == .First {
+                let safe = b.safe_lines(t)
+                let all = t.trash
+                for f in t.clearing.free { all += f }
+                safe.retain { l => sought.is_in("${l.row.title} ${l.row.detail}") }
+                if !safe.is_empty() { out.sections.push(Section { title: "$SAFE${if t.inside.busy { " so far" } else { "" }}, ${size_text(all)}", lines: move safe }) }
+            }
+            for i in 0..t.inside.items.len() { if sought.is_in(t.inside.items[i].name) { lines.push(s.item_line(t.inside.items[i], t.days.get_cloned(i) ?? "", t)) } }
+            if t.inside.left > 0 && query.trim_view().is_empty() { lines.push(choice(MORE_SPACE, times(t.inside.left, "smaller one", "smaller ones"), "${size_text(t.inside.left_bytes)} together", .More, "Show More")) }
+            if !lines.is_empty() { out.sections.push(Section { title: "$BIGGEST${if t.inside.busy { " so far" } else { "" }}", lines: move lines }) }
+            if s.at == .First && t.closed > 0 && sought.is_empty() { out.sections.push(Section { title: "Not looked in", lines: [shut_line(t)] }) }
+        }
+    }
+    // Whoever made room wants to have it, wherever they are.
+    if s.moved && s.at != .First && sought.is_empty() { out.sections.push(Section { title: "In the Trash", lines: [b.trash_line(t)] }) }
+    out.empty = if !query.trim_view().is_empty() { "Nothing here is called “$query”" } else if t.inside.busy { "Looking at what takes the space…" } else if t.inside.shut is .Some(.Private) { "macOS doesn’t let blast look in this folder" } else if t.inside.shut is .Some(_) { "This folder isn’t there any more" } else { "Nothing in here" }
+    if !s.ticked.is_empty() { out.count = s.ticked_text(t) }
+    out
+}
+
+/// A row for each sort that has something, and one for the Trash.
+priv fn Blast.safe_lines(b: Blast, t: SpaceNews) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for k in blast.space.SORTS {
+        let (free, n): (u64, u64) = (t.clearing.free.get_cloned(sort_place(k)) ?? 0, 0)
+        for p in t.clearing.all { if p.sort == k { n += 1 } }
+        if n == 0 || free < 1_000_000 { continue }
+        let (title, tile) = sort_words(k)
+        let row = blast.core.Row { kind: .Disk, key: sort_key(k), title: title.clone(), detail: sort_detail(k, n), side: size_text(free) }
+        out.push(Line { row, art: .Drawn(tile.icon()), learned: false, tick: b.space.tick_of(sort_key(k), t), called: [(blast.core.Verb.Open, "See Them")] })
+    }
+    // One that is known to be empty is nothing to clear.
+    if t.trash > 0 || !t.trash_known && !t.inside.busy { out.push(b.trash_line(t)) }
+    out
+}
+
+/// blast's own command empties it, and asks first.
+priv fn Blast.trash_line(b: Blast, t: SpaceNews) -> Line {
+    let l = b.line_for(EMPTY_TRASH)
+    let row = blast.core.Row { title: "Trash", detail: if b.space.moved { "Empty it to free space" } else { "What you threw away" }, side: if t.trash > 0 { size_text(t.trash) } else { "" }, ..l.row }
+    let more: str = if t.trash_known { "" } else { " macOS doesn’t let blast see all that is in it." }
+    Line { row, keys: false, learned: false, tick: .None, called: [(blast.core.Verb.Run, "Empty Trash")], note: "What is in the Trash still takes its space. Emptying it deletes that for good.$more", ..l }
+}
+
+/// A place that can go, on the page of its sort.
+priv fn Space.place_line(s: Space, p: blast.space.Safe, t: SpaceNews) -> Line {
+    let key = blast.core.key_of(.Disk, p.path)
+    let folder = p.sort != .Installers
+    let row = blast.core.Row { kind: .Disk, key: key.clone(), title: spot_name(p), detail: from_home(std.path.parent(p.path) ?? "/", t.home), side: size_text(p.free) }
+    Line { row, art: .Of(icon_place(p.path, folder)), learned: false, tick: s.tick_of(key, t) }
+}
+
+/// A folder or a file, wherever it is.
+priv fn Space.item_line(s: Space, i: blast.space.Item, day: str, t: SpaceNews) -> Line {
+    let key = blast.core.key_of(.Disk, i.path)
+    let (detail, side): (str, str) = match i.weight { .Some(w) => (if day.is_empty() { "" } else { "Changed ${in_a_sentence(day)}" }, size_text(w.bytes)), .None => ("macOS keeps it closed", "") }
+    Line { row: blast.core.Row { kind: .Disk, key: key.clone(), title: i.name.clone(), detail, side }, art: .Of(icon_place(i.path, i.folder)), learned: false, tick: s.tick_of(key, t) }
+}
+
+priv fn in_a_sentence(day: str) -> str { if day == "Today" || day == "Yesterday" { day.lower() } else { day.clone() } }
+
+/// The row that says which folders macOS kept closed.
+priv fn shut_line(t: SpaceNews) -> Line {
+    let names = [from_home(n, t.home) for n in t.names[..std.num.min(t.names.len(), 6)]]
+    let more: str = if t.closed > names.len() { " and ${counted_text(t.closed - names.len())} more" } else { "" }
+    Line {
+        note: "blast may not look into ${std.text.join(names, ", ")}$more, so what they take isn’t counted. Give blast Full Disk Access to see it."
+        ..choice(CLOSED_FOLDERS, times(t.closed, "folder", "folders"), "blast may not look into them", .Lock, "Open Settings")
+    }
+}
+
+// ---- ticks
+
+/// The places that the row with `key` stands for.
+priv fn places_of(key: str, t: SpaceNews) -> Vec<str> { match sort_of(key) { .Some(k) => [p.path.clone() for p in t.clearing.all if p.sort == k], .None => [id_of(key)] } }
+
+/// The box of a row, once something is ticked. Until then there are none, and the rows have all the room.
+priv fn Space.tick_of(s: Space, key: str, t: SpaceNews) -> Option<blast.mac.panel.Tick> {
+    if s.ticked.is_empty() { return .None }
+    let all = places_of(key, t)
+    if !all.all({ p => blast.space.may_go(p, t.home) }) { return .Some(.Locked) }
+    .Some(if !all.is_empty() && all.all({ p => s.ticked.contains(p) }) { .On } else { .Off })
+}
+
+/// What is ticked, less what goes along in something else that is.
+priv fn Space.going(s: Space) -> Vec<str> {
+    let all = s.ticked.keys_view()
+    [p.clone() for p in all if !all.any({ o => o != p && blast.space.is_in(p, o) })]
+}
+
+/// What comes free with `paths`. All places of a sort give more than each of them alone, where they share their files.
+priv fn Space.weight_of(s: Space, paths: [str], t: SpaceNews) -> u64 {
+    let (sum, left): (u64, Vec<str>) = (0, [p.clone() for p in paths])
+    for k in blast.space.SORTS {
+        let all = [p.path.clone() for p in t.clearing.all if p.sort == k]
+        if all.is_empty() || !all.all({ p => left.contains(p) }) { continue }
+        sum += t.clearing.free.get_cloned(sort_place(k)) ?? 0
+        left.retain { p => !all.contains(p) }
+    }
+    for p in left { sum += s.ticked.lookup(p) ?? t.size_at(p) }
+    sum
+}
+
+priv fn SpaceNews.size_at(t: SpaceNews, path: str) -> u64 {
+    for p in t.clearing.all { if p.path == path { return p.free } }
+    for i in t.inside.items { if i.path == path { return match i.weight { .Some(w) => w.bytes, .None => 0 } } }
+    0
+}
+
+priv fn Space.ticked_text(s: Space, t: SpaceNews) -> str { let all = s.going(); "${counted_text(all.len())} ticked, ${size_text(s.weight_of(all, t))}" }
+
+/// What ⌘⌫ moves for `key`: all that is ticked, or else that row.
+priv fn Space.meant(s: Space, key: str, t: SpaceNews) -> Vec<str> { if s.ticked.is_empty() { places_of(key, t) } else { s.going() } }
+
+// ---- what a row can do
+
+/// The verbs for `line`, with their names here.
+pub fn Blast.verbs_on_disk(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> {
+    let (key, sort) = (line.row.key.clone(), sort_of(line.row.key))
+    let .Some(t) = b.space.told else { return [] }
+    let path = id_of(key)
+    let folder = line.art == Art.Of(FOLDER_ICON) && !blast.space.is_package(path)
+    let goes = places_of(key, t).all({ p => blast.space.may_go(p, t.home) })
+    let out: Vec<(blast.core.Verb, str)> = []
+    for verb in b.settings.ways.verbs(.Disk) {
+        match verb {
+            .Open => if sort is .Some(_) { out.push((verb, "See Them")) } else if folder { out.push((verb, "Go In")) } else { out.push((.Reveal, "")) }
+            .Trash => if !b.space.ticked.is_empty() { out.push((verb, "Move ${counted_text(b.space.going().len())} to Trash")) } else if goes { out.push((verb, "")) }
+            // Once there are boxes, one that is locked says why.
+            .Tick => if goes || !b.space.ticked.is_empty() { out.push((verb, if b.space.tick_of(key, t) == .Some(.On) { "Untick" } else { "" })) }
+            // Whoever ticks all of a folder means the folder.
+            .TickAll => if b.space.at is .Sort(_) { out.push((verb, if b.page.rows().all({ r => b.space.tick_of(r.key, t) == .Some(.On) }) { "Untick All" } else { "" })) }
+            .Reveal => if sort is .None && folder { out.push((verb, "")) }
+            _ => if sort is .None { out.push((verb, "")) }
+        }
+    }
+    out
+}
+
+pub fn Blast.do_disk(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let (key, path) = (line.row.key.clone(), id_of(line.row.key))
+    match verb {
+        .Open => b.go_in(key)
+        .Reveal => b.start(.Reveal(path), verb, line)
+        .CopyPath => b.start(.Copy(path), verb, line)
+        .QuickLook => b.start_here(.QuickLook(path), verb, line)
+        .Tick | .TickAll => {
+            let .Some(t) = std.mem.take(mut b.space.told) else { return }
+            let keys: Vec<str> = if verb == .Tick { [key] } else { [r.key.clone() for r in b.page.rows() if r.kind == .Disk] }
+            let all: Vec<str> = []
+            for k in keys { for p in places_of(k, t) { if blast.space.may_go(p, t.home) && !all.contains(p) { all.push(p.clone()) } } }
+            let on = !all.all({ p => b.space.ticked.contains(p) })
+            for p in all { if on { b.space.ticked.insert(p.clone(), t.size_at(p)) } else { let _ = b.space.ticked.remove(p) } }
+            if all.is_empty() { b.said = "This one has to stay where it is" }
+            b.space.told = .Some(move t)
+            b.renew_space()
+        }
+        _ => {
+            let paths: Vec<str> = match b.space.told { .Some(t) => b.space.meant(key, t), .None => [] }
+            if paths.is_empty() { return }
+            b.start_here(.Clear(paths), verb, line)
+            b.said = "Moving…"
+        }
+    }
+}
+
+/// What to ask before that.
+pub fn Blast.ask_disk(b: Blast, key: str) -> str {
+    let .Some(t) = b.space.told else { return "" }
+    let paths = b.space.meant(key, t)
+    let size = size_text(b.space.weight_of(paths, t))
+    let what: str = match sort_of(key) {
+        .Some(k) if b.space.ticked.is_empty() => "${sort_words(k).0} from ${times(paths.len(), "place", "places")} ($size)"
+        _ => "${some_of(paths)} ($size) in ${from_home(around(paths), t.home)}"
+    }
+    "Move $what to the Trash? The space comes back once you empty it."
+}
+
+/// `“shop”`, `3 “node_modules”` or `3 things`.
+priv fn some_of(paths: [str]) -> str {
+    let name = spot_title(paths[0])
+    if paths.len() == 1 { "“$name”" } else if paths.all({ p => spot_title(p) == name }) { "${counted_text(paths.len())} “$name”" } else { "${counted_text(paths.len())} things" }
+}
+
+/// The nearest folder that all of `paths` are in.
+priv fn around(paths: [str]) -> str {
+    let out = std.path.parent(paths[0]) ?? "/"
+    while !paths.all({ p => out == "/" || blast.space.is_in(p, out) }) { out = std.path.parent(out) ?? "/" }
+    out
+}
+
+// ---- in and out
+
+priv fn Blast.go_in(mut b: Blast, key: str) {
+    let to: SpaceAt = match sort_of(key) { .Some(k) => .Sort(k), .None => .Folder(id_of(key)) }
+    b.space.steps.push(SpaceStep { at: b.space.at.clone(), query: b.query_now() ?? "", key: key.clone() })
+    b.space.at = move to
+    b.space.most = SPACE_ROWS
+    b.apply(.Typed { text: "" })
+}
+
+/// Escape with nothing typed: out of the folder, back to its row.
+pub fn Blast.step_back_disk(mut b: Blast) -> bool {
+    let from = b.space.steps.pop() ?? return false
+    b.space.at = from.at.clone()
+    b.space.most = SPACE_ROWS
+    b.back_to = .Some(from.key.clone())
+    b.apply(.Typed { text: from.query.clone() })
+    // The rows were here already.
+    if b.awaits is .None { b.back_to = .None; b.pick(from.key) }
+    true
+}
+
+pub fn Blast.show_more_space(mut b: Blast) {
+    b.space.most *= 5
+    b.jobs.push(.Space(.Look { path: b.space.path(), most: b.space.most }))
+}
+
+/// Notes that the person did something. From then on no row moves by itself.
+pub fn Blast.touch_space(mut b: Blast, input: blast.mac.panel.Input) { if input is .Key(_) | .Click { .. } | .RightClick(_) | .Chord(_) | .Scrolled(_) { b.space.touched = true } }
+
+pub fn Blast.land_space(mut b: Blast, move done: SpaceDone) {
+    match move done {
+        .Told(t) => {
+            if !b.on(.Disk) || t.path != b.space.path() { return }
+            let busy = t.inside.busy
+            b.space.told = .Some(move t)
+            if b.awaits is .Some(_) { b.answered() } else { b.renew_space() }
+            // The map grows with what is read.
+            if busy { b.doubt_peek(); b.want_peek() }
+        }
+        .Moved { key, out } => match move out {
+            .Ok(out) => {
+                if !out.moved.is_empty() { b.space_went([m.from.clone() for m in out.moved]) }
+                b.land_binned(key, out)
+                if out.moved.is_empty() { return }
+                if b.binned is .Some(bin) { b.binned = .Some(Bin { what: some_of([m.from.clone() for m in out.moved]), ..bin.clone() }) }
+                // Return is still under the finger that said yes, and must not come to rest on what empties the Trash.
+                if b.state.phase is .Shown { picked, .. } && picked > 0 && b.picked() is .Some(l) && l.row.key == EMPTY_TRASH { b.apply(.Move { by: -1 }) }
+                if out.kept.is_empty() && b.is_open() { b.said = "Empty the Trash to free the space. ⌘Z puts it back" }
+            }
+            .Err(why) => { b.said = ""; let doing = b.done_with(key); b.tell(why, doing) }
+        }
+    }
+}
+
+/// Takes what went to the Trash off the rows, before the surveyor has heard of it.
+priv fn Blast.space_went(mut b: Blast, paths: [str]) {
+    b.space.ticked = Map.new()
+    b.space.moved = true
+    let .Some(t) = std.mem.take(mut b.space.told) else { return }
+    b.jobs.push(.Space(.Went([(p.clone(), t.size_at(p)) for p in paths])))
+    t.trash += b.space.weight_of(paths, t)
+    t.days = [t.days.get_cloned(i) ?? "" for i in 0..t.inside.items.len() if !paths.any({ p => p == t.inside.items[i].path })]
+    t.inside.items.retain { i => !paths.any({ p => p == i.path }) }
+    t.clearing.all.retain { p => !paths.any({ g => blast.space.is_in(p.path, g) }) }
+    b.space.told = .Some(move t)
+}
+
+/// Shows what is known now. While nobody has touched the list it is in order. Then every row stays where it is.
+priv fn Blast.renew_space(mut b: Blast) {
+    let fresh = b.space_page(b.query_now() ?? "")
+    if b.space.touched && b.page.len() > 0 {
+        let titles = [s.title.clone() for s in fresh.sections]
+        b.page.add(move fresh)
+        // The headings say how much there is by now.
+        for s in mut b.page.sections { for t in titles { if heading_of(t) == heading_of(s.title) { s.title = t.clone() } } }
+        if b.space.at is .Sort(_) && !titles.is_empty() && !b.page.sections.is_empty() { b.page.sections[0].title = titles[0].clone() }
+    } else {
+        b.page = move fresh
+        b.state.answered = false
+    }
+    let count: str = match b.space.told { .Some(t) if !b.space.ticked.is_empty() => b.space.ticked_text(t), _ => "" }
+    b.page.count = count
+    let turn = b.state.turn
+    b.show_rows(turn)
+}
+
+/// What a heading is about, without the numbers in it.
+priv fn heading_of(title: str) -> str { if title.starts_with(SAFE) { SAFE } else if title.starts_with(BIGGEST) { BIGGEST } else { title.clone() } }
+
+/// Tells the surveyor what came back from the Trash, and what is gone for good.
+pub fn Blast.space_back(mut b: Blast, paths: [str]) { if b.on(.Disk) { b.jobs.push(.Space(.Back(paths.to_vec()))) } }
+
+pub fn Blast.space_emptied(mut b: Blast) {
+    if !b.on(.Disk) { return }
+    b.space.moved = false
+    b.binned = .None
+    b.jobs.push(.Space(.Emptied))
+}
+
+// ---- beside the list
+
+/// What stands beside a sort. Everything it says is here already.
+pub fn Blast.beside_disk(b: Blast, line: Line) -> blast.mac.panel.Preview {
+    let .Some(k) = sort_of(line.row.key) else { return b.peek.seen.preview.clone() }
+    let .Some(t) = b.space.told else { return blast.mac.panel.Preview {} }
+    let (parts, n, full): (Vec<blast.mac.panel.Plot>, u64, u64) = ([], 0, 0)
+    for p in t.clearing.all {
+        if p.sort != k { continue }
+        n += 1
+        full += p.full
+        if parts.len() < MAP_PARTS { parts.push(blast.mac.panel.Plot { title: spot_name(p), side: size_text(p.free), weight: std.num.max(p.free, 1).to_f64() }) }
+    }
+    let free = t.clearing.free.get_cloned(sort_place(k)) ?? 0
+    let facts: Vec<blast.mac.panel.Fact> = []
+    if is_shared(free, full) { facts.push(blast.mac.panel.Fact { name: "In Finder", value: "${size_text(full)}, as it counts copies whole" }) }
+    let used = t.clearing.used.get_cloned(sort_place(k)) ?? 0
+    if used > 0 { facts.push(blast.mac.panel.Fact { name: "Open now, so left out", value: "$used" }) }
+    blast.mac.panel.Preview { body: .Map { size: size_text(free), note: times(n, "place", "places"), parts, say: sort_says(k) }, facts }
+}
+
+/// Whether Finder shows so much more that somebody would wonder.
+priv fn is_shared(bytes: u64, full: u64) -> bool { full > 10_000_000 && full / 5 * 4 > bytes }
+
+/// So many parts a map has, and one more for the rest.
+priv const MAP_PARTS: u64 = 14
+
+// ---- the surveyor
+
+/// How long it reads before it tells what it knows.
+priv const BEAT_NS: u64 = 300_000_000
+/// How long it keeps what it found once the window has gone: five minutes.
+priv const KEEP_NS: u64 = 300_000_000_000
+
+/// Reads the disk while the screen shows, and answers about it, until its lane closes. `others` are looked at beside the
+/// home folder.
+pub fn serve_space(jobs: std.sync.Channel<SpaceJob>, done: std.sync.Sink<Done>, home: str, others: Vec<str>) needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (looker, open, path, most): (Option<blast.space.Looker>, bool, str, u64) = (.None, false, "", SPACE_ROWS)
+    // Who has what open is asked once at every visit, after the first rows are there.
+    let asked = false
+    loop {
+        let busy = open && looker is .Some(l) && (!l.is_done() || !asked)
+        let job: Option<SpaceJob> = if busy { (move jobs.try_recv()).ok() } else if looker is .Some(_) && !open {
+            match move jobs.recv_timeout(KEEP_NS) { .Ok(j) => .Some(move j), .Err(_) => { looker = .None; let _ = std.mem.trim_heap(); .None } }
+        } else { try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => return } }
+        if job is .None && jobs.is_closed() { return }
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        if job is .Some(.Close) { open = false; continue }
+        if job is .Some(.Open) {
+            open = true
+            asked = false
+            path = ""
+            most = SPACE_ROWS
+            if looker is .None { looker = .Some(blast.space.Looker.new(blast.space.Survey.new(home, others, blast.remove.has_full_access(home), (std.time.wall_ns() / 1_000_000_000).to_u32()))) }
+            continue
+        }
+        let .Some(l) = std.mem.take(mut looker) else { continue }
+        // What somebody asked is always answered. Of a beat nobody hears when they have asked something else meanwhile.
+        let beat = job is .None
+        match move job {
+            .Some(.Look { path: wanted, most: many }) => { path = move wanted; most = many }
+            .Some(.Map { key, path: at }) => {
+                hand_back(done, .Peeked(map_of(mut l, key, at, home)))
+                looker = .Some(move l)
+                continue
+            }
+            .Some(.Went(paths)) => for (p, bytes) in paths { l.survey.went(p, .Some(blast.space.Weight { bytes, full: bytes, files: 1 })) }
+            .Some(.Back(paths)) => for p in paths { l.survey.came_back(p) }
+            .Some(.Emptied) => l.survey.emptied()
+            .Some(.Open | .Close) => {}
+            .None => if jobs.len() == 0 {
+                if !asked && l.survey.whole().files > 0 { l.survey.uses = who_uses(home); asked = true } else { l.work(std.perf.now_ns() + BEAT_NS, jobs) }
+                // A home folder with nothing in it has nothing open either.
+                if l.is_done() && l.survey.whole().files == 0 { asked = true }
+            }
+        }
+        if open && (!beat || jobs.len() == 0) { hand_back(done, .Space(.Told(tell_of(mut l, path, most, asked)))) }
+        looker = .Some(move l)
+    }
+}
+
+/// Every place that a program has open, and those that an app needs as long as it runs.
+priv fn who_uses(home: str) -> blast.space.Uses needs { blast.space.Programs, blast.mac.apps.Machine } {
+    let folders: Vec<blast.space.Use> = []
+    for r in blast.mac.apps.running() {
+        folders.push(blast.space.Use { path: "$home/Library/Caches/${r.name}", who: r.name.clone() })
+        if r.id is .Some(id) { folders.push(blast.space.Use { path: "$home/Library/Caches/$id", who: r.name.clone() }) }
+        if r.id == .Some("com.apple.dt.Xcode") { folders.push(blast.space.Use { path: "$home/Library/Developer/Xcode/DerivedData", who: r.name.clone() }) }
+    }
+    blast.space.Uses.of(blast.space.uses_in(home), folders)
+}
+
+/// What the first page or a folder shows. What can go waits until it is known who has what open.
+priv fn tell_of(mut l: blast.space.Looker, path: str, most: u64, asked: bool) -> SpaceNews needs { blast.space.Disk, std.os.Libc, std.sys.Clock } {
+    let home = l.survey.home.clone()
+    let (closed, names) = l.survey.closed()
+    let (trash, known) = l.survey.trash()
+    let (inside, today) = (l.inside(if path.is_empty() { home } else { path }, most, true), Today.now())
+    let days: Vec<str> = [match i.weight { .Some(w) if w.time > 0 => today.day(w.time.to_i64() * 1_000_000_000), _ => "" } for i in inside.items]
+    SpaceNews { path: path.clone(), inside, clearing: if path.is_empty() && asked { l.survey.clearing() } else { blast.space.Clearing {} }, trash, trash_known: known, closed, names, home, days }
+}
+
+/// What stands beside a folder or a file.
+priv fn map_of(mut l: blast.space.Looker, key: str, path: str, home: str) -> Peeked needs { blast.space.Disk, std.os.Libc, std.sys.Clock } {
+    let (i, name, today) = (l.inside(path, MAP_PARTS, false), std.path.file_name(path) ?? path.clone(), Today.now())
+    let (parts, free, n): (Vec<blast.mac.panel.Plot>, u64, u64) = ([], 0, 0)
+    for x in i.items { if x.weight is .Some(w) && w.bytes > 0 { parts.push(blast.mac.panel.Plot { title: x.name.clone(), side: size_text(w.bytes), weight: w.bytes.to_f64() }) } }
+    if i.left_bytes > 0 { parts.push(blast.mac.panel.Plot { title: "", side: "", weight: i.left_bytes.to_f64() }) }
+    for p in l.survey.clearing().all { if blast.space.is_in(p.path, path) { free += p.free; n += 1 } }
+    let facts: Vec<blast.mac.panel.Fact> = [blast.mac.panel.Fact { name: "Where", value: from_home(std.path.parent(path) ?? "/", home) }]
+    if i.whole.time > 0 { facts.push(blast.mac.panel.Fact { name: "Changed", value: today.moment(i.whole.time.to_i64() * 1_000_000_000) }) }
+    if is_shared(i.whole.bytes, i.whole.full) { facts.push(blast.mac.panel.Fact { name: "In Finder", value: "${size_text(i.whole.full)}, as it counts copies whole" }) }
+    if n > 0 && !(n == 1 && free == i.whole.bytes) { facts.push(blast.mac.panel.Fact { name: "Safe to clear in here", value: size_text(free) }) }
+    Peeked { key: key.clone(), preview: blast.mac.panel.Preview { body: .Map { size: size_text(i.whole.bytes), note: "$name, ${files_text(i.whole.files)}", parts, say: "" }, facts } }
+}
+
+/// Moves `paths` to the Trash, unless a program has one of them open: then nothing moves.
+pub fn clear_out(paths: [str], desk: Desk) -> blast.mac.trash.Outcome needs { Hands, blast.mac.base.Cf, std.sys.Fs } fails { Trouble } {
+    let uses = who_uses(desk.home)
+    for p in paths {
+        // The packages and the build files of a project are needed by whoever works in it.
+        let name = std.path.file_name(p) ?? ""
+        let around: str = if name is "node_modules" | "target" { std.path.parent(p) ?? p.clone() } else { p.clone() }
+        if uses.who(around) is .Some(who) { fail Trouble { text: "$who has “${std.path.file_name(around) ?? around}” open, so nothing was moved. Quit it first." } }
+        if !blast.space.may_go(p, desk.home) { fail Trouble { text: "“$name” has to stay where it is, so nothing was moved." } }
+    }
+    let .Some(bin) = desk.bin else { return blast.mac.trash.trash(paths) }
+    let out = blast.mac.trash.Outcome {}
+    for p in paths { try { out.moved.push(blast.mac.trash.Moved { from: p.clone(), to: put_in_bin(bin, p)? }) } catch { Trouble { text, .. } => out.kept.push(blast.mac.trash.Kept { path: p.clone(), name: spot_title(p), why: text }) } }
+    out
+}
