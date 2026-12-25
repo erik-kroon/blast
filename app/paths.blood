@@ -1,0 +1,95 @@
+/// Folders and files by their place. Those that every Mac has are rows of the main list under their names, such as
+/// Downloads. A path that someone types goes on in file search, where the finder lists the folder it leads to. The index
+/// is not asked, as it does not have all of the disk, and may not even be there yet.
+namespace blast
+
+// ---- by their names
+
+pub fn Blast.put_folders(mut b: Blast) {
+    let entries: Vec<blast.find.Entry> = []
+    for f in b.folders {
+        let e = b.entry(blast.core.key_of(.File, f.path), f.name, "${f.english} ${f.words}")
+        // The English name is as good as the other one.
+        if e.alias is .None && !e.title.is_empty() && !f.english.is_empty() { e.alias = .Some(f.english.clone()) }
+        entries.push(e)
+    }
+    b.find.put(.File, move entries)
+}
+
+pub fn Blast.folder_line(b: Blast, f: blast.mac.apps.Folder) -> Line {
+    let inside = f.path != b.config.home && f.path != "/Applications"
+    Line { row: blast.core.Row { kind: .File, key: blast.core.key_of(.File, f.path), title: f.name.clone(), detail: if inside { "~" } else { "" }, side: "Folder" }, art: .Of(FOLDER_ICON) }
+}
+
+// ---- by a path
+
+/// Goes on in file search once the text is a path, and comes back when it no longer is one. True when it did.
+pub fn Blast.follow_path(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    let .Shown { screen, query, menu: .None, .. } = b.state.phase.clone() else { return false }
+    let back = screen == .Files && b.files.by_path && b.files.last() is .None
+    if back && input is .Key(.Escape) { b.said = ""; b.apply(.Go { screen: .Search }); return true }
+    let .Typed(text) = input else { return false }
+    if text == query { return false }
+    if back && !is_path(text) {
+        b.said = ""
+        b.apply(.Go { screen: .Search })
+        b.apply(.Typed { text: text.clone() })
+        return true
+    }
+    let plain = screen == .Search && b.layer() is .None && b.shelf is .None && b.moving is .None
+    if !plain || !is_path(text) { return false }
+    b.said = ""
+    b.apply(.Go { screen: .Files })
+    b.files.by_path = true
+    b.apply(.Typed { text: text.clone() })
+    true
+}
+
+/// Tab in file search: the rest of the picked name, and into it when it is a folder.
+pub fn Blast.complete_path(mut b: Blast) -> bool {
+    if !b.on(.Files) || b.files.last() is .Some(_) { return false }
+    let .Some(line) = b.picked() else { return false }
+    let folder = line.art == Art.Of(FOLDER_ICON)
+    let typed = b.query_now() ?? ""
+    if line.row.kind != .File || !folder && !is_path(typed) { return false }
+    let path = id_of(line.row.key)
+    // As the person writes it: from the home folder, or from the top of the disk.
+    let text: str = if typed.starts_with("/") { path } else { from_home(path, b.config.home) }
+    if folder && !text.ends_with("/") { text.push("/") }
+    if text != typed { b.apply(.Typed { text }) }
+    true
+}
+
+/// What the finder answers for a path: the folder itself when no name is begun in it, and then what is in there, first
+/// what begins with the letters typed.
+pub fn list_path(ask: FileAsk, home: str, today: Today) -> FileDone needs { std.sys.Fs, std.sys.Clock } {
+    let (folder, part) = split_path(ask.query)
+    let at = blast.extend.at_home(folder, home)
+    let entries = try { std.sys.Fs.list(at)? } catch {
+        std.sys.IoError { kind, .. } => return .Found { turn: ask.turn, lines: [], more: false, why: if kind is .Denied { "macOS doesn’t let blast look in $folder" } else { "There is no folder $folder" } }
+    }
+    let found: Vec<(u32, str)> = []
+    let low = part.lower()
+    for e in entries {
+        // Hidden files are for whoever asks for them.
+        if e.name.starts_with(".") && !part.starts_with(".") { continue }
+        let name = e.name.lower()
+        let fits: u32 = if name == low { 0 } else if name.starts_with(low) { 1 } else if name.contains(low) { 2 } else { continue }
+        found.push((fits, e.name.clone()))
+    }
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.lower().cmp(b.1.lower()) } }
+    let lines: Vec<Line> = []
+    if part.is_empty() { lines.push(place_line(if at.len() > 1 { at[..at.len() - 1].clone() } else { at.clone() }, home, today, true)) }
+    let most = std.num.min(found.len(), ask.most)
+    for f in found.slice(0, most) { lines.push(place_line("$at${f.1}", home, today, false)) }
+    .Found { turn: ask.turn, lines: move lines, more: found.len() > most }
+}
+
+priv fn place_line(path: str, home: str, today: Today, whole: bool) -> Line needs { std.sys.Fs, std.sys.Clock } {
+    let stat = (try std.sys.Fs.stat(path)).ok()
+    let folder = whole || stat is .Some(s) && s.kind is .Dir
+    let title = if path == home { "Home" } else { std.path.file_name(path) ?? path.clone() }
+    let up = std.path.parent(path) ?? ""
+    let row = blast.core.Row { kind: .File, key: blast.core.key_of(.File, path), title, detail: if whole { "This folder" } else { from_home(up, home) }, side: match stat { .Some(s) => today.day(s.modified.ns), .None => "" } }
+    Line { row, art: .Of(icon_place(path, folder)), learned: false }
+}

@@ -1,0 +1,146 @@
+/// What the typed text can mean besides the name of something: a sum, an address, a path, a word and what it is about.
+///
+/// `meanings` reads the text once, for every key. It knows nothing of this Mac, so a meaning may still come to nothing:
+/// no app that runs is called that, or the calculator sees no sum. `Blast.guess` finds that out and makes the rows. What
+/// has a name of its own, such as a folder or a page of Settings, is no guess: the index finds it by that name.
+///
+/// To add one: a meaning here, what it is read from in `meanings`, and its rows in `Blast.guess`, where the compiler asks.
+namespace blast
+
+@derive(Eq)
+pub enum Meaning {
+    /// `> ls`: a command for the shell, and nothing else.
+    Shell
+    /// `~/Doc`, `/usr/local`: file search goes on there, see `Blast.follow_path`.
+    Path
+    /// `g blood language`: perhaps the first word is what the person types for something that takes text.
+    Called { word: str, text: str }
+    /// Perhaps a sum, an amount or a question about dates. The calculator knows.
+    Sum
+    /// `note buy milk`
+    Note(str)
+    /// `quit safari`, `force quit safari`. Without a name it is still being typed.
+    Quit { name: str, force: bool }
+    /// `hide safari`
+    Hide(str)
+    /// `:3000`, `port 3000`
+    Port(str)
+    /// `define word`
+    Define(str)
+    /// What the browser opens for `github.com` or `localhost:3000`.
+    Address(str)
+    /// `wiki blood`: a search on the site at this place in `SITES`.
+    Site { at: u64, text: str }
+}
+
+/// A meaning, and whether the text can hardly mean anything else. Such a one comes before what was found by name, and
+/// one that is only possible comes after it.
+@derive(Eq)
+pub struct Reading { pub means: Meaning, pub sure: bool }
+
+/// Sites to search by a word before the text, for whoever has no quicklink with that word: the words, the name, and where
+/// the text goes. The first `ENGINES` search the whole web.
+pub const SITES: [(str, str, str); 8] = [
+    ("google", "Google", "https://www.google.com/search?q={query}"), ("duckduckgo ddg", "DuckDuckGo", "https://duckduckgo.com/?q={query}"), ("bing", "Bing", "https://www.bing.com/search?q={query}")
+    ("kagi", "Kagi", "https://kagi.com/search?q={query}"), ("ecosia", "Ecosia", "https://www.ecosia.org/search?q={query}")
+    ("yt youtube", "YouTube", "https://www.youtube.com/results?search_query={query}"), ("gh github", "GitHub", "https://github.com/search?q={query}")
+    ("wiki wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search={query}")
+]
+pub const ENGINES: u64 = 5
+
+/// What `query` can mean, best first. The calculator and the keywords are the person's or this Mac's, so those two are
+/// named for every text that could be one.
+pub fn meanings(query: str) -> Vec<Reading> {
+    if query.starts_with(">") { return [certain(.Shell)] }
+    if is_path(query) { return [certain(.Path)] }
+    let out: Vec<Reading> = []
+    // The space behind a word says that something comes after it.
+    let (word, rest) = blast.extend.after_keyword(query)
+    let about = !rest.is_empty()
+    if about { out.push(certain(.Called { word: word.clone(), text: rest.clone() })) }
+    out.push(certain(.Sum))
+    let text = query.trim()
+    if about || query.ends_with(" ") {
+        match word {
+            "note" => if about { out.push(certain(.Note(rest.clone()))) }
+            "define" => if about { out.push(certain(.Define(rest.clone()))) }
+            "quit" => out.push(possible(.Quit { name: rest.clone(), force: false }))
+            "force" => {
+                let (next, name) = blast.extend.after_keyword(rest)
+                if next == "quit" { out.push(possible(.Quit { name, force: true })) }
+            }
+            "hide" => out.push(possible(.Hide(rest.clone())))
+            "port" => if is_port(rest) { out.push(certain(.Port(rest.clone()))) }
+            _ => {}
+        }
+    }
+    if text.len() > 1 && text.starts_with(":") && is_port(text[1..]) { out.push(certain(.Port(text[1..].clone()))) }
+    if address_in(text) is .Some(r) { out.push(r.clone()) }
+    if about && SITES.find_index({ s => s.0.split(" ").contains(word) }) is .Some(at) { out.push(possible(.Site { at, text: rest })) }
+    out
+}
+
+priv fn certain(move means: Meaning) -> Reading { Reading { means: move means, sure: true } }
+priv fn possible(move means: Meaning) -> Reading { Reading { means: move means, sure: false } }
+
+/// Whether `text` begins as a path does: at the home folder or at the top of the disk.
+pub fn is_path(text: str) -> bool {
+    if text.starts_with("~") { return text.len() == 1 || text.byte(1) == '/' }
+    text.starts_with("/") && (text.len() == 1 || !(text.byte(1) is '/' | ' '))
+}
+
+/// The folder of a path, up to its last slash, and what is typed of a name in it: `~/` and `Doc`.
+pub fn split_path(path: str) -> (str, str) {
+    if path == "~" { return ("~/", "") }
+    let cut = std.bytes.rfind_byte(path, '/') ?? 0
+    (path[..cut + 1].clone(), path[cut + 1..].clone())
+}
+
+priv fn is_port(text: str) -> bool {
+    let digits: [u8] = text
+    !digits.is_empty() && digits.len() <= 5 && digits.all({ d => d >= '0' && d <= '9' })
+}
+
+// ---- addresses
+
+/// Every country's ending, and the others that many sites have.
+priv const COUNTRIES: str = " ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs bt bw by bz ca cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb li lk lr ls lt lu lv ly ma mc me mg mh ml mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pn pr pt pw qa re ro ru rw sa sb sc sd se sg si sk sl sm sn sr ss st su sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw "
+priv const OTHERS: str = " com org net edu gov mil int info biz name pro mobi app dev page web site online store shop blog cloud tech wiki news live link design agency studio art xyz club space world today team tools digital media email software systems network solutions services group global social chat games community academy company energy finance health law bank travel jobs earth green one run new how "
+/// Endings of countries that are also those of files. Someone who types `notes.md` means a file, unless more of an address
+/// is there.
+priv const FILES_TOO: str = " md rs sh py pl ps pm mm mk cc so zip mov "
+
+/// `text` as an address for the browser. One with its scheme, or with the port of a server, is certain. `github.com` is
+/// possible: a tab or an app may be called that.
+priv fn address_in(text: str) -> Option<Reading> {
+    if text.is_empty() || text.contains(" ") || text.contains("@") && !text.contains("://") { return .None }
+    if (try text.split_once("://")) is .Ok(cut) {
+        let named = blast.extend.scheme(text) is .Some(_) && !cut.after.is_empty() && !cut.after.starts_with("/")
+        return if named { .Some(certain(.Address(text.clone()))) } else { .None }
+    }
+    let end = std.text.find_byte_from(text, 0, { b => b == '/' || b == '?' || b == '#' }) ?? text.len()
+    let place: str = text[..end].lower()
+    let (host, port): (str, str) = match (try place.split_once(":")) { .Ok(cut) => (cut.before.clone(), cut.after.clone()), .Err(_) => (place.clone(), "") }
+    if place.contains(":") && !is_port(port) { return .None }
+    let more = !port.is_empty() || end < text.len()
+    // A server on this Mac or in the house has no certificate as a rule.
+    if host == "localhost" || is_number_address(host) { return if more || host == "localhost" { .Some(Reading { means: .Address("http://$text"), sure: !port.is_empty() }) } else { .None } }
+    let labels = host.split(".")
+    if labels.len() < 2 || !labels.all({ l => is_label(l) }) { return .None }
+    let last = " ${labels[labels.len() - 1]} "
+    if !(COUNTRIES.contains(last) || OTHERS.contains(last)) && !(FILES_TOO.contains(last) && (more || labels[0] == "www")) { return .None }
+    .Some(Reading { means: .Address("https://$text"), sure: !port.is_empty() })
+}
+
+/// A part of a host's name: letters of any language, digits, and hyphens inside.
+priv fn is_label(l: str) -> bool {
+    if l.is_empty() || l.starts_with("-") || l.ends_with("-") { return false }
+    let bytes: [u8] = l
+    bytes.all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b >= 0x80 })
+}
+
+/// `192.168.1.1`
+priv fn is_number_address(host: str) -> bool {
+    let parts = host.split(".")
+    parts.len() == 4 && parts.all({ p => is_port(p) && (std.num.parse_u64(p) ?? 256) < 256 })
+}

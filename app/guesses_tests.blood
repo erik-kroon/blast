@@ -1,0 +1,218 @@
+/// Where the meanings of a text stand among what was found, and what Return does with them.
+namespace blast
+
+priv fn runs(pid: u32, name: str, bundle: str, ports: Vec<u16>) -> blast.procs.Process {
+    blast.procs.Process { pid, parent: 1, started: 7, name: name.clone(), path: "/x/$name", folder: "/", memory: 1000 * pid.to_u64(), ports: ports.clone(), app: if bundle.is_empty() { .None } else { .Some(bundle.clone()) }, whole: blast.procs.Whole { memory: 1000 * pid.to_u64(), ports: ports.clone() } }
+}
+
+/// blast open, with Slate, Sketch and a server running, once the gauge is asked. Weather is on this Mac and does not run.
+priv fn with_text_typed(text: str) -> Blast {
+    let b = ready()
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc()), at: 0 })
+    open_it(mut b)
+    type_text(mut b, text)
+    b
+}
+
+priv fn gauge(mut b: Blast) {
+    let all: Vec<blast.procs.Process> = [runs(11, "Slate", "/Applications/Slate.app", []), runs(12, "Sketch", "/Applications/Sketch.app", []), runs(13, "node", "", [3000, 9229]), runs(14, "Helper", "/System/Library/Helper.app", [])]
+    b.jobs.retain { j => !(j is .Procs(_)) }
+    b.land(.Procs(.Listed { list: blast.procs.List { all }, home: "/h" }))
+}
+
+priv fn heads(b: Blast) -> Vec<str> { [g.title.clone() for g in b.view().groups] }
+priv fn first_row(b: Blast) -> str { match b.page.line(0) { .Some(l) => l.row.title.clone(), .None => "" } }
+
+test "a certain meaning comes first, a possible one after the names, and an exact name before both" {
+    let b = with_text_typed("12*4")
+    assert heads(b)[0] == "Answer" && first_row(b) == "48"
+    // An address is only possible while something has that name.
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok([blast.mac.browser.Tab { at: blast.mac.browser.At { window: "w", tab: "t" }, title: "Pull requests", address: "https://github.com/pulls", pinned: false, selected: false }]) }))
+    type_text(mut b, "github.com")
+    assert heads(b).slice(0, 2) == ["Open Tabs", "Address"]
+    type_text(mut b, "https://github.com/pulls")
+    assert heads(b)[0] == "Address"
+    // Someone's own word for a thing goes before what the word might mean.
+    b.settings.aliases.push(Alias { key: "app:com.test.Weather", typed: "12*4" })
+    b.put_apps()
+    type_text(mut b, "12*4")
+    assert first_row(b) == "Weather" && heads(b).slice(0, 2) == ["Results", "Answer"]
+}
+
+test "an address opens in the browser and is never learned" {
+    for (text, opens) in [("github.com/x/y", "https://github.com/x/y"), ("localhost:3000", "http://localhost:3000"), ("https://example.com/?a=1", "https://example.com/?a=1")] {
+        let b = with_text_typed(text)
+        assert acts(b).is_empty() && b.picked() is .Some(l) && l.row.title == text
+        hit(mut b, .Return)
+        assert acts(b) == ["open $opens"] && saves(b).is_empty() && !b.is_open()
+    }
+}
+
+test "quitting an app by its name waits for what runs, and then does just that" {
+    let b = with_text_typed("quit")
+    assert !b.jobs.any({ j => j is .Procs(_) })
+    // The space says that a name comes, so the list is on its way before the first letter.
+    type_text(mut b, "quit ")
+    assert b.jobs.any({ j => j is .Procs(.Look) }) && b.awaits is .None
+    type_text(mut b, "quit slate")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.awaits is .Some(_)
+    gauge(mut b)
+    assert acts(b) == ["quit Slate, 1 of them"] && b.is_open()
+    b.jobs = []
+    b.land(.Did { key: "proc:11-7", said: .Ok("Slate has quit") })
+    assert b.view().count == "Slate has quit" && b.jobs.any({ j => j is .Procs(.Look) })
+    b.land(.Procs(.Listed { list: blast.procs.List { all: [] }, home: "/h" }))
+    assert heads(b)[0] == "No open app is called “slate”"
+}
+
+test "force quitting asks, by Return, by number and by two clicks, and Escape goes back to the row" {
+    for input in [blast.mac.panel.Input.Key(.Return), .Chord("⌘1"), .Click { on: .Item(0), twice: true }] {
+        let b = with_text_typed("force quit ")
+        gauge(mut b)
+        type_text(mut b, "force quit sl")
+        assert heads(b)[0] == "Force quit" && first_row(b) == "Slate" && b.view().actions[0].title == "Force Quit" && b.view().actions[0].keys == "↵"
+        let _ = b.hear(input)
+        assert acts(b).is_empty() && b.view().ask is .Some(q) && q.text == "Force “Slate” to quit? What it hasn’t saved is lost."
+        hit(mut b, .Escape)
+        assert b.view().ask is .None && b.view().query == "force quit sl" && first_row(b) == "Slate"
+        let _ = b.hear(input)
+        hit(mut b, .Return)
+        assert acts(b) == ["end Slate, 1 of them"]
+    }
+}
+
+test "only apps that run and that the person has can be quit, and Return quits whatever it does elsewhere" {
+    let b = with_text_typed("quit ")
+    b.wear(settings_from("[return]\nprocess = \"reveal\"\n"))
+    gauge(mut b)
+    type_text(mut b, "quit s")
+    assert [r.title.clone() for r in b.page.rows()].slice(0, 2) == ["Sketch", "Slate"] || [r.title.clone() for r in b.page.rows()].slice(0, 2) == ["Slate", "Sketch"]
+    for none in ["quit weather", "quit helper", "quit node"] { type_text(mut b, none); assert !b.page.rows().any({ r => r.kind == .Process }) }
+    type_text(mut b, "quit sketch")
+    hit(mut b, .Return)
+    assert acts(b) == ["quit Sketch, 1 of them"]
+    // `Quit All Apps` is a name, and stays above an app that begins with the same letters.
+    type_text(mut b, "quit all")
+    assert first_row(b) == "Quit All Apps"
+}
+
+test "hiding an app by its name" {
+    let b = with_text_typed("hide ")
+    gauge(mut b)
+    type_text(mut b, "hide sketch")
+    assert first_row(b) == "Hide Sketch"
+    hit(mut b, .Return)
+    assert acts(b) == ["hide process 12"] && !b.is_open()
+}
+
+test "a port finds who listens there, and says so when nobody does" {
+    for text in [":3000", "port 3000"] {
+        let b = with_text_typed(text)
+        assert b.awaits is .Some(_)
+        gauge(mut b)
+        assert heads(b)[0] == "Port 3000" && first_row(b) == "node" && !b.view().actions.any({ a => a.title.starts_with("Sort") })
+    }
+    let b = with_text_typed(":4000")
+    gauge(mut b)
+    assert heads(b)[0] == "Nothing is listening on port 4000"
+}
+
+test "what runs is still there for the search after a look at another screen, and is read anew the next time" {
+    let b = with_text_typed("quit ")
+    let _ = b.hear(.Key(.Tab))
+    assert b.on(.Files)
+    gauge(mut b)
+    b.apply(.Go { screen: .Search })
+    type_text(mut b, "quit slate")
+    assert b.awaits is .None && first_row(b) == "Slate"
+    let _ = b.hear(.Hotkey(1))
+    // Nobody looks at the answer for the command line, so nothing is asked for it.
+    let _ = b.rows_for("quit slate")
+    assert !b.jobs.any({ j => j is .Procs(_) })
+    open_it(mut b)
+    type_text(mut b, "quit slate")
+    assert b.jobs.any({ j => j is .Procs(.Look) }) && b.awaits is .Some(_)
+}
+
+test "while the gauge reads, the list shows what it did, and nothing is said to be missing" {
+    let b = with_text_typed("sla")
+    let before = keys_shown(b)
+    type_text(mut b, ":3000")
+    assert keys_shown(b) == before && b.view().query == ":3000"
+    // What another source brings meanwhile does not mix with it.
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(9)) }))
+    assert keys_shown(b) == before
+    gauge(mut b)
+    assert first_row(b) == "node"
+}
+
+priv fn looked_up(b: Blast) -> Vec<str> { [match j { .Define(w) => w.clone(), _ => "" } for j in b.jobs if j is .Define(_)] }
+
+test "a word to look up is there at once, and what the dictionary says comes to its row" {
+    let b = with_text_typed("define ze")
+    type_text(mut b, "define zest")
+    // One at a time, however fast someone types.
+    assert looked_up(b) == ["ze"] && first_row(b) == "zest" && b.page.rows()[0].detail == "Look it up in Dictionary"
+    b.jobs = []
+    b.land(.Defined { word: "ze", says: "" })
+    assert looked_up(b) == ["zest"]
+    b.land(.Defined { word: "zest", says: "great enthusiasm" })
+    assert b.page.rows()[0].detail == "great enthusiasm" && b.view().actions[0].title == "Look Up"
+    hit(mut b, .Return)
+    assert acts(b) == ["open dict://zest"] && saves(b).is_empty()
+}
+
+test "of a long entry a row has the first meaning" {
+    for (entry, says) in [
+        ("zest | zest | noun 1 great enthusiasm and energy: they campaigned with zest. • a quality 2 the peel", "noun 1 great enthusiasm and energy")
+        ("ser·en·dip·i·ty | ˌserənˈdipədē | noun the occurrence of events by chance • an instance", "noun the occurrence of events by chance"), ("hus substantiv ~et byggnad", "hus substantiv ~et byggnad"), ("", ""), (" | ", "|")
+    ] { assert first_meaning(entry) == says }
+    let long = ""
+    while long.len() < 5_000 { long.push("word ") }
+    assert first_meaning(long).len() < 200
+}
+
+test "a site by its word, unless the word is the person's own" {
+    let b = with_text_typed("wiki red & blue")
+    assert b.page.rows().any({ r => r.title == "Search Wikipedia" && r.detail == "red & blue" })
+    b.land(.Extra(.Found(Added { links: [blast.extend.Link { name: "Team Wiki", keyword: "wiki", target: "https://wiki.example/?s={query}" }], saved: [], scripts: [], faults: [], history: [] })))
+    type_text(mut b, "wiki red")
+    assert first_row(b) == "Team Wiki" && !b.page.rows().any({ r => r.title == "Search Wikipedia" })
+}
+
+test "blast's own pages are found by what people call them, and open there" {
+    for (text, page) in [("hotkey", SettingsPage.Hotkeys), ("theme", .Appearance), ("help", .Hotkeys), ("snippets settings", .Snippets), ("clipboard settings", .Clipboard), ("general settings", .General), ("permissions", .Permissions)] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, text)
+        assert "$text finds ${b.page.rows()[0].key}" == "$text finds cmd:${page.id()}"
+        hit(mut b, .Return)
+        assert b.room.open && b.room.page == page && !b.is_open()
+    }
+    // A tool goes before the page about it.
+    for (text, key) in [("files", "cmd:open.files"), ("clipboard", "cmd:open.clipboard"), ("snippets", "cmd:open.snippets"), ("blast settings", "cmd:blast.settings")] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, text)
+        assert "$text finds ${b.page.rows()[0].key}" == "$text finds $key"
+    }
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "settings")
+    assert !keys_shown(b).any({ k => k.starts_with("cmd:$PAGE_ROW") })
+    // Every page has a name that a hotkey in the file can use.
+    for p in PAGES { assert page_called(p.id()) == .Some(p) && is_item(p.id()) }
+    assert page_called("settings.nowhere") is .None
+}
+
+test "numbers are read and written as the Mac does it, an amount alone too" {
+    let b = ready()
+    let marks = blast.calc.Marks.of(",", "\u{a0}")
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc(), .None, marks), at: 0, local: blast.mac.apps.Region { currency: "sek", metric: true, decimal: ",", group: "\u{a0}" } })
+    open_it(mut b)
+    for (text, says) in [("2,5*4,1", "10,25"), ("=2+2", "4"), ("2,5 miles", "4,02336 km"), ("1 000 ft", "304,8 m"), ("68 f", "20 °C")] {
+        type_text(mut b, text)
+        assert "$text is ${first_row(b)}" == "$text is $says"
+    }
+}

@@ -1,0 +1,161 @@
+/// From what the typed text can mean to rows of the main list. `meanings` says what there is to try, and here each is
+/// tried on what blast knows: the calculator, the apps that run, the person's own keywords.
+namespace blast
+
+/// Rows of the kind `.Link` that blast makes itself, and that are none of the person's quicklinks. What they open is in
+/// `Line.gives`, and they are never learned.
+priv const NO_QUICKLINK: str = "link:+"
+pub const ADDRESS: str = "link:+address"
+pub const WORD: str = "link:+word"
+pub const SITE: str = "link:+site/"
+
+pub fn is_quicklink(key: str) -> bool { key != SELECTED_LINK && !key.starts_with(NO_QUICKLINK) }
+
+/// The row that hides an app. `gives` is its process.
+pub const HIDE: str = "app.hide"
+
+/// The rows for what the text can mean.
+pub struct Guesses {
+    /// Those that go before what was found by name, and those that go after it.
+    pub sure: Vec<Section> = []
+    pub rest: Vec<Section> = []
+    /// Said in place of "Nothing is called that", where the text itself says what it looks for.
+    pub none: str = ""
+}
+
+pub fn Blast.guess(mut b: Blast, query: str, read: [Reading]) -> Guesses {
+    let out = Guesses {}
+    let called = false
+    for r in read {
+        let sure = r.sure
+        let (title, lines): (str, Vec<Line>) = match r.means {
+            // `fill` and `follow_path` have taken these on.
+            .Shell | .Path => continue
+            .Called { word, text } => ("With what you typed", match b.called(word) { .Some(l) => { called = true; [with_text(l.clone().called(b.settings), text)] }, .None => [] })
+            .Sum => ("Answer", if b.settings.find_answers && b.answer(query) is .Some(l) { [l.clone()] } else { [] })
+            .Note(text) => ("Notes", [note_adding(text)])
+            .Quit { name, force } => {
+                let lines: Vec<Line> = []
+                for (at, whole) in b.open_apps(name) {
+                    if whole { sure = true }
+                    if b.procs.list is .Some(list) { lines.push(Line { first: .Some(if force { .ForceQuit } else { .Quit }), ..b.procs.line(list, at) }) }
+                }
+                if lines.is_empty() { out.none = "No open app is called “$name”" }
+                (if force { "Force quit" } else { "Quit" }, lines)
+            }
+            .Hide(name) => {
+                let lines: Vec<Line> = []
+                for (at, whole) in b.open_apps(name) {
+                    if whole { sure = true }
+                    if b.procs.list is .Some(list) { lines.push(hiding(list.all[at.to_u64()], b.procs.line(list, at))) }
+                }
+                ("Hide", lines)
+            }
+            .Port(port) => {
+                out.none = "Nothing is listening on port $port"
+                b.need_processes()
+                ("Port $port", match b.procs.list { .Some(list) => [b.procs.line(list, h.at) for h in list.find(":$port", .Memory)], .None => [] })
+            }
+            .Define(word) => ("Dictionary", [b.word_line(word)])
+            .Address(address) => ("Address", [own_link(ADDRESS, query.trim(), "Opens in your browser", address)])
+            .Site { at, text } => ("On the web", if called { [] } else { [site_line(at, text)] })
+        }
+        if lines.is_empty() { continue }
+        let s = Section { title: title.clone(), lines: move lines }
+        if sure { out.sure.push(move s) } else { out.rest.push(move s) }
+    }
+    out
+}
+
+priv fn own_link(key: str, title: str, detail: str, opens: str) -> Line {
+    Line { row: blast.core.Row { kind: .Link, key: key.clone(), title: on_one_line(title), detail: on_one_line(detail) }, art: .Drawn(Tile.Link.icon()), gives: opens.clone(), learned: false }
+}
+
+/// A search for `text` on one of `SITES`.
+pub fn site_line(at: u64, text: str) -> Line {
+    let (_, name, target) = SITES[at]
+    let to: str = match (blast.extend.Link { name: name.clone(), keyword: "", target: target.clone() }).open(text, "") { .Address(a) => a, .Path(p) => p }
+    own_link("$SITE$name", "Search $name", text, to)
+}
+
+// ---- apps that run
+
+/// A question on the screen is about what runs now. The first one asks the gauge, and the rows wait for its answer.
+priv fn Blast.need_processes(mut b: Blast) {
+    if b.procs.list is .Some(_) { return }
+    b.look_at_processes()
+    if b.on(.Search) { b.awaits = .Some(b.state.turn) }
+}
+
+/// Has the gauge read the processes once.
+pub fn Blast.look_at_processes(mut b: Blast) {
+    // The command line searches too, and nothing waits for it to look at what runs.
+    if b.procs.asked || !b.is_open() { return }
+    b.procs.asked = true
+    b.jobs.push(.Procs(.Look))
+}
+
+/// The apps that run and answer to `name`, best first, by their places in the list, and whether that is their whole
+/// name. With no name yet, the list is only asked for.
+priv fn Blast.open_apps(mut b: Blast, name: str) -> Vec<(u32, bool)> {
+    if name.is_empty() { if b.procs.list is .None { b.look_at_processes() }; return [] }
+    b.need_processes()
+    let .Some(list) = b.procs.list else { return [] }
+    let q = blast.find.Query.new(name)
+    let found: Vec<(u32, u32, bool)> = []
+    for at in list.leads(.Memory) {
+        let p: view blast.procs.Process = list.all[at.to_u64()]
+        let .Some(bundle) = p.app else { continue }
+        // Finder's helpers and the like are apps to macOS, and no person's.
+        let file = std.path.file_name(bundle) ?? ""
+        let .Some(i) = b.apps.find_index({ a => a.path == bundle || a.path.ends_with("/$file") }) else { continue }
+        let a: view blast.mac.apps.App = b.apps[i]
+        let names: Vec<str> = [p.name.clone(), a.name.clone(), b.settings.alias_of(blast.core.key_of(.App, a.key)) ?? ""]
+        for o in a.others { names.push(o.clone()) }
+        let (best, whole): (u32, bool) = (0, false)
+        for n in names {
+            if n.is_empty() { continue }
+            best = std.num.max(best, blast.find.score(n, q))
+            if std.text.eq_fold(n, name) { whole = true }
+        }
+        if best > 0 { found.push((at, best, whole)) }
+    }
+    found.sort_by { x, y => if x.2 != y.2 { if x.2 { .Less } else { .Greater } } else { y.1.cmp(x.1) } }
+    [(f.0, f.2) for f in found]
+}
+
+priv fn hiding(p: blast.procs.Process, line: Line) -> Line {
+    Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, HIDE), title: "Hide ${p.name}", side: "Command" }, art: line.art.clone(), gives: "${p.pid}", learned: false }
+}
+
+// ---- the dictionary
+
+/// What macOS's dictionary says of a word. Another word waits until the last one is answered.
+pub struct Words { pub asked: str = "", pub word: str = "", pub says: str = "" }
+
+/// `define word`. The row is there at once, and what the dictionary says comes when it comes.
+priv fn Blast.word_line(mut b: Blast, word: str) -> Line {
+    if b.words.word != word && b.words.asked.is_empty() && b.is_open() { b.words.asked = word.clone(); b.jobs.push(.Define(word.clone())) }
+    let says: str = if b.words.word == word && !b.words.says.is_empty() { b.words.says.clone() } else { "Look it up in Dictionary" }
+    Line { art: .Drawn(Tile.Book.icon()), called: [(blast.core.Verb.Open, "Look Up")], ..own_link(WORD, word, says, "dict://${blast.extend.percent_encoded(word)}") }
+}
+
+/// What a row has room for of the entry for a word: its first meaning. macOS's dictionaries begin with the word and how
+/// it is said, `zest | zest | noun 1 great enthusiasm: an example • another`.
+pub fn first_meaning(entry: str) -> str {
+    let text = on_one_line(entry, MOST_READ)
+    let parts = text.split(" | ")
+    if parts.len() > 2 { text = std.text.join(parts.slice(2, parts.len()), " | ") }
+    let end = text.len()
+    for mark in [": ", " • ", " ▸ "] { if (try text.find(mark)) is .Ok(at) && at > 0 { end = std.num.min(end, at) } }
+    on_one_line(text[..end], MOST_SAID)
+}
+
+/// Some entries are pages long. Their first meaning is not.
+priv const MOST_READ: u64 = 1_000
+priv const MOST_SAID: u64 = 160
+
+pub fn Blast.land_word(mut b: Blast, word: str, says: str) {
+    b.words = Words { word: word.clone(), says: says.clone() }
+    if b.on(.Search) { b.catch_up() }
+}

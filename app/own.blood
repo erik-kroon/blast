@@ -39,7 +39,7 @@ priv fn deed(title: str, keys: str, does: Deed) -> OwnAction { own(title, keys, 
 pub fn Blast.own_of(b: Blast, line: Line) -> Option<Vec<OwnAction>> {
     let key = line.row.key
     match line.row.kind {
-        .Link => if key == SELECTED_LINK { .None } else { .Some([own("Open", "↵", .Verb(0)), deed("Copy Link", b.settings.key_for(.Copy), .CopyAddress), deed("Edit Your Links", b.settings.key_for(.Edit), .Edit), b.pin_action(line)]) }
+        .Link => if !is_quicklink(key) { .None } else { .Some([own("Open", "↵", .Verb(0)), deed("Copy Link", b.settings.key_for(.Copy), .CopyAddress), deed("Edit Your Links", b.settings.key_for(.Edit), .Edit), b.pin_action(line)]) }
         .Script => {
             let saved = key.starts_with("script:saved/")
             let out: Vec<OwnAction> = [own("Run", "↵", .Verb(0)), deed(if saved { "Edit Your Commands" } else { "Edit" }, b.settings.key_for(.Edit), .Edit)]
@@ -50,15 +50,23 @@ pub fn Blast.own_of(b: Blast, line: Line) -> Option<Vec<OwnAction>> {
         .Plugin => .Some(b.own_of_plugin(line))
         _ => {
             let (offers, stays) = (b.offers_for(line), lasts(line.row))
-            if offers.is_empty() && !stays { return .None }
+            // Sorting is for the list of them all, and here Return does what the text said.
+            let loose = line.row.kind == .Process && !b.on(.Processes)
+            if offers.is_empty() && !stays && !loose { return .None }
             let (usual, verbs) = (b.usual_actions(line), b.settings.ways.verbs(line.row.kind))
             let out: Vec<OwnAction> = []
             for i in 0..usual.len() {
+                if loose && verbs[i] == .Sort { continue }
                 // Before whatever ends the thing or takes it away.
                 if stays && i > 0 && verbs[i] is .Quit | .ForceQuit | .Uninstall | .Trash { out.push(b.pin_action(line)); stays = false }
                 out.push(OwnAction { action: usual[i].clone(), does: .Verb(i) })
             }
             if stays { out.push(b.pin_action(line)) }
+            if line.first is .Some(v) && verbs.find_index({ w => w == v }) is .Some(n) && out.find_index({ o => o.does == .Verb(n) }) is .Some(at) && at > 0 {
+                out[0].action.keys = b.settings.key_for(verbs[0])
+                out[at].action.keys = "↵"
+                if out.try_remove(at) is .Some(wanted) { let _ = try out.insert(0, move wanted) }
+            }
             out.append_move(move offers)
             .Some(move out)
         }

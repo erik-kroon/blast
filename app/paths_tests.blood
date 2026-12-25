@@ -1,0 +1,116 @@
+/// Folders by name, and a path that goes on in file search.
+namespace blast
+
+priv fn with_folders() -> Blast {
+    let b = ready()
+    b.config.home = "/h"
+    b.land(.Listed { apps: [app("Slate"), app("Home")], panes: [], folders: [
+        blast.mac.apps.Folder { path: "/h/Downloads", name: "Hämtade filer", english: "Downloads" }, blast.mac.apps.Folder { path: "/h", name: "Home", words: "house" }
+        blast.mac.apps.Folder { path: "/h/.Trash", name: "Trash", words: "bin papperskorgen" }, blast.mac.apps.Folder { path: "/Applications", name: "Applications" }
+    ] })
+    open_it(mut b)
+    b.jobs = []
+    b
+}
+
+test "a folder opens by its name, in English and in the Mac's language, below an app of the same name" {
+    for (text, path) in [("downloads", "/h/Downloads"), ("downl", "/h/Downloads"), ("hämtade filer", "/h/Downloads"), ("trash", "/h/.Trash"), ("papperskorgen", "/h/.Trash"), ("applications", "/Applications")] {
+        let b = with_folders()
+        type_text(mut b, text)
+        assert "$text finds ${b.page.rows()[0].key}" == "$text finds file:$path"
+        hit(mut b, .Return)
+        assert acts(b) == ["open $path"] && !b.is_open()
+    }
+    let b = with_folders()
+    type_text(mut b, "home")
+    assert keys_shown(b).slice(0, 2) == ["app:com.test.Home", "file:/h"]
+    // It can be given another name or left out, as anything else.
+    b.wear(settings_from("[items.\"file:/h/.Trash\"]\nhidden = true\n"))
+    b.put_folders()
+    type_text(mut b, "trash")
+    assert !keys_shown(b).contains("file:/h/.Trash")
+}
+
+test "a path goes on in file search, and what is no path any more comes back" {
+    let b = with_folders()
+    type_text(mut b, "~")
+    let asks = asked_files(b)
+    assert b.on(.Files) && b.view().query == "~" && asks[asks.len() - 1].query == "~"
+    type_text(mut b, "~/Doc")
+    assert b.on(.Files) && b.view().query == "~/Doc" && b.view().crumb == "Files"
+    // Written over, it is a search again, in the place where it was begun.
+    type_text(mut b, "slate")
+    assert b.on(.Search) && first_row(b) == "Slate"
+    type_text(mut b, "/usr")
+    type_text(mut b, "")
+    assert b.on(.Search) && b.view().query == ""
+    type_text(mut b, "/usr")
+    hit(mut b, .Escape)
+    assert b.on(.Search) && b.is_open() && b.view().query == ""
+    hit(mut b, .Escape)
+    assert !b.is_open()
+}
+
+test "whoever is in file search already stays there" {
+    let b = with_folders()
+    let _ = b.hear(.Key(.Tab))
+    for text in ["/usr", "usr", "~/x", ""] { type_text(mut b, text); assert b.on(.Files) }
+}
+
+test "text for something else is no path" {
+    let b = with_folders()
+    b.land(.Extra(.Found(Added { links: [blast.extend.Link { name: "Finder", keyword: "", target: "https://example.com/?q={query}" }], saved: [], scripts: [], faults: [], history: [] })))
+    type_text(mut b, "finder")
+    hit(mut b, .Return)
+    type_text(mut b, "/usr")
+    assert b.on(.Search) && b.view().crumb == "Finder"
+    hit(mut b, .Return)
+    assert acts(b) == ["open https://example.com/?q=%2Fusr"]
+}
+
+priv fn folder_row(path: str) -> Line { Line { art: .Of(FOLDER_ICON), ..file(path) } }
+
+test "Tab writes the rest of the name, goes into a folder, and keeps the person's way of writing it" {
+    for (typed, path, then) in [("~/Doc", "/h/Documents", "~/Documents/"), ("/h/Doc", "/h/Documents", "/h/Documents/"), ("/us", "/usr", "/usr/")] {
+        let b = with_folders()
+        type_text(mut b, typed)
+        // Pressed before the folder was read, it waits for that.
+        hit(mut b, .Tab)
+        let turn = b.state.turn
+        b.land(.Files(.Found { turn, lines: [folder_row(path)], more: false }))
+        assert b.view().query == then && b.on(.Files)
+    }
+    let b = with_folders()
+    type_text(mut b, "~/no")
+    let turn = b.state.turn
+    b.land(.Files(.Found { turn, lines: [file("/h/notes.txt")], more: false }))
+    hit(mut b, .Tab)
+    assert b.view().query == "~/notes.txt"
+    // A folder that was found by its name can be gone into as well.
+    let c = in_files("docs", [])
+    let again = c.state.turn
+    c.config.home = "/h"
+    c.land(.Files(.Found { turn: again, lines: [folder_row("/h/code/docs")], more: false }))
+    hit(mut c, .Tab)
+    assert c.view().query == "~/code/docs/"
+}
+
+priv fn listed_at(query: str, most: u64) -> FileDone needs { std.sys.Fs, std.sys.Clock } { list_path(FileAsk { turn: 1, query: query.clone(), most }, "/h", Today.now()) }
+priv fn names(d: FileDone) -> Vec<str> { match d { .Found { lines, .. } => [l.row.title.clone() for l in lines], _ => [] } }
+
+test "the finder lists a folder as it is on the disk, with or without an index" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        try {
+            for d in ["/h/Documents/Work", "/h/Downloads", "/h/.config", "/h/My Docs"] { std.sys.Fs.make_dir_all(d)? }
+            for f in ["/h/doc.txt", "/h/zebra.txt", "/h/Documents/a.txt"] { std.sys.write_text(f, "x")? }
+        } catch { std.sys.IoError { .. } => assert false }
+        assert names(listed_at("~/doc", 60)) == ["doc.txt", "Documents", "My Docs"]
+        assert names(listed_at("~/Documents", 60)) == ["Documents"]
+        assert names(listed_at("~/Documents/", 60)) == ["Documents", "a.txt", "Work"]
+        assert names(listed_at("~", 60)) == ["Home", "doc.txt", "Documents", "Downloads", "My Docs", "zebra.txt"]
+        assert names(listed_at("~/.c", 60)) == [".config"] && names(listed_at("/h/zeb", 60)) == ["zebra.txt"]
+        assert listed_at("~/", 2) is .Found { lines, more: true, .. } && lines.len() == 3
+        assert listed_at("~/doc", 60) is .Found { lines, .. } && lines[1].art == .Of(FOLDER_ICON) && lines[1].row.key == "file:/h/Documents" && lines[1].row.detail == "~" && lines[0].art == .Of(".txt")
+        assert listed_at("~/nowhere/x", 60) is .Found { lines, why, .. } && lines.is_empty() && why == "There is no folder ~/nowhere/"
+    }
+}

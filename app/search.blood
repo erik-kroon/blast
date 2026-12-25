@@ -27,27 +27,38 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
     if !b.extras.layers.is_empty() { return b.fill_layer(query) }
     if b.moving is .Some(m) { return b.fill_shelf(.Positions, query, m.app) }
     if b.shelf is .Some(s) { return b.fill_shelf(s.shelf, query, "") }
-    if query.starts_with(">") { return b.fill_typed(query) }
-    if query.trim_view().is_empty() { b.fill_empty() } else { b.fill_found(query) }
+    if query.trim_view().is_empty() { return b.fill_empty() }
+    let read = meanings(query)
+    if read[0].means == .Shell { b.fill_typed(query) } else { b.fill_found(query, read) }
 }
 
-priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
+/// What the text can hardly fail to mean comes first, then what is called that, then what it might mean. Only a name that
+/// is exactly what was typed comes before all of it.
+priv fn Blast.fill_found(mut b: Blast, query: str, read: [Reading]) -> Page {
     let out = Page { hint: HINT }
-    out.sections.append_move(b.extra_found(query))
-    if b.settings.find_answers && b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
-    if quick_note(query) is .Some(line) { out.sections.push(Section { title: "Notes", lines: [line.clone()] }) }
+    let guesses = b.guess(query, read)
     let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
     b.lean(mut hits)
     b.gather(mut hits)
-    out.sections.append_move(b.sections_of(hits))
+    // `settings` is in the name of each page of blast's, and one row leads to all of them.
+    if "settings".starts_with(query.trim().lower()) { hits.retain { h => h.kind != .Command || page_called(b.commands[h.at.to_u64()].id) is .None } }
+    if guesses.sure.is_empty() { out.sections = b.sections_of(hits) } else {
+        // What a page is titled is no name that anyone gave it.
+        let named = [h for h in hits if blast.find.is_named(h.score) && h.kind != .Tab]
+        out.sections = b.sections_of(named)
+        out.sections.append_move(std.mem.take(mut guesses.sure))
+        let rest = [h for h in hits if !(blast.find.is_named(h.score) && h.kind != .Tab)]
+        out.sections.append_move(b.sections_of(rest, if named.is_empty() { RESULTS } else { "More results" }))
+    }
     out.sections.append_move(b.menu_sections(query, MOST_BESIDE))
+    out.sections.append_move(std.mem.take(mut guesses.rest))
     let files = b.files_beside(query, out.len())
     let n = out.len() + files.len()
     // While the finder looks, that is not certain.
     out.none = n == 0 && !b.files_awaited()
     out.count = results_text(n)
     // The files come a moment later, under the row that leads to all of them.
-    let title: str = if out.none { if b.apps.is_empty() { "Reading your apps…" } else { "Nothing is called “$query”" } } else if b.settings.files_among > 0 { FILES_AMONG } else { ELSEWHERE }
+    let title: str = if out.none { if b.apps.is_empty() { "Reading your apps…" } else if guesses.none.is_empty() { "Nothing is called “$query”" } else { guesses.none.clone() } } else if b.settings.files_among > 0 { FILES_AMONG } else { ELSEWHERE }
     let on = Section { title, lines: b.go_on_rows(query, n > 0) }
     on.lines.append_move(files)
     if out.none || !on.lines.is_empty() { out.sections.push(move on) }
@@ -110,11 +121,13 @@ priv fn Blast.ardia(b: Blast) -> Option<view blast.mac.apps.App> {
     b.apps.get_view(i)
 }
 
+priv const RESULTS: str = "Results"
+
 /// Settings pages and tabs have a group of their own. The group with the best match comes first.
-priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit]) -> Vec<Section> {
+priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit], results: str = RESULTS) -> Vec<Section> {
     let out: Vec<Section> = []
     for hit in hits {
-        let (title, most): (str, u64) = match hit.kind { .Pane => ("System Settings", MOST_BESIDE), .Tab => ("Open Tabs", MOST_BESIDE), _ => ("Results", MOST_RESULTS) }
+        let (title, most): (str, u64) = match hit.kind { .Pane => ("System Settings", MOST_BESIDE), .Tab => ("Open Tabs", MOST_BESIDE), _ => (results.clone(), MOST_RESULTS) }
         let at = out.find_index({ s => s.title == title }) ?? out.len()
         if at == out.len() { out.push(Section { title: title.clone(), lines: [] }) }
         if out[at].lines.len() < most && b.line_of(hit) is .Some(l) { out[at].lines.push(l.clone()) }
@@ -142,6 +155,7 @@ priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
         } else { .None }
         .Link | .Script | .Plugin => b.extra_hit(hit)
         .Snippet => if b.snippets is .Some(.Ok(s)) && at < s.all.len() { .Some(b.found_snippet(s, hit.at)) } else { .None }
+        .File => if b.folders.get_view(at) is .Some(f) { .Some(b.folder_line(f)) } else { .None }
         .Note => if at < b.titles.files.len() { .Some(b.titled_note(b.titles.files[at])) } else { .None }
         _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
     }
@@ -154,6 +168,7 @@ priv fn Blast.line_with(b: Blast, key: str) -> Line {
     let id = id_of(key)
     for a in b.apps { if key == blast.core.key_of(.App, a.key) { return b.app_line(a) } }
     for p in b.panes { if key == blast.core.key_of(.Pane, p.key) { return pane_line(p) } }
+    for f in b.folders { if key == blast.core.key_of(.File, f.path) { return b.folder_line(f) } }
     if key.starts_with("pane:") { return pane_line(blast.mac.apps.Pane { key: id, name: "System Settings", path: "/System/Applications/System Settings.app" }) }
     for c in b.commands { if c.id == id { return b.command_line(c) } }
     if key.starts_with("snippet:") && b.snippet_line_for(key) is .Some(l) { return l.clone() }
@@ -181,7 +196,9 @@ priv fn Blast.command_line(b: Blast, c: blast.core.Command) -> Line {
     let detail: str = if !(c.does is .Format) || c.id == "format.uuid" { "" } else if b.seen is .Some(s) && s.context.selection is .Some(_) { "Selected text" } else { "Clipboard" }
     // Apple has a Notes too.
     if detail.is_empty() && b.apps.any({ a => a.name == c.title }) { detail = "in blast" }
-    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Command, key, title: c.title.clone(), detail, side: if keys.is_empty() { "Command" } else { keys } }, art: if c.id.starts_with("blast.") { b.own_art() } else { .Drawn(command_tile(c.id)) }, learned: c.id != ALLOW_TABS && c.id != ALLOW_WINDOWS }
+    let page = page_called(c.id) is .Some(_)
+    if page { detail = "blast Settings" }
+    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Command, key, title: c.title.clone(), detail, side: if !keys.is_empty() { keys } else if page { "Settings" } else { "Command" } }, art: if page || c.id.starts_with("blast.") { b.own_art() } else { .Drawn(command_tile(c.id)) }, learned: c.id != ALLOW_TABS && c.id != ALLOW_WINDOWS }
 }
 
 pub fn on_in_files(query: str) -> Line {
@@ -207,7 +224,8 @@ pub fn Blast.counted(b: Blast, query: str) -> Option<blast.calc.Answer> {
     let now = blast.calc.Instant.of(b.now)
     if c.answer(now, query) is .Some(a) { return .Some(a) }
     // An amount alone is no question, but for whoever counts in something else.
-    match b.in_own(query) { .Some(own) => c.answer(now, own), .None => .None }
+    let .Some(unit) = c.unit_alone(query) else { return .None }
+    match b.in_own(query, unit) { .Some(own) => c.answer(now, own), .None => .None }
 }
 
 /// Asks for new rates once the last ones are a day old.
