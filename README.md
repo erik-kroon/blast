@@ -121,6 +121,8 @@ ditto build/Blast.app /Applications/Blast.app
 open /Applications/Blast.app
 ```
 
+`scripts/bundle --dmg` packs it into `build/Blast-0.1.0.dmg` as well. It runs on Macs with Apple silicon. blast is not signed with a certificate from Apple yet, so on a Mac that downloads it, macOS stops it the first time: open **System Settings › Privacy & Security** and choose **Open Anyway**.
+
 Then open **Settings › Permissions**. Each permission is optional, and blast tells you what is missing without it.
 
 | Permission | What it is for |
