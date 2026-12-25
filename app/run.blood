@@ -168,7 +168,7 @@ pub fn Job.reaches_out(j: Job) -> bool {
         }
         .Settings(what) => match what {
             .Login(_) | .AskTabs | .OpenPlace { .. } | .SaveLayout(_) | .Expand { .. } | .PutBack(_) => true
-            .Facts | .Permits | .Allow(_) | .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .KeepPast(_) | .Show(_) => false
+            .Facts | .Given | .Permits | .Allow(_) | .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .KeepPast(_) | .Show(_) => false
         }
         .Extra(what) => match what {
             .StayAwake(_) => true
@@ -445,6 +445,7 @@ pub fn start(home: str, how: Start) -> u8
     let at = match trial { .Some(folder) => Place { home: whose, folder: folder.clone(), root: "$folder/config", apart: true, environment: test_environment(folder) }, .None => Place { home: whose, folder: folder_in(home), root: root_in(home), environment: blast.extend.Environment.read() } }
     at.plugins = own_plugins()
     if how.bundle is .Some(_) { at.own = own_program() }
+    let past = read_past(at.folder, at.root)
     make_folder(at.folder)?
     std.sys.Fs.make_dir_all(at.root)?
     if trial is .None && !blast.mac.settings.keep_private(at.folder, true) { std.sys.Stdio.eprintln("blast: ${at.folder} is not this user's own folder."); return 1 }
@@ -462,7 +463,9 @@ pub fn start(home: str, how: Start) -> u8
     r.blast.take_config(read_config(at.root))
     // One that a terminal starts has the permissions of the terminal, and those say nothing of blast.
     let build: str = if how.bundle is .Some(_) || trial is .Some(_) { match own_program() { .Some(p) => p.build.name(), .None => "" } } else { "" }
-    r.blast.begin_with(read_past(at.folder, at.root), build)
+    // It ends before anyone has opened it, perhaps, and leaves a folder that is not empty any more.
+    if !past.greeted { save_past(at.folder, past) }
+    r.blast.begin_with(past, build)
     let bound = trial is .Some(_) || r.bind_first()
     // Whoever opened the app sees no terminal, and without the hotkey there would be no way in. The first time, blast's own
     // window says so and has the row that picks others.
@@ -475,6 +478,7 @@ pub fn start(home: str, how: Start) -> u8
     let part: Part = if trial is .Some(_) { .Rehearse } else { .Serve { show: how.show && (bound || greets) } }
     match how.bundle {
         .Some(app) => {
+            if page_left_open(last_errors(at.folder)) is .Some(page) { r.blast.open_again(page) }
             let keeper = start_keeper(app, at.folder, how.crashes)?
             defer std.sys.PipeChild.abort(move keeper)
             let _ = with_workers(mut r, at, part)
@@ -508,8 +512,10 @@ priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, bl
         if r.blast.replaced && !r.blast.quitting && r.blast.can_rest() && !blast.mac.apps.is_awake() { next = true; r.blast.quitting = true }
     }
     r.panel.unbind()
+    let page: Option<SettingsPage> = if r.blast.room.open { .Some(r.blast.room.page) } else { .None }
     finish(mut r, lanes)
-    if next { say_next() }
+    // The window goes with this process, and the new one opens it again.
+    if next { say_next(page) }
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
 }

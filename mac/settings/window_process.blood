@@ -9,6 +9,8 @@ namespace blast.mac.settings
 pub enum Order {
     /// Shows this, in front of every other window.
     Open(View)
+    /// The same, behind the window that the person works in and without the keyboard: it was open before blast began.
+    Again(View)
     /// Shows this if the window is open.
     Change(View)
     /// Uses a control as the person would. Only a window of a test does it.
@@ -50,7 +52,7 @@ pub fn run_window(stage: Stage) needs { Native, std.sys.Stdio, std.sys.Process, 
             for i in did {
                 if !tell(i) || i is .Closed { std.sys.Process.exit(0) }
             }
-            while orders.try_recv() is .Ok(o) { match move o { .Open(v) => { w.draw(move v); w.show() }, .Change(v) => w.draw(move v), .Use { id, how } => { if id == "drag" && stage == .Away { hold(w, held) { => w.drag(how) } } else { w.use_control(id, how) }; wake() } } }
+            while orders.try_recv() is .Ok(o) { match move o { .Open(v) => { w.draw(move v); w.show() }, .Again(v) => { w.draw(move v); w.show_behind() }, .Change(v) => w.draw(move v), .Use { id, how } => { if id == "drag" && stage == .Away { hold(w, held) { => w.drag(how) } } else { w.use_control(id, how) }; wake() } } }
             // blast is gone, and with it everyone this window could tell.
             if orders.is_closed() { std.sys.Process.exit(0) }
         }
@@ -103,13 +105,25 @@ priv fn wake() needs { Run, blast.mac.base.Cf } {
 /// What came from the window.
 pub enum WindowNews {
     Did(Input)
-    /// It is open and nothing has happened for a second.
+    /// Another second went by, soon after the person was there.
     Quiet
 }
+
+/// How long after the window opened, came to the front or was used somebody is still there. macOS can take a moment to
+/// tell of a permission, and the page is to follow. After that nothing is asked: whoever comes back brings it to the front.
+pub const JUST_THERE: i64 = 10_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// Whether it is time to look once more, `now`, when somebody was last there at `there` and the last look was at `looked`.
+fn looks_again(now: u64, there: u64, looked: u64) -> bool { now - there < JUST_THERE.to_u64() && now - looked >= SECOND }
 
 /// How long the worker listens to the window before it looks for new orders, and how long blast may take to
 /// answer something the person did.
 priv const LISTEN_NS: u64 = 100_000_000
+/// The same once the window is left alone. A wait for the pipe wakes 50 times a second, whatever its length, and one for
+/// orders does not, so then the worker sleeps on those and looks at the pipe in between. What the person does first after
+/// a while is heard so much later: that the window came to the front.
+priv const ALONE_NS: u64 = 250_000_000
 priv const ANSWER_NS: u64 = 1_000_000_000
 
 /// Runs the window whenever an order opens it, until `orders` close. `command` starts it. Give it a worker of its
@@ -117,7 +131,7 @@ priv const ANSWER_NS: u64 = 1_000_000_000
 pub fn serve_window(orders: std.sync.Channel<Order>, command: Vec<str>, tell: (move WindowNews) -> () from { tell }) needs { std.sys.Process, std.sys.Clock } {
     loop {
         let first = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let .Open(_) = first else { continue }
+        if !(first is .Open(_) | .Again(_)) { continue }
         let cmd = std.sys.command(command[0])
         for a in command.slice(1, command.len()) { std.sys.arg(mut cmd, a) }
         let how = std.sys.SpawnOptions.piped()
@@ -134,10 +148,13 @@ pub fn serve_window(orders: std.sync.Channel<Order>, command: Vec<str>, tell: (m
 priv fn attend(move child: std.sys.IoChild, orders: std.sync.Channel<Order>, first: Order, tell: (move WindowNews) -> () from { tell }) needs { std.sys.Process, std.sys.Clock } {
     let from = std.bytes.Bytes.new()
     let waiting: Option<Order> = .Some(first.clone())
-    let quiet = std.sys.Clock.now()
+    let there = std.sys.Clock.now()
+    let looked = there
     loop {
         if std.mem.take(mut waiting) is .Some(o) { if (try child.write_all("${std.json.encode(o)}\n")) is .Err(_) { break } }
-        let got = try child.read_stdout_within(mut from, LISTEN_NS)
+        let alone = std.sys.Clock.now() - there >= JUST_THERE.to_u64()
+        if alone { if orders.recv_timeout(ALONE_NS) is .Ok(o) { waiting = .Some(o); continue } }
+        let got = try child.read_stdout_within(mut from, if alone { 0 } else { LISTEN_NS })
         // It closed its end.
         if got is .Ok(0) || got is .Err(e) && !(e.kind is .TimedOut) { break }
         let closed = for line in lines_in(mut from) {
@@ -145,16 +162,18 @@ priv fn attend(move child: std.sys.IoChild, orders: std.sync.Channel<Order>, fir
             let .Some(i) = read else { continue }
             if i is .Closed { break true }
             tell(.Did(i.clone()))
-            quiet = std.sys.Clock.now()
+            there = std.sys.Clock.now()
+            looked = there
             if orders.recv_timeout(ANSWER_NS) is .Ok(o) { waiting = .Some(o) }
         } else { false }
         if closed || orders.is_closed() { break }
         // Only the newest counts, and one that opens the window goes before one that changes it.
-        while orders.try_recv() is .Ok(o) { waiting = .Some(match (waiting, o) { (.Some(.Open(_)), .Change(v)) => .Open(v.clone()), _ => o.clone() })
+        while orders.try_recv() is .Ok(o) { waiting = .Some(match (waiting, o) { (.Some(.Open(_)), .Change(v)) => .Open(v.clone()), (.Some(.Again(_)), .Change(v)) => .Again(v.clone()), _ => o.clone() })
             // What a test does comes one at a time.
             if waiting is .Some(.Use { .. }) { break }
         }
-        if std.sys.Clock.now() - quiet > 1_000_000_000 { quiet = std.sys.Clock.now(); tell(.Quiet) }
+        let now = std.sys.Clock.now()
+        if looks_again(now, there, looked) { looked = now; tell(.Quiet) }
     }
     child.close_stdin()
     let _ = child.wait_within(500_000_000) ?? .None

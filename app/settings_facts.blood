@@ -27,11 +27,27 @@ pub struct Facts {
     pub own_notes: u64 = 0
 }
 
+/// What macOS lets blast do. The person changes it outside of blast, and nothing tells when.
+@derive(Eq)
+pub struct Given {
+    pub accessibility: bool = false
+    pub full_disk: bool = false
+    pub clipboard: blast.mac.clipboard.Access = .NotAsked
+    pub tabs: blast.mac.browser.Permission = .NotRunning
+    pub login: blast.mac.login.State = .Off
+}
+
+/// The same facts with what macOS says now.
+pub fn Facts.with(move f: Facts, g: Given) -> Facts { Facts { known: true, accessibility: g.accessibility, full_disk: g.full_disk, clipboard: g.clipboard, tabs: g.tabs, login: g.login, ..f } }
+
 @derive(Eq)
 pub struct PluginFacts { pub id: str, pub name: str, pub detail: str, pub asks: Vec<str> }
 
 pub enum SettingsJob {
+    /// All of them, with every file that the window shows something of.
     Facts
+    /// Only what macOS lets blast do.
+    Given
     Permits
     /// Only the person's own input makes one: in the settings window, or in answer to blast's question.
     Allow(Allowance)
@@ -61,6 +77,7 @@ pub enum SettingsJob {
 
 pub enum SettingsDone {
     Facts(Facts)
+    Given(Given)
     Permits(Permits)
     /// What the plugin may do could not be kept, so it is as it was.
     NotKept { plugin: str, why: Trouble }
@@ -68,7 +85,7 @@ pub enum SettingsDone {
     Wrote(Result<str, Trouble>)
     /// The person did something in the window.
     Input(blast.mac.settings.Input)
-    /// The window is open, and nothing has happened for a second.
+    /// Another second of an open window went by, soon after the person was there.
     Quiet
     Heard(blast.mac.typing.Heard)
     Expanded(Expanded)
@@ -79,16 +96,14 @@ pub enum SettingsDone {
 
 pub fn layouts_path(root: str) -> str { "$root/layouts.json" }
 
+pub fn read_given(desk: Desk) -> Given needs { Hands, blast.mac.base.Cf, std.sys.Fs } {
+    // A test knows nothing of the person's Mac.
+    if desk.apart { return Given {} }
+    Given { accessibility: blast.mac.access.Access.allowed(), full_disk: can_read_all(desk.home), clipboard: blast.mac.clipboard.general_access(), tabs: blast.mac.browser.permission(), login: blast.mac.login.state() }
+}
+
 pub fn read_facts(desk: Desk) -> Facts needs { Hands, blast.mac.base.Cf, std.sys.Fs } {
-    let f = Facts { known: true }
-    // A test knows nothing of the person's Mac, and only of its own files.
-    if !desk.apart {
-        f.accessibility = blast.mac.access.Access.allowed()
-        f.full_disk = can_read_all(desk.home)
-        f.clipboard = blast.mac.clipboard.general_access()
-        f.tabs = blast.mac.browser.permission()
-        f.login = blast.mac.login.state()
-    }
+    let f = (Facts {}).with(read_given(desk))
     let folders = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone(), shipped: desk.plugins.clone() }
     f.links = read_list(folders.links(), "links.json", blast.extend.read_links).0
     let s = blast.texts.Snippets.open(snippets_in(desk.folder))
@@ -122,6 +137,7 @@ pub fn work_settings(move job: SettingsJob, desk: Desk, displays: [blast.windows
     needs { Hands, blast.mac.base.Cf, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match move job {
         .Facts | .Show(_) => .Facts(read_facts(desk))
+        .Given => .Given(read_given(desk))
         .Permits => .Permits(read_permits(desk.root, desk.home))
         .Allow(what) => match move (try allow(desk.root, desk.home, desk.plugins, what)) { .Ok(p) => .Permits(move p), .Err(why) => if what is .Plugin { id, .. } { .NotKept { plugin: id.clone(), why } } else { .Wrote(.Err(why)) } }
         .Login(on) => .Wrote(try { blast.mac.login.set(on)?; Result.Ok("") } catch { blast.mac.login.Refused { why } => .Err(Trouble { text: "$why." }) })
