@@ -38,11 +38,16 @@ pub fn Window.use_control(mut w: Window, id: str, how: str) needs { Native } {
 }
 
 /// Puts a key in this program's own queue. No other program sees it.
-priv fn Window.press_key(w: Window, how: str) needs { Native } {
+priv fn Window.press_key(mut w: Window, how: str) needs { Native } {
+    w.by_key = true
     let parts = how.split(" ")
     let mods: u64 = 0
     for (name, bit) in [("control", CONTROL), ("option", OPTION), ("shift", SHIFT), ("command", COMMAND)] { if parts.contains(name) { mods |= bit } }
     let code = (std.num.parse_u64(parts[0]) ?? 0).to_u16()
+    // macOS gives keys to a window in front alone. So this one is told what these two come to.
+    if code == 48 && w.focused_id().is_empty() { let _ = Ui.focus(w.window, .Some(w.tabs[0].part.ref)); w.mark_focus(); return }
+    if code == 48 { match w.editor_of(w.focused_id()) { .Some(e) => Ui.tab_out(e, .None), .None => Ui.tab_on(w.window, .None) }; w.mark_focus(); return }
+    if code == 36 && w.editor_of(w.focused_id()) is .Some(e) { Ui.command(e, Run.selector(c"insertNewline:")); return }
     let types: str = match code { 49 => " ", 48 => "\t", 36 => "\r", 53 => "\u{1b}", 123 => "\u{f702}", 124 => "\u{f703}", 125 => "\u{f701}", 126 => "\u{f700}", _ => "x" }
     if Ui.key_event(Run.c_event(), KEY_DOWN, blast.mac.base.Point { x: 0.0, y: 0.0 }, mods, 0.0, Ui.number_of(w.window), .None, ns(types), ns(types), 0, code) is .Some(e) { Run.post(w.app, e, 0) }
 }
@@ -200,4 +205,60 @@ pub fn Window.controls(w: Window) -> u64 {
     let n = w.tabs.len()
     for b in w.built { for p in b.parts { if place_in(p.id) is .Some((_, at)) && at > 0 { continue }; n += 1 } }
     n
+}
+
+// ---- the color panel, which no test shows
+
+/// The well that macOS's color panel is for, and the color it has. Both are empty when it is for none.
+pub fn Window.panel_for(w: Window) -> (str, str) needs { Native } { if w.dyeing.is_empty() { ("", "") } else { (w.dyeing.clone(), code_of(Ui.color_panel(Ui.c_color_panel())) ?? "") } }
+
+/// Gives the panel a color and tells of it as the panel does while somebody drags in it.
+pub fn Window.dye(w: Window, code: str) needs { Native } {
+    if w.stage != .Away || w.dyeing.is_empty() { return }
+    let p = Ui.color_panel(Ui.c_color_panel())
+    Ui.color_target(p, .None)
+    Ui.panel_color(p, ns_color(color_in(code)))
+    Ui.color_target(p, .Some(w.hand))
+    Ui.message(w.hand, Run.selector(c"blastDyed:"), .Some(p))
+}
+
+/// The button's own events alone: moved with it down, and up.
+priv const BUTTON_EVENTS: u64 = 68
+
+/// Takes no event for itself for up to `most` nanoseconds, as macOS does while the button is down in one of its controls, and stops when
+/// the window has changed. The time that took, or none.
+pub fn Window.hold_on(w: Window, most: u64) -> Option<u64> needs { Native } {
+    let (from, at) = (std.perf.now_ns(), Run.memory(w.hand).offset(MADE_AT))
+    let before = number_at(at)
+    while std.perf.now_ns() - from < most {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let _ = Ui.next(w.app, BUTTON_EVENTS, Ui.soon(Ui.c_date(), 0.001), ns("NSEventTrackingRunLoopMode"), 1)
+        if number_at(at) != before { return .Some(std.perf.now_ns() - from) }
+    }
+    .None
+}
+
+/// Changes the window to `v` the way it does while the main thread is held: by another thread. True when that came through.
+pub fn Window.follow_held(w: Window, v: View, late: bool) -> bool needs { Native, std.tasks.Tasks } {
+    let h = w.held()
+    if late { w.let_go() }
+    let good = false
+    scope {
+        let other = fork { let (p, d): (Option<blast.mac.panel.Painter>, blast.mac.panel.Desks) = (.None, blast.mac.panel.Desks.new()); let own = h.clone(); own.show(v, mut p, mut d) }
+        good = w.hold_on(if late { 200_000_000 } else { 2_000_000_000 }) is .Some(_)
+        other.join_ok()
+    }
+    if !late { w.let_go() }
+    good
+}
+
+/// Drags through colors with the main thread held, as in the real panel, and writes to the file that `how` begins with how
+/// long each took to show, in nanoseconds, and then a picture beside it.
+fn Window.drag(w: Window, how: str) needs { Native, std.sys.Fs } {
+    let parts = how.split(" ")
+    let took: Vec<str> = []
+    for i in 1..parts.len() { w.dye(parts[i]); took.push(match w.hold_on(1_000_000_000) { .Some(n) => "$n", .None => "never" }) }
+    let _ = (try std.sys.write_text(parts[0], std.text.join(took, "\n"))).ok()
+    if w.picture() is .Some(png) { let _ = (try std.sys.Fs.write("${parts[0]}.png", png)).ok() }
 }

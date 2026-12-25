@@ -388,16 +388,19 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U28 A theme of your own
 
-- [ ] Needs: U27
-- [ ] Edits: `app/`, `mac/settings/`
-- [ ] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
+- [x] Needs: U27
+- [x] Edits: `app/`, `mac/settings/`
+- [x] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
 - [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
 - [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
-- [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
-- [ ] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
-- [ ] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
-- [ ] Its light or dark side is made with it, and each is put to use where it belongs
-- [ ] A theme without a color for chosen options gets a quiet one, and not its full accent
+- [x] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
+- [x] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
+- [x] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
+- [x] Its light or dark side is made with it, and each is put to use where it belongs
+- [x] A theme without a color for chosen options gets a quiet one, and not its full accent
+- [x] Perf: a new color shows in 2 to 6 ms of the window's main thread
+- [ ] Live, by Erik: macOS's own color panel, with its picker for any color on the screen, and Remove with the real Trash
+- [ ] A name such as "Night Sky" becomes `night-sky` by itself. For now it is refused with the reason
 
 ### U26 Your own way
 

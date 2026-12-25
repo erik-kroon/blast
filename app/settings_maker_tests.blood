@@ -1,0 +1,286 @@
+/// Making a theme without a window: a test does what the person does, and reads the page, what it wears and the jobs.
+namespace blast
+
+/// At the page of the look, with these theme files and settings.
+priv fn maker_with(files: [(str, str)], text: str) -> Blast {
+    let b = at_page("appearance")
+    b.config.dark = true
+    b.land(.Configured(.Ok(Config { text: .Ok(text.clone()), themes: files.to_vec() })))
+    b.jobs = []
+    b
+}
+
+priv fn opens(mut b: Blast, side: str) { does(mut b, .Chosen { id: "set:look.$side", at: b.choices("look", side).len() }) }
+
+priv fn control_of(b: Blast, id: str) -> Option<blast.mac.settings.Control> {
+    for g in b.settings_view(b.config.dark).groups { for r in g.rows { for c in r.controls { if c.id() == id { return .Some(c.clone()) } } } }
+    .None
+}
+
+priv fn said_at(b: Blast, id: str) -> str { if control_of(b, "note:$id") is .Some(.Note { text, .. }) { text } else { "" } }
+priv fn field_of(b: Blast, id: str) -> str { if control_of(b, id) is .Some(.Field { text, .. }) { text } else { "?" } }
+
+/// The one job for the files that was asked for.
+priv fn asked_work(mut b: Blast) -> Option<ThemeWork> {
+    let out: Option<ThemeWork> = .None
+    for j in std.mem.take(mut b.jobs) { if j is .Settings(.Themes(w)) { assert out is .None; out = .Some(w.clone()) } }
+    out
+}
+
+/// Does what a worker would, on files that are only in memory.
+priv fn lands(mut b: Blast, w: ThemeWork) {
+    let c = b.config.last.clone() ?? Config { text: .Ok("") }
+    for (from, to) in w.renames { for t in mut c.themes { if t.0 == from { t.0 = to.clone() } } }
+    for (name, text) in w.writes { c.themes.retain { t => t.0 != name }; c.themes.push((name.clone(), text.clone())) }
+    c.themes.retain { t => !w.bins.contains(t.0) }
+    let text: str = match c.text { .Ok(t) => t.clone(), .Err(_) => "" }
+    c.text = .Ok((try edited(text, w.edits)).ok() ?? text)
+    b.land_settings(.Themed(ThemesDone { deed: w.deed.clone(), now: .Ok(c) }))
+}
+
+priv fn wears(b: Blast) -> str { match b.settings_view(b.config.dark).theme { .Some(t) => hex_of(t.background), .None => "macOS" } }
+
+test "the last card opens the maker, with the colors of the theme in use, and changes nothing" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    let v = b.settings_view(true)
+    assert v.title == "Your theme" && v.enter == "maker:save" && v.escape == "maker:no" && v.focus == "maker-name"
+    assert [field_of(b, "code:${w.0}") for w in WELLS] == ["#0f080a", "#fff1ea", "#dc1f3a"] && field_of(b, "maker-name") == "mine"
+    does(mut b, .Pressed("maker:no"))
+    opens(mut b, "light")
+    // What was left is there again, wherever they come from.
+    assert field_of(b, "code:background") == "#0f080a" && b.jobs.filter({ j => j is .ChangeConfig(_) | .Settings(.Themes(_)) }).is_empty()
+}
+
+test "Settings wears each color as it comes, and blast does not" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    let before = b.settings.theme(b.config.themes, .Dark)
+    for code in ["#101828", "#203010", "#f8f3e8"] { does(mut b, .Dyed { id: "well:background", code: code.clone() }); assert wears(b) == code && field_of(b, "code:background") == code }
+    // A light ground makes it a light theme, on a Mac that is dark.
+    assert !b.settings_view(true).dark && b.settings.theme(b.config.themes, .Dark) == before
+    // The panel tells its color when it opens, too. That is no news, and the other side goes on showing.
+    does(mut b, .Chosen { id: "maker-side", at: 1 })
+    let other = wears(b)
+    does(mut b, .Dyed { id: "well:background", code: "#f8f3e8" })
+    assert other != "#f8f3e8" && wears(b) == other && b.settings_view(true).dark
+    does(mut b, .Dyed { id: "well:color", code: "#3355ff" })
+    assert wears(b) == "#f8f3e8"
+}
+
+test "the window is the preview even for those who have it solid or in macOS's look" {
+    let b = maker_with([], "[look]\nsettings = \"mac\"\n")
+    assert wears(b) == "macOS"
+    opens(mut b, "dark")
+    assert b.settings_view(true).theme is .Some(t) && t.burn is .Some(_)
+    reads(mut b, "[look]\nsettings = \"plain\"\n")
+    assert b.settings_view(true).theme is .Some(u) && u.burn is .None
+    does(mut b, .Pressed("maker:no"))
+    reads(mut b, "[look]\nsettings = \"mac\"\n")
+    assert wears(b) == "macOS"
+}
+
+test "a code can be typed or pasted, and half of one says nothing" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    for (typed, ground, says) in [("#1", "#0f080a", ""), ("#10", "#0f080a", ""), ("#101", "#0f080a", ""), ("#1018", "#0f080a", ""), ("#10182", "#0f080a", ""), ("#101828", "#101828", ""), ("#10182g", "#101828", "“#10182g” is not a color. Write one as #5fc27a."), ("", "#101828", ""), ("  203010 ", "#203010", ""), ("", "#203010", ""), ("#ABC", "#aabbcc", ""), ("#1018281", "#aabbcc", "“#1018281” is not a color. Write one as #5fc27a.")] {
+        does(mut b, .Typed { id: "code:background", text: typed.clone() })
+        let well: str = if control_of(b, "well:background") is .Some(.Well { code, .. }) { code } else { "" }
+        assert "$typed: $well" == "$typed: $ground" && (says.is_empty() || said_at(b, "said") == says) && field_of(b, "code:background") == typed
+    }
+    // It is not saved like that, and the keyboard goes there.
+    does(mut b, .Entered("maker-name"))
+    assert asked_work(mut b) is .None && b.settings_view(true).focus == "code:background" && said_at(b, "said").starts_with("“#1018281” is not a whole color.")
+}
+
+test "what had to change is said in a sentence, or nothing" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    assert said_at(b, "said").is_empty()
+    does(mut b, .Dyed { id: "well:text", code: "#554040" })
+    assert said_at(b, "said") == "So that all can be read, the text is lighter than you picked."
+    assert changed_text(["a", "b", "c"]) == "So that all can be read, a, b and c than you picked."
+}
+
+test "a name is judged at once, and one that will not do is not saved" {
+    let b = maker_with(theme_files("moss", MOSS, true), "")
+    opens(mut b, "dark")
+    for (name, says) in [("moss", "“moss” is taken."), ("", "Give it a name."), ("Moss 2", "Use small letters, digits and -."), ("fern", "")] {
+        does(mut b, .Typed { id: "maker-name", text: name.clone() })
+        assert "$name: ${said_at(b, "name")}" == "$name: $says"
+        does(mut b, .Pressed("maker:save"))
+        assert (asked_work(mut b) is .Some(_)) == says.is_empty()
+    }
+    // The other side needs a name of its own.
+    b.land(.Configured(.Ok(Config { text: .Ok(""), themes: [("fern-light", EMBER)] })))
+    assert said_at(b, "name") == "“fern-light” is taken."
+    does(mut b, .Switched { id: "maker-both", on: false })
+    assert said_at(b, "name").is_empty()
+}
+
+test "saving writes both sides and puts each to use where it belongs" {
+    let b = maker_with([], "")
+    opens(mut b, "light")
+    does(mut b, .Chosen { id: "start", at: 2 })
+    assert field_of(b, "maker-name") == "moss" && field_of(b, "code:color") == "#5fc27a"
+    does(mut b, .Entered("code:color"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert w.writes == theme_files("moss", MOSS, true) && w.renames.is_empty() && w.bins.is_empty()
+    lands(mut b, w)
+    assert b.settings.dark == "moss" && b.settings.light == "moss-light"
+    // Back at the cards, with the keyboard on the one it was made for.
+    let v = b.settings_view(true)
+    assert v.title == "Appearance" && v.focus == "set:look.light#3" && wears(b) == "#0d130f"
+    // The next one begins anew.
+    opens(mut b, "dark")
+    assert field_of(b, "maker-name") == "mine" && field_of(b, "code:background") == "#0d130f"
+}
+
+test "without its other side only one is written, and the other theme stays" {
+    let b = maker_with([], "[look]\nlight = \"blast/plain\"\n")
+    opens(mut b, "dark")
+    does(mut b, .Switched { id: "maker-both", on: false })
+    does(mut b, .Pressed("maker:save"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert w.writes.len() == 1
+    lands(mut b, w)
+    assert b.settings.dark == "mine" && b.settings.light == PLAIN_THEME
+}
+
+test "what a worker could not do is said, and what was chosen stays" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    does(mut b, .Pressed("maker:save"))
+    b.land_settings(.Themed(ThemesDone { deed: .Saved, now: .Err(Trouble { text: "The disk is full." }) }))
+    assert said_at(b, "said") == "The disk is full." && b.is_making()
+    does(mut b, .Dyed { id: "well:color", code: "#123456" })
+    assert said_at(b, "said") != "The disk is full."
+}
+
+test "leaving goes back to what it wore, and keeps what was chosen until blast ends" {
+    let b = maker_with([], "")
+    for how in [blast.mac.settings.Input.Pressed("maker:no"), .Tab(4), .Tab(1), .Closed] {
+        opens(mut b, "dark")
+        does(mut b, .Typed { id: "maker-name", text: "dusk" })
+        does(mut b, .Dyed { id: "well:background", code: "#101828" })
+        does(mut b, how)
+        assert wears(b) == "#0f080a" && b.settings_view(true).title != "Your theme"
+        b.room.open = true
+        b.room.page = .Appearance
+        assert b.settings_view(true).title == "Appearance"
+        opens(mut b, "dark")
+        assert field_of(b, "maker-name") == "dusk" && wears(b) == "#101828"
+    }
+    assert b.jobs.filter({ j => j is .Settings(.Themes(_)) | .ChangeConfig(_) }).is_empty()
+}
+
+test "only a theme that was made here has something to be done with it" {
+    let files = theme_files("moss", MOSS, true)
+    files.push(("ember", EMBER))
+    for (text, names) in [("[look]\ndark = \"moss\"\n", "Edit, Rename, Remove"), ("[look]\ndark = \"ember\"\n", ""), ("", "")] {
+        let b = maker_with(files, text)
+        let titles: Vec<str> = []
+        for r in b.settings_view(true).groups[0].rows { for c in r.controls { if c is .Quiet { title, .. } { titles.push(title.clone()) } } }
+        assert std.text.join(titles, ", ") == names
+    }
+}
+
+test "changing a theme writes over its files, and can give it another name" {
+    let b = maker_with(theme_files("moss", MOSS, true), "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n")
+    // From its light side, that is what shows first.
+    does(mut b, .Pressed("theme-edit:light"))
+    assert b.settings_view(true).title == "moss" && !b.settings_view(true).dark && field_of(b, "code:background") == "#0d130f" && said_at(b, "name").is_empty()
+    does(mut b, .Dyed { id: "well:color", code: "#c25fa0" })
+    assert b.settings_view(true).dark
+    does(mut b, .Typed { id: "maker-name", text: "heath" })
+    does(mut b, .Pressed("maker:save"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert w.renames == [("moss", "heath"), ("moss-light", "heath-light")] && w.writes.len() == 2 && w.bins.is_empty()
+    lands(mut b, w)
+    assert b.settings.dark == "heath" && b.settings.light == "heath-light" && b.config.theme_names() == [BLAST_THEME, PLAIN_THEME, "heath", "heath-light"]
+}
+
+test "a theme that turns light moves to the light side, and its other side with it" {
+    let b = maker_with(theme_files("moss", MOSS, true), "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n")
+    does(mut b, .Pressed("theme-edit:dark"))
+    does(mut b, .Dyed { id: "well:background", code: "#f4faf0" })
+    does(mut b, .Pressed("maker:save"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert w.renames == [("moss-light", "moss-dark")]
+    lands(mut b, w)
+    assert b.settings.light == "moss" && b.settings.dark == "moss-dark" && b.config.faults.is_empty()
+}
+
+test "one that was edited by hand opens as text, and its other side is left alone" {
+    let files = theme_files("moss", MOSS, true)
+    files[1].1.push("# mine\n")
+    let b = maker_with(files, "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n")
+    does(mut b, .Pressed("theme-edit:light"))
+    assert b.jobs.any({ j => j is .Settings(.OpenPlace { what: "theme", name: "moss-light" }) }) && !b.is_making()
+    b.jobs = []
+    does(mut b, .Pressed("theme-edit:dark"))
+    assert b.is_making() && control_of(b, "maker-both") is .None && b.settings_view(true).groups[2].rows[0].detail == "moss-light was edited by hand and stays as it is."
+    does(mut b, .Dyed { id: "well:color", code: "#c25fa0" })
+    does(mut b, .Pressed("maker:save"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert [x.0.clone() for x in w.writes] == ["moss"] && w.renames.is_empty() && w.edits.is_empty()
+}
+
+test "a new name is judged as it is typed, and goes to both files" {
+    let files = theme_files("moss", MOSS, true)
+    files.push(("fern", EMBER))
+    let b = maker_with(files, "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n")
+    does(mut b, .Pressed("theme-rename:dark"))
+    assert field_of(b, "theme-name") == "moss" && b.settings_view(true).focus == "theme-name" && b.settings_view(true).escape == "theme-keep:dark"
+    for (name, says) in [("fern", "“fern” is taken."), ("", "Give it a name."), ("mos", "A new name for moss")] { does(mut b, .Typed { id: "theme-name", text: name.clone() }); assert said_at(b, "rename") == says }
+    does(mut b, .Typed { id: "theme-name", text: "fern" })
+    does(mut b, .Entered("theme-name"))
+    assert asked_work(mut b) is .None
+    does(mut b, .Typed { id: "theme-name", text: "lichen" })
+    does(mut b, .Entered("theme-name"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    lands(mut b, w)
+    assert b.settings.dark == "lichen" && b.settings.light == "lichen-light" && control_of(b, "theme-name") is .None && b.settings_view(true).focus == "theme-rename:dark"
+    does(mut b, .Pressed("theme-rename:light"))
+    does(mut b, .Pressed("theme-keep:light"))
+    assert control_of(b, "theme-name") is .None && asked_work(mut b) is .None
+}
+
+test "removing brings back the theme before it, or blast's own" {
+    let files = theme_files("moss", MOSS, true)
+    files.push(("ember", EMBER))
+    let b = maker_with(files, "[look]\ndark = \"ember\"\n")
+    reads_with(mut b, files, "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n")
+    does(mut b, .Pressed("theme-remove:dark"))
+    let .Some(w) = asked_work(mut b) else { assert false; return }
+    assert w.bins == ["moss", "moss-light"]
+    lands(mut b, w)
+    assert b.settings.dark == "ember" && b.settings.light == BLAST_THEME && b.config.theme_names() == [BLAST_THEME, PLAIN_THEME, "ember"] && b.config.faults.is_empty()
+    assert said_there(b) == ["Moved moss and moss-light to the Trash."]
+    // It is gone for good, and what came before that has nothing to come back to.
+    reads_with(mut b, theme_files("fern", MOSS, false), "[look]\ndark = \"fern\"\n")
+    does(mut b, .Pressed("theme-remove:dark"))
+    assert asked_work(mut b) is .Some(x) && x.edits == [edit_setting("look", "dark", .Text(BLAST_THEME))]
+}
+
+priv fn reads_with(mut b: Blast, files: [(str, str)], text: str) { b.land(.Configured(.Ok(Config { text: .Ok(text.clone()), themes: files.to_vec() }))); b.jobs = [] }
+
+test "every theme there is can be a start, each once, and Surprise Me is another one each time" {
+    let files = theme_files("moss", MOSS, true)
+    files.push(("ember", EMBER))
+    let b = maker_with(files, "[look]\ndark = \"ember\"\nlight = \"moss-light\"\n")
+    opens(mut b, "dark")
+    let (cards, at) = cards_of(b, "start")
+    assert [c.name.clone() for c in cards] == ["ember", "Blast", "Plain", "moss", "Tide", "Dusk", "Paper", "Surprise Me"] && at == 0
+    assert field_of(b, "code:color") == "#e0885a"
+    let seen: Set<str> = []
+    for _ in 0..5u64 { does(mut b, .Chosen { id: "start", at: 7 }); assert seen.insert("${field_of(b, "code:background")}${field_of(b, "code:color")}") && said_at(b, "said").is_empty() }
+    assert cards_of(b, "start").1 >= cards.len()
+}
+
+test "VoiceOver hears a well as its name, its code and the color in words" {
+    let b = maker_with([], "")
+    opens(mut b, "dark")
+    does(mut b, .Dyed { id: "well:background", code: "#0d130f" })
+    assert control_of(b, "well:background") is .Some(.Well { says: "Background, #0d130f, nearly black green", .. })
+}

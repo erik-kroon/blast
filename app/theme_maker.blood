@@ -4,12 +4,16 @@
 /// From the three colors of blast's own look it makes that look, nearly to the last digit, so the distances between
 /// the colors here are the ones that were tuned by hand there. They are measured in Oklab, where the same number
 /// looks like the same step in any hue.
+///
+/// The file keeps the three in its first comment, because its own colors can differ from them. So a theme that was made
+/// here can be made again from its file, and one that somebody has edited since can be told from it.
 namespace blast
 
 @derive(Copy, Eq)
 pub struct Three { pub background: blast.mac.panel.Color, pub text: blast.mac.panel.Color, pub color: blast.mac.panel.Color }
 
 pub struct MadeTheme {
+    pub from: Three
     pub mode: blast.mac.panel.Mode
     /// In the order of the file.
     pub colors: Vec<(str, blast.mac.panel.Color)>
@@ -52,7 +56,7 @@ pub fn make_theme(three: Three) -> MadeTheme {
     let ash = laid_under(back, dye, if dark { 0.063 } else { 0.027 }, 0.3, [fore, on, quiet])
     let ink = in_sight(laid_under(back, dye, if dark { 0.123 } else { 0.068 }, 0.6, [fore, on]), back, fore)
     let selection = in_sight(laid_under(back, dye, if dark { 0.19 } else { 0.09 }, 0.6, [fore, on]), back, fore)
-    let chosen = laid_under(back, dye, if dark { 0.183 } else { 0.112 }, 0.7, [fore])
+    let chosen = quiet_chosen(back, dye, fore, dark)
     let top = if dark { toward(back, dye, 0.216, 0.95) } else { toward(back, blend(dye, fore, 0.22), 0.446, 1.0) }
     let bottom = if dark { toward(back, dye, 0.144, 0.8) } else { blend(top, black, 0.13) }
     let drawing = clear_of(if dark { blend(fore, dye, 0.06) } else { blend(white, dye, 0.03) }, [top, bottom], READS)
@@ -60,13 +64,16 @@ pub fn make_theme(three: Three) -> MadeTheme {
     let all = [back, box, ash, ink, selection]
     let red = clear_of(warning_for(dye, dark), all, READS)
     let green = clear_of(blast.mac.panel.rgb(if dark { 0x7fd08a } else { 0x1f6b34 }, 1.0), [back, box], READS)
-    MadeTheme { mode: if dark { .Dark } else { .Light }, said, colors: [
+    MadeTheme { from: three, mode: if dark { .Dark } else { .Light }, said, colors: [
         ("background", back), ("foreground", fore), ("accent", accent), ("selection", selection), ("muted", muted), ("dark_foreground", quiet)
         ("lighter_background", box), ("darker_background", blend(back, black, if dark { 0.28 } else { 0.03 })), ("selection_foreground", on)
         ("caret", accent), ("focus", focus), ("chosen", chosen), ("cap", cap), ("plate_top", top), ("plate_bottom", bottom), ("plate_drawing", drawing)
         ("burn_ink", ink), ("burn_ash", ash), ("red", red), ("green", green)
     ] }
 }
+
+/// Behind the chosen one of several options: as much of `dye` in the ground as says that it is chosen, and no more.
+pub fn quiet_chosen(ground: blast.mac.panel.Color, dye: blast.mac.panel.Color, text: blast.mac.panel.Color, dark: bool) -> blast.mac.panel.Color { laid_under(ground, dye, if dark { 0.183 } else { 0.112 }, 0.7, [text]) }
 
 /// The same three for the other half of the day: a light theme for a dark one, and the reverse. The hues stay.
 pub fn Three.other(t: Three) -> Three {
@@ -84,9 +91,30 @@ priv fn tinted(l: f64, hint: Lab, much: f64) -> blast.mac.panel.Color { color_of
 
 /// The text of the file for `themes/`.
 pub fn MadeTheme.file(m: MadeTheme) -> str {
-    let out = "# Made by blast from background, foreground and accent. Change any color, or take a line out.\nmode = \"${if m.mode == .Dark { "dark" } else { "light" }}\"\n"
+    let out = "$MADE_FROM${hex_of(m.from.background)}, ${hex_of(m.from.text)} and ${hex_of(m.from.color)}. Change any color, or take a line out.\nmode = \"${if m.mode == .Dark { "dark" } else { "light" }}\"\n"
     for (name, color) in m.colors { out.push("$name = \"${hex_of(color)}\"\n") }
     out
+}
+priv const MADE_FROM: str = "# Made by blast from "
+
+/// The three colors that a file was made from, by its first line. Its other lines may have been changed since.
+pub fn made_from(text: str) -> Option<Three> {
+    if !text.starts_with(MADE_FROM) { return .None }
+    // Each code is seven letters long, with ", " and " and " between them.
+    let (at, colors): (u64, Vec<blast.mac.panel.Color>) = (MADE_FROM.len(), [])
+    for between in [", ", " and ", "."] {
+        let end = at + 7
+        if text.len() < end + between.len() || !text.is_char_boundary(at) || !text.is_char_boundary(end) || !text[end..].starts_with(between) { return .None }
+        colors.push(color_from(text[at..end].clone()) ?? return .None)
+        at = end + between.len()
+    }
+    .Some(Three { background: colors[0], text: colors[1], color: colors[2] })
+}
+
+/// The three that a file was made from, if it is still exactly what they give.
+pub fn untouched(text: str) -> Option<Three> {
+    let three = made_from(text) ?? return .None
+    if make_theme(three).file() == text { .Some(three) } else { .None }
 }
 
 /// `#1a1b26`
@@ -188,6 +216,52 @@ priv fn whole(x: f64) -> f64 { (std.f64.clamp(x, 0.0, 1.0) * 255.0 + 0.5).floor(
 pub fn away(a: blast.mac.panel.Color, b: blast.mac.panel.Color) -> f64 {
     let (x, y) = (lab_of(a), lab_of(b))
     ((x.l - y.l) * (x.l - y.l) + (x.a - y.a) * (x.a - y.a) + (x.b - y.b) * (x.b - y.b)).sqrt()
+}
+
+// ---- a color in words, and colors by chance
+
+/// Hues by where they lie around the circle, in degrees, each up to the next.
+priv const HUES: [(f64, str); 12] = [(8.0, "pink"), (40.0, "red"), (78.0, "orange"), (115.0, "yellow"), (133.0, "lime"), (165.0, "green"), (200.0, "teal"), (235.0, "sky blue"), (282.0, "blue"), (315.0, "purple"), (345.0, "magenta"), (360.0, "pink")]
+
+/// What a person would call it: "nearly black green", "light orange".
+pub fn color_in_words(c: blast.mac.panel.Color) -> str {
+    let x = lab_of(c)
+    let far = (x.a * x.a + x.b * x.b).sqrt()
+    if x.l < 0.03 { return "black" }
+    if far < 0.012 { return if x.l > 0.99 { "white" } else if x.l > 0.94 { "nearly white" } else if x.l > 0.75 { "light gray" } else if x.l > 0.45 { "gray" } else if x.l > 0.24 { "dark gray" } else { "nearly black" } }
+    let turn = x.b.atan2(x.a) * 180.0 / std.f64.PI
+    if turn < 0.0 { turn += 360.0 }
+    let name = ""
+    for (to, hue) in HUES { if name.is_empty() && turn <= to { name = hue.clone() } }
+    // Nobody says "dark orange", and there is no dark pink.
+    if name == "orange" && x.l < 0.56 { name = "brown" }
+    if name == "pink" && x.l < 0.5 { name = "red" }
+    let how = if x.l < 0.24 { "nearly black " } else if x.l < 0.42 { "dark " } else if x.l > 0.94 { "nearly white " } else if x.l > 0.8 && name != "yellow" { "light " } else { "" }
+    // A hint of a color on something bright or dark is named by its brightness alone, and in the middle it is a gray.
+    "$how${if far < 0.03 && how.is_empty() { "grayish " } else { "" }}$name"
+}
+
+/// Three colors that get along: a ground with a hint of the hue, or of one across from it, and text that goes with both.
+/// The same number gives the same three.
+pub fn three_by_chance(seed: u64) -> Three {
+    let n = seed
+    let hue = part(mut n) * 360.0
+    let ground = hue + [0.0f64, 0.0, 24.0, -24.0, 150.0, 180.0, 210.0][(part(mut n) * 7.0).to_u64() % 7]
+    if part(mut n) < 0.3 {
+        return Three { background: at_hue(0.955 + part(mut n) * 0.02, 0.008 + part(mut n) * 0.014, ground), text: at_hue(0.2 + part(mut n) * 0.05, 0.02 + part(mut n) * 0.02, ground), color: at_hue(0.48 + part(mut n) * 0.1, 0.12 + part(mut n) * 0.08, hue) }
+    }
+    Three { background: at_hue(0.15 + part(mut n) * 0.07, 0.008 + part(mut n) * 0.022, ground), text: at_hue(0.94 + part(mut n) * 0.03, 0.006 + part(mut n) * 0.02, ground), color: at_hue(0.58 + part(mut n) * 0.2, 0.1 + part(mut n) * 0.12, hue) }
+}
+
+/// The next number by chance, from 0 to 1.
+priv fn part(mut n: u64) -> f64 {
+    n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    ((n ^ n >> 29) >> 20 & 0xffff_ffff).to_f64() / 4294967296.0
+}
+
+priv fn at_hue(l: f64, far: f64, turn: f64) -> blast.mac.panel.Color {
+    let (sin, cos) = std.f64.sin_cos(turn * std.f64.PI / 180.0)
+    color_of(Lab { l, a: far * cos, b: far * sin })
 }
 
 // ---- Oklab, by Björn Ottosson (public domain, bottosson.github.io/posts/oklab)

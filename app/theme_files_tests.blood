@@ -1,0 +1,103 @@
+/// The files of themes that were made here: which belong together, and that nothing of a person's is written over or lost.
+namespace blast
+
+priv const MOSS: Three = Three { background: blast.mac.panel.Color { r: 13.0 / 255.0, g: 19.0 / 255.0, b: 15.0 / 255.0 }, text: blast.mac.panel.Color { r: 232.0 / 255.0, g: 242.0 / 255.0, b: 230.0 / 255.0 }, color: blast.mac.panel.Color { r: 95.0 / 255.0, g: 194.0 / 255.0, b: 122.0 / 255.0 } }
+
+test "both sides are one theme, whichever is asked about" {
+    let all = theme_files("moss", MOSS, true)
+    assert [f.0.clone() for f in all] == ["moss", "moss-light"]
+    assert made_here(all, "moss") is .Some(m) && m.name == "moss" && m.three == MOSS && m.files == ["moss", "moss-light"] && !m.flipped && !m.by_hand
+    assert made_here(all, "moss-light") is .Some(n) && n.name == "moss" && n.three == MOSS && n.files == ["moss", "moss-light"] && n.flipped
+    // Without the other one, a file is a theme by itself.
+    assert made_here([all[1].clone()], "moss-light") is .Some(k) && k.name == "moss-light" && k.files == ["moss-light"] && !k.flipped
+    // One that only has such a name does not belong to it.
+    let stranger = theme_files("moss-light", three(0xffffff, 0x222222, 0xffe600), false)
+    assert made_here([all[0].clone(), stranger[0].clone()], "moss") is .Some(o) && o.files == ["moss"]
+    assert made_here([("ember", EMBER)], "ember") is .None && made_here(all, "gone") is .None
+}
+
+test "a side that was edited by hand is known by it" {
+    let all = theme_files("moss", MOSS, true)
+    all[1].1.push("# mine\n")
+    assert made_here(all, "moss") is .Some(m) && !m.by_hand && m.other_by_hand && m.files.len() == 2
+    assert made_here(all, "moss-light") is .Some(n) && n.by_hand && n.flipped
+    // The other way round there is nothing left that its light side could belong to.
+    let own = theme_files("moss", MOSS, true)
+    own[0].1.push("# mine\n")
+    assert made_here(own, "moss") is .Some(o) && o.by_hand && o.files == ["moss"]
+    assert made_here(own, "moss-light") is .Some(p) && p.name == "moss-light" && !p.by_hand && !p.flipped && p.three == MOSS.other()
+}
+
+test "what is wrong with a name is said" {
+    let all = theme_files("moss", MOSS, true)
+    for (name, says) in [("", "Give it a name."), ("Night Sky", "Use small letters, digits and -."), ("-x", "Use small letters, digits and -."), ("moss", "“moss” is taken."), ("fern", ""), ("blast/default", "Use small letters, digits and -.")] { assert "$name: ${name_trouble(all, name, [])}" == "$name: $says" }
+    assert name_trouble(all, "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddx", []) == "Use at most 40 letters."
+    // Its own name is no other's, and on most Macs a capital letter makes no other file.
+    assert name_trouble(all, "moss", ["moss"]).is_empty() && name_trouble([("Fern", "")], "fern", []) == "“fern” is taken."
+}
+
+/// A desk in `folder`, with `files` as its themes.
+priv fn themes_desk(folder: str, files: [(str, str)]) -> Desk needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let desk = desk_for(folder, .Some("$folder/trial"))
+    for (name, text) in files { save_file(path_of(desk, name), text)? }
+    desk
+}
+
+/// The names of the themes in the folder, and the settings.
+priv fn themes_in(desk: Desk) -> str needs { std.sys.Fs } {
+    let c = read_config(desk.root)
+    let names = [t.0.clone() for t in c.themes]
+    names.sort()
+    "${std.text.join(names, " ")} | ${match c.text { .Ok(t) => std.text.join([l.clone() for l in t.lines() if l.contains(" = ")], ", "), .Err(_) => "?" }}"
+}
+
+priv fn refusal(d: ThemesDone) -> str { match d.now { .Ok(_) => "", .Err(t) => t.text.clone() } }
+
+test "a theme is written, put to use, renamed and thrown away" {
+    provide { std.sys.Host, blast.mac.trash.Bin, blast.mac.base.Cf } {
+        let t = std.r#test.TempDir.with_prefix("blast-themes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let desk = themes_desk(t.path(), [])?
+        let use: Vec<Edit> = [edit_setting("look", "dark", .Text("moss")), edit_setting("look", "light", .Text("moss-light"))]
+        assert refusal(work_themes(ThemeWork { deed: .Saved, writes: theme_files("moss", MOSS, true), edits: use }, desk)).is_empty()
+        assert themes_in(desk) == "moss moss-light | dark = \"moss\", light = \"moss-light\""
+        assert std.sys.Fs.read_text(path_of(desk, "moss"))? == make_theme(MOSS).file()
+        let to: Vec<Edit> = [edit_setting("look", "dark", .Text("fern")), edit_setting("look", "light", .Text("fern-light"))]
+        assert refusal(work_themes(ThemeWork { deed: .Renamed, renames: [("moss", "fern"), ("moss-light", "fern-light")], edits: to }, desk)).is_empty()
+        assert themes_in(desk) == "fern fern-light | dark = \"fern\", light = \"fern-light\"" && made_from(std.sys.Fs.read_text(path_of(desk, "fern"))?) == .Some(MOSS)
+        let back: Vec<Edit> = [edit_setting("look", "dark", .Text(BLAST_THEME)), edit_setting("look", "light", .Text(BLAST_THEME))]
+        assert refusal(work_themes(ThemeWork { deed: .Removed(["fern", "fern-light"]), bins: ["fern", "fern-light"], edits: back }, desk)).is_empty()
+        assert themes_in(desk) == " | "
+        // They are in the test's own Trash, whole.
+        assert std.sys.Fs.read_text("${desk.bin ?? ""}/fern.toml")? == make_theme(MOSS).file() && std.sys.Fs.exists("${desk.bin ?? ""}/fern-light.toml")?
+    }
+}
+
+test "what somebody edited by hand is never written over, and then nothing is done at all" {
+    provide { std.sys.Host, blast.mac.trash.Bin, blast.mac.base.Cf } {
+        let mine = "${make_theme(MOSS).file()}# mine\n"
+        let t = std.r#test.TempDir.with_prefix("blast-themes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let desk = themes_desk(t.path(), [("moss", mine.clone()), ("ember", EMBER)])?
+        for name in ["moss", "ember"] {
+            let w = ThemeWork { deed: .Saved, writes: [("fern", make_theme(MOSS).file()), (name.clone(), make_theme(MOSS).file())], edits: [edit_setting("look", "dark", .Text("fern"))] }
+            assert refusal(work_themes(w, desk)) == "themes/$name.toml has been edited by hand, so blast leaves it as it is."
+        }
+        // Nor under another name, and no name is taken from another file.
+        assert refusal(work_themes(ThemeWork { deed: .Saved, renames: [("moss", "fern")], writes: [("fern", make_theme(MOSS).file())] }, desk)).contains("edited by hand")
+        assert refusal(work_themes(ThemeWork { deed: .Renamed, renames: [("moss", "ember")] }, desk)) == "There is a theme called ember already."
+        assert refusal(work_themes(ThemeWork { deed: .Renamed, renames: [("gone", "fern")] }, desk)) == "themes/gone.toml isn’t there any more."
+        assert themes_in(desk) == "ember moss | " && std.sys.Fs.read_text(path_of(desk, "moss"))? == mine && std.sys.Fs.read_text(path_of(desk, "ember"))? == EMBER
+    }
+}
+
+test "with a mistake in the settings, no theme is written either" {
+    provide { std.sys.Host, blast.mac.trash.Bin, blast.mac.base.Cf } {
+        let t = std.r#test.TempDir.with_prefix("blast-themes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let desk = themes_desk(t.path(), [])?
+        save_file(settings_path(desk.root), "[look\n")?
+        assert refusal(work_themes(ThemeWork { deed: .Saved, writes: theme_files("moss", MOSS, true), edits: [edit_setting("look", "dark", .Text("moss"))] }, desk)).contains("line 1")
+        assert read_config(desk.root).themes.is_empty()
+    }
+}

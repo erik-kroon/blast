@@ -1,8 +1,12 @@
 /// Which color each view has, and what for. So the window can put on another theme in place, and nothing in it is built
 /// again: it does not flash, and scrolling, the keyboard and what is being typed stay as they are.
+///
+/// Another theme is a list of changes, each a message to one object. The main thread makes them at once. While macOS holds
+/// it in the color panel, another thread works them out from a `Looks`, and the main thread only makes them: see
+/// `panel.blood`.
 namespace blast.mac.settings
 
-struct Worn { ref: blast.mac.base.Ref, as_what: Wears }
+struct Worn { ref: blast.mac.base.Ref, layer: Option<blast.mac.base.Ref> = .None, as_what: Wears }
 
 @derive(Eq)
 priv enum Wears {
@@ -11,25 +15,65 @@ priv enum Wears {
     /// The title of a button.
     Title { text: str, size: f64, weight: f64, shade: Shade, spread: f64 }
     Ground(Shade)
+    /// The thin line around a picture.
+    Edged(Shade)
     /// A box with a thin line around it.
     Boxed { ground: Shade, line: Shade }
     /// The letters of a field, and its hint.
     Typed(str)
 }
 
-priv fn ns_color(c: blast.mac.panel.Color) -> blast.mac.base.Ref needs { Native } { Ui.color(Ui.c_color(), c.r, c.g, c.b, c.a) }
+/// `with` for the method `what` of `who`. It holds on to both until it is made.
+@derive(Copy)
+struct Change { who: blast.mac.base.Ref, what: blast.mac.base.Ref, with: Option<blast.mac.base.Ref> }
 
-fn Worn.put_on(w: Worn, c: Colors) needs { Native } {
+fn change(mut out: Vec<Change>, who: blast.mac.base.Ref, what: std.ffi.CStr, with: Option<blast.mac.base.Ref>) needs { Native } {
+    if with is .Some(o) { let _ = blast.mac.base.Cf.retain(o) }
+    out.push(Change { who: blast.mac.base.Cf.retain(who), what: Run.selector(what), with })
+}
+
+/// The same with something that is the caller's to release, and is released once it is there.
+fn change_to(mut out: Vec<Change>, who: blast.mac.base.Ref, what: std.ffi.CStr, made: Option<blast.mac.base.Ref>) needs { Native } {
+    let .Some(o) = made else { return }
+    change(mut out, who, what, .Some(o))
+    blast.mac.base.Cf.release(o)
+}
+
+/// Gives a button a picture `size` points large, and releases it.
+fn change_image(mut out: Vec<Change>, who: blast.mac.base.Ref, made: Option<blast.mac.base.Ref>, size: Size) needs { Native } {
+    let .Some(picture) = made else { return }
+    change(mut out, who, c"setImage:", .Some(Ui.later(Ui.image(Run.alloc(Run.c_image()), picture, size))))
+    blast.mac.base.Cf.release(picture)
+}
+
+fn Change.make(c: Change) needs { Native } { Ui.message(c.who, c.what, c.with); c.drop() }
+
+fn Change.drop(c: Change) needs { Native } {
+    if c.with is .Some(o) { blast.mac.base.Cf.release(o) }
+    blast.mac.base.Cf.release(c.who)
+}
+
+priv fn ns_color(c: blast.mac.panel.Color) -> blast.mac.base.Ref needs { Native } { Ui.color(Ui.c_color(), c.r, c.g, c.b, c.a) }
+priv fn cg_color(c: blast.mac.panel.Color) -> blast.mac.base.Ref needs { Native } { Ui.cg(ns_color(c)) }
+
+fn Worn.changes(w: Worn, c: Colors, mut out: Vec<Change>) needs { Native } {
     match w.as_what {
-        .Words(s) => Ui.text_color(w.ref, ns_color(c.of(s)))
-        .Title { text: t, size, weight, shade, spread } => style_title(w.ref, t, size, weight, ns_color(c.of(shade)), spread)
-        .Ground(s) => if Ui.layer(w.ref) is .Some(l) { Ui.fill(l, Ui.cg(ns_color(c.of(s)))) }
-        .Boxed { ground, line } => if Ui.layer(w.ref) is .Some(l) { Ui.fill(l, Ui.cg(ns_color(c.of(ground)))); Ui.border_color(l, Ui.cg(ns_color(c.of(line)))) }
+        .Words(s) => change(mut out, w.ref, c"setTextColor:", .Some(ns_color(c.of(s))))
+        .Title { text: t, size, weight, shade, spread } => change(mut out, w.ref, c"setAttributedTitle:", .Some(styled_text(t, size, weight, ns_color(c.of(shade)), spread)))
+        .Ground(s) => if w.layer is .Some(l) { change(mut out, l, c"setBackgroundColor:", .Some(cg_color(c.of(s)))) }
+        .Edged(s) => if w.layer is .Some(l) { change(mut out, l, c"setBorderColor:", .Some(cg_color(c.of(s)))) }
+        .Boxed { ground, line } => if w.layer is .Some(l) { change(mut out, l, c"setBackgroundColor:", .Some(cg_color(c.of(ground)))); change(mut out, l, c"setBorderColor:", .Some(cg_color(c.of(line)))) }
         .Typed(hint) => {
-            Ui.text_color(w.ref, ns_color(c.text))
-            Ui.styled_hint(w.ref, styled_text(hint, 13.0, 0.0, ns_color(c.hint), 0.0))
+            change(mut out, w.ref, c"setTextColor:", .Some(ns_color(c.text)))
+            change(mut out, w.ref, c"setPlaceholderAttributedString:", .Some(styled_text(hint, 13.0, 0.0, ns_color(c.hint), 0.0)))
         }
     }
+}
+
+fn Worn.put_on(w: Worn, c: Colors) needs { Native } {
+    let out: Vec<Change> = []
+    w.changes(c, mut out)
+    for x in out { x.make() }
 }
 
 priv fn styled_text(text: str, size: f64, weight: f64, color: blast.mac.base.Ref, spread: f64) -> blast.mac.base.Ref needs { Native } {
@@ -61,22 +105,113 @@ pub fn Window.serve(mut w: Window, needs: Needs) needs { Native } {
 
 priv fn colors_for(v: View, needs: Needs) -> Colors { match v.theme { .Some(t) => colors_of(t, needs), .None => macos_colors(v.dark) } }
 
+// ---- everything that has a color
+
+/// All that takes its colors from the theme, as it is at one moment.
+struct Looks {
+    window: blast.mac.base.Ref
+    ring: Option<blast.mac.base.Ref>
+    worn: Vec<Worn>
+    tabs: Vec<TabLook>
+    covers: Vec<CoverLook>
+    chips: Vec<Chip>
+    wells: Vec<WellBox>
+    notes: Vec<NoteBox>
+    /// The fields of codes, by their `id`, and who is typing in one of them.
+    codes: Vec<(str, blast.mac.base.Ref)>
+    typing: str
+    shown: Vec<ShownBox>
+    native: bool
+    needs: Needs
+    scale: f64
+}
+
+/// A page's button in the sidebar.
+struct TabLook { button: blast.mac.base.Ref, row: Option<blast.mac.base.Ref>, dot: Option<blast.mac.base.Ref>, tab: Tab, last: bool, open: bool }
+
+struct CoverLook { layer: Option<blast.mac.base.Ref>, kind: Kind, value: f64, from: u64, motion: Motion }
+
+priv fn look_of(t: Tabbed) -> TabLook needs { Native } { TabLook { button: t.part.ref, row: Ui.layer(t.row), dot: Ui.layer(t.dot), tab: t.tab.clone(), last: t.last, open: t.open } }
+
+fn Window.looks(w: Window) -> Looks needs { Native } {
+    let l = Looks { window: w.window, ring: Ui.layer(w.ring), worn: w.worn.clone(), tabs: [look_of(t) for t in w.tabs], covers: [], chips: [], wells: [], notes: [], codes: [], typing: w.focused_id(), shown: [], native: w.native, needs: w.needs, scale: w.painter.scale }
+    l.worn.append_cloned(w.heads)
+    for b in w.built {
+        l.worn.append_cloned(b.worn)
+        for c in b.covers { l.covers.push(CoverLook { layer: Ui.layer(c.view), kind: c.kind.clone(), value: c.value, from: c.from, motion: c.motion }) }
+        l.chips.append_cloned(b.chips)
+        l.wells.append_cloned(b.wells)
+        l.notes.append_cloned(b.notes)
+        l.shown.append_cloned(b.shown)
+        for p in b.parts { if p.id.starts_with("code:") { l.codes.push((p.id.clone(), p.ref)) } }
+    }
+    l
+}
+
+/// Every change that puts `c` on all of it.
+fn Looks.dressed(l: Looks, c: Colors, mut p: blast.mac.panel.Painter, now: u64) -> Vec<Change> needs { Native } {
+    let out: Vec<Change> = []
+    change(mut out, l.window, c"setBackgroundColor:", .Some(ns_color(c.ground)))
+    if l.ring is .Some(r) { change(mut out, r, c"setBorderColor:", .Some(cg_color(c.focus))) }
+    for x in l.worn { x.changes(c, mut out) }
+    for t in l.tabs { t.changes(c, p, l.native, mut out) }
+    for x in l.covers { if x.layer is .Some(layer) { change_to(mut out, layer, c"setContents:", drawn_as(x.kind, x.value, x.from, x.motion.at(now), mut p, c)) } }
+    for x in l.chips { x.changes(c, p, mut out) }
+    for x in l.wells { x.changes(c, p, mut out) }
+    for x in l.notes { x.changes(c, mut out) }
+    out
+}
+
 /// Puts `colors` on everything that is there.
 fn Window.put_on(mut w: Window, move colors: Colors) needs { Native } {
     w.colors = move colors
-    let c: view Colors = w.colors
-    Ui.background(w.window, ns_color(c.ground))
-    if Ui.layer(w.ring) is .Some(l) { Ui.border_color(l, Ui.cg(ns_color(c.focus))) }
-    for x in w.worn { x.put_on(c) }
-    for x in w.heads { x.put_on(c) }
-    for b in w.built { for x in b.worn { x.put_on(c) } }
-    w.show_tabs()
+    let now = std.perf.now_ns()
+    for x in w.looks().dressed(w.colors, mut w.painter, now) { x.make() }
+    for t in w.tabs { draw_line(t, w.colors) }
     for b in mut w.built {
-        for x in mut b.covers { x.good = false; x.paint(mut w.painter, w.colors, std.perf.now_ns()) }
+        for x in mut b.covers { x.good = x.motion.is_over(now) }
         for i in 0..b.pictures.len() { show_card(b, i, w.colors, w.marked) }
     }
     let about: Vec<AboutBox> = []
     for b in w.built { about.append_cloned(b.about) }
     for x in about { w.show_about(x) }
     w.show_boxes(true)
+}
+
+// ---- a page's button
+
+fn TabLook.changes(t: TabLook, c: Colors, p: blast.mac.panel.Painter, native: bool, mut out: Vec<Change>) needs { Native } {
+    if t.row is .Some(row) {
+        if t.open { change_to(mut out, row, c"setContents:", p.picked(calmed(c.page), SIDE - 16.0, TAB, TAB_ROUND)) } else { change(mut out, row, c"setContents:", .None) }
+        if c.page_line is .Some(line) { change(mut out, row, c"setBorderColor:", .Some(cg_color(line))) }
+    }
+    let shape = blast.mac.panel.Shape { lines: t.tab.lines.clone(), solid: t.tab.solid.clone() }
+    let tile = if native { blast.mac.panel.tile_picture(shape, t.tab.color, 20.0, 5.0) } else { p.tile(shape, t.tab.color, c.page, 20.0, 5.0) }
+    change_image(mut out, t.button, tile, Size { w: 25.0, h: 20.0 })
+    change(mut out, t.button, c"setAttributedTitle:", .Some(styled_text(t.tab.name, 13.0, if t.open { 0.23 } else { 0.0 }, ns_color(if t.last { c.quiet } else { c.text }), 0.0)))
+    if t.dot is .Some(dot) { change(mut out, dot, c"setBackgroundColor:", .Some(cg_color(c.alert))) }
+}
+
+/// The line around the open page, for whoever needs clear ones.
+priv fn draw_line(t: Tabbed, c: Colors) needs { Native } { if Ui.layer(t.row) is .Some(l) { Ui.round(l, TAB_ROUND); Ui.border(l, if t.open && c.page_line is .Some(_) { 1.0 } else { 0.0 }) } }
+
+fn Window.show_tab(mut w: Window, i: u64) needs { Native } {
+    let t: view Tabbed = w.tabs[i]
+    let b = t.part.ref
+    Ui.ring(b, if w.native { 0 } else { 1 })
+    let out: Vec<Change> = []
+    look_of(t).changes(w.colors, w.painter, w.native, mut out)
+    for x in out { x.make() }
+    draw_line(t, w.colors)
+    let heard = spoken(b)
+    Ui.worth(heard, Ui.whole(Ui.c_number(), if t.open { 1 } else { 0 }))
+    Ui.says(heard, ns(if t.tab.dot { "${t.tab.name}, needs your attention" } else { t.tab.name.clone() }))
+    Ui.hidden(t.dot, if t.tab.dot { 0 } else { 1 })
+}
+
+/// The picked row for a place this narrow: whole as far as the names of the pages go, and apart after them.
+priv fn calmed(t: blast.mac.panel.Theme) -> blast.mac.panel.Theme {
+    let out = t.clone()
+    if out.burn is .Some(b) { out.burn = .Some(blast.mac.panel.Burn { solid: std.f64.max(b.solid, 0.66), ..b.clone() }) }
+    out
 }

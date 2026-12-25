@@ -1,0 +1,150 @@
+/// Pictures for the page on which a theme is made: blast's own window as large as it is, three colors side by side, and
+/// the card that leads to that page.
+namespace blast.mac.panel
+
+/// How much desk there is above blast's window in its picture, and at its sides.
+priv const DESK_ABOVE: f64 = 16.0
+priv const DESK_BESIDE: f64 = 16.0
+
+/// A desk with the shadow of a window on it. It is the same for every theme of one side, and blurring takes longer than all
+/// the rest, so each is drawn once.
+@derive(Copy)
+priv struct Desktop { dark: bool, w: f64, h: f64, scale: f64, picture: blast.mac.base.Ref }
+
+pub struct Desks { priv all: Vec<Desktop> }
+
+pub fn Desks.new() -> Desks { Desks { all: [] } }
+
+/// The desk for a window in a picture `w` by `h` points.
+priv fn Desks.of(mut d: Desks, dark: bool, w: f64, h: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    for x in d.all { if x.dark == dark && x.w == w && x.h == h && x.scale == scale { return .Some(x.picture) } }
+    let .Some(picture) = new_desk(dark, w, h, scale) else { return .None }
+    // Another size or display does not come back.
+    for x in d.all { if x.w != w || x.h != h || x.scale != scale { blast.mac.base.Cf.release(x.picture) } }
+    d.all.retain { x => x.w == w && x.h == h && x.scale == scale }
+    d.all.push(Desktop { dark, w, h, scale, picture })
+    .Some(picture)
+}
+
+/// Draws a desk that `window_top` may want. False when both are there.
+pub fn Desks.draw_ahead(mut d: Desks, w: f64, h: f64, scale: f64) -> bool needs { Native } {
+    if d.all.len() > 1 { return false }
+    let _ = d.of(d.all.len() == 0 || !d.all[0].dark, w, h, scale)
+    true
+}
+
+/// The upper part of blast's window in `theme`, with the desk around it, `w` by `h` points. Letters, tiles and dots are as
+/// large as they are in the real one. It is only narrower, and so its picked row comes apart sooner. The caller releases
+/// the picture, and keeps `desks` for the next one.
+pub fn Painter.window_top(mut p: Painter, mut desks: Desks, v: View, theme: Theme, w: f64, h: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (scale, dark, wide) = (p.scale, theme.mode == .Dark, w - DESK_BESIDE * 2.0)
+    let desk = desks.of(dark, w, h, scale)
+    // The window by itself first: its colors can let the desk through.
+    let page = arrange(v, mut p.setter, Scroll {}, true)
+    let tall = h - DESK_ABOVE
+    let kept = Pictures {}
+    let window = pictured(scale, wide, tall) { s =>
+        Mac.shift(s.c, 0.0, (tall - HEIGHT) * scale)
+        paint(s.c, Page { marks: [narrowed(m, WIDTH - wide) for m in page.marks], spots: [], field: rect(0.0, 0.0, 0.0, 0.0) }, theme, scale, mut kept)
+    }
+    free_kept(kept)
+    end_frame(mut p.setter)
+    let .Some(front) = window else { return .None }
+    let all = pictured(scale, w, h) { s =>
+        if desk is .Some(d) { Mac.draw_picture(s.c, s.pixels(rect(0.0, 0.0, w, h)), d) }
+        Mac.draw_picture(s.c, s.pixels(rect(DESK_BESIDE, DESK_ABOVE, wide, tall)), front)
+        // The thin edge that macOS gives a window.
+        Mac.save(s.c)
+        Mac.clip_rect(s.c, s.pixels(rect(0.0, 0.0, w, h)))
+        s.line(rect(DESK_BESIDE, DESK_ABOVE, wide, tall + 40.0), ROUND, 0.5, faded(theme.foreground, 0.16))
+        Mac.restore(s.c)
+    }
+    blast.mac.base.Cf.release(front)
+    all
+}
+
+priv fn new_desk(dark: bool, w: f64, h: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let at = rect(DESK_BESIDE, DESK_ABOVE, w - DESK_BESIDE * 2.0, h + 60.0)
+    pictured(scale, w, h) { s =>
+        Mac.save(s.c)
+        Mac.scale(s.c, scale, scale)
+        paint_backdrop(s.c, dark, w, h, 1.0)
+        Mac.restore(s.c)
+        Mac.save(s.c)
+        Mac.shadow(s.c, point(0.0, -6.0 * scale), 22.0 * scale, .Some(pooled(Mac.color(srgb(), if dark { [0.0, 0.0, 0.0, 0.5] } else { [0.2, 0.14, 0.1, 0.26] }))))
+        s.fill(at, ROUND, rgb(if dark { 0x101010 } else { 0xf0ece8 }, 1.0))
+        Mac.restore(s.c)
+    }
+}
+
+/// `m` in a window that is `less` points narrower: what spans it is shorter, and what stands at its right comes along.
+priv fn narrowed(m: Mark, less: f64) -> Mark {
+    match m {
+        .Box { at, round, tint } => .Box { at: fit(at, less), round, tint }
+        .Row { at, round } => .Row { at: fit(at, less), round }
+        .Plate { at, color } => .Plate { at: fit(at, less), color }
+        .Ring { at, round, wide, tint } => .Ring { at: fit(at, less), round, wide, tint }
+        .Text { line, x, base, tint } => .Text { line, x: if x >= WIDTH / 2.0 { x - less } else { x }, base, tint }
+        .Picture { at, round, picture } => .Picture { at: fit(at, less), round, picture }
+        .Drawing { at, wide, shape, tint } => .Drawing { at: fit(at, less), wide, shape: shape.clone(), tint }
+        .Shadow { at, round } => .Shadow { at: fit(at, less), round }
+        .Clip { at, round } => .Clip { at: fit(at, less), round }
+        .Unclip => .Unclip
+        .Fade(left) => .Fade(left)
+    }
+}
+
+priv fn fit(at: blast.mac.base.Rect, less: f64) -> blast.mac.base.Rect {
+    if at.x >= WIDTH / 2.0 { return rect(at.x - less, at.y, at.w, at.h) }
+    if at.x + at.w > WIDTH / 2.0 { rect(at.x, at.y, at.w - less, at.h) } else { at }
+}
+
+/// How wide `text` is on a control, in points.
+pub fn Painter.text_wide(mut p: Painter, text: str) -> f64 needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    one_line(mut p.setter, text, .Foot).width
+}
+
+/// How large three colors side by side are.
+pub const STRIP: blast.mac.base.Point = blast.mac.base.Point { x: 27.0, y: 16.0 }
+
+/// One color in a rounded box `side` points wide, with a line around it for one that is like the ground.
+pub fn Painter.well(p: Painter, color: Color, line: Color, side: f64) -> Option<blast.mac.base.Ref> needs { Native } { pictured(p.scale, side, side) { s => s.well(rect(0.0, 0.0, side, side), 9.0, color, line) } }
+
+/// The line lies on the color and not beside it, or the ground would shine through between the two at the corners.
+priv fn Sheet.well(s: Sheet, at: blast.mac.base.Rect, round: f64, color: Color, line: Color) needs { Native } {
+    s.fill(at, round, line)
+    s.fill(rect(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0), round - 1.0, color)
+}
+
+/// Three colors side by side in one small box, with a thin line around it for those that are like the ground.
+pub fn Painter.strip(p: Painter, colors: [Color], line: Color) -> Option<blast.mac.base.Ref> needs { Native } {
+    let (w, h) = (STRIP.x, STRIP.y)
+    pictured(p.scale, w, h) { s =>
+        let all = rect(0.0, 0.0, w, h)
+        Mac.save(s.c)
+        add_rounded(s.c, s.pixels(all), 5.0 * s.scale)
+        Mac.clip(s.c)
+        for i in 0..colors.len() { s.fill(rect(i.to_f64() * w / 3.0, 0.0, w / 3.0, h), 0.0, colors[i]) }
+        Mac.restore(s.c)
+        s.line(all, 5.0, 0.5, line)
+    }
+}
+
+/// The card that leads to a theme of one's own: three wells with the colors of `theme` in them, on its ground.
+pub fn make_picture(theme: Theme, w: f64, h: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let ground = Color { a: 1.0, ..theme.background }
+    let (box, side, gap): (Color, f64, f64) = (mixed(over(theme.lighter_background, ground), theme.foreground, 0.05), 25.0, 8.0)
+    pictured(2.0, w, h) { s =>
+        s.fill(rect(0.0, 0.0, w, h), 0.0, box)
+        let x = (w - side * 3.0 - gap * 2.0) / 2.0
+        let colors = [ground, theme.foreground, theme.accent]
+        for i in 0..3u64 {
+            let at = rect(x + i.to_f64() * (side + gap), (h - side) / 2.0, side, side)
+            s.well(at, 7.0, over(colors[i], ground), mixed(box, theme.foreground, 0.28))
+        }
+    }
+}
