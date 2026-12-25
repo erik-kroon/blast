@@ -1,0 +1,133 @@
+/// The files of the themes that were made here. A theme is one file for its own side of the day and mostly a second one
+/// for the other, called `NAME-light` or `NAME-dark`. Both keep the three colors they were made from.
+///
+/// A file that is not exactly what its three give has been edited by hand. It is renamed and moved to the Trash like
+/// any other, and never written over.
+namespace blast
+
+/// The theme that a file belongs to.
+@derive(Eq)
+pub struct MadeHere {
+    pub name: str
+    pub three: Three
+    /// Its files by name, its own side first.
+    pub files: Vec<str>
+    /// The file that was asked about is the other side.
+    pub flipped: bool = false
+    /// That file has been edited by hand.
+    pub by_hand: bool = false
+    /// The other side has been. Then that one stays as it is, whatever becomes of the theme.
+    pub other_by_hand: bool = false
+}
+
+/// What the other side of `name` is called.
+pub fn other_name(name: str, three: Three) -> str { "$name-${if make_theme(three).mode == .Dark { "light" } else { "dark" }}" }
+
+/// The files of a theme and what they hold. `blast theme` and the settings window both write these.
+pub fn theme_files(name: str, three: Three, both: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(name.clone(), make_theme(three).file())]
+    if both { out.push((other_name(name, three), make_theme(three.other()).file())) }
+    out
+}
+
+/// What the file of the theme `name` holds, of `all` the files by name.
+pub fn theme_text(all: [(str, str)], name: str) -> Option<str> {
+    for t in all { if t.0 == name { return .Some(t.1.clone()) } }
+    .None
+}
+
+/// The theme that the file `name` belongs to, if it was made here.
+pub fn made_here(all: [(str, str)], name: str) -> Option<MadeHere> {
+    let text = theme_text(all, name) ?? return .None
+    let three = made_from(text) ?? return .None
+    let by_hand = untouched(text) is .None
+    for end in ["-light", "-dark"] {
+        if !name.ends_with(end) { continue }
+        let base: str = name[..name.len() - end.len()].clone()
+        if theme_text(all, base) is .Some(own) && untouched(own) is .Some(t) && t.other() == three && other_name(base, t) == name {
+            return .Some(MadeHere { name: base.clone(), three: t, files: [base, name.clone()], flipped: true, by_hand, other_by_hand: by_hand })
+        }
+    }
+    let m = MadeHere { name: name.clone(), three, files: [name.clone()], by_hand }
+    // Edited by hand, a file is somebody's own, and what was its other side is a theme by itself.
+    if by_hand { return .Some(m) }
+    let other = other_name(name, three)
+    if theme_text(all, other) is .Some(t) && made_from(t) == .Some(three.other()) {
+        m.files.push(other)
+        m.other_by_hand = untouched(t) is .None
+    }
+    .Some(m)
+}
+
+pub fn Configured.made_here(c: Configured, name: str) -> Option<MadeHere> { match c.last { .Some(l) => made_here(l.themes, name), .None => .None } }
+pub fn Configured.name_trouble(c: Configured, name: str, own: [str]) -> str { match c.last { .Some(l) => name_trouble(l.themes, name, own), .None => name_trouble([], name, own) } }
+
+/// Why no theme can be called `name`, or nothing. `own` are files that may have it already.
+pub fn name_trouble(all: [(str, str)], name: str, own: [str]) -> str {
+    if name.is_empty() { return "Give it a name." }
+    if name.len() > MOST_LETTERS { return "Use at most $MOST_LETTERS letters." }
+    if !can_name_theme(name) { return "Use small letters, digits and -." }
+    // On most Macs `Moss` and `moss` are the same file.
+    if all.any({ t => std.text.lower(t.0) == name && !own.any({ o => o == t.0 }) }) { return "“$name” is taken." }
+    ""
+}
+
+pub const MOST_LETTERS: u64 = 40
+
+/// Any of these is a file name everywhere, and none is one of blast's own.
+pub fn can_name_theme(name: str) -> bool {
+    if name.is_empty() || name.len() > MOST_LETTERS || name.starts_with("-") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return false } }
+    true
+}
+
+// ---- what a worker does
+
+/// Everything that one press comes to, in this order. Nothing is done unless all of it can be.
+@derive(Eq)
+pub struct ThemeWork {
+    pub deed: ThemeDeed
+    pub renames: Vec<(str, str)> = []
+    /// Names, and what their files hold from then on.
+    pub writes: Vec<(str, str)> = []
+    pub bins: Vec<str> = []
+    pub edits: Vec<Edit> = []
+}
+
+@derive(Eq)
+pub enum ThemeDeed {
+    Saved
+    Renamed
+    /// These went to the Trash.
+    Removed(Vec<str>)
+}
+
+/// What the person's folder holds after it, or why nothing was done.
+pub struct ThemesDone { pub deed: ThemeDeed, pub now: Result<Config, Trouble> }
+
+pub fn work_themes(w: ThemeWork, desk: Desk) -> ThemesDone needs { std.sys.Fs, blast.mac.trash.Bin, blast.mac.base.Cf } { ThemesDone { deed: w.deed.clone(), now: try do_themes(w, desk) } }
+
+priv fn path_of(desk: Desk, name: str) -> str { "${themes_folder(desk.root)}/$name.toml" }
+priv fn is_there(desk: Desk, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path_of(desk, name)) ?? true }
+
+priv fn do_themes(w: ThemeWork, desk: Desk) -> Config needs { std.sys.Fs, blast.mac.trash.Bin, blast.mac.base.Cf } fails { Trouble } {
+    // The files may have changed since the window last showed them.
+    let now = read_config(desk.root)
+    for (from, to) in w.renames {
+        if !is_there(desk, from) { fail Trouble { text: "themes/$from.toml isn’t there any more." } }
+        if is_there(desk, to) && !w.renames.any({ r => r.0 == to }) { fail Trouble { text: "There is a theme called $to already." } }
+    }
+    for (name, _) in w.writes {
+        let old: str = match w.renames.find_index({ r => r.1 == name }) { .Some(i) => w.renames[i].0.clone(), .None => name.clone() }
+        if is_there(desk, old) && !(theme_text(now.themes, old) is .Some(text) && untouched(text) is .Some(_)) { fail Trouble { text: "themes/$old.toml has been edited by hand, so blast leaves it as it is." } }
+    }
+    if !w.edits.is_empty() && now.text is .Ok(text) { try { let _ = edited(text, w.edits)? } catch { blast.toml.Bad { line, why } => fail Trouble { text: "blast can’t change settings.toml until line $line is right: $why." } } }
+    try {
+        for (from, to) in w.renames { std.sys.Fs.rename(path_of(desk, from), path_of(desk, to))? }
+        for (name, text) in w.writes { save_file(path_of(desk, name), text)? }
+    } catch { std.sys.IoError { path, kind } => fail Trouble { text: "blast can’t write $path. ${disk_says(kind)}" } }
+    // What is in use goes only after something else is.
+    if !w.edits.is_empty() { let _ = change_config(desk.root, w.edits)? }
+    for name in w.bins { if is_there(desk, name) { throw_away(desk, path_of(desk, name))? } }
+    read_config(desk.root)
+}

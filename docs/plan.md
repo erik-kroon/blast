@@ -388,16 +388,19 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U28 A theme of your own
 
-- [ ] Needs: U27
-- [ ] Edits: `app/`, `mac/settings/`
-- [ ] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
+- [x] Needs: U27
+- [x] Edits: `app/`, `mac/settings/`
+- [x] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
 - [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
 - [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
-- [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
-- [ ] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
-- [ ] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
-- [ ] Its light or dark side is made with it, and each is put to use where it belongs
-- [ ] A theme without a color for chosen options gets a quiet one, and not its full accent
+- [x] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
+- [x] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
+- [x] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
+- [x] Its light or dark side is made with it, and each is put to use where it belongs
+- [x] A theme without a color for chosen options gets a quiet one, and not its full accent
+- [x] Perf: a new color shows in 2 to 6 ms of the window's main thread
+- [ ] Live, by Erik: macOS's own color panel, with its picker for any color on the screen, and Remove with the real Trash
+- [ ] A name such as "Night Sky" becomes `night-sky` by itself. For now it is refused with the reason
 
 ### U26 Your own way
 
@@ -419,6 +422,23 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Perf: 1.4% more instructions for the same 3,120 keys than before. Times on this Mac differ more than that from run to run, so compare instructions and not milliseconds
 
 ## Wave 3: the whole program
+
+### U29 One definition for each setting
+
+- [ ] Needs: U26, U28
+- [ ] Edits: `app/config.blood`, `app/defaults.blood`, `app/settings_pages.blood`, `app/settings_window.blood`
+- [ ] Builds: a setting is named once, with its default, its limits, what is offered, and how it is read and written. The file, the schema, the check, `blast skill` and the window read that. Today one is spelled out in up to five places, and two of them disagree: the file takes a gap between windows of up to 64, and the slider stops at 24
+- [ ] First a proof with five settings of different kinds. If Blood does not let it come out shorter and safer than now, stop there and say so
+- [ ] Unit: the compiler or a test names a setting that is missing anywhere. The file, the schema and the skill come out the same as before, letter for letter
+
+### U30 One module that knows a job, and one that knows a question
+
+- [ ] Needs: U22
+- [ ] Edits: `app/jobs.blood`, `app/run.blood`, `app/keepers.blood`, `app/rehearse.blood`, `app/snap.blood`, and the tool screens
+- [x] What a job touches is named for every kind, and the compiler asks about a new one. A test cannot reach the person's clipboard or files through a kind that nobody thought of
+- [ ] Builds: a job's worker, its order and its stand-in in one place, and the starting and closing of the workers with them
+- [ ] Builds: what waits for its rows in one place for files, the clipboard, processes and search: an answer that is too old, keys that are held, the next page, and when nothing found is certain. Processes still never move a row, and search never waits
+- [ ] Unit: late answers, without a screen
 
 ### U22 Design pass
 

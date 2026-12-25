@@ -1,0 +1,326 @@
+/// `maker-probe check|measure|pictures FOLDER`: the page on which a theme is made, in the real settings window off every
+/// display, with made-up settings. Beside `settings_check.blood`, and for the same reason no unit test.
+///
+///     blood build blast.probe.maker.main -o build/maker-probe
+namespace blast
+
+pub fn probe_maker(what: str, desk: Desk) -> Reply needs { Hands, Ticks, blast.mac.settings.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
+    b.take_config(read_config(desk.root))
+    b.config.dark = true
+    b.land_settings(.Facts(read_facts(desk)))
+    b.room.open = true
+    b.room.page = .Appearance
+    b.jobs = []
+    let c = Checked {}
+    match what {
+        "check" => { check_maker_keys(mut c, mut b); check_panel(mut c, mut b); check_following(mut c, mut b) }
+        "measure" => measure_maker(mut c, mut b)
+        "pictures" => draw_maker(mut c, mut b, desk.folder)
+        _ => return failure("missing-argument", "Say check, measure or pictures, and a folder.", "maker-probe check /tmp/blast-maker")
+    }
+    let text = std.text.join(c.lines, "\n")
+    if c.wrong == 0 { Reply { text } } else { Reply { text, error: .Some(CliError { code: "failed", what: "${c.wrong} of these are not as they should be." }) } }
+}
+
+/// What a person does in the window.
+priv fn did(mut b: Blast, input: blast.mac.settings.Input) { b.land_settings(.Input(input.clone())); b.jobs = [] }
+
+/// Opens the maker as a click on its card does, with these three colors.
+priv fn make_with(mut b: Blast, name: str, three: Three) {
+    b.room.maker = Maker {}
+    did(mut b, .Chosen { id: "set:look.dark", at: b.choices("look", "dark").len() })
+    did(mut b, .Typed { id: "maker-name", text: name.clone() })
+    let codes = three.codes()
+    for i in 0..3u64 { did(mut b, .Dyed { id: "well:${WELLS[i].0}", code: codes[i].clone() }) }
+}
+
+// ---- by keyboard
+
+priv fn drawn(b: Blast) -> blast.mac.settings.Window needs { blast.mac.settings.Native } {
+    let w = blast.mac.settings.Window.open(.Away)
+    w.draw(b.settings_view(true))
+    let _ = after(mut w)
+    w
+}
+
+/// Presses a key where the keyboard is, and lets blast answer.
+priv fn types(mut w: blast.mac.settings.Window, mut b: Blast, key: str) -> Vec<blast.mac.settings.Input> needs { blast.mac.settings.Native } {
+    w.use_control("key", key)
+    let got = after(mut w)
+    for i in got { did(mut b, i) }
+    w.draw(b.settings_view(true))
+    let _ = after(mut w)
+    got
+}
+
+priv fn check_maker_keys(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    b.room.maker = Maker {}
+    let w = drawn(b)
+    // By Tab to the cards, by arrow to the last one, and Space.
+    w.focus_on("set:look.dark#0")
+    let _ = types(mut w, mut b, "124")
+    let _ = types(mut w, mut b, "124")
+    let _ = types(mut w, mut b, "49")
+    c.note(b.is_making() && w.focused_id() == "maker-name", "the arrows and Space open the maker, and its name has the keyboard: ${w.focused_id()}")
+    let met = [m.0.clone() for m in w.tab_order() if !m.0.starts_with("tab:")]
+    let order = ["maker-name", "well:background", "code:background", "well:text", "code:text", "well:color", "code:color", "maker-side", "start#0", "maker-both", "maker:no", "maker:save"]
+    c.note(met == order, "Tab goes ${std.text.join(met, ", ")}")
+    for m in w.tab_order() { if m.2.trim_view().is_empty() { c.note(false, "${m.0} has no name") } }
+    for m in w.tab_order() { if m.0.starts_with("well:") { c.lines.push("       ${m.1}: ${m.2}") } }
+    w.focus_on("well:color")
+    let _ = types(mut w, mut b, "49")
+    c.note(w.panel_for() == ("well:color", "#dc1f3a"), "Space on a well sets the color panel up for it: ${w.panel_for().0} ${w.panel_for().1}")
+    w.use_control("code:color", "#3355ff")
+    for i in after(mut w) { did(mut b, i) }
+    w.draw(b.settings_view(true))
+    c.note(w.panel_for().1 == "#3355ff" && w.focused_id() == "code:color", "a typed code goes to the well and to the panel, and the field keeps the keyboard: ${w.panel_for().1}")
+    w.focus_on("start#2")
+    c.note(types(mut w, mut b, "124").is_empty() && w.focused_id() == "start#3" && types(mut w, mut b, "49") == [blast.mac.settings.Input.Chosen { id: "start", at: 3 }], "the arrows go through the starting points, and Space takes one")
+    c.note(b.room.maker.now is .Some(d) && d.name == "ember" && w.panel_for().1 == "#e0885a", "it brings its name and its colors, to the panel too")
+    w.focus_on("maker-side")
+    let _ = types(mut w, mut b, "124")
+    c.note(b.room.maker.now is .Some(e) && e.flipped && !b.settings_view(true).dark, "an arrow shows its light side")
+    w.focus_on("maker-both")
+    c.note(types(mut w, mut b, "49") == [blast.mac.settings.Input.Switched { id: "maker-both", on: false }], "Space turns the other side off")
+    for (at, wants) in [("maker-name", "Entered(maker-name)"), ("code:text", "Entered(code:text)"), ("well:text", "Pressed(maker:save)"), ("maker-side", "Pressed(maker:save)"), ("maker-both", "Pressed(maker:save)"), ("maker:save", "Pressed(maker:save)"), ("maker:no", "Pressed(maker:no)")] {
+        w.focus_on(at)
+        w.use_control("key", "36")
+        let got = after(mut w)
+        let says = std.text.join([match i { .Entered(id) => "Entered($id)", .Pressed(id) => "Pressed($id)", _ => "something else" } for i in got], " ")
+        c.note(says == wants, "Return on $at: $says")
+    }
+    for at in ["maker-name", "code:text", "well:text", "start#1", "maker:save"] {
+        w.focus_on(at)
+        w.use_control("key", "53")
+        c.note(after(mut w) == [blast.mac.settings.Input.Pressed("maker:no")], "Escape on $at goes back")
+    }
+    let _ = types(mut w, mut b, "53")
+    c.note(!b.is_making() && w.focused_id() == "set:look.dark#2" && w.panel_for().0.is_empty(), "back at the cards the keyboard is where it was, and the panel is away: ${w.focused_id()}")
+    // Leaving by another page, and coming back by the page's own button.
+    // All the way round, Tab ends at the first page's button.
+    let _ = w.tab_order()
+    for at in [2u64, 1] { did(mut b, .Tab(at)); w.draw(b.settings_view(true)); let _ = after(mut w) }
+    c.note(w.focused_id() == "tab:1", "another page and back leaves the keyboard among the pages: ${w.focused_id()}")
+    let anew = blast.mac.settings.Window.open(.Away)
+    did(mut b, .Tab(0))
+    anew.draw(b.settings_view(true))
+    did(mut b, .Tab(1))
+    anew.draw(b.settings_view(true))
+    c.note(!anew.focused_id().starts_with("set:"), "a window that opens later takes nothing from the one before: “${anew.focused_id()}”")
+}
+
+// ---- the color panel
+
+priv fn check_panel(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native, std.tasks.Tasks } {
+    make_with(mut b, "moss", three_of(0x0d130f, 0xe8f2e6, 0x5fc27a))
+    let w = drawn(b)
+    w.use_control("well:background", "")
+    c.note(after(mut w).is_empty() && w.panel_for() == ("well:background", "#0d130f"), "a click on a well sets the color panel up, and that is no other color")
+    let heard: Vec<str> = []
+    for code in ["#102030", "#203040", "#304050"] { w.dye(code); for i in after(mut w) { if i is .Dyed { id, code: got } { heard.push("$id $got") } ; did(mut b, i) }; w.draw(b.settings_view(true)) }
+    c.note(heard == ["well:background #102030", "well:background #203040", "well:background #304050"], "each color of the panel is heard: ${std.text.join(heard, ", ")}")
+    c.note(w.heard().any({ l => l.contains("Background, #304050, dark blue") }), "VoiceOver hears the new color of the well")
+    // Held, as while somebody drags: another thread makes the window what it will be.
+    for code in ["#0d1520", "#241014"] {
+        did(mut b, .Dyed { id: "well:background", code: code.clone() })
+        did(mut b, .Dyed { id: "well:color", code: if code == "#0d1520" { "#3f9bff" } else { "#808080" } })
+        let v = b.settings_view(true)
+        let through = w.follow_held(v, false)
+        let held = w.picture()
+        w.draw(v)
+        let _ = after(mut w)
+        c.note(through && held is .Some(_) && held == w.picture(), "$code: while the main thread is held the window is the same picture as afterwards")
+    }
+    let before = w.picture()
+    did(mut b, .Dyed { id: "well:background", code: "#203010" })
+    c.note(!w.follow_held(b.settings_view(true), true) && before == w.picture(), "changes that come once it is free again are dropped")
+}
+
+// ---- in place
+
+/// However the page came to be what it is, it is the same picture as one drawn anew.
+priv fn check_following(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    make_with(mut b, "moss", three_of(0x0d130f, 0xe8f2e6, 0x5fc27a))
+    let w = drawn(b)
+    for (what, input) in [
+        ("a light ground", blast.mac.settings.Input.Dyed { id: "well:background", code: "#f8f3e8" }), ("a color that has to change", .Dyed { id: "well:color", code: "#ffe600" }), ("the other side", .Chosen { id: "maker-side", at: 1 })
+        ("a name that is not allowed", .Typed { id: "maker-name", text: "Moss!" }), ("a code that is none", .Typed { id: "code:text", text: "#zz" }), ("a starting point", .Chosen { id: "start", at: 5 })
+    ] {
+        did(mut b, input)
+        w.draw(b.settings_view(true))
+        let followed = shot_of(mut w)
+        let fresh = drawn(b)
+        c.note(followed.len() > 0 && followed == shot_of(mut fresh), "$what: the open page is the same picture as a new one")
+    }
+}
+
+// ---- time
+
+/// What runs of one thing took: the main thread, the clock, and the instructions. Times differ from run to run with the
+/// speed of the processor, and instructions hardly do.
+priv struct Runs { worked: Vec<u64> = [], passed: Vec<u64> = [], steps: Vec<u64> = [] }
+
+priv fn steps_now() -> u64 needs { Ticks } {
+    let usage: Vec<u64> = Vec.filled(64, 0)
+    // `ri_instructions` of `rusage_info_v4`.
+    if Ticks.usage(Ticks.own_id(), 4, mut usage.items.slice_mut(0, 64)) != 0 { return 0 }
+    usage[31]
+}
+
+/// Draws `v` and waits until macOS has all it needs to show it.
+priv fn Runs.draw(mut r: Runs, mut w: blast.mac.settings.Window, move v: blast.mac.settings.View) needs { blast.mac.settings.Native, Ticks } {
+    let (from, begun, steps) = (w.settle(), std.perf.now_ns(), steps_now())
+    w.draw(move v)
+    r.worked.push(w.settle() - from)
+    r.passed.push(std.perf.now_ns() - begun)
+    r.steps.push(steps_now() - steps)
+}
+
+priv fn Runs.tell(move r: Runs, mut c: Checked, what: str, limit: f64) {
+    let (half, most) = (at_part(mut r.steps, 50), at_part(mut r.steps, 99))
+    told_times(mut c, what, mut r.worked, mut r.passed, limit)
+    // `at_part` counts in thousands of a thousand.
+    c.lines.push("       ${ms(half)} million instructions at the median, ${ms(most)} at the 99th percentile")
+}
+
+priv fn measure_maker(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native, Ticks } {
+    make_with(mut b, "moss", three_of(0x0d130f, 0xe8f2e6, 0x5fc27a))
+    // blast's own part: from a color to what the window is to show.
+    let passed: Vec<u64> = []
+    for i in 0..300u64 {
+        let code = hex_of(three_by_chance(i).background)
+        let begun = std.perf.now_ns()
+        did(mut b, .Dyed { id: "well:background", code })
+        let v = b.settings_view(true)
+        let _ = std.json.encode(blast.mac.settings.Order.Change(move v))
+        passed.push(std.perf.now_ns() - begun)
+    }
+    c.note(at_part(mut passed, 99) < 8.0, "a color in blast itself, ${passed.len()} runs: ${ms(at_part(mut passed, 50))} ms by the clock at the median, ${ms(at_part(mut passed, 99))} at the 99th percentile")
+    // The first color of a window that was just opened, for each of 20.
+    let first = Runs {}
+    for i in 0..20u64 {
+        did(mut b, .Dyed { id: "well:color", code: "#5fc27a" })
+        let w = blast.mac.settings.Window.open(.Away)
+        w.draw(b.settings_view(true))
+        rest(mut w)
+        did(mut b, .Dyed { id: "well:color", code: hex_of(three_by_chance(i + 900).color) })
+        first.draw(mut w, b.settings_view(true))
+    }
+    first.tell(mut c, "the first color of a new window", 16.0)
+    let w = drawn(b)
+    for (what, id) in [("a new color", "well:color"), ("a new ground, dark or light", "well:background")] {
+        let r = Runs {}
+        for i in 0..300u64 {
+            let t = three_by_chance(i + 2000)
+            did(mut b, .Dyed { id: id.clone(), code: hex_of(if id == "well:color" { t.color } else { t.background }) })
+            r.draw(mut w, b.settings_view(true))
+        }
+        r.tell(mut c, what, 16.0)
+    }
+    did(mut b, .Pressed("maker:no"))
+    let (to, back) = (Runs {}, Runs {})
+    for _ in 0..100u64 {
+        did(mut b, .Chosen { id: "set:look.dark", at: b.choices("look", "dark").len() })
+        to.draw(mut w, b.settings_view(true))
+        rest(mut w)
+        did(mut b, .Pressed("maker:no"))
+        back.draw(mut w, b.settings_view(true))
+        rest(mut w)
+    }
+    to.tell(mut c, "opening the maker", 16.0)
+    back.tell(mut c, "going back to the cards", 16.0)
+}
+
+// ---- pictures
+
+/// The page as it is now, for a Mac in this mode.
+priv fn shot_at(mut c: Checked, mut w: blast.mac.settings.Window, b: Blast, dark: bool, path: str) needs { blast.mac.settings.Native, std.sys.Fs } {
+    w.draw(b.settings_view(dark))
+    let _ = after(mut w)
+    put_shot(mut c, path, w.picture())
+}
+
+/// Themes as different as the maker can give, by name.
+priv const TRIALS: [(str, u32, u32, u32); 6] = [
+    ("moss", 0x0d130f, 0xe8f2e6, 0x5fc27a), ("paper", 0xf8f3e8, 0x2a211c, 0xb8482c), ("violet", 0x14101f, 0xefeaff, 0xa98bff)
+    ("night-ink", 0x101828, 0xdfe8ff, 0xffb454), ("gray", 0x808080, 0x8a8a8a, 0x777777), ("lemon", 0xffffff, 0x222222, 0xffe600)
+]
+
+/// The folder holds these themes now, and the settings are `text`.
+priv fn holds(mut b: Blast, files: [(str, str)], text: str) { b.land(.Configured(.Ok(Config { text: .Ok(text.clone()), themes: files.to_vec() }))); b.jobs = [] }
+
+priv fn draw_maker(mut c: Checked, mut b: Blast, folder: str) needs { blast.mac.settings.Native, std.sys.Fs } {
+    let w = blast.mac.settings.Window.open(.Away)
+    for (name, back, text, color) in TRIALS {
+        make_with(mut b, name, three_of(back, text, color))
+        shot_at(mut c, mut w, b, true, "$folder/maker-$name.png")
+        did(mut b, .Chosen { id: "maker-side", at: 1 })
+        shot_at(mut c, mut w, b, true, "$folder/maker-$name-other.png")
+    }
+    make_with(mut b, "Night Sky", three_of(0x0d1520, 0xe3eefb, 0x3f9bff))
+    shot_at(mut c, mut w, b, true, "$folder/name-not-allowed.png")
+    did(mut b, .Typed { id: "maker-name", text: "tide" })
+    did(mut b, .Typed { id: "code:text", text: "#e3zz" })
+    shot_at(mut c, mut w, b, true, "$folder/code-wrong.png")
+    // Who has the keyboard, on one dark and one light theme.
+    for (side, back, text, color) in [("dark", 0x14101fu32, 0xefeaffu32, 0xa98bffu32), ("light", 0xf8f3e8, 0x2a211c, 0xb8482c)] {
+        make_with(mut b, "violet", three_of(back, text, color))
+        w.draw(b.settings_view(true))
+        for (id, name) in [("maker-name", "name"), ("well:background", "well"), ("code:text", "code"), ("maker-side", "side"), ("start#3", "start"), ("maker-both", "switch"), ("maker:no", "cancel"), ("maker:save", "save")] {
+            w.show_focus(id)
+            put_shot(mut c, "$folder/focus-$name-$side.png", w.picture())
+        }
+    }
+    for (name, back, text, color) in [("dark", 0x0d130fu32, 0xe8f2e6u32, 0x5fc27au32), ("light", 0xf8f3e8, 0x2a211c, 0xb8482c)] {
+        make_with(mut b, "clear", three_of(back, text, color))
+        let k = blast.mac.settings.Window.open(.Away)
+        k.serve(blast.mac.settings.Needs { contrast: true })
+        shot_at(mut c, mut k, b, true, "$folder/contrast-$name.png")
+    }
+    did(mut b, .Pressed("maker:no"))
+    draw_cards(mut c, mut b, folder)
+}
+
+priv fn draw_cards(mut c: Checked, mut b: Blast, folder: str) needs { blast.mac.settings.Native, std.sys.Fs } {
+    b.room.maker = Maker {}
+    let w = blast.mac.settings.Window.open(.Away)
+    shot_at(mut c, mut w, b, true, "$folder/cards-dark.png")
+    shot_at(mut c, mut w, b, false, "$folder/cards-light.png")
+    let moss = theme_files("moss", three_of(0x0d130f, 0xe8f2e6, 0x5fc27a), true)
+    let use = "[look]\ndark = \"moss\"\nlight = \"moss-light\"\n"
+    holds(mut b, moss, use)
+    shot_at(mut c, mut w, b, true, "$folder/saved-dark.png")
+    shot_at(mut c, mut w, b, false, "$folder/saved-light.png")
+    did(mut b, .Pressed("theme-rename:dark"))
+    shot_at(mut c, mut w, b, true, "$folder/rename.png")
+    did(mut b, .Typed { id: "theme-name", text: "Moss" })
+    shot_at(mut c, mut w, b, true, "$folder/rename-not-allowed.png")
+    did(mut b, .Pressed("theme-keep:dark"))
+    did(mut b, .Pressed("theme-edit:light"))
+    shot_at(mut c, mut w, b, false, "$folder/edit-light-side.png")
+    did(mut b, .Pressed("maker:no"))
+    let mine = moss.clone()
+    mine[1].1.push("# mine\n")
+    holds(mut b, mine, use)
+    shot_at(mut c, mut w, b, false, "$folder/edited-by-hand.png")
+    did(mut b, .Pressed("theme-edit:dark"))
+    shot_at(mut c, mut w, b, true, "$folder/other-side-by-hand.png")
+    did(mut b, .Pressed("maker:no"))
+    b.land_themes(ThemesDone { deed: .Removed(["moss", "moss-light"]), now: .Ok(Config { text: .Ok("") }) })
+    shot_at(mut c, mut w, b, true, "$folder/removed.png")
+    // A theme from a file, whose chosen options were its full accent.
+    let many: Vec<(str, str)> = [("ember", "accent = \"#e0885a\"\nselection = \"#3a2a24\"\nmuted = \"#8a746a\"\nbackground = \"#1d1614\"\nforeground = \"#ecdcd2\"\n")]
+    holds(mut b, many, "[look]\ndark = \"ember\"\n")
+    w.draw(b.settings_view(true))
+    w.fit_page()
+    put_shot(mut c, "$folder/ember-quiet.png", w.picture())
+    // More themes than a page has room for, one with a long name.
+    for i in 0..6u64 { many.push(("a-theme-with-quite-a-long-name-$i", make_theme(three_by_chance(i + 5)).file())) }
+    holds(mut b, many, "[look]\ndark = \"ember\"\n")
+    did(mut b, .Chosen { id: "set:look.dark", at: b.choices("look", "dark").len() })
+    let v = blast.mac.settings.Window.open(.Away)
+    v.draw(b.settings_view(true))
+    v.fit_page()
+    put_shot(mut c, "$folder/many-themes.png", v.picture())
+}

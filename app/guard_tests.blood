@@ -1,0 +1,31 @@
+/// What keeps a test off the person's Mac, and that every reader of the person's files sees the same mistakes in them.
+namespace blast
+
+test "whatever holds something of the person's is answered by the stand-in" {
+    let path = "/Users/me/diary.txt"
+    let asks: Vec<Job> = [.ReadCopied, .Look { opening: 1 }, .Front { opening: 1 }, .Fetch, .Menus(.Read { turn: 1, app: .None }), .Do { act: .Open(path.clone()), key: "" }, .Settings(.Login(true)), .Settings(.SaveLayout("desk"))]
+    for j in asks { assert j.reaches_out() }
+    let s = Stand { clipboard: "made up" }
+    assert s.answer(.ReadCopied) is .CopiedRead(.Ok(text)) && text == "made up"
+    // Nor does a preview show what is in a file.
+    assert s.answer(.Peek(.File { key: "file:$path", path: path.clone() })) is .Peeked(p) && p.key == "file:$path" && p.picture is .None && p.preview.facts.is_empty()
+}
+
+test "a list that nobody can read is a mistake and not an empty one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let desk = Desk.new(t.path(), t.path(), 0.0)
+        desk.root = "${t.path()}/config"
+        std.sys.Fs.make_dir_all(desk.root)?
+        assert check_config(desk).error is .None
+        for name in ["links.json", "commands.json"] {
+            let file = "${desk.root}/$name"
+            std.sys.Fs.write(file, [0x5b, 0xff, 0xfe, 0x5d])?
+            let r = check_config(desk)
+            assert r.error is .Some(e) && e.code == "mistakes" && r.text.contains("$name: the file can’t be read as text")
+            std.sys.write_text(file, "[]")?
+            assert check_config(desk).error is .None
+        }
+    }
+}

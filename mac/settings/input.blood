@@ -40,7 +40,7 @@ fn Window.mark_focus(mut w: Window) needs { Native } {
     w.mark_card(now)
     w.show_boxes(false)
     let shown = false
-    if !w.native && !now.is_empty() && place_in(now) is .None {
+    if !w.native && !now.is_empty() && (place_in(now) is .None || w.is_chip(now)) {
         for t in w.tabs { if t.part.id == now && w.by_key { w.ring_around(w.side, t.part); shown = true } }
         for b in w.built {
             for p in b.parts {
@@ -90,21 +90,26 @@ priv const SLICE_NS: u64 = 5_000_000
 
 /// Waits until the person does something, or `seconds` are over, or `wake_window` was called. Then nothing may
 /// have happened.
-pub fn Window.next(mut w: Window, seconds: Option<f64>) -> Vec<Input> needs { Native } {
+pub fn Window.next(mut w: Window, seconds: Option<f64>) -> Vec<Input> needs { Native } { w.next_by(seconds) { me, e => Ui.send(me.app, e) } }
+
+/// The same with `send` to hand macOS what the window itself has no use for.
+fn Window.next_by(mut w: Window, seconds: Option<f64>, send: (Window, blast.mac.base.Ref) -> ()) -> Vec<Input> needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let wait = seconds
-    let least: Option<f64> = if !w.is_whole() || !w.is_ready { .Some(0.0) } else if w.moves(std.perf.now_ns()) { .Some(FRAME) } else if !w.hopes.is_empty() { .Some(0.1) } else { .None }
+    let least: Option<f64> = if !w.is_whole() || !w.is_ready || !w.gone.is_empty() { .Some(0.0) } else if w.moves(std.perf.now_ns()) { .Some(FRAME) } else if !w.hopes.is_empty() { .Some(0.1) } else { .None }
     if least is .Some(l) { wait = .Some(match seconds { .Some(s) => std.f64.min(s, l), .None => l }) }
     let until = match wait { .Some(s) => Ui.soon(Ui.c_date(), s), .None => Ui.never(Ui.c_date()) }
     let out: Vec<Input> = []
     let event = Ui.next(w.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1)
     // The rest of a page waits for the person.
     if event is .None {
-        if !w.is_whole() { w.go_on(.Some(std.perf.now_ns() + SLICE_NS)) } else if !w.is_ready { w.is_ready = !w.draw_ahead() }
+        if !w.is_whole() { w.go_on(.Some(std.perf.now_ns() + SLICE_NS)) } else if !w.gone.is_empty() { w.free_gone() } else if !w.is_ready { w.is_ready = !w.draw_ahead() }
     }
-    if event is .Some(e) { if !w.takes(e, mut out) { Ui.send(w.app, e) } }
+    if event is .Some(e) { if !w.takes(e, mut out) { send(w, e) } }
     for note in w.notes() { if w.input_of(note) is .Some(i) { out.push(move i) } }
+    // Another color than the panel's, then.
+    if out.any({ i => !(i is .Dyed { .. }) }) { w.elsewhere = true }
     let now = std.perf.now_ns()
     w.give_up_hopes(now)
     w.follow(now, false)
@@ -140,7 +145,7 @@ priv fn Window.give_up_hopes(mut w: Window, now: u64) needs { Native } {
 
 /// Whether `e` means something to the window itself. While it waits for a hotkey, all keys do.
 priv fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> bool needs { Native } {
-    if w.view is .None { return false }
+    if w.view is .None || !w.is_here(e) { return false }
     let kind = Ui.kind(e)
     if kind is MOUSE_DOWN | MOUSE_UP | MOUSE_DRAGGED {
         if kind == MOUSE_DOWN {
@@ -161,6 +166,7 @@ priv fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) 
         out.push(.Recorded { id: w.recording.clone(), code, control: mods & CONTROL != 0, option: mods & OPTION != 0, shift: mods & SHIFT != 0, command: mods & COMMAND != 0 })
         return true
     }
+    if mods & (COMMAND | OPTION | CONTROL) == 0 && w.takes_for_page(code, mut out) { return true }
     if mods & (COMMAND | OPTION | CONTROL) == 0 && (w.takes_for_card(code, mut out) || w.takes_arrow(code) || w.takes_space(code)) { return true }
     // ⌘1 to ⌘9 are the pages, and the arrows go through them.
     if mods & COMMAND != 0 && mods & (OPTION | CONTROL | SHIFT) == 0 {
@@ -173,6 +179,34 @@ priv fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) 
         return true
     }
     false
+}
+
+/// Whether `e` is about this window, and not about the color panel. One that a test makes can be about none.
+fn Window.is_here(w: Window, e: blast.mac.base.Ref) -> bool needs { Native } { match Ui.window_of(e) { .Some(o) => o == w.window, .None => true } }
+
+/// Return and Escape on a page that has a use for them. Return on a button is that button, and on a card it picks.
+priv fn Window.takes_for_page(w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
+    let .Some(v) = w.view else { return false }
+    let id = w.focused_id()
+    let editor: Option<blast.mac.base.Ref> = if w.part(id) is .Some(ref) && Ui.is_a(ref, Ui.c_text()) != 0 { Ui.editor(ref) } else { .None }
+    if code == 53 && !v.escape.is_empty() {
+        // An input method has its own use for it.
+        if editor is .Some(e) && Ui.composes(e) != 0 { return false }
+        out.push(.Pressed(v.escape.clone()))
+        return true
+    }
+    if !(code is 36 | 76) || v.enter.is_empty() || editor is .Some(_) || place_in(id) is .Some(_) { return false }
+    if w.control(id) is .Some(.Press { .. } | .Quiet { .. }) { if w.part(id) is .Some(ref) { Ui.click(ref, .None); return true } }
+    out.push(.Pressed(v.enter.clone()))
+    true
+}
+
+/// Gives the keyboard to the control `id`, where the person begins. What a field holds is chosen, so typing replaces it.
+fn Window.start_at(mut w: Window, id: str) needs { Native } {
+    w.focus_on(id)
+    let .Some(ref) = w.part(id) else { return }
+    if Ui.is_a(ref, Ui.c_text()) != 0 && Ui.editor(ref) is .Some(e) { Ui.select_all(e, .None) }
+    let _ = Ui.reveal(ref, Ui.bounds(ref))
 }
 
 /// Where 1 to 9 sit, and the arrows.
@@ -345,6 +379,7 @@ priv fn Window.input_of(mut w: Window, note: (u64, i64)) -> Option<Input> needs 
     let (what, tag) = note
     if what == CLOSED { return .Some(.Closed) }
     if what == NEEDS { w.serve(needs_now()); return .None }
+    if what == DYED { return dyed_now(w.hand, Ui.color_panel(Ui.c_color_panel())) }
     for i in 0..w.tabs.len() { if w.tabs[i].part.tag == tag { return .Some(.Tab(i)) } }
     let found: Option<(str, blast.mac.base.Ref)> = .None
     for b in w.built { for p in b.parts { if p.tag == tag { found = .Some((p.id.clone(), p.ref)) } } }
@@ -352,7 +387,8 @@ priv fn Window.input_of(mut w: Window, note: (u64, i64)) -> Option<Input> needs 
     if place_in(id) is .Some((cards, at)) { return .Some(.Chosen { id: cards, at }) }
     // The button of what is said under a row is in no row.
     let .Some(c) = w.control(id) else { return .Some(.Pressed(id)) }
-    if c is .Switch { .. } | .Segments { .. } | .Choice { .. } | .Slider { .. } {
+    // What was typed meanwhile is newer than blast's answer.
+    if c is .Switch { .. } | .Segments { .. } | .Choice { .. } | .Slider { .. } || c is .Field { .. } && what == TYPED {
         w.hopes.retain { h => h.id != id }
         w.hopes.push(Hope { id: id.clone(), until: std.perf.now_ns() + HOPE_NS })
     }
@@ -364,6 +400,7 @@ priv fn Window.input_of(mut w: Window, note: (u64, i64)) -> Option<Input> needs 
             let steps = ((Ui.value(ref) - least.to_f64()) / step.to_f64() + 0.5).to_u64()
             .Some(.Slid { id, value: least + steps * step })
         }
+        .Well { id, code, .. } => { w.open_colors(id, code); .None }
         .Browse { apps, .. } => match w.browse(apps) { .Some(path) => .Some(.Picked { id, path }), .None => .None }
         .Field { .. } => if what == ENTERED { .Some(.Entered(id)) } else if what == TYPED { .Some(.Typed { id, text: blast.mac.base.text_of(Ui.text(ref)) ?? "" }) } else { .None }
         _ => .Some(.Pressed(id))

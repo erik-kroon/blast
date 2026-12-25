@@ -1,0 +1,161 @@
+/// macOS's own color panel, and how the window follows it.
+///
+/// While the person drags in the panel, macOS holds on to the main thread until the button is let go, and nothing there can
+/// get at the `Window`. So its callback only tells blast the color. blast's answer comes in on the thread that reads its
+/// orders, and that one works out every change from a copy of what the window looks like. The main thread makes them,
+/// which macOS lets it do even while it is held. Once it is free it takes in the last answer like any other.
+namespace blast.mac.settings
+
+/// After the notes in the memory of `BlastHand`: whether blast hears of colors at once, the name of the well that the panel
+/// is for, how often the main thread was held, when a color last came, and how often changes were made while it was held.
+priv const TELLS_AT: u64 = 8 + NOTES * 16
+priv const WELL_AT: u64 = TELLS_AT + 8
+priv const HELD_AT: u64 = TELLS_AT + 16
+priv const DYED_AT: u64 = TELLS_AT + 24
+priv const MADE_AT: u64 = TELLS_AT + 32
+priv const HAND_BYTES: u64 = TELLS_AT + 40
+
+/// Beside the window, and between the two.
+priv const PANEL_AWAY: f64 = 14.0
+
+/// Opens the panel for the well `id`. `Away` it is all set up and not shown.
+fn Window.open_colors(mut w: Window, id: str, code: str) needs { Native } {
+    let p = Ui.color_panel(Ui.c_color_panel())
+    let first = w.dyeing.is_empty()
+    w.dyeing = id.clone()
+    let m = Run.memory(w.hand)
+    let name = blast.mac.base.string(id)
+    let old = number_at(m.offset(WELL_AT))
+    set_number(m.offset(WELL_AT), match name { .Some(n) => n.address(), .None => 0 })
+    if old != 0 { blast.mac.base.Cf.release(blast.mac.base.ref_at(old)) }
+    // The panel tells of a color that it is given too, and this one is no news.
+    Ui.color_target(p, .None)
+    Ui.panel_color(p, ns_color(color_in(code)))
+    Ui.shows_alpha(p, 0)
+    Ui.often(p, 1)
+    Ui.color_target(p, .Some(w.hand))
+    Ui.color_action(p, Run.selector(c"blastDyed:"))
+    if w.stage == .Away { return }
+    if first { w.put_beside(p) }
+    // With the keyboard, the person goes on in the panel. With the pointer, Settings keeps it.
+    if w.by_key { Ui.front(p, .None) } else { Ui.order_front(p, .None) }
+}
+
+/// At the right of the window where there is room, or else at its left. After that it stays where the person puts it.
+priv fn Window.put_beside(w: Window, p: blast.mac.base.Ref) needs { Native } {
+    let .Some(screen) = Ui.screen(w.window) else { return }
+    let (room, at, own) = (Ui.room(screen), Ui.frame(w.window), Ui.frame(p))
+    let x = at.x + at.w + PANEL_AWAY
+    if x + own.w > room.x + room.w { x = std.f64.max(at.x - own.w - PANEL_AWAY, room.x) }
+    Ui.move_to(p, blast.mac.base.Point { x, y: std.f64.max(at.y + at.h - own.h, room.y) })
+}
+
+/// Puts the panel away when its well is gone, and has it follow a color that came from somewhere else.
+fn Window.mind_colors(mut w: Window, view: View) needs { Native } {
+    if w.dyeing.is_empty() { return }
+    let p = Ui.color_panel(Ui.c_color_panel())
+    let code = ""
+    for g in view.groups { for r in g.rows { for c in r.controls { if c is .Well { id, code: now, .. } && id == w.dyeing { code = now.clone() } } } }
+    if code.is_empty() {
+        w.dyeing = ""
+        Ui.color_target(p, .None)
+        if w.stage != .Away { Ui.order_out(p, .None) }
+        return
+    }
+    if !w.elsewhere || std.perf.now_ns() - number_at(Run.memory(w.hand).offset(DYED_AT)) < HOPE_NS { return }
+    w.elsewhere = false
+    if code_of(p) == .Some(code.clone()) { return }
+    Ui.color_target(p, .None)
+    Ui.panel_color(p, ns_color(color_in(code)))
+    Ui.color_target(p, .Some(w.hand))
+}
+
+/// The panel's color as the display shows it, or nothing for a pattern.
+priv fn code_of(p: blast.mac.base.Ref) -> Option<str> needs { Ui } {
+    let .Some(c) = Ui.in_space(Ui.color_now(p), Ui.srgb(Ui.c_color_space())) else { return .None }
+    let out = "#"
+    for part in [Ui.red(c), Ui.green(c), Ui.blue(c)] {
+        let n = (std.f64.clamp(part, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+        for d in [n / 16, n % 16] { out.push("0123456789abcdef"[d..d + 1]) }
+    }
+    .Some(out)
+}
+
+/// The color that the panel has now, for its well.
+priv fn dyed_now(hand: blast.mac.base.Ref, p: blast.mac.base.Ref) -> Option<Input> needs { Run, Ui, blast.mac.base.Cf } {
+    let at = number_at(Run.memory(hand).offset(WELL_AT))
+    if at == 0 { return .None }
+    let (.Some(id), .Some(code)) = (blast.mac.base.text_of(.Some(blast.mac.base.ref_at(at))), code_of(p)) else { return .None }
+    .Some(.Dyed { id, code })
+}
+
+@c_fn("blast_settings_dyed")
+pub fn on_dyed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, from: Option<blast.mac.base.Ref>) {
+    let (.Some(hand), .Some(panel)) = (me, from) else { return }
+    provide { Run, Ui, blast.mac.base.Cf } {
+        let m = Run.memory(hand)
+        set_number(m.offset(DYED_AT), std.perf.now_ns())
+        if number_at(m.offset(TELLS_AT)) == 0 { note(hand, DYED, 0); return }
+        // Straight to blast: the loop that tells everything else may be waiting for the button to be let go.
+        if dyed_now(hand, panel) is .Some(i) { let _ = Run.write(1, std.bytes.of_str("${std.json.encode(i)}\n")) }
+    }
+}
+
+/// From now on blast hears of each color at once, on standard output.
+fn Window.tell_colors(w: Window) needs { Native } { set_number(Run.memory(w.hand).offset(TELLS_AT), 1) }
+
+// ---- while the main thread is held
+
+/// What the thread that reads orders goes by while the main thread is held. `held` tells one time from the next.
+struct Held { hand: blast.mac.base.Ref, held: u64, looks: Looks }
+
+/// Whether `e` is about to go to another window with the button down, which can hold up the main thread.
+fn Window.may_be_held(w: Window, e: blast.mac.base.Ref) -> bool needs { Native } { !w.dyeing.is_empty() && Ui.kind(e) == MOUSE_DOWN && !w.is_here(e) }
+
+fn Window.held(w: Window) -> Held needs { Native } { Held { hand: w.hand, held: number_at(Run.memory(w.hand).offset(HELD_AT)), looks: w.looks() } }
+
+/// The main thread is free again. Changes that are still on their way are too late.
+fn Window.let_go(w: Window) needs { Native } {
+    let at = Run.memory(w.hand).offset(HELD_AT)
+    set_number(at, number_at(at) + 1)
+}
+
+/// Works out what `v` changes, and has the main thread make it. Any thread but that one.
+fn Held.show(mut h: Held, v: View, mut p: Option<blast.mac.panel.Painter>, mut desks: blast.mac.panel.Desks) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if p is .None { p = .Some(blast.mac.panel.Painter.new(h.looks.scale)) }
+    let .Some(painter) = std.mem.take(mut p) else { return }
+    let all = h.looks.follow(v, mut painter, mut desks)
+    p = .Some(move painter)
+    let m = blast.mac.base.Cf.calloc(all.len() * 3 + 2, 8)
+    set_number(m, h.held)
+    set_number(m.offset(8), all.len())
+    for i in 0..all.len() {
+        let at = m.offset(16 + i * 24)
+        set_number(at, all[i].who.address())
+        set_number(at.offset(8), all[i].what.address())
+        set_number(at.offset(16), match all[i].with { .Some(o) => o.address(), .None => 0 })
+    }
+    Ui.on_main(h.hand, Run.selector(c"blastMake:"), Ui.boxed(Ui.c_value(), m), 0)
+}
+
+/// Makes the changes in the memory that `box` holds, or drops them when they come too late.
+@c_fn("blast_settings_make")
+pub fn on_make(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) {
+    let (.Some(hand), .Some(b)) = (me, box) else { return }
+    provide { Run, Ui, blast.mac.base.Cf } {
+        let m = Ui.unboxed(b)
+        let good = number_at(m) == number_at(Run.memory(hand).offset(HELD_AT))
+        if good { set_number(Run.memory(hand).offset(MADE_AT), number_at(Run.memory(hand).offset(MADE_AT)) + 1) }
+        for i in 0..number_at(m.offset(8)) {
+            let at = m.offset(16 + i * 24)
+            let (who, with) = (blast.mac.base.ref_at(number_at(at)), number_at(at.offset(16)))
+            let arg: Option<blast.mac.base.Ref> = if with == 0 { .None } else { .Some(blast.mac.base.ref_at(with)) }
+            if good { Ui.message(who, blast.mac.base.ref_at(number_at(at.offset(8))), arg) }
+            if arg is .Some(o) { blast.mac.base.Cf.release(o) }
+            blast.mac.base.Cf.release(who)
+        }
+        blast.mac.base.Cf.free(m)
+    }
+}

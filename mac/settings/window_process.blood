@@ -34,17 +34,23 @@ priv fn lines_in(mut from: std.bytes.Bytes) -> Vec<str> {
 // ---- the window's side
 
 /// Shows what blast sends until the person closes the window or blast ends. Main thread.
-pub fn run_window(stage: Stage) needs { Native, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+pub fn run_window(stage: Stage) needs { Native, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let w = Window.open(stage)
+    w.tell_colors()
+    // What the window looks like while macOS holds the main thread, for the thread that reads orders.
+    let held: std.sync.Shared<std.sync.Mutex<Option<Held>>> = std.sync.Shared.new_mutex(.None)
     let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
     let sink = orders.sink()
     scope {
-        let reader = fork { read_orders(sink) }
+        let reader = fork { read_orders(sink, held) }
         while true {
-            for i in w.next(.None) {
+            let did = w.next_by(.None) { me, e =>
+                if me.may_be_held(e) { hold(me, held) { => Ui.send(me.app, e) } } else { Ui.send(me.app, e) }
+            }
+            for i in did {
                 if !tell(i) || i is .Closed { std.sys.Process.exit(0) }
             }
-            while orders.try_recv() is .Ok(o) { match move o { .Open(v) => { w.draw(move v); w.show() }, .Change(v) => w.draw(move v), .Use { id, how } => { w.use_control(id, how); wake() } } }
+            while orders.try_recv() is .Ok(o) { match move o { .Open(v) => { w.draw(move v); w.show() }, .Change(v) => w.draw(move v), .Use { id, how } => { if id == "drag" && stage == .Away { hold(w, held) { => w.drag(how) } } else { w.use_control(id, how) }; wake() } } }
             // blast is gone, and with it everyone this window could tell.
             if orders.is_closed() { std.sys.Process.exit(0) }
         }
@@ -52,16 +58,31 @@ pub fn run_window(stage: Stage) needs { Native, std.sys.Stdio, std.sys.Process, 
     }
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(move orders)
+    std.sync.Shared.release_mutex(move held)
+}
+
+/// Does what macOS may hold the main thread for, with the other thread knowing what the window looks like.
+priv fn hold(w: Window, held: std.sync.Shared<std.sync.Mutex<Option<Held>>>, work: () -> ()) needs { Native } {
+    held.with_mutex({ mut h => h = .Some(w.held()) })
+    work()
+    held.with_mutex({ mut h => h = .None })
+    w.let_go()
 }
 
 priv fn tell(i: Input) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("${std.json.encode(i)}\n")) is .Ok(_) }
 
-priv fn read_orders(orders: std.sync.Sink<Order>) needs { Native, std.sys.Stdio } {
+priv fn read_orders(orders: std.sync.Sink<Order>, held: std.sync.Shared<std.sync.Mutex<Option<Held>>>) needs { Native, std.sys.Stdio } {
     let from = std.bytes.Bytes.new()
+    let (painter, desks): (Option<blast.mac.panel.Painter>, blast.mac.panel.Desks) = (.None, blast.mac.panel.Desks.new())
     while (std.sys.Stdio.read_in(mut from) ?? 0) > 0 && from.len() < LINE_BYTES {
         for line in lines_in(mut from) {
             let read: Option<Order> = try std.json.decode<Order>(line)
-            if read is .Some(o) { let _ = orders.try_send(o.clone()) }
+            let .Some(o) = read else { continue }
+            if o is .Change(v) {
+                // The main thread waits for the end of this before it goes on, so everything in the window is still there.
+                held.with_mutex({ mut h => if h is .Some(now) { let own = now.clone(); own.show(v, mut painter, mut desks) } })
+            }
+            let _ = orders.try_send(o.clone())
         }
         wake()
     }

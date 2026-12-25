@@ -17,6 +17,12 @@ pub struct View {
     pub groups: Vec<Group> = []
     /// The control that waits for a hotkey. Keys then go to it and nowhere else.
     pub recording: str = ""
+    /// The buttons that Return and Escape press on this page. Return in a field is told as ever.
+    pub enter: str = ""
+    pub escape: str = ""
+    /// The control that gets the keyboard, each time that `focus_times` is another number.
+    pub focus: str = ""
+    pub focus_times: u64 = 0
 }
 
 @derive(Eq, std.Json)
@@ -39,6 +45,8 @@ pub struct Group {
     pub tight: bool = false
     /// Without a box around it.
     pub bare: bool = false
+    /// The end of a page, a little further from the rest.
+    pub last: bool = false
 }
 
 @derive(Eq, std.Json)
@@ -47,13 +55,23 @@ pub struct Row {
     pub detail: str = ""
     /// The title is drawn like a detail: "Add an alias".
     pub quiet: bool = false
+    /// The first control stands before the title.
+    pub leads: bool = false
+    /// Laid out as the page on which a theme is made: a field and a note, three wells each with its code, the picture, and
+    /// under them a note and what is beside it.
+    pub maker: bool = false
     pub controls: Vec<Control> = []
     /// Said under the row, about what the person just did, and what they can do about it.
     pub say: Option<Say> = .None
 }
 
 @derive(Eq, std.Json)
-pub struct Say { pub text: str, pub button: Option<Button> = .None }
+pub struct Say {
+    pub text: str
+    pub button: Option<Button> = .None
+    /// It went well, and nobody has to do anything.
+    pub good: bool = false
+}
 
 @derive(Eq, std.Json)
 pub struct Button { pub id: str, pub title: str }
@@ -79,7 +97,13 @@ pub enum Control {
     Code(str)
     /// blast itself: its icon by the name in `blast.icon`, and a line under its name.
     About { icon: str, name: str, says: str }
-    Field { id: str, text: str, hint: str, says: str, wide: bool, tall: bool }
+    Field { id: str, text: str, hint: str, says: str, wide: bool, tall: bool, short: bool = false }
+    /// A color that the person picks in macOS's own color panel. `says` has it in words.
+    Well { id: str, title: str, code: str, says: str }
+    /// A sentence that changes in place. It is well, or it is what is wrong.
+    Note { id: str, text: str, good: bool }
+    /// blast's own window in a theme, as large as it is.
+    Shown { id: str, theme: blast.mac.panel.Theme, sample: Sample }
     /// Pictures side by side, of which one is chosen. The window draws them, so that nothing of them stays in blast.
     Cards { id: str, cards: Vec<Card>, at: u64, says: str, sample: Sample }
 }
@@ -97,6 +121,12 @@ pub enum Shows {
     Row(blast.mac.panel.Theme)
     /// It cannot be used, and this says so.
     Mistake
+    /// Three colors to start from.
+    Three { background: blast.mac.panel.Color, text: blast.mac.panel.Color, color: blast.mac.panel.Color }
+    /// Nothing but its name.
+    Word
+    /// The way to a theme of one's own, in the colors of this one.
+    Make(blast.mac.panel.Theme)
 }
 
 /// What blast's window holds in the pictures. The first row is the picked one.
@@ -121,6 +151,8 @@ pub enum Input {
     Recorded { id: str, code: u32, control: bool, option: bool, shift: bool, command: bool }
     /// Escape, or a click elsewhere, while the view asked for a key.
     Gave(str)
+    /// Another color for a well, as `#1a1b26`. While the person drags there are many.
+    Dyed { id: str, code: str }
     /// The window is closed.
     Closed
 }
@@ -128,17 +160,17 @@ pub enum Input {
 /// The `id` of a control that has one.
 pub fn Control.id(c: Control) -> str {
     match c {
-        .Switch { id, .. } | .Segments { id, .. } | .Choice { id, .. } | .Slider { id, .. } | .Press { id, .. } | .Quiet { id, .. } | .Browse { id, .. } | .Keys { id, .. } | .Field { id, .. } | .Cards { id, .. } => id.clone()
+        .Switch { id, .. } | .Segments { id, .. } | .Choice { id, .. } | .Slider { id, .. } | .Press { id, .. } | .Quiet { id, .. } | .Browse { id, .. } | .Keys { id, .. } | .Field { id, .. } | .Cards { id, .. } | .Well { id, .. } | .Note { id, .. } | .Shown { id, .. } => id.clone()
         .Chip(_) | .State { .. } | .Code(_) | .About { .. } => ""
     }
 }
 
 /// Whether `b` can take the place of `a` by changing what the same controls show.
 priv fn alike(a: Group, b: Group) -> bool {
-    if a.title != b.title || a.tight != b.tight || a.bare != b.bare || a.rows.len() != b.rows.len() { return false }
+    if a.title != b.title || a.tight != b.tight || a.bare != b.bare || a.last != b.last || a.rows.len() != b.rows.len() { return false }
     for i in 0..a.rows.len() {
         let (x, y): (view Row, view Row) = (a.rows[i], b.rows[i])
-        if x.title != y.title || x.detail != y.detail || x.quiet != y.quiet || x.say != y.say || x.controls.len() != y.controls.len() { return false }
+        if x.title != y.title || x.detail != y.detail || x.quiet != y.quiet || x.leads != y.leads || x.maker != y.maker || x.say != y.say || x.controls.len() != y.controls.len() { return false }
         for j in 0..x.controls.len() { if !stays(x.controls[j], y.controls[j]) { return false } }
     }
     true
@@ -152,6 +184,9 @@ priv fn stays(a: Control, b: Control) -> bool {
         (.Choice { id: x, options: o, .. }, .Choice { id: y, options: p, .. }) => x == y && o == p
         (.Slider { id: x, .. }, .Slider { id: y, .. }) => x == y
         (.Field { id: x, hint: h, .. }, .Field { id: y, hint: k, .. }) => x == y && h == k
+        (.Well { id: x, title: t, .. }, .Well { id: y, title: u, .. }) => x == y && t == u
+        (.Note { id: x, .. }, .Note { id: y, .. }) => x == y
+        (.Shown { id: x, .. }, .Shown { id: y, .. }) => x == y
         (.Cards { id: x, cards: c, .. }, .Cards { id: y, cards: d, .. }) => x == y && [(o.name.clone(), o.shows is .Mistake) for o in c] == [(o.name.clone(), o.shows is .Mistake) for o in d]
         _ => a == b
     }

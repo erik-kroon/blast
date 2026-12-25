@@ -1,0 +1,285 @@
+/// The page on which a theme is made, as far as it is not made of the same rows as every page: wells for three colors, a
+/// sentence that changes in place, blast's own window as large as it is, and three colors at a time to start from.
+namespace blast.mac.settings
+
+/// A well: a button that is nothing but its color. A click opens macOS's own color panel.
+struct WellBox { id: str, ref: blast.mac.base.Ref, code: str }
+
+/// A sentence and the place it has. It stands in the middle of that, however many lines it takes.
+struct NoteBox { id: str, ref: blast.mac.base.Ref, at: blast.mac.base.Rect, text: str, good: bool }
+
+struct ShownBox { id: str, layer: Option<blast.mac.base.Ref>, theme: blast.mac.panel.Theme, sample: Sample, w: f64, h: f64 }
+
+/// Something to start from: a name, and mostly its three colors before it.
+struct Chip { id: str, ref: blast.mac.base.Ref, layer: Option<blast.mac.base.Ref>, name: str, colors: Vec<blast.mac.panel.Color>, chosen: bool }
+
+/// Everything stands in three columns: what the name is, the name and what is wrong with it, and under them the wells.
+priv const COLUMN_WIDE: f64 = 156.0
+priv const COLUMNS_APART: f64 = 10.0
+priv const WELLS_AT: f64 = 40.0
+priv const WELL_TALL: f64 = 56.0
+priv const WELL: f64 = 38.0
+/// blast's window: down to its second row.
+priv const SHOWN_AT: f64 = WELLS_AT + WELL_TALL + 10.0
+priv const SHOWN_TALL: f64 = 172.0
+
+priv fn color_in(code: str) -> blast.mac.panel.Color {
+    let n: u32 = 0
+    for i in 1..code.len() { let d = std.text.ascii_lower(code.byte(i)); n = n << 4 | (if d >= 'a' { d - 'a' + 10 } else { d - '0' }).to_u32() & 15 }
+    blast.mac.panel.rgb(n, 1.0)
+}
+
+fn Window.build_maker(mut w: Window, mut b: Built, r: Row) needs { Native } {
+    let c: view Vec<Control> = r.controls
+    if c.len() < 11 { return }
+    let across = COLUMN_WIDE + COLUMNS_APART
+    let title = w.label(mut b.worn, "Name", 13.0, 0.0, .Text, false)
+    Ui.set_frame(title, rect(-2.0, 6.0, 60.0, 17.0))
+    Ui.add(b.box, title)
+    w.put_field(mut b, c[0], rect(across, 0.0, COLUMN_WIDE, 28.0), false)
+    w.put_note(mut b, c[1], rect(across * 2.0 + 2.0, -2.0, COLUMN_WIDE - 2.0, 32.0))
+    for i in 0..3u64 {
+        let x = i.to_f64() * across
+        let box = slab(rect(x, WELLS_AT, COLUMN_WIDE, WELL_TALL), 10.0)
+        if Ui.layer(box) is .Some(l) { Ui.border(l, 0.5) }
+        w.wear(mut b.worn, box, .Boxed { ground: .Box, line: .Line })
+        Ui.add(b.box, box)
+        w.put_well(mut b, c[2 + i * 2], rect(x + 10.0, WELLS_AT + (WELL_TALL - WELL) / 2.0, WELL, WELL))
+        w.put_field(mut b, c[3 + i * 2], rect(x + 58.0, WELLS_AT + 27.0, COLUMN_WIDE - 68.0, 21.0), true)
+    }
+    w.put_shown(mut b, c[8], rect(0.0, SHOWN_AT, PAGE, SHOWN_TALL))
+    let side = w.build_control(mut b, c[10], PAGE)
+    let y = SHOWN_AT + SHOWN_TALL + 10.0
+    let wide = side.size.w
+    w.put_note(mut b, c[9], rect(0.0, y - 1.0, PAGE - wide - 16.0, 30.0))
+    w.place(mut b, side, rect(PAGE - wide, y, wide, side.size.h), side.size.h)
+    b.tall += y + side.size.h
+}
+
+/// A field at `at`. One for a code has its digits side by side.
+priv fn Window.put_field(mut w: Window, mut b: Built, c: Control, at: blast.mac.base.Rect, code: bool) needs { Native } {
+    let m = w.build_control(mut b, c, PAGE)
+    let id = m.id.clone()
+    if code {
+        if m.ref is .Some(ref) { Ui.set_font(ref, Ui.font_mono(Ui.c_font(), 11.5, 0.0)) }
+        if m.under is .Some(u) && Ui.layer(u) is .Some(l) { Ui.round(l, 6.0) }
+    }
+    w.place(mut b, m, at, at.h)
+    for p in mut b.parts { if p.id == id { p.round = if code { 6.0 } else { 7.0 } } }
+}
+
+priv fn Window.put_well(mut w: Window, mut b: Built, c: Control, at: blast.mac.base.Rect) needs { Native } {
+    let .Well { id, title, code, says } = c else { return }
+    let s = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), at))
+    Ui.set_title(s, ns(""))
+    Ui.bordered(s, 0)
+    Ui.ring(s, 1)
+    // `NSImageOnly`.
+    Ui.image_at(s, 1)
+    let heard = spoken(s)
+    Ui.role(heard, ns("AXColorWell"))
+    Ui.says(heard, ns(says))
+    let part = w.hook(s, id)
+    part.at = at
+    part.round = 9.0
+    b.parts.push(move part)
+    let box = WellBox { id: id.clone(), ref: s, code: code.clone() }
+    make_all { mut out => box.changes(w.colors, w.painter, mut out) }
+    b.wells.push(move box)
+    Ui.add(b.box, s)
+    let l = w.label(mut b.worn, title, 13.0, 0.0, .Text, false)
+    Ui.set_frame(l, rect(at.x + at.w + 7.0, at.y - 1.0, 86.0, 17.0))
+    Ui.add(b.box, l)
+}
+
+/// Makes the changes that `work` lists.
+priv fn make_all(work: (mut Vec<Change>) -> ()) needs { Native } {
+    let out: Vec<Change> = []
+    work(mut out)
+    for x in out { x.make() }
+}
+
+fn WellBox.changes(x: WellBox, c: Colors, p: blast.mac.panel.Painter, mut out: Vec<Change>) needs { Native } { change_image(mut out, x.ref, p.well(color_in(x.code), c.well, WELL), Size { w: WELL, h: WELL }) }
+
+fn Window.put_note(mut w: Window, mut b: Built, c: Control, at: blast.mac.base.Rect) needs { Native } {
+    let .Note { id, text: t, good } = c else { return }
+    let l = Ui.long_label(Ui.c_text(), ns(t))
+    Ui.selectable(l, 0)
+    Ui.set_font(l, Ui.font(Ui.c_font(), 12.0, 0.0))
+    let x = NoteBox { id: id.clone(), ref: l, at, text: t.clone(), good }
+    make_all { mut out => x.changes(w.colors, mut out) }
+    x.settle()
+    b.notes.push(move x)
+    Ui.add(b.box, l)
+}
+
+fn NoteBox.changes(x: NoteBox, c: Colors, mut out: Vec<Change>) needs { Native } { change(mut out, x.ref, c"setTextColor:", .Some(ns_color(if x.good { c.quiet } else { c.warn }))) }
+
+/// Puts the sentence in the middle of its place.
+priv fn NoteBox.settle(x: NoteBox) needs { Native } {
+    let high = std.f64.min(height_in(x.ref, x.at.w + 4.0), x.at.h)
+    Ui.set_frame(x.ref, rect(x.at.x - 2.0, x.at.y + ((x.at.h - high) / 2.0).floor(), x.at.w + 4.0, high))
+}
+
+priv fn Window.put_shown(mut w: Window, mut b: Built, c: Control, at: blast.mac.base.Rect) needs { Native } {
+    let .Shown { id, theme, sample } = c else { return }
+    let v = new_cover(at)
+    if Ui.layer(v) is .Some(l) { Ui.round(l, 10.0); Ui.clips(l, 1); Ui.border(l, 0.5) }
+    w.wear(mut b.worn, v, .Edged(.Line))
+    let x = ShownBox { id: id.clone(), layer: Ui.layer(v), theme: theme.clone(), sample: sample.clone(), w: at.w, h: at.h }
+    make_all { mut out => x.changes(mut w.painter, mut w.desks, mut out) }
+    b.shown.push(move x)
+    Ui.add(b.box, v)
+}
+
+fn ShownBox.changes(x: ShownBox, mut p: blast.mac.panel.Painter, mut desks: blast.mac.panel.Desks, mut out: Vec<Change>) needs { Native } {
+    if x.layer is .Some(l) { change_to(mut out, l, c"setContents:", p.window_top(mut desks, sample_view(x.sample), x.theme, x.w, x.h)) }
+}
+
+/// Has a well, a sentence or the picture show what `c` says.
+fn Window.bring_own(mut w: Window, mut b: Built, c: Control) needs { Native } {
+    match c {
+        .Well { id, code, says, .. } => for x in mut b.wells {
+            if x.id != id || x.code == code { continue }
+            x.code = code.clone()
+            Ui.says(spoken(x.ref), ns(says))
+            make_all { mut out => x.changes(w.colors, w.painter, mut out) }
+        }
+        .Note { id, text: t, good } => for x in mut b.notes {
+            if x.id != id || x.text == t && x.good == good { continue }
+            x.text = t.clone()
+            x.good = good
+            Ui.set_text(x.ref, ns(t))
+            make_all { mut out => x.changes(w.colors, mut out) }
+            x.settle()
+        }
+        .Shown { id, theme, sample } => for x in mut b.shown {
+            if x.id != id || x.theme == theme && x.sample == sample { continue }
+            x.theme = theme.clone()
+            x.sample = sample.clone()
+            make_all { mut out => x.changes(mut w.painter, mut w.desks, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// The same for all of a view, while the main thread is held up: every change that leads from what `l` was to `v`.
+fn Looks.follow(mut l: Looks, v: View, mut p: blast.mac.panel.Painter, mut desks: blast.mac.panel.Desks) -> Vec<Change> needs { Native } {
+    let texts: Vec<(blast.mac.base.Ref, str)> = []
+    let pictures = false
+    for g in v.groups {
+        for r in g.rows {
+            for c in r.controls {
+                match c {
+                    .Well { id, code, .. } => for x in mut l.wells { if x.id == id { x.code = code.clone() } }
+                    .Note { id, text: t, good } => for x in mut l.notes { if x.id == id { if x.text != t { texts.push((x.ref, t.clone())) }; x.text = t.clone(); x.good = good } }
+                    .Shown { id, theme, .. } => for x in mut l.shown { if x.id == id && x.theme != theme { x.theme = theme.clone(); pictures = true } }
+                    .Field { id, text: t, .. } => for x in l.codes { if x.0 == id && l.typing != id { texts.push((x.1, t.clone())) } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let out = l.dressed(colors_for(v, l.needs), mut p, 0)
+    for (who, t) in texts { change(mut out, who, c"setStringValue:", .Some(ns(t))) }
+    if pictures { for x in l.shown { x.changes(mut p, mut desks, mut out) } }
+    out
+}
+
+// ---- three colors to start from
+
+priv const CHIPS: Cut = Cut { across: 4, w: 27.0, h: 16.0, round: 8.0 }
+priv const CHIP_TALL: f64 = 28.0
+priv const CHIPS_APART: f64 = 7.0
+/// What stays clear beside its name: a margin at each end, and between the colors and the name.
+priv const CHIP_CLEAR: f64 = 28.0
+
+priv fn is_chips(cards: [Card]) -> bool { cards.len() > 0 && cards[0].shows is .Three { .. } | .Word }
+
+priv fn colors_in(s: Shows) -> Vec<blast.mac.panel.Color> { if s is .Three { background, text: t, color } { [background, t, color] } else { [] } }
+
+fn Window.build_chips(mut w: Window, mut b: Built, r: Row) needs { Native } {
+    let .Cards { id, cards, at, says, .. } = r.controls[0] else { return }
+    let wide = (PAGE - CHIPS_APART * (CHIPS.across - 1).to_f64()) / CHIPS.across.to_f64()
+    let high = ((cards.len() + CHIPS.across - 1) / CHIPS.across).to_f64() * (CHIP_TALL + CHIPS_APART) - CHIPS_APART
+    let all = Ui.later(Ui.framed(Run.alloc(flipped_class()), rect(0.0, b.tall, PAGE, high)))
+    Ui.role(all, ns("AXRadioGroup"))
+    Ui.spoken(all, 1)
+    Ui.says(all, ns(says))
+    for i in 0..cards.len() {
+        let place = rect((i % CHIPS.across).to_f64() * (wide + CHIPS_APART), (i / CHIPS.across).to_f64() * (CHIP_TALL + CHIPS_APART), wide, CHIP_TALL)
+        let s = Ui.later(Ui.framed(Run.alloc(Ui.find_class(c"BlastCard") ?? Ui.c_button()), place))
+        Ui.bordered(s, 0)
+        Ui.ring(s, 1)
+        // `NSImageLeft`, and `NSLineBreakByTruncatingTail`.
+        Ui.image_at(s, 2)
+        Ui.hugs(s, 1)
+        Ui.breaks(s, 4)
+        Ui.layered(s, 1)
+        if Ui.layer(s) is .Some(l) { Ui.round(l, CHIPS.round); Ui.border(l, 0.5) }
+        let colors = colors_in(cards[i].shows)
+        let heard = spoken(s)
+        Ui.role(heard, ns(if colors.is_empty() { "AXButton" } else { "AXRadioButton" }))
+        Ui.says(heard, ns(cards[i].name))
+        let part = w.hook(s, "$id#$i")
+        part.at = rect(place.x, b.tall + place.y, wide, CHIP_TALL)
+        part.round = CHIPS.round
+        b.parts.push(move part)
+        let name = if colors.is_empty() { cards[i].name.clone() } else { shortened(mut w.painter, cards[i].name, wide - CHIPS.w - CHIP_CLEAR) }
+        if name != cards[i].name { Ui.tip(s, ns(cards[i].name)) }
+        let x = Chip { id: "$id#$i", ref: s, layer: Ui.layer(s), name, colors, chosen: i == at }
+        x.show(w.colors, w.painter)
+        b.chips.push(move x)
+        Ui.refuse(s, if i == stop_among(at, cards.len()) { 0 } else { 1 })
+        Ui.add(all, s)
+    }
+    Ui.add(b.box, all)
+    b.tall += high
+}
+
+/// `name`, or as much of its beginning as has `room` points. AppKit would let it reach the edges.
+priv fn shortened(mut p: blast.mac.panel.Painter, name: str, room: f64) -> str needs { Native } {
+    let (at, shown) = (name.len(), name.clone())
+    while p.text_wide(shown) > room && at > 0 {
+        at = name.floor_char_boundary(at - 1)
+        shown = "${name[..at]}…"
+    }
+    shown
+}
+
+/// Where the Tab key comes to a group of which `at` is chosen: the first one, when none is.
+priv fn stop_among(at: u64, count: u64) -> u64 { if at < count { at } else { 0 } }
+
+priv fn Chip.show(x: Chip, c: Colors, p: blast.mac.panel.Painter) needs { Native } {
+    make_all { mut out => x.changes(c, p, mut out) }
+    if !x.colors.is_empty() { Ui.worth(spoken(x.ref), Ui.whole(Ui.c_number(), if x.chosen { 1 } else { 0 })) }
+}
+
+fn Chip.changes(x: Chip, c: Colors, p: blast.mac.panel.Painter, mut out: Vec<Change>) needs { Native } {
+    if x.layer is .Some(l) {
+        change(mut out, l, c"setBackgroundColor:", .Some(cg_color(if x.chosen { c.surface } else { c.box })))
+        change(mut out, l, c"setBorderColor:", .Some(cg_color(if x.chosen { c.chosen } else { c.line })))
+    }
+    change(mut out, x.ref, c"setAttributedTitle:", .Some(styled_text(if x.colors.is_empty() { x.name.clone() } else { " ${x.name}" }, 12.5, if x.chosen { 0.23 } else { 0.0 }, ns_color(c.text), 0.0)))
+    if x.colors.is_empty() { return }
+    change_image(mut out, x.ref, p.strip(x.colors, c.well), Size { w: CHIPS.w, h: CHIPS.h })
+}
+
+/// Changes only the chips that show something else now.
+fn Window.bring_chips(mut w: Window, mut b: Built, c: Control) needs { Native } {
+    let .Cards { id, cards, at, .. } = c else { return }
+    let moved = false
+    for i in 0..cards.len() {
+        let own = "$id#$i"
+        for x in mut b.chips {
+            if x.id != own { continue }
+            let colors = colors_in(cards[i].shows)
+            if x.chosen == (i == at) && x.colors == colors { continue }
+            if x.chosen != (i == at) { moved = true }
+            x.chosen = i == at
+            x.colors = colors
+            x.show(w.colors, w.painter)
+        }
+    }
+    if moved && !w.focused_id().starts_with("$id#") { for p in b.parts { if p.id.starts_with("$id#") { Ui.refuse(p.ref, if p.id == "$id#${stop_among(at, cards.len())}" { 0 } else { 1 }) } } }
+}

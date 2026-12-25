@@ -53,6 +53,15 @@ pub struct Window {
     /// The ground behind blast's name, and what it was drawn from.
     priv hello: Option<Hello> = .None
     priv hopes: Vec<Hope> = []
+    /// What was on the page before. macOS takes milliseconds to free all of it, so that waits until nothing else happens.
+    priv gone: Vec<blast.mac.base.Ref> = []
+    /// The desks behind blast's window on the page where a theme is made.
+    priv desks: blast.mac.panel.Desks = blast.mac.panel.Desks.new()
+    /// The well that the color panel is for, and whether a color has since come from somewhere else.
+    priv dyeing: str = ""
+    priv elsewhere: bool = false
+    /// How often blast has said who gets the keyboard.
+    priv focus_times: u64 = 0
 }
 
 /// A group as it was built. `done` of its rows are there, and the ones below what can be seen come a moment later.
@@ -68,6 +77,10 @@ priv struct Built {
     worn: Vec<Worn> = []
     pictures: Vec<CardPicture> = []
     about: Vec<AboutBox> = []
+    wells: Vec<WellBox> = []
+    notes: Vec<NoteBox> = []
+    shown: Vec<ShownBox> = []
+    chips: Vec<Chip> = []
     /// The boxes around fields, and which field is in each.
     unders: Vec<(blast.mac.base.Ref, str)> = []
 }
@@ -183,7 +196,7 @@ pub fn Window.open(stage: Stage) -> Window needs { Native } {
     let news = Ui.news(Ui.mac(Ui.c_space()))
     Ui.hear(news, hand, Run.selector(c"blastNeeds:"), ns("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"), .None)
     let needs = if stage == .Away { Needs {} } else { needs_now() }
-    Window { app, window, side, scroll, sheet, hand, ring, stage, needs, colors: macos_colors(false), painter: blast.mac.panel.Painter.new(Ui.pixels(window)), worn: [Worn { ref: side, as_what: .Ground(.Side) }, Worn { ref: rule, as_what: .Ground(.Line) }] }
+    Window { app, window, side, scroll, sheet, hand, ring, stage, needs, colors: macos_colors(false), painter: blast.mac.panel.Painter.new(Ui.pixels(window)), worn: [Worn { ref: side, layer: Ui.layer(side), as_what: .Ground(.Side) }, Worn { ref: rule, layer: Ui.layer(rule), as_what: .Ground(.Line) }] }
 }
 
 /// Tab goes to every control, whatever System Settings says: this window is all controls. AppKit otherwise leaves
@@ -226,8 +239,10 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
         .None => (true, true, true, true)
     }
     let focus = w.focused_id()
+    let (given, times, fresh) = (view.focus.clone(), view.focus_times, before is .None)
     w.native = view.theme is .None
     w.recording = view.recording.clone()
+    w.mind_colors(view)
     if turned { if Ui.appearance(Ui.c_appearance(), ns(if view.dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" })) is .Some(look) { Ui.wear(w.window, look) } }
     if restyled || moved { w.clear() } else { w.go_on(.None) }
     w.set_tabs(view)
@@ -258,6 +273,11 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     w.show_boxes(false)
     Ui.key_loop(w.window)
     if focus.starts_with("tab:") && moved { let _ = Ui.focus(w.window, .Some(w.tabs[w.open_tab()].part.ref)) } else if !moved && !focus.is_empty() && w.focused_id() != focus { w.focus_on(focus) }
+    // A window that has just opened goes by its own order.
+    if times != w.focus_times {
+        w.focus_times = times
+        if !fresh { w.start_at(given) }
+    }
     w.mark_focus()
 }
 
@@ -274,7 +294,7 @@ fn Window.label(w: Window, mut worn: Vec<Worn>, t: str, size: f64, weight: f64, 
 
 /// Gives a view its color, now and with every theme that comes.
 fn Window.wear(w: Window, mut worn: Vec<Worn>, ref: blast.mac.base.Ref, move as_what: Wears) needs { Native } {
-    let x = Worn { ref, as_what: move as_what }
+    let x = Worn { ref, layer: Ui.layer(ref), as_what: move as_what }
     x.put_on(w.colors)
     worn.push(move x)
 }
@@ -340,39 +360,6 @@ fn Window.show_tabs(mut w: Window) needs { Native } { for i in 0..w.tabs.len() {
 /// The place of the open page.
 fn Window.open_tab(w: Window) -> u64 { w.tabs.find_index({ t => t.open }) ?? 0 }
 
-priv fn Window.show_tab(mut w: Window, i: u64) needs { Native } {
-    let t: view Tabbed = w.tabs[i]
-    let c: view Colors = w.colors
-    let b = t.part.ref
-    Ui.ring(b, if w.native { 0 } else { 1 })
-    if Ui.layer(t.row) is .Some(l) {
-        Ui.contents(l, .None)
-        Ui.round(l, TAB_ROUND)
-        Ui.border(l, if t.open && c.page_line is .Some(_) { 1.0 } else { 0.0 })
-        if c.page_line is .Some(line) { Ui.border_color(l, Ui.cg(ns_color(line))) }
-    }
-    if t.open { show_picture(t.row, w.painter.picked(calmed(c.page), SIDE - 16.0, TAB, TAB_ROUND)) }
-    let shape = blast.mac.panel.Shape { lines: t.tab.lines.clone(), solid: t.tab.solid.clone() }
-    let tile = if w.native { blast.mac.panel.tile_picture(shape, t.tab.color, 20.0, 5.0) } else { w.painter.tile(shape, t.tab.color, c.page, 20.0, 5.0) }
-    if tile is .Some(p) {
-        Run.set_image(b, Ui.later(Ui.image(Run.alloc(Run.c_image()), p, Size { w: 25.0, h: 20.0 })))
-        blast.mac.base.Cf.release(p)
-    }
-    style_title(b, t.tab.name, 13.0, if t.open { 0.23 } else { 0.0 }, ns_color(if t.last { c.quiet } else { c.text }), 0.0)
-    let heard = spoken(b)
-    Ui.worth(heard, Ui.whole(Ui.c_number(), if t.open { 1 } else { 0 }))
-    Ui.says(heard, ns(if t.tab.dot { "${t.tab.name}, needs your attention" } else { t.tab.name.clone() }))
-    Ui.hidden(t.dot, if t.tab.dot { 0 } else { 1 })
-    if Ui.layer(t.dot) is .Some(l) { Ui.fill(l, Ui.cg(ns_color(c.alert))) }
-}
-
-/// The picked row for a place this narrow: whole as far as the names of the pages go, and apart after them.
-priv fn calmed(t: blast.mac.panel.Theme) -> blast.mac.panel.Theme {
-    let out = t.clone()
-    if out.burn is .Some(b) { out.burn = .Some(blast.mac.panel.Burn { solid: std.f64.max(b.solid, 0.66), ..b.clone() }) }
-    out
-}
-
 /// Has a control tell when it is used.
 fn Window.hook(mut w: Window, ref: blast.mac.base.Ref, id: str) -> Part needs { Native } {
     w.tag += 1
@@ -390,8 +377,14 @@ priv fn Window.clear(mut w: Window) needs { Native } {
     w.grip = .None
     w.hopes = []
     w.over = ""
-    for b in move std.mem.take(mut w.built) { b.remove() }
+    for b in move std.mem.take(mut w.built) {
+        w.gone.push(blast.mac.base.Cf.retain(b.box))
+        b.remove()
+    }
 }
+
+/// Frees what was on the page before.
+fn Window.free_gone(mut w: Window) needs { Native } { for v in move std.mem.take(mut w.gone) { blast.mac.base.Cf.release(v) } }
 
 priv fn Built.remove(b: Built) needs { Native } {
     for p in b.pictures { blast.mac.base.Cf.release(p.picture) }
@@ -423,7 +416,7 @@ priv fn Window.stack(w: Window, from_top: bool) needs { Native } {
     }
     for i in 0..w.built.len() {
         let b: view Built = w.built[i]
-        if i > 0 { y += if w.built[i - 1].group.bare { 10.0 } else { 18.0 } }
+        if i > 0 { y += if b.group.last { 16.0 } else if w.built[i - 1].group.bare { 10.0 } else { 18.0 } }
         if b.title is .Some(t) {
             Ui.set_frame(t, rect(EDGE, y, PAGE, 16.0))
             y += 22.0
@@ -518,7 +511,8 @@ priv struct Made {
 }
 
 priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, room: f64) needs { Native } {
-    if r.controls.len() == 1 && r.controls[0] is .Cards { .. } { w.build_cards(mut b, r, room); return }
+    if r.maker { w.build_maker(mut b, r); return }
+    if r.controls.len() == 1 && r.controls[0] is .Cards { cards, .. } { if is_chips(cards) { w.build_chips(mut b, r) } else { w.build_cards(mut b, r, room) }; return }
     if r.controls.len() == 1 && r.controls[0] is .About { .. } { w.build_about(mut b, r.controls[0]); return }
     let pad: f64 = if b.group.bare { 0.0 } else { 12.0 }
     let (above, least): (f64, f64) = if b.group.bare { (0.0, 0.0) } else if b.group.tight { (5.0, 36.0) } else { (9.0, 44.0) }
@@ -532,6 +526,9 @@ priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, room: f64) needs {
         made.push(move one)
     }
     let left = across - (if made.is_empty() { 0.0 } else { wide + 14.0 })
+    // One that leads stands at the left, and the title after it.
+    let lead = if r.leads && made.len() > 0 { made[0].size.w + 10.0 } else { 0.0 }
+    if lead > 0.0 { wide -= made[0].size.w + GAP; left -= 10.0 }
     let (name_h, detail_h): (f64, f64) = (0.0, 0.0)
     let labels: Vec<(blast.mac.base.Ref, f64)> = []
     if !r.title.is_empty() {
@@ -548,12 +545,14 @@ priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, room: f64) needs {
     let y = b.tall + (h - name_h - detail_h) / 2.0
     for (l, one) in labels {
         // A label keeps 2 points clear at each side.
-        Ui.set_frame(l, rect(pad - 2.0, y + LOOSE / 2.0, left + 4.0, one - LOOSE))
+        Ui.set_frame(l, rect(pad + lead - 2.0, y + LOOSE / 2.0, left + 4.0, one - LOOSE))
         Ui.add(b.box, l)
         y += one
     }
     let x = PAGE - pad - wide
-    for m in made {
+    for i in 0..made.len() {
+        let m: view Made = made[i]
+        if i == 0 && lead > 0.0 { w.place(mut b, m, rect(pad, b.tall + ((h - m.size.h) / 2.0).floor(), m.size.w, m.size.h), h); continue }
         w.place(mut b, m, rect(x, b.tall + ((h - m.size.h) / 2.0).floor(), m.size.w, m.size.h), h)
         x += m.size.w + GAP
     }
@@ -562,7 +561,7 @@ priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, room: f64) needs {
 }
 
 /// Puts a control at `at`, in a row `h` points tall.
-priv fn Window.place(mut w: Window, mut b: Built, m: Made, at: blast.mac.base.Rect, h: f64) needs { Native } {
+fn Window.place(mut w: Window, mut b: Built, m: Made, at: blast.mac.base.Rect, h: f64) needs { Native } {
     if m.kind is .Some(k) && m.of is .Some(c) {
         let v = new_cover(at)
         Ui.add(b.box, v)
@@ -572,6 +571,7 @@ priv fn Window.place(mut w: Window, mut b: Built, m: Made, at: blast.mac.base.Re
         b.covers.push(move made)
         return
     }
+    if m.of is .Some(.Note { id, .. }) { w.put_note(mut b, m.of ?? .Note { id: id.clone(), text: "", good: true }, at); return }
     let .Some(ref) = m.ref else { return }
     for p in mut b.parts { if p.ref == ref { p.at = at } }
     if m.under is .Some(u) {
@@ -626,7 +626,7 @@ fn Window.build_say(mut w: Window, mut b: Built, s: Say) needs { Native } {
         Ui.add(b.box, button)
         x -= 10.0
     }
-    let l = w.label(mut b.worn, s.text, 12.0, 0.0, .Warn, true)
+    let l = w.label(mut b.worn, s.text, 12.0, 0.0, if s.good { .Quiet } else { .Warn }, true)
     // `NSTextAlignmentRight`.
     Ui.align(l, 2)
     let high = height_in(l, x - 12.0)
@@ -707,7 +707,7 @@ priv fn Window.kind_of(mut w: Window, c: Control) -> Option<Kind> needs { Native
 }
 
 /// Makes a control. The person can use it once it is hooked.
-priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64) -> Made needs { Native } {
+fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64) -> Made needs { Native } {
     let none = rect(0.0, 0.0, 10.0, 10.0)
     let id = c.id()
     if !w.native { if w.kind_of(c) is .Some(k) { return Made { size: k.size(), kind: .Some(k.clone()), of: .Some(c.clone()), id } } }
@@ -743,7 +743,8 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64)
             let size = Ui.fit(l)
             return Made { ref: .Some(l), size: Size { w: std.f64.min(size.w, 230.0), h: size.h } }
         }
-        .Field { text: t, hint, says, tall, wide, .. } => {
+        .Note { .. } => return Made { size: Size { w: NOTE_WIDE, h: 32.0 }, of: .Some(c.clone()), id }
+        .Field { text: t, hint, says, tall, wide, short, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_text()), none))
             let under: Option<blast.mac.base.Ref> = .None
             // `NSTextFieldRoundedBezel`, which a field of several lines cannot have.
@@ -761,10 +762,10 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64)
                 under = .Some(box)
             }
             Run.delegate(s, w.hand)
-            (Made { ref: .Some(s), under, size: Size { w: if wide { room } else { 220.0 }, h: if tall { 92.0 } else if w.native { std.f64.max(seen_size(s).h, 24.0) } else { 28.0 } } }, says.clone())
+            (Made { ref: .Some(s), under, size: Size { w: if wide { room } else if short { 150.0 } else { 220.0 }, h: if tall { 92.0 } else if w.native { std.f64.max(seen_size(s).h, 24.0) } else { 28.0 } } }, says.clone())
         }
         // Rows of their own make these.
-        .Cards { .. } | .About { .. } => (Made { ref: .Some(slab(none, 0.0)), size: Size { w: 0.0, h: 0.0 } }, "")
+        .Cards { .. } | .About { .. } | .Well { .. } | .Shown { .. } => (Made { ref: .Some(slab(none, 0.0)), size: Size { w: 0.0, h: 0.0 } }, "")
     }
     m.id = id.clone()
     if m.ref is .Some(ref) {
@@ -779,6 +780,8 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64)
 /// How wide macOS's own small switch is, and the least a hotkey takes.
 priv const MINI_SWITCH: f64 = 36.0
 priv const KEYS_WIDE: f64 = 104.0
+/// How wide a sentence among the controls of a row is.
+priv const NOTE_WIDE: f64 = 146.0
 
 /// What VoiceOver reads of a control. Of most, macOS shows it the cell and passes over the view, so a name that
 /// is given to the view is never heard.
@@ -833,7 +836,8 @@ priv fn Window.chip(w: Window, mut worn: Vec<Worn>, t: str) -> Made needs { Nati
 priv fn Window.bring_up_to_date(mut w: Window, mut b: Built, g: Group) needs { Native } {
     for r in g.rows {
         for c in r.controls {
-            if c is .Cards { .. } { w.bring_cards_up_to_date(mut b, c); continue }
+            if c is .Cards { cards, .. } { if is_chips(cards) { w.bring_chips(mut b, c) } else { w.bring_cards_up_to_date(mut b, c) }; continue }
+            if c is .Well { .. } | .Note { .. } | .Shown { .. } { w.bring_own(mut b, c); continue }
             let .Some(i) = b.parts.find_index({ p => p.id == c.id() }) else { continue }
             w.bring_to(b.parts[i].ref, c)
         }

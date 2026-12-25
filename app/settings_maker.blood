@@ -1,0 +1,440 @@
+/// A theme of the person's own, made in Settings. They choose three colors and `make_theme` works out the others. While
+/// they do, the settings window wears what comes out, so it is the preview. Nothing else of blast changes and nothing is
+/// written until they save.
+///
+/// What they have chosen is kept until blast ends: for a new theme, and for each one that they change.
+namespace blast
+
+/// A theme on its way.
+@derive(Eq)
+pub struct Draft {
+    /// The theme that it changes. A new one has none.
+    pub of: str = ""
+    pub name: str
+    /// They typed the name themselves, so nothing gives it another.
+    pub named: bool = false
+    pub three: Three
+    /// The codes as they stand in their fields, where one can be half typed.
+    pub codes: Vec<str>
+    /// Its other side shows.
+    pub flipped: bool = false
+    /// The other side is saved with it.
+    pub both: bool = true
+    /// Why it could not be saved.
+    pub trouble: str = ""
+}
+
+pub struct Maker {
+    /// The one that is open, and those that were left.
+    priv now: Option<Draft> = .None
+    priv kept: Vec<Draft> = []
+    /// The row of cards that led here, `dark` or `light`.
+    priv side: str = "dark"
+    /// The new name for the theme that this row of cards has chosen.
+    priv renaming: Option<(str, str)> = .None
+    /// The themes that were in use before those that are, for dark and for light.
+    priv before_dark: str = BLAST_THEME
+    priv before_light: str = BLAST_THEME
+    /// Who gets the keyboard next, and how often somebody did.
+    priv focus: str = ""
+    priv focus_times: u64 = 0
+    priv surprises: u64 = 0
+}
+
+pub const WELLS: [(str, str); 3] = [("background", "Background"), ("text", "Text"), ("color", "Color")]
+
+/// What the maker offers to start from besides the themes there are.
+pub const STARTS: [(str, u32, u32, u32); 5] = [
+    ("Moss", 0x0d130f, 0xe8f2e6, 0x5fc27a), ("Ember", 0x1d1614, 0xecdcd2, 0xe0885a), ("Tide", 0x0d1520, 0xe3eefb, 0x3f9bff)
+    ("Dusk", 0x13111b, 0xefecf8, 0x9d83f5), ("Paper", 0xf8f3e8, 0x2a211c, 0xb8482c)
+]
+
+priv fn three_of(back: u32, text: u32, color: u32) -> Three { Three { background: blast.mac.panel.rgb(back, 1.0), text: blast.mac.panel.rgb(text, 1.0), color: blast.mac.panel.rgb(color, 1.0) } }
+
+fn Three.codes(t: Three) -> Vec<str> { [hex_of(t.background), hex_of(t.text), hex_of(t.color)] }
+priv fn Three.put(mut t: Three, at: u64, c: blast.mac.panel.Color) { match at { 0 => t.background = c, 1 => t.text = c, _ => t.color = c } }
+
+/// The three colors that say most about a theme, to start from.
+pub fn Blast.three_in(b: Blast, name: str, mode: blast.mac.panel.Mode) -> Three {
+    // From these the maker makes blast's own look.
+    if name == BLAST_THEME { return if mode == .Dark { three_of(0x0f080a, 0xfff1ea, 0xdc1f3a) } else { three_of(0xfbf5f0, 0x230b0f, 0xc91631) } }
+    if b.config.last is .Some(c) && theme_text(c.themes, name) is .Some(text) && untouched(text) is .Some(three) { return three }
+    let t = theme_named(b.config.themes, name, mode) ?? blast.mac.panel.DARK
+    let ground = blast.mac.panel.Color { a: 1.0, ..t.background }
+    Three { background: whole_on(ground, ground), text: whole_on(t.foreground, ground), color: whole_on(t.accent, ground) }
+}
+
+/// `c` as it looks on `ground`, and as a file would have it.
+priv fn whole_on(c: blast.mac.panel.Color, ground: blast.mac.panel.Color) -> blast.mac.panel.Color { color_from(hex_of(laid(c, ground))) ?? c }
+
+/// What the maker offers to start from, by name: the themes there are, those in use first, and its own.
+priv fn Blast.starts(b: Blast) -> Vec<(str, Three)> {
+    let names: Vec<str> = [b.settings.dark.clone(), b.settings.light.clone(), BLAST_THEME, PLAIN_THEME]
+    for t in b.config.themes { names.push(t.name.clone()) }
+    let out: Vec<(str, Three)> = []
+    let mode = b.maker_mode()
+    for n in names {
+        let title = theme_title(n)
+        // The other side of a theme that is there already comes with it.
+        if out.any({ o => o.0 == title }) || theme_named(b.config.themes, n, mode) is .None || b.config.made_here(n) is .Some(m) && m.flipped { continue }
+        out.push((title, b.three_in(n, mode)))
+    }
+    for (name, back, text, color) in STARTS { if !out.any({ o => std.text.lower(o.0) == std.text.lower(name) }) { out.push((name.clone(), three_of(back, text, color))) } }
+    out
+}
+
+priv fn Blast.maker_mode(b: Blast) -> blast.mac.panel.Mode { if b.room.maker.side == "light" { .Light } else { .Dark } }
+
+pub fn Blast.is_making(b: Blast) -> bool { b.room.maker.now is .Some(_) && b.room.page == .Appearance }
+
+// ---- in and out
+
+/// Gives the keyboard to the control `id`, once.
+priv fn Blast.hand_keyboard(mut b: Blast, id: str) { b.room.maker.focus = id.clone(); b.room.maker.focus_times += 1 }
+
+/// Opens the maker from the cards of `side`, for a new theme or to change `of`. What was left there is there again.
+priv fn Blast.open_maker(mut b: Blast, side: str, of: Option<MadeHere>) {
+    let target: str = match of { .Some(m) => m.name.clone(), .None => "" }
+    b.room.maker.side = side.clone()
+    b.room.maker.renaming = .None
+    let at = b.room.maker.kept.find_index({ d => d.of == target })
+    let draft: Draft = match (at, of) {
+        (.Some(i), _) => b.room.maker.kept[i].clone()
+        (.None, .Some(m)) => Draft { of: target, name: m.name.clone(), named: true, three: m.three, codes: m.three.codes(), both: m.files.len() > 1 && !m.other_by_hand }
+        (.None, .None) => { let three = b.three_in(if side == "light" { b.settings.light } else { b.settings.dark }, b.maker_mode()); Draft { name: b.free_name("mine"), three, codes: three.codes() } }
+    }
+    if of is .Some(m) { draft.flipped = m.flipped }
+    draft.trouble = ""
+    b.room.maker.now = .Some(move draft)
+    b.hand_keyboard(if of is .Some(_) { "well:background" } else { "maker-name" })
+}
+
+/// Goes back to the cards, and the keyboard to the one that led here.
+priv fn Blast.back_to_cards(mut b: Blast) {
+    let .Some(d) = b.room.maker.now else { return }
+    b.hand_keyboard("set:look.${b.room.maker.side}#${if d.of.is_empty() { b.choices("look", b.room.maker.side).len() } else { b.chosen_card(b.room.maker.side) }}")
+    b.leave_maker()
+}
+
+/// Keeps what was chosen for the next time.
+priv fn Blast.leave_maker(mut b: Blast) {
+    let .Some(d) = std.mem.take(mut b.room.maker.now) else { return }
+    b.room.maker.kept.retain { k => k.of != d.of }
+    b.room.maker.kept.push(move d)
+}
+
+priv fn Blast.chosen_card(b: Blast, side: str) -> u64 { let now = b.settings.get("look", side); b.choices("look", side).find_index({ o => o.0 == now }) ?? 0 }
+
+/// `name`, or with the first number after it that is free.
+priv fn Blast.free_name(b: Blast, name: str) -> str {
+    if b.is_free(name) { return name.clone() }
+    for i in 2..1000u64 { if b.is_free("$name-$i") { return "$name-$i" } }
+    name.clone()
+}
+
+priv fn Blast.is_free(b: Blast, name: str) -> bool { ["", "-light", "-dark"].all({ end => b.config.name_trouble("$name$end", []).is_empty() }) }
+
+/// Something new was put to use. What was there until now comes back when that goes.
+pub fn Blast.remember_themes(mut b: Blast, new: Settings) {
+    let known = b.config.theme_names()
+    if new.dark != b.settings.dark && known.contains(b.settings.dark) { b.room.maker.before_dark = b.settings.dark.clone() }
+    if new.light != b.settings.light && known.contains(b.settings.light) { b.room.maker.before_light = b.settings.light.clone() }
+}
+
+// ---- what is wrong with it
+
+/// The files that the theme being changed has already.
+priv fn Blast.own_files(b: Blast, d: Draft) -> Vec<str> {
+    if d.of.is_empty() { return [] }
+    match b.config.made_here(d.of) { .Some(m) => m.files.clone(), .None => [d.of.clone()] }
+}
+
+/// The other side of the theme that is changed has been edited by hand, and stays as it is.
+priv fn Blast.other_stays(b: Blast, d: Draft) -> Option<str> {
+    if d.of.is_empty() { return .None }
+    match b.config.made_here(d.of) { .Some(m) if m.other_by_hand && m.files.len() > 1 => .Some(m.files[1].clone()), _ => .None }
+}
+
+priv fn Blast.name_wrong(b: Blast, d: Draft) -> str {
+    let own = b.own_files(d)
+    let why = b.config.name_trouble(d.name.trim(), own)
+    if !why.is_empty() || !d.both { return why }
+    let other = b.config.name_trouble(other_name(d.name.trim(), d.three), own)
+    if other.contains("taken") { other } else { "" }
+}
+
+/// What a person can go on typing until it is a color says nothing yet. Anything else is told at once.
+priv fn code_wrong(code: str) -> bool {
+    let t = code.trim()
+    if t.starts_with("#") { t = t[1..].clone() }
+    t.len() > 6 || !t.is_empty() && color_from("#${t}${"000000"[..6 - t.len()]}") is .None
+}
+
+/// The color that somebody has typed or pasted, once it is whole. Three digits are on their way to six, unless they came
+/// at once.
+priv fn code_color(code: str, before: str) -> Option<blast.mac.panel.Color> {
+    let t = code.trim()
+    if !t.starts_with("#") { t = "#$t" }
+    if t.len() == 4 && before.trim().len() + 1 >= code.trim().len() { return .None }
+    if code_wrong(code) { .None } else { color_from(t) }
+}
+
+// ---- what it does
+
+/// Takes what the person did if it is about making a theme.
+pub fn Blast.hear_maker(mut b: Blast, input: blast.mac.settings.Input) -> bool {
+    if input is .Tab(_) | .Closed { b.leave_maker(); b.room.maker.renaming = .None; return false }
+    if input is .Chosen { id, at } && id is "set:look.dark" | "set:look.light" {
+        let side: str = id["set:look.".len()..].clone()
+        b.room.maker.renaming = .None
+        if at != b.choices("look", side).len() { return false }
+        b.room.say = .None
+        b.open_maker(side, .None)
+        return true
+    }
+    if b.room.maker.now is .Some(d) { return b.hear_draft(d.clone(), input) }
+    b.hear_made(input)
+}
+
+priv fn Blast.hear_draft(mut b: Blast, move d: Draft, input: blast.mac.settings.Input) -> bool {
+    match input {
+        .Pressed("maker:no") => { b.back_to_cards(); return true }
+        .Pressed("maker:save") => { b.save_draft(move d); return true }
+        .Entered(id) if id == "maker-name" || id.starts_with("code:") => { b.save_draft(move d); return true }
+        .Typed { id: "maker-name", text } => { d.name = text.clone(); d.named = true }
+        .Typed { id, text } => {
+            let .Some(at) = well_at(id) else { return false }
+            if code_color(text, d.codes[at]) is .Some(c) { d.three.put(at, c); d.flipped = false }
+            d.codes[at] = text.clone()
+        }
+        .Dyed { id, code } => {
+            let (.Some(at), .Some(c)) = (well_at(id), color_from(code)) else { return true }
+            // The panel tells its color when it opens, too.
+            if d.three.codes()[at] == code { return true }
+            d.three.put(at, c)
+            d.codes[at] = code.clone()
+            d.flipped = false
+        }
+        .Chosen { id: "maker-side", at } => d.flipped = at == 1
+        .Chosen { id: "start", at } => {
+            let all = b.starts()
+            let (name, three): (str, Three) = if at < all.len() { (std.text.lower(all[at].0), all[at].1) } else {
+                b.room.maker.surprises += 1
+                ("mine", three_by_chance(b.now.to_u64() ^ b.room.maker.surprises))
+            }
+            d.three = three
+            d.codes = three.codes()
+            d.flipped = false
+            if !d.named { d.name = b.free_name(if can_name_theme(name) { name } else { "mine" }) }
+        }
+        .Switched { id: "maker-both", on } => d.both = on
+        _ => return false
+    }
+    d.trouble = ""
+    b.room.maker.now = .Some(move d)
+    true
+}
+
+/// `code:text` and `well:text` are both at 1.
+priv fn well_at(id: str) -> Option<u64> {
+    for i in 0..3u64 { if id == "code:${WELLS[i].0}" || id == "well:${WELLS[i].0}" { return .Some(i) } }
+    .None
+}
+
+/// Has a worker write the files and put each side to use where it belongs. If something is wrong, the keyboard goes
+/// there.
+priv fn Blast.save_draft(mut b: Blast, move d: Draft) {
+    let bad = [i for i in 0..3u64 if d.codes[i].trim_view().is_empty() || code_wrong(d.codes[i]) || code_color(d.codes[i], "") is .None]
+    if !b.name_wrong(d).is_empty() || !bad.is_empty() {
+        if bad.is_empty() { b.hand_keyboard("maker-name") } else { b.hand_keyboard("code:${WELLS[bad[0]].0}"); d.trouble = "“${d.codes[bad[0]].trim()}” is not a whole color. Write one as #5fc27a." }
+        b.room.maker.now = .Some(move d)
+        return
+    }
+    // One that somebody edited by hand meanwhile is refused by the worker.
+    let (name, own) = (d.name.trim(), b.own_files(d))
+    let both = d.both && b.other_stays(d) is .None
+    let files = theme_files(name, d.three, both)
+    let w = ThemeWork { deed: .Saved, writes: files.clone() }
+    for i in 0..std.num.min(own.len(), files.len()) { if own[i] != files[i].0 { w.renames.push((own[i].clone(), files[i].0.clone())) } }
+    let is_dark = make_theme(d.three).mode == .Dark
+    let (dark, light): (Option<str>, Option<str>) = (.None, .None)
+    for i in 0..files.len() { if is_dark == (i == 0) { dark = .Some(files[i].0.clone()) } else { light = .Some(files[i].0.clone()) } }
+    // Its own side can have moved to the other half of the day.
+    let gone = [own[i].clone() for i in 0..own.len() if i == 0 || i < files.len()]
+    w.edits = b.put_to_use(dark, light, gone)
+    b.room.maker.now = .Some(move d)
+    b.jobs.push(.Settings(.Themes(move w)))
+}
+
+/// The edits that put these themes to use. Where one of `gone` was in use and nothing takes its place, the theme before
+/// it does.
+priv fn Blast.put_to_use(b: Blast, dark: Option<str>, light: Option<str>, gone: [str]) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let known = b.config.theme_names()
+    for (side, new, now, before) in [("dark", dark.clone(), b.settings.dark.clone(), b.room.maker.before_dark.clone()), ("light", light.clone(), b.settings.light.clone(), b.room.maker.before_light.clone())] {
+        if new is .None && !gone.any({ g => g == now }) { continue }
+        let to: str = match new { .Some(n) => n.clone(), .None => if known.contains(before) && !gone.any({ g => g == before }) { before.clone() } else { BLAST_THEME } }
+        if to != now { out.push(edit_setting("look", side, .Text(to))) }
+    }
+    out
+}
+
+/// What a card's own buttons do, for a theme that was made here.
+priv fn Blast.hear_made(mut b: Blast, input: blast.mac.settings.Input) -> bool {
+    let (what, side): (str, str) = match input {
+        .Pressed(id) if id.starts_with("theme-") => match (try id.split_once(":")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => return false }
+        .Entered("theme-name") => ("theme-named", "")
+        .Typed { id: "theme-name", text } => { if b.room.maker.renaming is .Some((s, _)) { b.room.maker.renaming = .Some((s.clone(), text.clone())) }; return true }
+        _ => return false
+    }
+    b.room.say = .None
+    if side.is_empty() { side = match b.room.maker.renaming { .Some((s, _)) => s.clone(), .None => return true } }
+    let .Some(m) = b.made_in_use(side) else { return true }
+    b.room.maker.side = side.clone()
+    let shown = b.settings.get("look", side)
+    match what {
+        "theme-edit" => if m.by_hand { if shown is .Text(name) { b.jobs.push(.Settings(.OpenPlace { what: "theme", name: name.clone() })) } } else { b.open_maker(side, .Some(m)) }
+        "theme-rename" => { b.room.maker.renaming = .Some((side.clone(), m.name.clone())); b.hand_keyboard("theme-name") }
+        "theme-keep" => { b.room.maker.renaming = .None; b.hand_keyboard("theme-rename:$side") }
+        "theme-named" => b.rename_theme(side, m)
+        "theme-remove" => b.jobs.push(.Settings(.Themes(ThemeWork { deed: .Removed(m.files.clone()), bins: m.files.clone(), edits: b.put_to_use(.None, .None, m.files) })))
+        _ => {}
+    }
+    true
+}
+
+/// The theme of one side, if it was made here.
+priv fn Blast.made_in_use(b: Blast, side: str) -> Option<MadeHere> { b.config.made_here(if side == "light" { b.settings.light } else { b.settings.dark }) }
+
+/// Why the theme `m` cannot be called `name`.
+priv fn Blast.rename_wrong(b: Blast, m: MadeHere, name: str) -> str {
+    let why = b.config.name_trouble(name.trim(), m.files)
+    if !why.is_empty() || m.files.len() < 2 { return why }
+    b.config.name_trouble(other_name(name.trim(), m.three), m.files)
+}
+
+priv fn Blast.rename_theme(mut b: Blast, side: str, m: MadeHere) {
+    let name: str = match b.room.maker.renaming { .Some((_, n)) => n.trim(), .None => return }
+    if !b.rename_wrong(m, name).is_empty() { return }
+    if name == m.name { b.room.maker.renaming = .None; b.hand_keyboard("theme-rename:$side"); return }
+    let new: Vec<str> = [name.clone()]
+    if m.files.len() > 1 { new.push(other_name(name, m.three)) }
+    let w = ThemeWork { deed: .Renamed }
+    for i in 0..new.len() { w.renames.push((m.files[i].clone(), new[i].clone())) }
+    w.edits = b.put_to_use(named_now(m.files, new, b.settings.dark), named_now(m.files, new, b.settings.light), [])
+    b.jobs.push(.Settings(.Themes(move w)))
+}
+
+/// What the theme in use is called from now on, if it is one of those that get a new name.
+priv fn named_now(old: [str], new: [str], used: str) -> Option<str> { match old.find_index({ f => f == used }) { .Some(i) => .Some(new[i].clone()), .None => .None } }
+
+/// A worker is done with the files.
+pub fn Blast.land_themes(mut b: Blast, move done: ThemesDone) {
+    let side = b.room.maker.side.clone()
+    match move done.now {
+        .Ok(c) => {
+            b.take_config(c)
+            match done.deed {
+                .Saved => {
+                    if b.room.maker.now is .Some(d) { let of = d.of.clone(); b.room.maker.now = .None; b.room.maker.kept.retain { k => k.of != of } }
+                    b.hand_keyboard("set:look.$side#${b.chosen_card(side)}")
+                }
+                .Renamed => {
+                    b.room.maker.renaming = .None
+                    b.hand_keyboard("theme-rename:$side")
+                }
+                .Removed(files) => {
+                    b.room.maker.kept.retain { k => !files.contains(k.of) }
+                    b.say_of_cards(side, "Moved ${std.text.join(files, " and ")} to the Trash.", true)
+                    b.hand_keyboard("set:look.$side#${b.chosen_card(side)}")
+                }
+            }
+        }
+        .Err(why) => if b.room.maker.now is .Some(d) { b.room.maker.now = .Some(Draft { trouble: why.text, ..d.clone() }) } else { b.say_of_cards(side, why.text, false) }
+    }
+    b.show_settings()
+}
+
+/// Says something under the cards of `side`.
+priv fn Blast.say_of_cards(mut b: Blast, side: str, text: str, good: bool) { b.room.say = .Some(Said { under: "set:look.$side", says: blast.mac.settings.Say { text: text.clone(), good } }) }
+
+// ---- how it looks
+
+/// What the maker's page wears: one side of the draft, just as the saved file would be read.
+priv fn Draft.made(d: Draft) -> MadeTheme { make_theme(if d.flipped { d.three.other() } else { d.three }) }
+
+priv fn Blast.worn_by(b: Blast, m: MadeTheme) -> blast.mac.panel.Theme { b.settings.taste.on(read_theme("", m.file()).theme ?? blast.mac.panel.DARK) }
+
+/// What the window wears while a theme is made. It is the preview then, even for those who have it in macOS's own look.
+pub fn Blast.dress_maker(b: Blast, mut v: blast.mac.settings.View) {
+    v.focus = b.room.maker.focus.clone()
+    v.focus_times = b.room.maker.focus_times
+    if b.room.page != .Appearance { return }
+    if b.room.maker.renaming is .Some((side, _)) { v.escape = "theme-keep:$side" }
+    let .Some(d) = b.room.maker.now else { return }
+    let theme = b.worn_by(d.made())
+    v.dark = theme.mode == .Dark
+    v.theme = .Some(if b.settings.room_look == .Plain { blast.mac.panel.Theme { burn: .None, ..theme.clone() } } else { theme })
+    v.title = if d.of.is_empty() { "Your theme" } else { d.of.clone() }
+    v.enter = "maker:save"
+    v.escape = "maker:no"
+}
+
+/// What had to change so that everything can be read, in a sentence.
+pub fn changed_text(said: [str]) -> str {
+    if said.is_empty() { return "" }
+    let all: str = if said.len() == 1 { said[0].clone() } else { "${std.text.join(said[..said.len() - 1].to_vec(), ", ")} and ${said[said.len() - 1]}" }
+    "So that all can be read, $all than you picked."
+}
+
+/// The page of the maker.
+pub fn Blast.maker_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let .Some(d) = b.room.maker.now else { return [] }
+    let made = d.made()
+    let is_dark = make_theme(d.three).mode == .Dark
+    let other: str = if is_dark { "light" } else { "dark" }
+    let wrong = b.name_wrong(d)
+    let controls: Vec<blast.mac.settings.Control> = [
+        .Field { id: "maker-name", text: d.name.clone(), hint: "Name", says: "Name", wide: false, tall: false }
+        .Note { id: "note:name", text: wrong, good: false }
+    ]
+    let colors = [d.three.background, d.three.text, d.three.color]
+    for i in 0..3u64 {
+        let (word, title) = WELLS[i]
+        controls.push(.Well { id: "well:$word", title: title.clone(), code: hex_of(colors[i]), says: "$title, ${hex_of(colors[i])}, ${color_in_words(colors[i])}" })
+        controls.push(.Field { id: "code:$word", text: d.codes[i].clone(), hint: "#000000", says: "$title as a code", wide: false, tall: false })
+    }
+    controls.push(.Shown { id: "shown", theme: b.worn_by(made), sample: b.sample() })
+    let bad = d.codes.find_index({ c => code_wrong(c) })
+    let (says, good): (str, bool) = if !d.trouble.is_empty() { (d.trouble.clone(), false) } else if bad is .Some(i) { ("“${d.codes[i].trim()}” is not a color. Write one as #5fc27a.", false) } else { (changed_text(made.said), true) }
+    controls.push(.Note { id: "note:said", text: says, good })
+    controls.push(.Segments { id: "maker-side", options: ["Yours", "Its $other side"], at: if d.flipped { 1 } else { 0 }, says: "The side to look at" })
+    let starts = b.starts()
+    let cards = [blast.mac.settings.Card { name: s.0.clone(), shows: .Three { background: s.1.background, text: s.1.text, color: s.1.color } } for s in starts]
+    cards.push(blast.mac.settings.Card { name: "Surprise Me", shows: .Word })
+    let (no, yes) = (quiet("maker:no", "Cancel", "Cancel"), press("maker:save", "Save"))
+    let save: blast.mac.settings.Row = match b.other_stays(d) {
+        .Some(name) => row_of("", "$name was edited by hand and stays as it is.", [no, yes])
+        .None => blast.mac.settings.Row { title: "Save its $other side too", leads: true, controls: [.Switch { id: "maker-both", on: d.both, says: "Save its $other side too" }, no, yes] }
+    }
+    [
+        blast.mac.settings.Group { bare: true, rows: [blast.mac.settings.Row { title: "", controls: move controls, maker: true }] }
+        blast.mac.settings.Group { title: "Start from", bare: true, rows: [row_of("", "", [.Cards { id: "start", cards: move cards, at: starts.find_index({ s => s.1 == d.three }) ?? starts.len() + 1, says: "Start from", sample: blast.mac.settings.Sample {} }])] }
+        blast.mac.settings.Group { bare: true, last: true, rows: [move save] }
+    ]
+}
+
+/// Under the cards of `side`: what can be done with the chosen one, if it was made here.
+fn Blast.made_rows(b: Blast, side: str) -> Vec<blast.mac.settings.Row> {
+    let .Some(m) = b.made_in_use(side) else { return [] }
+    if b.room.maker.renaming is .Some((s, name)) && s == side {
+        let wrong = b.rename_wrong(m, name)
+        return [blast.mac.settings.Row { title: "", leads: true, controls: [
+            .Note { id: "note:rename", text: if wrong.is_empty() { "A new name for ${m.name}" } else { wrong.clone() }, good: wrong.is_empty() }
+            .Field { id: "theme-name", text: name.clone(), hint: "Name", says: "New name for ${m.name}", wide: false, tall: false, short: true }
+            quiet("theme-keep:$side", "Cancel", "Cancel"), press("theme-named:$side", "Rename")
+        ] }]
+    }
+    let called = if side == "light" { b.settings.light.clone() } else { b.settings.dark.clone() }
+    [row_of(called, if m.by_hand { "Made here, then edited by hand. It opens as text." } else { "Made here from three colors." }, [quiet("theme-edit:$side", if m.by_hand { "Edit…" } else { "Edit" }, "Edit $called"), quiet("theme-rename:$side", "Rename", "Rename ${m.name}"), quiet("theme-remove:$side", "Remove", "Remove ${m.name}")])]
+}
