@@ -1,0 +1,222 @@
+/// Ardia over Apple events. Each goes to a process ID and not to an app's name, so none can start Ardia.
+namespace blast.mac.browser
+
+@target(os: "macos")
+pub shareable extern service Ae {
+    fn send(event: blast.mac.base.Ref, @ptr mut reply: [u32], mode: i32, ticks: i64) -> i32 = "AESendMessage"
+    fn may(target: blast.mac.base.Ref, class: u32, id: u32, ask: u8) -> i32 = "AEDeterminePermissionToAutomateTarget"
+    @objc_class("NSRunningApplication") fn c_apps() -> blast.mac.base.Ref
+    @objc("runningApplicationsWithBundleIdentifier:") fn apps(c: blast.mac.base.Ref, id: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("count") fn count(list: blast.mac.base.Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
+    @objc("isTerminated") fn has_ended(app: blast.mac.base.Ref) -> u8
+    @objc("processIdentifier") fn process(app: blast.mac.base.Ref) -> i32
+    @objc_class("NSAppleEventDescriptor") fn c() -> blast.mac.base.Ref
+    @objc("alloc") fn alloc(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("initWithAEDescNoCopy:") fn adopt(o: blast.mac.base.Ref, @ptr desc: [u32]) -> blast.mac.base.Ref
+    @objc("aeDesc") fn desc(d: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("nullDescriptor") fn app(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("recordDescriptor") fn record(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("descriptorWithProcessIdentifier:") fn to_process(c: blast.mac.base.Ref, id: i32) -> blast.mac.base.Ref
+    @objc("descriptorWithString:") fn words(c: blast.mac.base.Ref, s: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("descriptorWithTypeCode:") fn kind(c: blast.mac.base.Ref, code: u32) -> blast.mac.base.Ref
+    @objc("descriptorWithEnumCode:") fn choice(c: blast.mac.base.Ref, code: u32) -> blast.mac.base.Ref
+    @objc("descriptorWithDescriptorType:bytes:length:") fn bytes(c: blast.mac.base.Ref, kind: u32, @ptr data: [u8], n: u64) -> blast.mac.base.Ref
+    @objc("appleEventWithEventClass:eventID:targetDescriptor:returnID:transactionID:") fn event(c: blast.mac.base.Ref, class: u32, id: u32, to: blast.mac.base.Ref, reply: i16, chain: i32) -> blast.mac.base.Ref
+    @objc("setDescriptor:forKeyword:") fn put(record: blast.mac.base.Ref, d: blast.mac.base.Ref, key: u32)
+    @objc("setParamDescriptor:forKeyword:") fn put_param(event: blast.mac.base.Ref, d: blast.mac.base.Ref, key: u32)
+    @objc("paramDescriptorForKeyword:") fn param(event: blast.mac.base.Ref, key: u32) -> Option<blast.mac.base.Ref>
+    @objc("coerceToDescriptorType:") fn as_kind(d: blast.mac.base.Ref, kind: u32) -> Option<blast.mac.base.Ref>
+    @objc("descriptorType") fn kind_of(d: blast.mac.base.Ref) -> u32
+    @objc("numberOfItems") fn len(d: blast.mac.base.Ref) -> i64
+    @objc("descriptorAtIndex:") fn item(d: blast.mac.base.Ref, i: i64) -> Option<blast.mac.base.Ref>
+    @objc("booleanValue") fn flag(d: blast.mac.base.Ref) -> u8
+    @objc("int32Value") fn int(d: blast.mac.base.Ref) -> i32
+    @objc("data") fn data(d: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("length") fn size(data: blast.mac.base.Ref) -> u64
+    @objc("getBytes:length:") fn copy(data: blast.mac.base.Ref, @ptr mut to: [u8], n: u64)
+}
+
+/// The Ardia this person runs.
+pub layer Ardia.Live: Ardia needs { Ae, blast.mac.base.Cf } {
+    fn process() -> Option<i32> { running("com.ardia.browser") }
+    fn permission(process: i32) -> Permission { may_control(process, false) }
+    fn ask_person(process: i32) -> Permission { may_control(process, true) }
+    fn send(process: i32, ask: Ask, within: std.time.Duration) -> Value fails { Trouble } { send_to(process, ask, within)? }
+}
+
+/// The process that runs the app with this bundle id. Looking does not start it.
+pub fn running(bundle: str) -> Option<i32> needs { Ae, blast.mac.base.Cf } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(id) = blast.mac.base.string(bundle) else { return .None }
+    defer blast.mac.base.Cf.release(id)
+    let apps = Ae.apps(Ae.c_apps(), id)
+    for i in 0..Ae.count(apps) {
+        let app = Ae.at(apps, i)
+        if Ae.has_ended(app) == 0 && Ae.process(app) > 0 { return .Some(Ae.process(app)) }
+    }
+    .None
+}
+
+/// Whether macOS lets this program control `process`. With `ask`, macOS may ask the person first.
+pub fn may_control(process: i32, ask: bool) -> Permission needs { Ae, blast.mac.base.Cf } {
+    if !(std.os.target() is .MacOs) { return .NotRunning }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let any = code("****")
+    match Ae.may(Ae.desc(Ae.to_process(Ae.c(), process)), any, any, if ask { 1 } else { 0 }) {
+        0 => .Allowed
+        -1743 => .Refused
+        -1744 => .NotAsked
+        -600 => .NotRunning
+        code => .Unclear { code }
+    }
+}
+
+/// Sends `ask` to `process` and waits for its answer.
+pub fn send_to(process: i32, ask: Ask, within: std.time.Duration) -> Value needs { Ae, blast.mac.base.Cf } fails { Trouble } {
+    if !(std.os.target() is .MacOs) { fail .NotRunning }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    deliver(Ae.to_process(Ae.c(), process), ask, within)?
+}
+
+/// `kAEWaitReply`, `kAENeverInteract`, `kAEDontRecord`, and `kAEDoNotPromptForUserConsent`, which keeps
+/// macOS from asking the person.
+priv const MODE: i32 = 0x2_1013
+
+/// Needs an open pool, and `to` is an address macOS understands.
+priv fn deliver(to: blast.mac.base.Ref, ask: Ask, within: std.time.Duration) -> Value needs { Ae, blast.mac.base.Cf } fails { Trouble } {
+    let event = event_of(to, ask)?
+    // Sixtieths of a second. 0 would wait for ever.
+    let ticks: i64 = std.num.max(1, within.ns * 60 / 1_000_000_000)
+    // An `AEDesc`: a type and a handle, packed into 12 bytes.
+    let raw: [u32; 3] = [code("null"), 0, 0]
+    let sent = Ae.send(Ae.desc(event), mut raw, MODE, ticks)
+    let reply = Ae.adopt(Ae.alloc(Ae.c()), raw)
+    defer blast.mac.base.Cf.release(reply)
+    if sent != 0 { fail trouble_of(sent) }
+    if Ae.param(reply, code("errn")) is .Some(e) && Ae.int(e) != 0 { fail trouble_of(Ae.int(e)) }
+    match Ae.param(reply, code("----")) { .Some(d) => value_of(d, ask.most(), true), .None => .Other }
+}
+
+priv fn trouble_of(error: i32) -> Trouble {
+    match error {
+        -1712 => .Slow
+        -1743 => .Refused
+        -1744 => .NotAsked
+        // No such process, or it quit while it was answering.
+        -600 | -609 => .NotRunning
+        // No such object, and no such index.
+        -1728 | -1719 => .Gone
+        code => .Odd { code }
+    }
+}
+
+/// Four letters as the number macOS knows them by.
+priv fn code(letters: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..4u64 { n = n << 8 | letters.byte(i).to_u32() }
+    n
+}
+
+priv fn event_of(to: blast.mac.base.Ref, ask: Ask) -> blast.mac.base.Ref needs { Ae, blast.mac.base.Cf } fails { Trouble } {
+    let (class, id): (str, str) = match ask {
+        .Activate => ("misc", "actv")
+        .Do { deed: .Focus, .. } => ("DiaT", "abFc")
+        .Do { deed: .Close, .. } => ("core", "clos")
+        _ => ("core", "getd")
+    }
+    // -1 lets macOS number the reply.
+    let event = Ae.event(Ae.c(), code(class), code(id), to, -1, 0)
+    let app = Ae.app(Ae.c())
+    let about = match ask {
+        .Activate => return event
+        .Windows => property("ID  ", every("cwin", app)?)?
+        .Private { window } => property("NNin", with_id("cwin", window, app)?)?
+        .Tabs { window, what } => property(letters_of(what), every("DiaT", with_id("cwin", window, app)?)?)?
+        .Do { at, deed } => {
+            let tab = with_id("DiaT", at.tab, with_id("cwin", at.window, app)?)?
+            if deed is .Address { property("URL ", tab)? } else { tab }
+        }
+    }
+    Ae.put_param(event, about, code("----"))
+    event
+}
+
+/// Ardia's name for the property.
+priv fn letters_of(what: What) -> str {
+    match what { .Id => "ID  ", .Title => "pnam", .Address => "URL ", .Pinned => "DiPi", .Selected => "DiFo" }
+}
+
+priv fn property(name: str, of: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Ae } fails { Trouble } {
+    part("prop", "prop", Ae.kind(Ae.c(), code(name)), of)?
+}
+
+/// The number is `kAEAll`, in this machine's byte order.
+priv fn every(class: str, of: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Ae } fails { Trouble } {
+    part(class, "indx", Ae.bytes(Ae.c(), code("abso"), b" lla", 4), of)?
+}
+
+priv fn with_id(class: str, id: str, of: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Ae, blast.mac.base.Cf } fails { Trouble } {
+    let .Some(text) = blast.mac.base.string(id) else { fail .Odd { code: 0 } }
+    defer blast.mac.base.Cf.release(text)
+    part(class, "ID  ", Ae.words(Ae.c(), text), of)?
+}
+
+/// An object specifier: the `class` inside `of` that `pick` picks.
+priv fn part(class: str, form: str, pick: blast.mac.base.Ref, of: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Ae } fails { Trouble } {
+    let r = Ae.record(Ae.c())
+    Ae.put(r, Ae.kind(Ae.c(), code(class)), code("want"))
+    Ae.put(r, Ae.choice(Ae.c(), code(form)), code("form"))
+    Ae.put(r, pick, code("seld"))
+    Ae.put(r, of, code("from"))
+    let .Some(made) = Ae.as_kind(r, code("obj ")) else { fail .Odd { code: 0 } }
+    made
+}
+
+/// `d` as a value, with at most `most` UTF-16 units of any text. Ardia has no lists inside lists.
+priv fn value_of(d: blast.mac.base.Ref, most: u64, lists: bool) -> Value needs { Ae } {
+    let kind = Ae.kind_of(d)
+    if kind == code("true") || kind == code("fals") || kind == code("bool") { return .Flag(Ae.flag(d) != 0) }
+    if kind == code("list") && lists {
+        let items: Vec<Value> = []
+        for i in 1..=Ae.len(d) { items.push(match Ae.item(d, i) { .Some(item) => value_of(item, most, false), .None => .Other }) }
+        return .List(move items)
+    }
+    if kind != code("utxt") && kind != code("utf8") && kind != code("ut16") && kind != code("TEXT") { return .Other }
+    let .Some(text) = Ae.as_kind(d, code("utxt")) else { return .Other }
+    let data = Ae.data(text)
+    let units = Ae.size(data) / 2
+    let kept = std.num.min(units, most)
+    let raw = Vec.zeroed_u8(kept * 2)
+    if kept > 0 { Ae.copy(data, mut raw, kept * 2) }
+    .Text { text: text_of(raw), cut: kept < units }
+}
+
+/// UTF-16 in this machine's byte order. Half a pair becomes `U+FFFD`, where `NSString` would give nothing.
+priv fn text_of(raw: [u8]) -> str {
+    let out: str = ""
+    let half: u16 = 0
+    for i in 0..raw.len() / 2 {
+        let unit: u16 = raw[i * 2].to_u16() | raw[i * 2 + 1].to_u16() << 8
+        if half != 0 && std.utf16.is_low_surrogate(unit) {
+            std.text.push_scalar(mut out, std.utf16.surrogate_scalar(half, unit))
+            half = 0
+            continue
+        }
+        if half != 0 { std.text.push_scalar(mut out, 0xfffd) }
+        half = 0
+        if std.utf16.is_high_surrogate(unit) {
+            half = unit
+        } else if std.utf16.is_low_surrogate(unit) {
+            std.text.push_scalar(mut out, 0xfffd)
+        } else {
+            std.text.push_scalar(mut out, unit.to_u32())
+        }
+    }
+    if half != 0 { std.text.push_scalar(mut out, 0xfffd) }
+    out
+}

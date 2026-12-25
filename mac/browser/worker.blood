@@ -1,0 +1,50 @@
+/// The worker that waits on Ardia so that nothing else has to.
+namespace blast.mac.browser
+
+pub enum Job {
+    /// `turn` comes back with the tabs.
+    List { turn: u64 }
+    Focus(At)
+    Close(At)
+    Address(At)
+    Permission
+    /// Makes macOS ask the person. Every other job waits until they answer.
+    AskPermission
+}
+
+pub enum Done {
+    Listed { turn: u64, tabs: Result<Vec<Tab>, Trouble> }
+    /// `trouble` is why it did not happen.
+    Focused { at: At, trouble: Option<Trouble> }
+    Closed { at: At, trouble: Option<Trouble> }
+    Address { at: At, address: Result<str, Trouble> }
+    Permission(Permission)
+}
+
+/// Does each job and hands its result to `tell`, until `jobs` closes. Run it on a task of its own.
+///
+/// Give it an unbounded channel, so that adding a job never waits. While Ardia is slow, lists pile up:
+/// only the newest is made, and what the person asked for goes before it.
+pub fn work(jobs: std.sync.Channel<Job>, tell: (move Done) -> () from { tell }) needs { Ardia, std.sys.Clock } {
+    loop {
+        let next = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let newest: Option<u64> = .None
+        loop {
+            if next is .List { turn } { newest = .Some(turn) } else { tell(done(next)) }
+            let .Ok(more) = jobs.try_recv() else { break }
+            next = move more
+        }
+        if newest is .Some(turn) { tell(done(.List { turn })) }
+    }
+}
+
+priv fn done(job: Job) -> Done needs { Ardia, std.sys.Clock } {
+    match job {
+        .List { turn } => .Listed { turn, tabs: try list() }
+        .Focus(at) => .Focused { at: at.clone(), trouble: (try focus(at)).err() }
+        .Close(at) => .Closed { at: at.clone(), trouble: (try close(at)).err() }
+        .Address(at) => .Address { at: at.clone(), address: try address(at) }
+        .Permission => .Permission(permission())
+        .AskPermission => .Permission(ask_permission())
+    }
+}

@@ -1,4 +1,260 @@
+/// The tabs open in Ardia: listing them, switching to one, closing one, and reading its address.
+///
+/// Every function here waits on another program, so call them from a worker. `work` is that worker.
+/// Titles and addresses are text from web pages. They are cleaned on the way in, and no failure
+/// carries any of it.
 namespace blast.mac.browser
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U20"
+/// Which tab. Ardia makes up both ids, and neither says anything about the page.
+@derive(Eq)
+pub struct At { pub window: str, pub tab: str }
+
+pub struct Tab {
+    pub at: At
+    /// Up to `TITLE_MOST` characters. Empty when the page has none.
+    pub title: str
+    /// For searching and showing, up to `ADDRESS_MOST` characters. To copy one, ask `address`.
+    pub address: str
+    pub pinned: bool
+    /// The tab its window shows.
+    pub selected: bool
+}
+
+/// Why something did not happen. It never says which page.
+@derive(Copy, Eq)
+pub enum Trouble {
+    NotRunning
+    /// macOS has not asked the person yet whether blast may control Ardia. `ask_permission` asks.
+    NotAsked
+    /// The person said no. Only System Settings can change that.
+    Refused
+    /// No answer in time. Ardia may still do what it was asked.
+    Slow
+    /// The tab has closed since it was listed. Nothing was done.
+    Gone
+    /// The tab shows no page, so there is no address to copy.
+    NoAddress
+    /// The address is over `COPY_MOST` characters. Half an address is worse than none.
+    TooLong
+    /// Ardia answered with something else. `code` is macOS's error number, or 0.
+    Odd { code: i32 }
+}
+
+@derive(Copy, Eq)
+pub enum Permission {
+    Allowed
+    Refused
+    NotAsked
+    NotRunning
+    /// macOS answered with an error number that means none of these.
+    Unclear { code: i32 }
+}
+
+pub const TITLE_MOST: u64 = 300
+pub const ADDRESS_MOST: u64 = 2_000
+pub const COPY_MOST: u64 = 1_000_000
+
+/// The longest wait for one answer, and for everything one call does.
+priv const EVENT_NS: u64 = 1_000_000_000
+priv const CALL_NS: u64 = 2_000_000_000
+/// With less than this left, there is no point in asking.
+priv const LEAST_NS: u64 = 20_000_000
+
+/// The tabs of every window that is not private, or none when Ardia is not running.
+pub fn list() -> Vec<Tab> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    try { begin()?.tabs()? } catch {
+        Trouble.NotRunning => []
+        e => fail e
+    }
+}
+
+/// Shows the tab, and brings its window and Ardia to the front.
+pub fn focus(at: At) needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let talk = begin()?
+    let _ = talk.reach(at, .Focus)?
+    let _ = talk.ask(.Activate)?
+}
+
+/// Closes that tab and no other.
+pub fn close(at: At) needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let _ = begin()?.reach(at, .Close)?
+}
+
+/// The tab's whole address as it is now, for copying.
+pub fn address(at: At) -> str needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let .Text { text, cut } = begin()?.reach(at, .Address)? else { fail .Odd { code: 0 } }
+    if cut { fail .TooLong }
+    let whole = clean(text, COPY_MOST)
+    if whole.is_empty() { fail .NoAddress }
+    whole
+}
+
+/// Whether blast may control Ardia. Never makes macOS ask the person.
+pub fn permission() -> Permission needs { Ardia } {
+    match Ardia.process() { .Some(process) => Ardia.permission(process), .None => .NotRunning }
+}
+
+/// Makes macOS ask the person, if it has not yet, and waits for the answer, however long they take.
+/// Nothing else in this package can make macOS ask.
+pub fn ask_permission() -> Permission needs { Ardia } {
+    match Ardia.process() { .Some(process) => Ardia.ask_person(process), .None => .NotRunning }
+}
+
+/// `tab:WINDOW/TAB`: what history, hotkeys and the command line call this tab.
+pub fn At.key(at: At) -> str { blast.core.key_of(.Tab, "${escaped(at.window)}/${escaped(at.tab)}") }
+
+/// The tab a key names, if it is a tab's key.
+pub fn at_of(key: str) -> Option<At> {
+    let head = blast.core.key_of(.Tab, "")
+    if !key.starts_with(head) { return .None }
+    let rest: view str = key[head.len()..]
+    let parts = rest.to_owned().split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(At { window: unescaped(parts[0]), tab: unescaped(parts[1]) })
+}
+
+priv fn escaped(id: str) -> str { id.replace("%", "%25").replace("/", "%2F") }
+priv fn unescaped(id: str) -> str { id.replace("%2F", "/").replace("%25", "%") }
+
+/// The tab ready to draw. A page with no title goes by its address.
+pub fn Tab.row(t: Tab) -> blast.core.Row {
+    let title: str = if !t.title.trim().is_empty() { t.title.clone() } else if !t.address.is_empty() { t.address.clone() } else { "New Tab" }
+    blast.core.Row { kind: .Tab, key: t.at.key(), title, detail: t.address.clone() }
+}
+
+/// At most `most` characters of `text`, without control characters, line breaks, or the characters
+/// that reverse text direction and so can make one address look like another.
+pub fn clean(text: str, most: u64) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    for c in text.chars() {
+        if is_trick(c) { continue }
+        if kept == most { break }
+        std.text.push_scalar(mut out, c)
+        kept += 1
+    }
+    out
+}
+
+priv fn is_trick(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x206f)
+}
+
+/// One call's conversation: with whom, and until when.
+@derive(Copy)
+priv struct Talk { process: i32, until: u64 }
+
+priv fn begin() -> Talk needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let .Some(process) = Ardia.process() else { fail .NotRunning }
+    Talk { process, until: std.sys.Clock.now() + CALL_NS }
+}
+
+priv fn Talk.ask(t: Talk, ask: Ask) -> Value needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    if now + LEAST_NS > t.until { fail .Slow }
+    Ardia.send(t.process, ask, std.time.nanos(std.num.min(EVENT_NS, t.until - now)))?
+}
+
+/// Whether asking anything else is pointless too.
+priv fn Trouble.ends_talk(e: Trouble) -> bool { e is .NotRunning | .NotAsked | .Refused | .Slow }
+
+/// `ask`'s answer, or `None` when only this one question failed.
+priv fn Talk.maybe(t: Talk, ask: Ask) -> Option<Value> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    try { .Some(t.ask(ask)?) } catch { e => if e.ends_talk() { fail e } else { .None } }
+}
+
+/// Whether the window says that it is not private. A window that does not say counts as private.
+priv fn Talk.is_public(t: Talk, window: str) -> bool needs { Ardia, std.sys.Clock } fails { Trouble } {
+    if t.maybe(.Private { window: window.clone() })? is .Some(.Flag(private)) { !private } else { false }
+}
+
+priv fn Talk.windows(t: Talk) -> Vec<str> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let .Some(ids) = ids_in(t.ask(.Windows)?) else { fail .Odd { code: 0 } }
+    ids
+}
+
+priv fn Talk.tabs(t: Talk) -> Vec<Tab> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    let out: Vec<Tab> = []
+    let seen: Map<str, u64> = Map.new()
+    for window in t.windows()? {
+        if !t.is_public(window)? { continue }
+        for tab in move t.tabs_in(window)? {
+            // Windows of one profile can list the same tab. It belongs to the one that shows it.
+            if seen.lookup(tab.at.tab) is .Some(i) {
+                if tab.selected && !out[i].selected { out[i] = move tab }
+                continue
+            }
+            seen.insert(tab.at.tab.clone(), out.len())
+            out.push(move tab)
+        }
+    }
+    out
+}
+
+/// A window's tabs. Each property is its own question, so a tab that opens or closes in between would
+/// put one page's title on another page's id. The ids are read again at the end to catch that. A window
+/// that will not hold still, or answers with nonsense, is left out after three tries.
+priv fn Talk.tabs_in(t: Talk, window: str) -> Vec<Tab> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    for _ in 0..3u64 {
+        let before = ids_in(t.column(window, .Id)?)
+        let titles = t.column(window, .Title)?
+        let addresses = t.column(window, .Address)?
+        let pinned = t.column(window, .Pinned)?
+        let selected = t.column(window, .Selected)?
+        let after = ids_in(t.column(window, .Id)?)
+        if before != after { continue }
+        if before is .Some(ids) && titles is .List(titles) && addresses is .List(addresses) && pinned is .List(pinned) && selected is .List(selected) {
+            let n = ids.len()
+            if titles.len() != n || addresses.len() != n || pinned.len() != n || selected.len() != n { continue }
+            let out: Vec<Tab> = Vec.with_capacity(n)
+            for i in 0..n {
+                out.push(Tab {
+                    at: At { window: window.clone(), tab: ids[i].clone() }
+                    title: clean(titles[i].text(), TITLE_MOST)
+                    address: clean(addresses[i].text(), ADDRESS_MOST)
+                    pinned: pinned[i] is .Flag(true)
+                    selected: selected[i] is .Flag(true)
+                })
+            }
+            return out
+        }
+    }
+    []
+}
+
+priv fn Talk.column(t: Talk, window: str, what: What) -> Value needs { Ardia, std.sys.Clock } fails { Trouble } {
+    t.maybe(.Tabs { window: window.clone(), what })? ?? .Other
+}
+
+/// Does `deed` to the tab, in the window it was listed in or the one it has moved to since.
+priv fn Talk.reach(t: Talk, at: At, deed: Deed) -> Value needs { Ardia, std.sys.Clock } fails { Trouble } {
+    if t.reach_in(at, deed)? is .Some(v) { return v.clone() }
+    for window in t.windows()? {
+        if window == at.window || !t.is_public(window)? { continue }
+        let .Some(ids) = ids_in(t.column(window, .Id)?) else { continue }
+        if !ids.contains(at.tab) { continue }
+        if t.reach_in(At { window: window.clone(), tab: at.tab.clone() }, deed)? is .Some(v) { return v.clone() }
+    }
+    fail .Gone
+}
+
+/// `None` when the window is gone or private, or the tab is not in it.
+priv fn Talk.reach_in(t: Talk, at: At, deed: Deed) -> Option<Value> needs { Ardia, std.sys.Clock } fails { Trouble } {
+    if !t.is_public(at.window)? { return .None }
+    try { .Some(t.ask(.Do { at: at.clone(), deed })?) } catch {
+        Trouble.Gone => .None
+        e => fail e
+    }
+}
+
+/// The ids in an answer, or `None` when one of them cannot be an id.
+priv fn ids_in(answer: Value) -> Option<Vec<str>> {
+    let .List(items) = answer else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        let .Text { text, cut } = item else { return .None }
+        if cut || text.is_empty() || clean(text, text.len()) != text { return .None }
+        out.push(text.clone())
+    }
+    .Some(out)
+}
