@@ -1,0 +1,70 @@
+/// What a text can mean, and which texts mean nothing.
+namespace blast
+
+/// The meanings of `query` in words, without the two that nearly every text could have. A `?` is for one that is only
+/// possible.
+priv fn read(query: str) -> str {
+    let out: Vec<str> = []
+    for r in meanings(query) {
+        let word: str = match r.means {
+            .Called { .. } | .Sum => continue
+            .Shell => "shell"
+            .Path => "path"
+            .Note(t) => "note $t"
+            .Quit { name, force } => "${if force { "force " } else { "" }}quit $name"
+            .Hide(name) => "hide $name"
+            .Port(p) => "port $p"
+            .Define(w) => "define $w"
+            .Address(a) => a.clone()
+            .Site { at, text } => "${SITES[at].1}: $text"
+        }
+        out.push(if r.sure { word } else { "$word?" })
+    }
+    std.text.join(out, " | ")
+}
+
+priv fn check_read(all: [(str, str)]) { for (query, want) in all { assert "$query means ${read(query)}" == "$query means $want" } }
+
+test "a command and what it is about" {
+    check_read([
+        ("> ls", "shell"), (">", "shell"), ("note buy milk", "note buy milk"), ("Note  Buy Milk ", "note Buy Milk")
+        ("quit safari", "quit safari?"), ("Quit Visual Studio Code", "quit Visual Studio Code?"), ("quit ", "quit ?"), ("force quit safari", "force quit safari?"), ("force quit ", "force quit ?"), ("hide mail", "hide mail?")
+        (":3000", "port 3000"), ("port 3000", "port 3000"), ("define blood", "define blood"), ("define ad hoc", "define ad hoc")
+        ("google train times", "Google: train times?"), ("yt lo-fi", "YouTube: lo-fi?"), ("gh ripgrep", "GitHub: ripgrep?"), ("wiki blood", "Wikipedia: blood?")
+    ])
+    for no in ["quit", "force", "force it", "hide", "note", "port", "port of call", "port 123456", ":", ":smile:", "::", "define", "define ", "google", "notes", "quitter x", "", " ", "yt"] { assert "$no means ${read(no)}" == "$no means " }
+}
+
+test "what is an address, and for which browser address it stands" {
+    check_read([
+        ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"), ("http://example.com", "http://example.com"), ("obsidian://open?vault=x", "obsidian://open?vault=x")
+        ("localhost:3000", "http://localhost:3000"), ("localhost:3000/admin", "http://localhost:3000/admin"), ("localhost", "http://localhost?"), ("127.0.0.1:8080", "http://127.0.0.1:8080"), ("192.168.1.1/setup", "http://192.168.1.1/setup?")
+        ("github.com", "https://github.com?"), ("GitHub.com", "https://GitHub.com?"), ("github.com/x/y", "https://github.com/x/y?"), ("www.example.co.uk", "https://www.example.co.uk?"), ("news.ycombinator.com/item?id=1", "https://news.ycombinator.com/item?id=1?")
+        ("example.com:8443", "https://example.com:8443"), ("räksmörgås.se", "https://räksmörgås.se?"), ("claude.ai", "https://claude.ai?"), ("x.com", "https://x.com?")
+        // More of an address than a file has.
+        ("docs.rs/serde", "https://docs.rs/serde?"), ("www.example.md", "https://www.example.md?")
+    ])
+}
+
+test "files, numbers and words with a dot are no addresses" {
+    for no in ["notes.md", "1.5", "12.50", "3.14.15", "1.2.3.4", "192.168.1.1", "main.rs", "run.sh", "setup.py", "archive.zip", "index.html", "photo.jpg", "node.js", "report.pdf", "e.g.", "i.e", "etc.", "...", ".", ".com", "com", "a..com", "-a.com", "me@example.com", "github.com and more", "http://", "https:///x", "://x", "16:9", "10:30", "a:b", "localhost:", "localhost:x", "example.com:x", "300.1.1.1:80", "c++", "and/or"] {
+        assert "$no means ${read(no)}" == "$no means "
+    }
+}
+
+test "a path begins at the home folder or at the top of the disk" {
+    for yes in ["~", "~/", "~/Doc", "~/My Files/a", "/", "/usr/local", "/Users/x y/z"] { assert "$yes ${read(yes)}" == "$yes path" }
+    for no in ["~x", "~ ", "//", "// note", "/ 5", "usr/local", "a/b", " /usr", "./a", "-/x"] { assert "$no ${is_path(no)}" == "$no false" }
+    assert split_path("~") == ("~/", "") && split_path("~/") == ("~/", "") && split_path("~/Doc") == ("~/", "Doc") && split_path("/usr/local/bi") == ("/usr/local/", "bi") && split_path("/") == ("/", "")
+}
+
+test "reading a text costs next to nothing" {
+    // Far below what one key may take, whatever is typed or pasted.
+    let long = ""
+    while long.len() < 100_000 { long.push("word.com/a ") }
+    for text in ["readme", "github.com/some/long/path", "quit visual studio code", "12*4+3", long] {
+        let from = std.perf.now_ns()
+        for _ in 0..100u64 { let _ = meanings(text).len().black_box() }
+        assert (std.perf.now_ns() - from) / 100 < 1_000_000
+    }
+}

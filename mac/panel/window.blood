@@ -22,9 +22,14 @@ pub enum Input {
     /// A form's text field now says this. `at` is its place among the fields.
     Filled { at: u64, text: str }
     Key(Key)
-    /// A key held with Command, spelled as `Action.keys` is: `⌘K`, `⌘⇧C`, `⌘⌫`. The text box has not
-    /// seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
+    /// The same key, which is held down and comes again by itself.
+    Again(Key)
+    /// A key held with Command, or an arrow up or down with Option, spelled as `Action.keys` is: `⌘K`, `⌘⇧C`, `⌥↓`. The
+    /// text box has not seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
     Chord(str)
+    ChordAgain(str)
+    /// A part of the text is selected. It comes before a chord that is about that part then.
+    Marked(bool)
     /// The keys now held that go before another, spelled as a chord with nothing after them: `⌘`, `⌘⇧`, or
     /// nothing once all are let go.
     Held(str)
@@ -32,6 +37,10 @@ pub enum Input {
     Scrolled(i64)
     /// `twice` on the second click of two.
     Click { on: Spot, twice: bool }
+    /// A click of the other button, or one with Control held.
+    RightClick(Spot)
+    /// The item at this place is dragged away. `Panel.drag_out` says what it gives.
+    Dragged(u64)
     /// The person went to another window.
     Left
     /// macOS went light or dark.
@@ -54,6 +63,11 @@ pub struct Panel {
     priv sheet: blast.mac.base.Ref
     priv layer: blast.mac.base.Ref
     priv field: blast.mac.base.Ref
+    /// The text box of the open menu, whether that has the keyboard, and what was selected over the rows before.
+    priv seek: blast.mac.base.Ref
+    priv seeks: bool = false
+    priv seek_at: blast.mac.base.Rect
+    priv caret_was: Span
     /// What a form's text fields are in, and the form that has some.
     priv holder: blast.mac.base.Ref
     priv open: Option<OpenForm>
@@ -81,8 +95,12 @@ pub struct Panel {
     priv watches: bool = false
     /// A key has been typed since the last frame.
     priv typed: bool
+    /// The key that is heard now comes again by itself.
+    priv again: bool = false
     /// The event behind the last `Chord`.
     priv chord: Option<blast.mac.base.Ref>
+    /// The item under the button, while it is down.
+    priv grip: Option<Grip> = .None
     /// Seconds between two refreshes of the display.
     priv refresh: f64
     /// The notice that shows while the window does not.
@@ -134,6 +152,8 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     Mac.add_view(blur, field)
     let holder = new_holder()
     Mac.add_view(blur, holder)
+    let seek = new_seek(ear)
+    Mac.add_view(blur, seek)
     Mac.delegate(window, ear)
     let box = Mac.memory(ear)
     let _ = hear_hotkeys(box)
@@ -142,7 +162,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let scale: f64 = match screen { .Some(s) => Mac.screen_scale(s), .None => 2.0 }
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
-        app, window, sheet, layer, field, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
+        app, window, sheet, layer, field, seek, seek_at: rect(0.0, 0.0, 0.0, 0.0), caret_was: Span { at: 0, len: 0 }, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
         drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
         pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
@@ -225,9 +245,10 @@ priv fn ns_color(c: Color) -> blast.mac.base.Ref needs { Native } { Mac.ns_color
 priv fn Panel.dress(mut p: Panel) needs { Native } {
     let name = if p.theme.mode == .Dark { DARK_AQUA } else { AQUA }
     if Mac.appearance_named(Mac.c_appearance(), ns(name)) is .Some(look) { Mac.set_appearance(p.window, look) }
-    Mac.text_color(p.field, ns_color(color_of(.Typed, p.theme)))
+    for f in [p.field, p.seek] { Mac.text_color(f, ns_color(color_of(.Typed, p.theme))) }
     p.dress_editor()
     p.put_hint()
+    put_hint_in(p.seek, SEEK_HINT, .Menu, p.theme)
     if p.open is .Some(o) { for b in o.boxes { dress_box(b, p.theme) } }
     if p.writer() is .Some(e) { dress_writer(e, p.theme) }
 }
@@ -250,12 +271,14 @@ priv fn dress_writer(e: blast.mac.base.Ref, theme: Theme) needs { Native } {
     Mac.predicts(e, 1)
 }
 
-priv fn Panel.put_hint(p: Panel) needs { Native } {
+priv fn Panel.put_hint(p: Panel) needs { Native } { put_hint_in(p.field, p.view.hint, .Query, p.theme) }
+
+priv fn put_hint_in(field: blast.mac.base.Ref, hint: str, face: Face, theme: Theme) needs { Native } {
     let look = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
-    Mac.put(look, font_of(style_of(.Query)), ns("NSFont"))
-    Mac.put(look, ns_color(color_of(.Hint, p.theme)), ns("NSColor"))
-    Mac.put(look, Mac.real(Mac.c_number(), style_of(.Query).spread), ns("NSKern"))
-    Mac.hint(p.field, pooled(Mac.styled(.None, ns(p.view.hint), look)))
+    Mac.put(look, font_of(style_of(face)), ns("NSFont"))
+    Mac.put(look, ns_color(color_of(.Hint, theme)), ns("NSColor"))
+    Mac.put(look, Mac.real(Mac.c_number(), style_of(face).spread), ns("NSKern"))
+    Mac.hint(field, pooled(Mac.styled(.None, ns(hint), look)))
 }
 
 /// Draws in `theme` from now on.
@@ -280,6 +303,7 @@ priv fn Panel.fit(mut p: Panel) needs { Native } {
     Mac.set_frame(p.holder, rect(form.x, tall - form.y - form.h, form.w, form.h))
     // Where the text box is counts from the bottom.
     p.field_at = rect(0.0, 0.0, 0.0, 0.0)
+    p.seek_at = p.field_at
     p.stale = true
     if p.shown && p.stage == .Desktop { p.find_screen() }
 }
@@ -299,8 +323,9 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
     p.view = move view
     p.fit()
+    p.leave_menu()
     p.follow_form()
-    if hinted && p.open is .None {
+    if hinted && p.open is .None && !p.seeks {
         p.put_hint()
         // A text box that is being edited keeps the hint it began with, so it begins again.
         let _ = Mac.focus(p.window, p.field)
@@ -308,10 +333,14 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
         if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
     }
     p.put_query()
-    if hinted && p.open is .Some(_) { p.put_hint() }
+    p.enter_menu()
+    if hinted && (p.open is .Some(_) || p.seeks) { p.put_hint() }
     p.stale = true
     p.flush()
 }
+
+/// Selects all that the text box says, so that typing replaces it and an arrow keeps it.
+pub fn Panel.select_text(p: Panel) needs { Native } { if p.writer() is .Some(e) { Mac.select_all(e, .None) } }
 
 /// Makes the text box say what the view says.
 priv fn Panel.put_query(p: Panel) needs { Native } {
@@ -335,7 +364,8 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     Mac.begin(Mac.c_commit())
     Mac.still(Mac.c_commit(), 1)
     Mac.contents(p.layer, p.pool.all[i].shared)
-    if p.open is .None { p.place_field(page.field) } else { p.place_boxes(page.boxes) }
+    if p.open is .None { p.field_at = p.place_line(p.field, page.field, p.field_at, .Query) } else { p.place_boxes(page.boxes) }
+    if p.seeks { p.seek_at = p.place_line(p.seek, page.seek, p.seek_at, .Menu) }
     Mac.commit(Mac.c_commit())
     Mac.display(p.window)
     Mac.flush(Mac.c_commit())
@@ -352,14 +382,14 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     p.typed = false
 }
 
-/// Puts the text box so that its letters stand where `snap` draws them.
-priv fn Panel.place_field(mut p: Panel, at: blast.mac.base.Rect) needs { Native } {
-    if at == p.field_at { return }
-    p.field_at = at
-    let tall = Mac.frame(p.field).h
-    let base = to_pixel(at.y + at.h / 2.0 + p.setter.drops[slot_of(.Query)], p.pool.scale)
+/// Puts a text box, which is `was` now, so that its letters stand where `snap` draws them. Answers where it is.
+priv fn Panel.place_line(p: Panel, field: blast.mac.base.Ref, at: blast.mac.base.Rect, was: blast.mac.base.Rect, face: Face) -> blast.mac.base.Rect needs { Native } {
+    if at == was { return at }
+    let tall = Mac.frame(field).h
+    let base = to_pixel(at.y + at.h / 2.0 + p.setter.drops[slot_of(face)], p.pool.scale)
     // A text box keeps 2 points clear on each side of its text.
-    Mac.set_frame(p.field, rect(at.x - 2.0, p.pool.tall - base + Mac.first_base(p.field) - tall, at.w + 4.0, tall))
+    Mac.set_frame(field, rect(at.x - 2.0, p.pool.tall - base + Mac.first_base(field) - tall, at.w + 4.0, tall))
+    at
 }
 
 /// Shows the window with whatever was drawn last, and gives it the keyboard.
@@ -374,7 +404,7 @@ pub fn Panel.show(mut p: Panel) needs { Native } {
     if p.stale { p.flush() }
     Mac.front(p.window)
     if p.stage == .Desktop { Mac.key_window(p.window) }
-    if p.open is .None && Mac.editor(p.field) is .None {
+    if p.open is .None && !p.seeks && Mac.editor(p.field) is .None {
         let _ = Mac.focus(p.window, p.field)
         p.dress_editor()
     }
@@ -431,6 +461,7 @@ priv fn front_id() -> str needs { Native } {
 /// Hides the window. The app that was in front gets the keyboard back.
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
+    p.let_go()
     if !p.scroll.follow {
         // The next show starts at the top.
         p.scroll = Scroll {}
@@ -473,6 +504,9 @@ priv const NOTED: i16 = 1
 
 /// `NSEventType`.
 priv const MOUSE_DOWN: u64 = 1
+priv const MOUSE_UP: u64 = 2
+priv const RIGHT_DOWN: u64 = 3
+priv const MOUSE_DRAGGED: u64 = 6
 priv const KEY_DOWN: u64 = 10
 priv const KEYS_HELD: u64 = 12
 priv const APP_EVENT: u64 = 15
@@ -509,10 +543,10 @@ pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Nati
 /// Turns what the callbacks noted into inputs.
 priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
     for note in collect(p.box) {
-        if note is .Typed && p.open is .Some(_) { p.hear_boxes(mut out); continue }
+        if note is .Typed && p.open is .Some(_) && !p.seeks { p.hear_boxes(mut out); continue }
         out.push(match note {
-            .Typed => .Typed(blast.mac.base.text_of(Mac.text(p.field)) ?? "")
-            .Key(key) => .Key(key)
+            .Typed => .Typed(blast.mac.base.text_of(Mac.text(if p.seeks { p.seek } else { p.field })) ?? "")
+            .Key(key) => if p.again { .Again(key) } else { .Key(key) }
             .Left => .Left
             .Theme => .Mode(system_mode())
             .Front => .Front(front_id())
@@ -527,23 +561,32 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             // A key can still be on its way after the window has gone.
             if !p.shown { return }
             let mods = Mac.mods(event)
-            if mods & COMMAND == 0 {
+            p.again = Mac.repeats(event) != 0
+            let name = chord_of_event(event)
+            // The groups of a list are gone through with these two. Whatever else ⌥ does is the text's, and so are they in a form.
+            if mods & COMMAND == 0 && !(name is "⌥↑" | "⌥↓" && (p.open is .None || p.seeks)) {
                 if p.open is .Some(_) && p.writer() is .None {
-                    if drawn_key(blast.mac.base.text_of(Mac.plain(event)) ?? "") is .Some(key) { out.push(.Key(key)) }
+                    if drawn_key(blast.mac.base.text_of(Mac.plain(event)) ?? "") is .Some(key) { out.push(if p.again { .Again(key) } else { .Key(key) }) }
                 } else { p.type_key(event) }
                 return
             }
             if p.chord is .Some(old) { blast.mac.base.Cf.release(old) }
             p.chord = .Some(blast.mac.base.Cf.retain(event))
-            out.push(.Chord(chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")))
+            if p.writer() is .Some(e) && Mac.selected(e).len > 0 { out.push(.Marked(true)) }
+            out.push(if p.again { .ChordAgain(name) } else { .Chord(name) })
         }
         KEYS_HELD => {
             if p.shown { out.push(.Held(chord_name(Mac.mods(event), ""))) }
             Mac.send(p.app, event)
         }
         MOUSE_DOWN => {
-            let at = Mac.pointer(event)
-            let hit = if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, p.pool.tall - at.y) } else { Option<Spot>.None }
+            let at = p.from_top(event)
+            let hit = p.hit_by(event)
+            p.let_go()
+            if hit is .Some(on) && on is .Item(_) | .Tick(_) && Mac.mods(event) & CONTROL != 0 { out.push(.RightClick(on)); return }
+            if hit is .Some(.Item(i)) { p.grip_item(i, at, event) }
+            // The query is not what is written in now, and a click there is the way back to it.
+            if hit is .None && p.seeks && p.open is .None && within(p.field_at, at.x, at.y) { out.push(.Click { on: .Menu, twice: false }); return }
             match hit {
                 // macOS puts the caret where the click was.
                 .Some(.Field(i)) if p.view.form is .Some(f) && f.fields[i].kind.is_text() => {
@@ -556,6 +599,13 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
                 .None => Mac.send(p.app, event)
             }
         }
+        RIGHT_DOWN => match p.hit_by(event) {
+            .Some(on) if on is .Item(_) | .Tick(_) => out.push(.RightClick(on))
+            // The text box has a menu of its own.
+            _ => Mac.send(p.app, event)
+        }
+        MOUSE_DRAGGED => if !p.drag_on(p.from_top(event), mut out) { Mac.send(p.app, event) }
+        MOUSE_UP => { p.let_go(); Mac.send(p.app, event) }
         WHEEL => {
             let at = Mac.pointer(event)
             if p.over_area(at.x, p.pool.tall - at.y) { Mac.send(p.app, event); return }
@@ -574,6 +624,15 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
         APP_EVENT => if Mac.subtype(event) == WOKEN { out.push(.Woken) }
         _ => Mac.send(p.app, event)
     }
+}
+
+/// Where the pointer is, from the top left.
+priv fn Panel.from_top(p: Panel, event: blast.mac.base.Ref) -> blast.mac.base.Point needs { Native } { let at = Mac.pointer(event); point(at.x, p.pool.tall - at.y) }
+
+/// What the pointer is on, if the event is about this window.
+priv fn Panel.hit_by(p: Panel, event: blast.mac.base.Ref) -> Option<Spot> needs { Native } {
+    let at = p.from_top(event)
+    if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, at.y) } else { .None }
 }
 
 /// Gives a key to the text box. The usual way, through the window, first asks the window server to hide the
@@ -607,6 +666,13 @@ priv const CONTROL: u64 = 1 << 18
 priv const OPTION: u64 = 1 << 19
 priv const COMMAND: u64 = 1 << 20
 
+/// The chord of a key event, by the letters of the keyboard, or by the places of its keys: see `key_called`.
+priv fn chord_of_event(event: blast.mac.base.Ref) -> str needs { Native } {
+    let (mods, plain) = (Mac.mods(event), blast.mac.base.text_of(Mac.plain(event)) ?? "")
+    let typed: str = if mods & (CONTROL | OPTION) == 0 { blast.mac.base.text_of(Mac.typed_by(event)) ?? "" } else { "" }
+    chord_name(mods, key_called(Mac.key_code(event), plain, typed, mods & SHIFT != 0))
+}
+
 priv fn chord_name(mods: u64, plain: str) -> str {
     let out = ""
     if mods & CONTROL != 0 { out.push("⌃") }
@@ -636,8 +702,7 @@ pub fn Panel.pass(mut p: Panel) -> Vec<Input> needs { Native } {
     p.chord = .None
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    let mods = Mac.mods(event)
-    let name = chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")
+    let name = chord_of_event(event)
     if p.writer() is .Some(e) {
         // An accessory app has no Edit menu to give these their meaning.
         match name {
@@ -657,9 +722,38 @@ pub fn Panel.pass(mut p: Panel) -> Vec<Input> needs { Native } {
     out
 }
 
-/// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not
-/// letters. `Held` is Command and Shift going down or up by themselves.
-pub enum Replay { Hotkey(u32), Key { text: str, code: u16 = 0, command: bool = false, shift: bool = false }, Held { command: bool, shift: bool } }
+/// What is held with a key.
+@derive(Copy, Eq)
+pub struct With { pub command: bool = false, pub shift: bool = false, pub option: bool = false, pub control: bool = false }
+
+/// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not Latin letters.
+/// `plain` is what it types with nothing held, where that is not `text`. `Held` is keys such as ⌘ going down or up by
+/// themselves. `Mouse` is an `NSEventType` at a point from the top left.
+pub enum Replay {
+    Hotkey(u32)
+    Key { text: str, code: u16 = 0, with: With = With {}, plain: str = "", again: bool = false }
+    Held(With)
+    Mouse { kind: u64, x: f64, y: f64, clicks: i64 = 1 }
+}
+
+/// Where the caret is in the text box that has the keyboard, and how much is selected from there, in UTF-16 as macOS
+/// counts, with what the box says.
+@derive(Eq)
+pub struct Caret { pub text: str, pub at: u64, pub marked: u64 }
+
+pub fn Panel.caret(p: Panel) -> Option<Caret> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(e) = p.writer() else { return .None }
+    let r = Mac.selected(e)
+    .Some(Caret { text: blast.mac.base.text_of(Mac.string(e)) ?? "", at: r.at.to_u64(), marked: r.len.to_u64() })
+}
+
+/// The middle of the item at `at`, from the top left, if it shows.
+pub fn Panel.middle_of(p: Panel, at: u64) -> Option<(f64, f64)> {
+    for s in p.spots { if s.1 == .Item(at) { return .Some((s.0.x + s.0.w / 2.0, s.0.y + s.0.h / 2.0)) } }
+    .None
+}
 
 /// Puts an event at the end of this program's own queue, as macOS would, for tests and measurements. It
 /// presses no key, and no other program sees it.
@@ -668,16 +762,23 @@ pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     match what {
         .Hotkey(id) => replay_hotkey(id)
-        .Key { text, code, command, shift } => p.replay_key(KEY_DOWN, text, code, command, shift)
+        .Key { text, code, with, plain, again } => p.replay_key(KEY_DOWN, text, if plain.is_empty() { text } else { plain }, code, with, again)
         // Where the left Command key sits.
-        .Held { command, shift } => p.replay_key(KEYS_HELD, "", 55, command, shift)
+        .Held(with) => p.replay_key(KEYS_HELD, "", "", 55, with, false)
+        .Mouse { kind, x, y, clicks } => {
+            let .Some(e) = Mac.mouse_event(Mac.c_event(), kind, point(x, p.pool.tall - y), 0, 0.0, Mac.number(p.window), .None, 0, clicks, 1.0) else { return false }
+            Mac.post(p.app, e, 0)
+            true
+        }
     }
 }
 
-priv fn Panel.replay_key(p: Panel, kind: u64, text: str, code: u16, command: bool, shift: bool) -> bool needs { Native } {
-    let chars = ns(text)
-    let mods = (if command { COMMAND } else { 0 }) | (if shift { SHIFT } else { 0 })
-    let .Some(e) = Mac.key(Mac.c_event(), kind, point(0.0, 0.0), mods, 0.0, Mac.number(p.window), .None, chars, chars, 0, code) else { return false }
+/// `NSEventModifierFlagFunction`, which macOS sets for the arrows and the keys around them.
+priv const FUNCTION: u64 = 1 << 23
+
+priv fn Panel.replay_key(p: Panel, kind: u64, text: str, plain: str, code: u16, with: With, again: bool) -> bool needs { Native } {
+    let mods = (if with.command { COMMAND } else { 0 }) | (if with.shift { SHIFT } else { 0 }) | (if with.option { OPTION } else { 0 }) | (if with.control { CONTROL } else { 0 }) | (if code >= 114 && code <= 126 { FUNCTION } else { 0 })
+    let .Some(e) = Mac.key(Mac.c_event(), kind, point(0.0, 0.0), mods, 0.0, Mac.number(p.window), .None, ns(text), ns(plain), if again { 1 } else { 0 }, code) else { return false }
     Mac.post(p.app, e, 0)
     true
 }

@@ -32,13 +32,14 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | Tool | What you get |
 | --- | --- |
 | **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up. |
-| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Press Tab to take a search into files. |
+| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Press Tab to take a search into files, or type a path such as `~/Doc` and press Tab for the rest. |
 | **Clipboard history** | Text, links, colors, images and files from the last 30 days. Pin what you need. Copies that an app marks as a password are never kept. |
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
 | **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
-| **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` there to find what is holding that port. |
+| **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` to find what is holding that port, and `quit safari` to quit an app. |
 | **Menus** | Search every menu item of the app in front, and the icons in your menu bar. |
-| **Calculator** | Math, units, currencies, dates and time zones, answered as you type. |
+| **Calculator** | Math, units, currencies, dates and time zones, answered as you type and written the way your Mac writes numbers. |
+| **The web and words** | `github.com` and `localhost:3000` open in your browser, `define zest` asks your Mac’s dictionary, and what blast doesn’t find you can search the web for. Nothing is sent before you press Return. |
 | **Snippets** | Text you use often, with places to fill in. Type a keyword such as `;sig` in any app to expand it, once you turn that on. |
 | **Inbox** | Select text in any app and press a hotkey, or Shift twice, and it is kept for later without leaving the app. Paste it back, tick it off, sort it into sections, or hand it to an agent. `note buy milk` adds a line too. It is one Markdown file of yours. |
 | **Notes** | Markdown files in a folder of yours, with a preview and a small editor. |
@@ -76,7 +77,11 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌥</kbd> <kbd>Space</kbd> | open blast |
 | <kbd>⌥</kbd> <kbd>V</kbd> | open the clipboard history |
 | <kbd>↵</kbd> | do the main thing |
-| <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do |
+| <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do. Type to find one |
+| <kbd>⌘</kbd> <kbd>1</kbd> to <kbd>9</kbd> | do the main thing with that row. Hold <kbd>⌘</kbd> to see the numbers |
+| <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd>, <kbd>⌥</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | go to the last or the first row, and to the next group or the one before |
+| <kbd>Esc</kbd> | go one step back |
+| <kbd>⌘</kbd> <kbd>W</kbd> | close blast |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
 | <kbd>Tab</kbd> | look for files instead |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>←</kbd> or <kbd>→</kbd> | put the window on that half. Again makes it two thirds, then one third |
@@ -84,7 +89,9 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>C</kbd> | center |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌫</kbd> | put the window back where it was |
 
-These are the defaults. You can change each one in Settings, and give a hotkey to anything else that blast finds.
+While you type, the keys that edit text are the text's, as in every app. Go to a row with an arrow or a click, and they are the row's. The other mouse button opens the actions of a row, and files and copied pictures can be dragged out of theirs.
+
+These are the defaults. You can change the hotkeys and the keys of actions in Settings, and give a hotkey to anything else that blast finds.
 
 ## Speed
 
@@ -118,10 +125,11 @@ You need macOS 15 or later and [Blood](https://blood-lang.org). It takes Blood 0
 ```sh
 git clone https://github.com/erik-kroon/blast.git
 cd blast
-scripts/bundle
-ditto build/Blast.app /Applications/Blast.app
+scripts/bundle --install
 open /Applications/Blast.app
 ```
+
+Run `scripts/bundle --install` again for a newer version. A blast that is running starts the new one by itself, as soon as its window is closed and nothing in it is unsaved.
 
 `scripts/bundle --dmg` packs it into `build/Blast-0.1.0.dmg` as well. It runs on Macs with Apple silicon. blast is not signed with a certificate from Apple yet, so on a Mac that downloads it, macOS stops it the first time: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 

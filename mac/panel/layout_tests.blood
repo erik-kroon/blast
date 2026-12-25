@@ -38,7 +38,7 @@ test "every box lands on whole pixels at 1x and 2x, in the same place" {
     provide { Native } {
         for rows in [Density.Roomy, Density.Compact] {
             for split in [false, true] {
-                let v = View { rows, menu: .Some(1), ..listed(9, 2, if split { beside() } else { .Column }) }
+                let v = View { rows, menu: opened(1), ..listed(9, 2, if split { beside() } else { .Column }) }
                 let boxes: u64 = 0
                 for mark in page_of(v, Scroll {}).marks {
                     let .Box { at, .. } = mark else { continue }
@@ -108,9 +108,9 @@ test "scrolling by hand stops at both ends and may leave the picked row" {
 
 test "a click finds what is on top" {
     provide { Native } {
-        let v = View { menu: .Some(0), ..listed(9, 0, .Column) }
+        let v = View { menu: opened(0), ..listed(9, 0, .Column) }
         // The menu lies over the rows at the bottom right.
-        assert spot_at(page_of(v, Scroll {}).spots, 560.0, 370.0) == .Some(.Action(0))
+        assert spot_at(page_of(v, Scroll {}).spots, 560.0, 330.0) == .Some(.Action(0))
         assert spot_at(page_of(v, Scroll {}).spots, 100.0, 100.0) == .Some(.Item(0))
         assert spot_at(page_of(v, Scroll {}).spots, 100.0, 20.0) is .None
     }
@@ -159,7 +159,7 @@ test "beside a preview four actions stand, and the menu brings the rest" {
         let v = listed(3, 0, beside())
         v.actions = [Action { title: "Act $i", keys: "⌘$i" } for i in 0..6u64]
         let shown = page_of(v, Scroll {}).spots.filter({ s => s.1 is .Action(_) }).len()
-        v.menu = .Some(5)
+        v.menu = opened(5, 6)
         let all = page_of(v, Scroll {}).spots.filter({ s => s.1 is .Action(_) }).len()
         assert shown == 4 && all == 6
     }
@@ -203,8 +203,8 @@ test "a short and a tall window show what the usual one does, and nothing leaves
             let tall = height.points()
             let shown: Vec<u64> = []
             for split in [false, true] {
-                for menu in [Option<u64>.None, .Some(1)] {
-                    let v = View { height, menu, ..listed(40, 3, if split { beside() } else { .Column }) }
+                for open in [false, true] {
+                    let v = View { height, menu: if open { opened(1) } else { .None }, ..listed(40, 3, if split { beside() } else { .Column }) }
                     let p = page_of(v, Scroll {})
                     let rows: u64 = 0
                     for s in p.spots {
@@ -226,7 +226,7 @@ test "a short and a tall window show what the usual one does, and nothing leaves
 test "a long menu beside a list in a short window takes the room of the preview, and stays inside" {
     provide { Native } {
         let actions = [Action { title: "Action $i", keys: "" } for i in 0..10u64]
-        let v = View { height: .Short, menu: .Some(9), actions, ..listed(3, 0, beside()) }
+        let v = View { height: .Short, menu: opened(9, 10), actions, ..listed(3, 0, beside()) }
         for s in page_of(v, Scroll {}).spots { if s.1 is .Action(_) { assert s.0.y >= 54.0 && s.0.y + s.0.h <= Height.Short.points() - 10.0 } }
     }
 }
@@ -282,5 +282,58 @@ test "the bar at the bottom names what matters now, and the keys stay those of t
         assert page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(0) })
         v.lead = 1
         assert page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(1) }) && !page_of(v, Scroll {}).spots.any({ s => s.1 == .Action(0) })
+    }
+}
+
+/// The open menu of `listed`, or of any view with so many actions, with nothing typed in it.
+priv fn opened(at: u64, of: u64 = 2) -> Option<Menu> { .Some(Menu { at, left: [i for i in 0..of] }) }
+
+test "the open menu shows what its words leave, keeps its text box in one place, and says so when nothing is left" {
+    provide { Native } {
+        for layout in [Layout.Column, beside()] {
+            let v = listed(3, 0, layout.clone())
+            v.actions = [Action { title: "Act $i", keys: "" } for i in 0..7u64]
+            v.menu = opened(0, 7)
+            let whole = page_of(v, Scroll {})
+            v.menu = .Some(Menu { typed: "act", at: 1, left: [2, 5] })
+            let some = page_of(v, Scroll {})
+            v.menu = .Some(Menu { typed: "zebra", left: [] })
+            let none = page_of(v, Scroll {})
+            assert [s.1 for s in some.spots if s.1 is .Action(_) && s.0.x > 280.0].contains(.Action(5)) && !some.spots.any({ s => s.1 == .Action(3) })
+            assert whole.seek == some.seek && some.seek == none.seek && whole.seek.h > 0.0
+            // The query stands where it stood, so that the menu is seen to be about its row.
+            assert whole.field == page_of(View { menu: .None, ..v.clone() }, Scroll {}).field
+            assert spoken_pick(v) == NO_ACTION
+        }
+    }
+}
+
+test "a menu with more actions than fit shows the picked one, and goes on past the last line" {
+    provide { Native } {
+        for (layout, height) in [(Layout.Column, Height.Short), (beside(), .Short), (.Column, .Usual)] {
+            for at in [0u64, 8, 19] {
+                let v = View { height, menu: opened(at, 20), actions: [Action { title: "Act $i", keys: "" } for i in 0..20u64], ..listed(3, 0, layout.clone()) }
+                let page = page_of(v, Scroll {})
+                let own = page.spots.find_index({ s => s.1 == .Action(at) && s.0.x > 280.0 })
+                assert own is .Some(_)
+                for s in page.spots { if s.1 is .Action(_) { assert s.0.y >= 8.0 && s.0.y + s.0.h <= height.points() } }
+            }
+        }
+    }
+}
+
+test "numbers take the place of the first nine icons, and nothing else in a row moves" {
+    provide { Native } {
+        for (layout, rows) in [(Layout.Column, Density.Roomy), (.Column, .Compact), (beside(), .Roomy)] {
+            let v = View { rows, ..listed(12, 0, layout.clone()) }
+            let (plain, numbered) = (page_of(v, Scroll {}), page_of(View { numbers: true, ..v.clone() }, Scroll {}))
+            assert plain.spots == numbered.spots
+            let texts: Vec<(f64, f64)> = [(x, base) for m in plain.marks if m is .Text { x, base, .. }]
+            let with: Vec<(f64, f64)> = [(x, base) for m in numbered.marks if m is .Text { x, base, .. }]
+            // Every word is where it was. The numbers are the only new ones, and only the rows that show have one.
+            for t in texts { assert with.contains(t) }
+            let shown = plain.spots.filter({ s => s.1 is .Item(i) && i < 9 }).len()
+            assert with.len() == texts.len() + shown && shown > 4
+        }
     }
 }

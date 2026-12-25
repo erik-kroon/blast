@@ -280,8 +280,13 @@ priv fn press_all(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.N
     // As the window shows it: whose menu it is, the row's own or that of its kind, is not the point.
     for (key, menu, what) in [("⌘K", Option<u64>.Some(0), "Command-K"), ("down", .Some(1), "Down in the menu"), ("escape", .None, "Escape in the menu")] {
         let _ = press_real(mut r, lanes, key)
-        if r.blast.view().menu != menu { return what.clone() }
+        if at_in_menu(r.blast.view()) != menu { return what.clone() }
     }
+    if press_menu(mut r, lanes) is .Some(what) { return what }
+    if press_places(mut r, lanes) is .Some(what) { return what }
+    if press_pointer(mut r, lanes) is .Some(what) { return what }
+    r.blast.apply(.Typed { text: "c" })
+    settle(mut r, lanes)
     // Not an action here, so the text box has it: what is typed next replaces everything.
     let _ = press_real(mut r, lanes, "⌘A")
     if !(press_real(mut r, lanes, "x") is .Shown { query, .. } && query == "x") { return "Command-A" }
@@ -300,6 +305,88 @@ priv fn press_all(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.N
     ""
 }
 
+/// The text box of the open menu, and the way back from it. The query keeps its words, and its caret.
+priv fn press_menu(mut r: Running, lanes: Lanes) -> Option<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    r.blast.apply(.Typed { text: "sleep" })
+    settle(mut r, lanes)
+    let _ = press_real(mut r, lanes, "⌥left")
+    let was = r.panel.caret()
+    let _ = press_real(mut r, lanes, "⌘K")
+    for c in ["p", "i", "n"] { let _ = press_real(mut r, lanes, c) }
+    let v = r.blast.view()
+    if v.query != "sleep" || !(v.menu is .Some(m) && m.typed == "pin" && m.left.len() == 1) { return .Some("typing in the menu") }
+    if !(press_real(mut r, lanes, "escape") is .Shown { query: "sleep", menu: .Some(m), .. } && m.typed.is_empty()) { return .Some("Escape with words in the menu") }
+    if r.panel.caret() is .Some(c) && !c.text.is_empty() { return .Some("the menu's text box after Escape") }
+    if !(press_real(mut r, lanes, "escape") is .Shown { query: "sleep", menu: .None, .. }) { return .Some("Escape in the empty menu") }
+    if r.panel.caret() != was || was is .None { return .Some("the caret after the menu") }
+    // Return does the first that is left.
+    let _ = press_real(mut r, lanes, "⌘K")
+    for c in ["p", "i", "n"] { let _ = press_real(mut r, lanes, c) }
+    let _ = r.press_key("return")
+    let _ = turn(mut r, lanes, .Some(1.0))
+    if at_in_menu(r.blast.view()) is .Some(_) || !r.blast.is_open() { return .Some("Return in the menu") }
+    .None
+}
+
+/// The keys that go through the list by its ends and its groups, one that is held down, and those that close blast.
+priv fn press_places(mut r: Running, lanes: Lanes) -> Option<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    r.blast.apply(.Typed { text: "s" })
+    settle(mut r, lanes)
+    let (last, group) = (r.blast.page.len() - 1, r.blast.page.sections[0].lines.len())
+    for (key, to, what) in [("⌘down", last, "Command-Down"), ("down*", last, "Down that is held at the end"), ("down", 0u64, "a new press at the end"), ("up*", 0, "Up that is held at the start"), ("⌥down", group, "Option-Down"), ("⌥up", 0, "Option-Up"), ("up", last, "Up on the first row"), ("⌘up", 0, "Command-Up")] {
+        if !(press_real(mut r, lanes, key) is .Shown { picked, .. } && picked == to) { return .Some(what.clone()) }
+    }
+    // By place, where the letters are Cyrillic and where a digit needs Shift.
+    for (text, code, chord) in [("л", 40u16, "⌘K"), ("&", 18, "⌘1"), ("с", 8, "⌘C")] {
+        let _ = r.panel.replay(.Key { text: text.clone(), code, with: blast.mac.panel.With { command: true } })
+        if !r.panel.next(.Some(1.0)).any({ i => i is .Chord(name) && name == chord }) { return .Some("$chord by its place") }
+    }
+    for (key, what) in [("⌘W", "Command-W"), ("⌘.", "Command-period")] {
+        if !(press_real(mut r, lanes, key) is .Hidden) { return .Some(what.clone()) }
+        let _ = r.panel.replay(.Hotkey(1))
+        settle(mut r, lanes)
+        if !(press_real(mut r, lanes, "s") is .Shown { query: "s", .. }) { return .Some("typing after ${what}") }
+    }
+    .None
+}
+
+/// `NSEventType`.
+priv const LEFT_DOWN: u64 = 1
+priv const LEFT_UP: u64 = 2
+priv const RIGHT_DOWN: u64 = 3
+priv const DRAGGED: u64 = 6
+
+/// The other button, and a file that is dragged out of its row. Off every display macOS is not told to drag anything.
+priv fn press_pointer(mut r: Running, lanes: Lanes) -> Option<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let .Some((x, y)) = r.panel.middle_of(2) else { return .Some("finding the third row") }
+    let _ = r.panel.replay(.Mouse { kind: RIGHT_DOWN, x, y })
+    settle(mut r, lanes)
+    if r.blast.view().picked != 2 || at_in_menu(r.blast.view()) != .Some(0) { return .Some("the other button") }
+    let _ = press_real(mut r, lanes, "escape")
+    let _ = r.panel.replay(.Mouse { kind: LEFT_DOWN, x, y })
+    let _ = r.panel.replay(.Mouse { kind: DRAGGED, x: x + 30.0, y })
+    let _ = r.panel.replay(.Mouse { kind: LEFT_UP, x: x + 30.0, y })
+    settle(mut r, lanes)
+    // An app is no file to give away, and its row was only picked.
+    if r.blast.view().picked != 2 || !r.blast.giving.is_empty() { return .Some("dragging what cannot be") }
+    // A made-up file that nothing opens.
+    r.blast.page = Page { hint: "", sections: [Section { title: "", lines: [Line { row: blast.core.Row { kind: .File, key: "file:/nowhere/a b.txt", title: "a b.txt" }, art: .Of(".txt"), learned: false }] }] }
+    let turn_now = r.blast.state.turn
+    r.blast.show_rows(turn_now)
+    r.redraw()
+    let .Some((left, top)) = r.panel.middle_of(0) else { return .Some("finding the file") }
+    let _ = r.panel.replay(.Mouse { kind: LEFT_DOWN, x: left, y: top })
+    let heard = r.panel.next(.Some(1.0))
+    let _ = r.panel.replay(.Mouse { kind: DRAGGED, x: left + 2.0, y: top })
+    let near = r.panel.next(.Some(0.05))
+    let _ = r.panel.replay(.Mouse { kind: DRAGGED, x: left + 30.0, y: top })
+    let far = r.panel.next(.Some(1.0))
+    if heard != [blast.mac.panel.Input.Click { on: .Item(0), twice: false }] || !near.is_empty() || far != [blast.mac.panel.Input.Dragged(0)] { return .Some("dragging a file") }
+    if !r.panel.drag_out(["/nowhere/a b.txt"]) { return .Some("what macOS is given to drag") }
+    if r.panel.drag_out(["/nowhere/a b.txt"]) { return .Some("a drag that is over") }
+    .None
+}
+
 /// Control-Option-Shift-Command-F19. Binding a chord takes it from every other app, so this one is a chord
 /// that nobody presses, and it is given back at once.
 priv const UNLIKELY: blast.mac.panel.Chord = blast.mac.panel.Chord { code: 80, command: true, shift: true, option: true, control: true }
@@ -314,10 +401,14 @@ priv fn replay(mut r: Running, lanes: Lanes) -> bool needs { Hands, blast.mac.pa
     say("a hotkey can be bound: $bound, and bound again once freed: $again")
     let format = format_apart()
     say("the format tools work on a clipboard of their own: $format")
+    let file = file_apart()
+    say("a copied file is the file, with its path beside it: $file")
     let failed = press_all(mut r, lanes)
     say(if failed.is_empty() { "arrows, Escape, Tab and Command chords arrive: true" } else { "went wrong at: $failed" })
     let form = press_form(mut r, lanes)
     say(if form.is_empty() { "macOS's text fields in a form take keys, undo, and give the keyboard back: true" } else { "a form went wrong at: $form" })
+    let texts = press_text_everywhere(mut r, lanes)
+    say(if texts.is_empty() { "all ${TEXT_STEPS.len()} text keys do in 6 text boxes what they do in every Mac app: true" } else { "text keys went wrong ${texts.len()} times:\n  ${std.text.join(texts, "\n  ")}" })
     let snippet = snippet_apart()
     say("a snippet is filled in on a clipboard of its own: $snippet")
     let word = "schema"
@@ -333,7 +424,7 @@ priv fn replay(mut r: Running, lanes: Lanes) -> bool needs { Hands, blast.mac.pa
         while turn(mut r, lanes, .Some(0.05)) {}
     }
     say("`schema` queued straight behind the hotkey: $right of 50 right, $letters of 300 letters")
-    right == 50 && bound && again && format && failed.is_empty() && form.is_empty() && snippet
+    right == 50 && bound && again && format && file && failed.is_empty() && form.is_empty() && texts.is_empty() && snippet
 }
 
 /// The real text fields of a form. The first thing that goes wrong is named.
@@ -374,6 +465,15 @@ priv fn snippet_apart() -> bool needs { Hands, blast.mac.base.Cf, std.sys.Clock 
     let first = board.text()
     let quoted = try write_out("> {clipboard | uppercase}", "", [], board)
     empty is .Err(_) && plain is .Ok(5) && first == .Some("Hi Ann, bye") && quoted is .Ok(0) && board.text() == .Some("> HI ANN, BYE")
+}
+
+/// Copies a file on a clipboard that no app looks at: Finder gets the file, and a text box its path.
+priv fn file_apart() -> bool needs { Hands, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } {
+    let .Some(board) = blast.mac.clipboard.Board.unique() else { return false }
+    defer board.discard()
+    let path = "/nowhere/Årsbok 1.txt"
+    let copied = try do_act(.CopyFile(path.clone()), board, mut Desk.new("/", "/", 8.0), [])
+    copied is .Ok(_) && board.text() == .Some(path.clone()) && board.read_to_return(1_000_000) is .Ok(c) && c.paths() == [path]
 }
 
 /// Copies and formats on a clipboard that no app looks at. The person's own is left alone.

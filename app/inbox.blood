@@ -59,6 +59,8 @@ pub struct InboxDesk {
     priv fresh: bool = false
     /// What is being pasted and is done once it is.
     priv pasted: Vec<blast.texts.Entry> = []
+    /// blast looks for what is selected, or has the clipboard for that.
+    pub catching: bool = false
     /// Tells one addition from the next, so that each that fails can be tried again.
     priv added: u64 = 0
 }
@@ -261,7 +263,7 @@ pub fn Blast.do_item(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.apply(.Typed { text: "" })
         }
         .Edit => b.open_form(item_form(line.row.key, "Edit", line.gives, .ChangeItem(which[0].clone())))
-        .New => { let typed = (b.query_now() ?? "").trim(); if typed.is_empty() { b.open_form(item_form("inbox.new", "Add to the Inbox", "", .NewItem)) } else { b.add_item(add_line(typed, "")) } }
+        .New => b.new_item()
         .Select => { if b.inbox.ticked.contains(line.row.key) { b.inbox.ticked.retain { k => k != line.row.key } } else { b.inbox.ticked.push(line.row.key.clone()) }; b.answer_again() }
         .TickAll => { b.inbox.ticked = if b.inbox.ticked.is_empty() { [r.key.clone() for r in b.page.rows() if r.kind == .Item] } else { [] }; b.answer_again() }
         _ => {
@@ -270,6 +272,12 @@ pub fn Blast.do_item(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.start(.Paste(b.text_of_items(line)), .Paste, line)
         }
     }
+}
+
+/// Adds what is typed, or has it written in a form when nothing is.
+pub fn Blast.new_item(mut b: Blast) {
+    let typed = (b.query_now() ?? "").trim()
+    if typed.is_empty() { b.open_form(item_form("inbox.new", "Add to the Inbox", "", .NewItem)) } else { b.add_item(add_line(typed, "")) }
 }
 
 priv fn item_form(id: str, title: str, text: str, move purpose: Purpose) -> Filling {
@@ -296,14 +304,6 @@ priv fn Blast.put_item(mut b: Blast, line: Line) {
     let own = Line { row: blast.core.Row { key: blast.core.key_of(.Command, "$ADD_ITEM/${b.inbox.added}"), ..line.row.clone() }, ..line.clone() }
     b.expect(.Run, own)
     b.to_inbox(.Add { text: own.gives.clone(), key: own.row.key.clone(), form: "" })
-}
-
-/// `note buy milk` in the main search as a row that adds the line.
-pub fn quick_note(query: str) -> Option<Line> {
-    let low = query.trim_start().lower()
-    if !low.starts_with("note ") { return .None }
-    let text = query.trim_start()["note ".len()..].clone().trim()
-    if text.is_empty() { .None } else { .Some(add_line(text, "")) }
 }
 
 /// Something was chosen among the rows that are no entries.
@@ -351,19 +351,20 @@ pub fn Blast.pasted_items(mut b: Blast, worked: bool) {
 }
 
 /// blast's window closes, and nothing of the inbox stays in it.
-pub fn Blast.drop_inbox(mut b: Blast) { b.inbox = InboxDesk { undo: std.mem.take(mut b.inbox.undo), fresh: b.inbox.fresh, pasted: std.mem.take(mut b.inbox.pasted), added: b.inbox.added } }
+pub fn Blast.drop_inbox(mut b: Blast) { b.inbox = InboxDesk { undo: std.mem.take(mut b.inbox.undo), fresh: b.inbox.fresh, pasted: std.mem.take(mut b.inbox.pasted), added: b.inbox.added, catching: b.inbox.catching } }
 
 // ---- catching
 
 /// Puts what is selected into the inbox. The app in front keeps the keyboard, and blast stays closed. With nothing
 /// selected the inbox opens, ready to be written in.
 pub fn Blast.catch_selected(mut b: Blast) {
-    if !b.is_open() { b.jobs.push(.Inbox(.Look)); return }
+    if !b.is_open() { b.inbox.catching = true; b.jobs.push(.Inbox(.Look)); return }
     let selected: Option<str> = match b.seen { .Some(s) => s.context.selection.clone(), .None => .None }
     match selected { .Some(text) => b.add_item(add_line(text, "")), .None => b.apply(.Go { screen: .Inbox }) }
 }
 
 priv fn Blast.land_caught(mut b: Blast, move what: Caught, link: str) {
+    b.inbox.catching = what is .Unsure
     match move what {
         .Text(text) => b.put_item(add_line(if link.is_empty() { text } else { "${blast.texts.tidy(text)}\n<$link>" }, ""))
         .Nothing => b.apply(.Go { screen: .Inbox })
@@ -395,6 +396,7 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
                     if !n.was.is_empty() {
                         b.inbox.undo = n.was.clone()
                         b.inbox.fresh = true
+                        if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
                         if b.is_open() { words.push(". ⌘Z takes it back") }
                     }
                     let added = key.contains(ADD_ITEM) || !form.is_empty()

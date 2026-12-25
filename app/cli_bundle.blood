@@ -3,7 +3,7 @@
 ///
 /// Blood ends the whole program when any of its threads does something impossible. macOS knows the app by its
 /// first process, so nothing can stand in front of that one as `guard` does. A small process beside it waits
-/// for its end instead, and has macOS open the app again after a crash.
+/// for its end instead, and has macOS open the app again after a crash, or once a new one is in its place.
 namespace blast
 
 /// `scripts/bundle` reads it from here.
@@ -58,13 +58,15 @@ priv fn start_keeper(app: str, folder: str, crashes: u64) -> std.sys.PipeChild n
     std.sys.spawn_stdin(cmd)?
 }
 
-/// `blast keep APP FOLDER CRASHES`: waits for the app to end, and starts it again if it crashed.
+/// `blast keep APP FOLDER CRASHES`: waits for the app to end, and starts it again if it crashed or made room for a new one.
 pub fn keep_alive(app: str, folder: str, crashes: u64) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let from = std.perf.now_ns()
     let nothing = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut nothing) ?? 0) > 0 { nothing.clear() }
-    if !tells_of_crash(std.text.from_utf8_lossy(std.sys.Fs.read(errors_path(folder)) ?? [])) { return 0 }
-    let quick = if std.perf.now_ns() - from < QUICK_NS { crashes + 1 } else { 1 }
+    let errors = std.text.from_utf8_lossy(std.sys.Fs.read(errors_path(folder)) ?? [])
+    let crashed = tells_of_crash(errors)
+    if !crashed && !tells_of_next(errors) { return 0 }
+    let quick: u64 = if !crashed { 0 } else if std.perf.now_ns() - from < QUICK_NS { crashes + 1 } else { 1 }
     if quick >= MOST_QUICK { return 1 }
     // Until macOS knows that the first one is gone, it would tell that one to open.
     std.sys.Clock.sleep(std.time.millis(700))
