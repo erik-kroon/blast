@@ -24,6 +24,8 @@ pub enum Input {
     /// The keys now held that go before another, spelled as a chord with nothing after them: `⌘`, `⌘⇧`, or
     /// nothing once all are let go.
     Held(str)
+    /// The wheel moved over a long text, by so many lines. Up is less than 0.
+    Scrolled(i64)
     /// `twice` on the second click of two.
     Click { on: Spot, twice: bool }
     /// The person went to another window.
@@ -59,6 +61,9 @@ pub struct Panel {
     priv scroll: Scroll
     priv spots: Vec<(blast.mac.base.Rect, Spot)>
     priv field_at: blast.mac.base.Rect
+    /// Where a long text is, and how far the wheel has turned over it since the last whole line.
+    priv paper_at: blast.mac.base.Rect
+    priv turned: f64
     priv pool: Pool
     priv setter: Setter
     priv shade: Option<Shade>
@@ -126,7 +131,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
         app, window, layer, field, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
-        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0)
+        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
         pool: new_pool(scale), setter: new_setter(), shade: .None, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
@@ -300,6 +305,7 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     p.stale = false
     p.drawn.frames += 1
     p.scroll.top = page.top
+    p.paper_at = page.paper
     describe(mut p.voice, p.view, page.spots)
     p.spots = move page.spots
     if p.shown { say_pick(mut p.voice, p.view, p.window) }
@@ -481,6 +487,13 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             if p.over_area(at.x, HEIGHT - at.y) { Mac.send(p.app, event); return }
             // A wheel that clicks counts lines, not points.
             let by = Mac.wheel(event) * (if Mac.precise(event) != 0 { 1.0 } else { 20.0 })
+            if within(p.paper_at, at.x, HEIGHT - at.y) {
+                p.turned -= by / PAPER_LEADING
+                let lines = p.turned.to_i64()
+                p.turned -= lines.to_f64()
+                if lines != 0 { out.push(.Scrolled(lines)) }
+                return
+            }
             p.scroll = Scroll { top: p.scroll.top - by, follow: false }
             p.stale = true
         }
@@ -502,6 +515,8 @@ priv fn Panel.type_key(mut p: Panel, event: blast.mac.base.Ref) needs { Native }
     Mac.interpret(e, one)
     p.typed = true
 }
+
+priv fn within(r: blast.mac.base.Rect, x: f64, y: f64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
 
 /// The topmost spot under a point.
 priv fn spot_at(spots: Vec<(blast.mac.base.Rect, Spot)>, x: f64, y: f64) -> Option<Spot> {

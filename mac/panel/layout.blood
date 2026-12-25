@@ -47,6 +47,8 @@ struct Page {
     field: blast.mac.base.Rect
     /// Where macOS's own text goes in a form, by the field's place in it.
     boxes: Vec<(u64, blast.mac.base.Rect)> = []
+    /// Where a long text is. The wheel scrolls that, and not the page.
+    paper: blast.mac.base.Rect = blast.mac.base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
 /// How the list keeps its place: by following the picked item, or where the person scrolled it to.
@@ -93,11 +95,16 @@ priv const UNDER: f64 = 8.0
 /// Lays out `v`. `typed` also draws the query and a caret, for a picture with no text box in it.
 priv fn arrange(v: View, mut s: Setter, scroll: Scroll, typed: bool) -> Page needs { Native } {
     let page = Page { marks: [], spots: [], field: rect(0.0, 0.0, 0.0, 0.0) }
-    let split = v.layout is .Split { .. }
+    let split = v.layout is .Split { .. } && v.reading is .None
     page.marks.push(.Box { at: rect(0.0, 0.0, WIDTH, HEIGHT), round: ROUND, tint: if split { .Split } else { .Column } })
     if v.form is .Some(form) {
         if v.ask is .Some(_) { page.marks.push(.Fade(0.32)) }
         page.put_form(form, mut s, scroll, typed)
+        return page.with_question(v, mut s)
+    }
+    if v.reading is .Some(reading) {
+        if v.ask is .Some(_) { page.marks.push(.Fade(0.32)) }
+        page.put_reading(v, reading, mut s)
         return page.with_question(v, mut s)
     }
     page.put_bar(v, mut s, split, typed)
@@ -277,17 +284,18 @@ fn Page.put_icon(mut p: Page, icon: Icon, mut s: Setter, at: blast.mac.base.Rect
 }
 
 /// The count, what Return does, and the way to everything else.
-priv fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
-    let (y, middle) = (HEIGHT - 42.0, HEIGHT - 20.5)
+fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
+    let (y, middle, right) = (HEIGHT - 42.0, HEIGHT - 20.5, WIDTH - 10.0)
     p.marks.push(.Box { at: rect(0.0, y, WIDTH, 1.0), round: 0.0, tint: .Line })
+    // Return answers the question now.
+    if v.actions.get_view(0) is .Some(first) && v.ask is .None {
+        right = p.put_button(mut s, "Actions", "⌘K", .Menu, right, middle) - 8.0
+        right = p.put_button(mut s, first.title, first.keys, .Action(0), right, middle) - 8.0
+    }
     // The name of what is picked, which nothing else on a grid says.
     let named = if v.layout is .Grid && !v.says && v.item(v.picked) is .Some(i) { i.row.title.clone() } else { "" }
-    if named.is_empty() { p.say(one_line(mut s, v.count, .Foot), s, .Foot, .Quiet, 18.0, middle) } else { p.say(fitted(mut s, named, .FootAction, 380.0), s, .FootAction, .Text, 18.0, middle) }
-    let .Some(first) = v.actions.get_view(0) else { return }
-    // Return answers the question now.
-    if v.ask is .Some(_) { return }
-    let next = p.put_button(mut s, "Actions", "⌘K", .Menu, WIDTH - 10.0, middle)
-    let _ = p.put_button(mut s, first.title, first.keys, .Action(0), next - 8.0, middle)
+    let (words, face, tint): (str, Face, Tint) = if named.is_empty() { (v.count.clone(), .Foot, if v.failed { .Danger } else { .Quiet }) } else { (named, .FootAction, .Text) }
+    p.say(fitted(mut s, words, face, right - 18.0), s, face, tint, 18.0, middle)
 }
 
 /// Ends at `right`. Answers where it starts.
@@ -304,7 +312,8 @@ fn Page.put_button(mut p: Page, mut s: Setter, title: str, keys: str, spot: Spot
 priv fn Page.put_action(mut p: Page, mut s: Setter, a: Action, i: u64, at: blast.mac.base.Rect, face: Face, inset: f64, picked: bool) needs { Native } {
     let middle = at.y + at.h / 2.0
     if picked { p.marks.push(.Box { at, round: 7.0, tint: .Picked }) }
-    let w = p.put_key(mut s, a.keys, at.x + at.w - inset, middle)
+    // One that a plugin brings has no hotkey of its own.
+    let w = if a.keys.is_empty() { 0.0 } else { p.put_key(mut s, a.keys, at.x + at.w - inset, middle) }
     let words = fitted(mut s, a.title, face, at.w - inset * 2.0 - w - 11.0)
     p.say(words, s, face, if a.harms { .Danger } else { .Text }, at.x + inset, middle)
     p.spots.push((at, .Action(i)))
@@ -347,7 +356,7 @@ priv fn Page.put_answer(mut p: Page, mut s: Setter, title: str, keys: str, tint:
     let _ = p.put_key(mut s, keys, x + words.width + 8.0 + key, middle)
 }
 
-priv fn Page.put_menu(mut p: Page, v: View, mut s: Setter, picked: u64) needs { Native } {
+fn Page.put_menu(mut p: Page, v: View, mut s: Setter, picked: u64) needs { Native } {
     let h = v.actions.len().to_f64() * 31.0 + 10.0
     let at = rect(WIDTH - 242.0, HEIGHT - 48.0 - h, 232.0, h)
     p.put_card(at)
@@ -381,7 +390,7 @@ priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) 
     p.marks.push(.Unclip)
 }
 
-priv fn Page.put_facts(mut p: Page, mut s: Setter, facts: Vec<Fact>, x: f64, right: f64, y: f64) needs { Native } {
+fn Page.put_facts(mut p: Page, mut s: Setter, facts: Vec<Fact>, x: f64, right: f64, y: f64) needs { Native } {
     let names = 0.0
     for f in facts { names = std.f64.max(names, one_line(mut s, f.name, .Fact).width) }
     for i in 0..facts.len() {
