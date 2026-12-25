@@ -1,0 +1,104 @@
+/// What a program runs that only runs others: `vite` for a `node`, `train.py` for a `python3`.
+///
+/// It stands among the words the program was started with, and the rest of those can hold passwords and keys. So a word is
+/// shown only when it is plainly the name of a program, by its ending or by the folder it is in. For any other, and for code
+/// that was typed right there, nothing is shown at all.
+namespace blast.procs
+
+/// Programs that run others, by how their names begin, and how the files end that they run.
+priv const RUNNERS: [(str, str); 14] = [
+    ("node", ".js .mjs .cjs .ts .mts .cts .jsx .tsx"), ("bun", ".js .mjs .cjs .ts .mts .cts .jsx .tsx"), ("deno", ".js .mjs .ts .mts .jsx .tsx")
+    ("python", ".py .pyw"), ("ruby", ".rb"), ("perl", ".pl"), ("php", ".php"), ("java", ".jar"), ("osascript", ".scpt .applescript .js"), ("lua", ".lua")
+    ("bash", ".sh .bash .command"), ("zsh", ".sh .zsh .command"), ("sh", ".sh .command"), ("dash", ".sh")
+]
+
+/// The endings that go with the program called `name`, such as `python3.12`, or nothing for one that runs no others.
+priv fn endings_for(name: str) -> str {
+    let plain = name.lower()
+    for (runner, endings) in RUNNERS {
+        if !plain.starts_with(runner) { continue }
+        let rest: view str = plain[runner.len()..]
+        let bytes: [u8] = rest
+        if bytes.all({ c => c >= '0' && c <= '9' || c == '.' || c == '-' }) { return endings.clone() }
+    }
+    ""
+}
+
+/// Whether the program called `name` runs others, so that its name alone says little.
+priv fn is_runner(name: str) -> bool { !endings_for(name).is_empty() }
+
+/// What `words` have the program called `name` run. `words` are those after its own name.
+priv fn run_by(name: str, words: [str]) -> str {
+    let endings = endings_for(name)
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        let after: str = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        i += 1
+        if word.is_empty() { continue }
+        match word {
+            // What follows is code.
+            "-c" | "-e" | "-p" | "-pe" | "--eval" | "--print" => return ""
+            // Something to load first, and not what runs.
+            "-r" | "--require" | "--import" | "--loader" => { i += 1; continue }
+            "-m" if endings == ".py .pyw" => return if is_module(after) { after } else { "" }
+            _ => {}
+        }
+        if word.starts_with("-") { continue }
+        // `bun run server.ts`, `deno run main.ts`
+        if word is "run" | "test" | "x" | "exec" | "serve" { continue }
+        return program_in(word, endings)
+    }
+    ""
+}
+
+/// `http.server`
+priv fn is_module(word: str) -> bool {
+    let bytes: [u8] = word
+    !word.is_empty() && word.len() <= LONGEST_NAME && bytes.all({ c => c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' })
+}
+
+priv const LONGEST_NAME: u64 = 48
+priv const PACKAGES: str = "/node_modules/"
+
+/// The name of the program at the path `word`, or nothing when it does not look like one.
+priv fn program_in(word: str, endings: str) -> str {
+    if word.contains("=") || word.contains("://") { return "" }
+    let name = std.path.file_name(word) ?? ""
+    // `…/node_modules/vite/bin/vite.js` and `…/node_modules/.bin/vite` are both vite.
+    if (try word.rsplit_once(PACKAGES)) is .Ok(cut) {
+        let parts = cut.after.split("/")
+        if parts[0] != ".bin" { name = if parts[0].starts_with("@") && parts.len() > 1 { "${parts[0]}/${parts[1]}" } else { parts[0].clone() } }
+        return fit_to_show(name)
+    }
+    if endings.split(" ").any({ e => name.ends_with(e) && name.len() > e.len() }) || word.contains("/bin/") || word.starts_with("bin/") { fit_to_show(name) } else { "" }
+}
+
+priv fn fit_to_show(name: str) -> str {
+    let bytes: [u8] = name
+    if name.len() <= LONGEST_NAME && bytes.all({ c => c > ' ' && c != 127 }) { name.clone() } else { "" }
+}
+
+/// The first `most` words `pid` was started with, its own name first. A program may have changed them since.
+///
+/// macOS puts the variables of the program behind them in the same answer. They are never looked at, and `room` is wiped.
+priv fn words_of(pid: u32, most: u64, mut room: Vec<u8>) -> Vec<str> needs { Kernel } {
+    room.resize_u8(std.num.max(room.len(), 1024 * 1024), 0)
+    let size = read_table([1, 49, pid.to_i32()], mut room) ?? 0
+    if size < 5 { return [] }
+    // A count, the program's path, NULs up to a boundary, then the words with a NUL after each.
+    let count = std.num.min(std.bytes.load_u32_le(room, 0).to_u64(), most)
+    let at = std.bytes.find_byte(room, 4, size, 0)
+    while at < size && room[at] == 0 { at += 1 }
+    let out: Vec<str> = []
+    while out.len() < count && at < size {
+        let end = std.bytes.find_byte(room, at, size, 0)
+        out.push(std.text.from_utf8_lossy(room[at..end]))
+        at = end + 1
+    }
+    for i in 0..size { room[i] = 0 }
+    out
+}
+
+/// Enough to come past the options that stand before what is run.
+priv const MOST_WORDS: u64 = 24

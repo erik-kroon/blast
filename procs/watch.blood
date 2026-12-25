@@ -18,10 +18,13 @@ priv struct Past {
     started: u64
     /// Processor time so far.
     used: u64
+    /// Bytes from and to the disk so far.
+    moved: u64 = 0
     /// The kernel's own name, which changes when the process becomes another program.
     short: str
     path: str
     name: str
+    runs: str = ""
 }
 
 /// Holds what one refresh needs from the one before. It starts no thread and no timer: the caller waits
@@ -33,7 +36,7 @@ pub struct Watch {
     priv past: Map<u32, Past> = Map.new()
     /// Ticks of all cores together, busy and altogether.
     priv busy: u64 = 0
-    priv spent: u64 = 0
+    priv ticks: u64 = 0
     priv load: Option<f64> = .None
     priv host: u32 = 0
     priv table: Vec<u8> = []
@@ -42,6 +45,8 @@ pub struct Watch {
 /// The second refresh comes soon, as CPU can only be told from two.
 priv const FIRST_WAIT: u64 = 300_000_000
 priv const WAIT: u64 = 1_000_000_000
+/// Of `Kernel.ticks`, on Apple silicon.
+priv const TICKS_A_SECOND: f64 = 24_000_000.0
 
 pub fn Watch.new() -> Watch { Watch {} }
 
@@ -61,7 +66,7 @@ pub fn Watch.next(w: Watch) -> Option<u64> {
 priv struct Seen { entry: Entry, short: str, past: Past }
 
 /// What only the process itself can be asked for.
-priv struct Read { entry: Entry, past: Past, used: Option<(u64, u64)>, folder: str, ports: Vec<u16>, coalition: u64 }
+priv struct Read { entry: Entry, past: Past, used: Option<Usage>, folder: str, ports: Vec<u16>, coalition: u64 }
 
 /// How many threads share the reading.
 priv const HANDS: u64 = 4
@@ -106,18 +111,27 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
     let room: Vec<u8> = []
     for now_read in move read {
         let (e, past) = (now_read.entry, now_read.past.clone())
-        if past.name.is_empty() { past.name = name_of(e.pid, past.path, past.short, mut room) }
-        let cpu: Option<f64> = .None
+        if past.name.is_empty() {
+            past.name = name_of(e.pid, past.path, past.short, mut room)
+            past.runs = if is_runner(past.name) { let words = words_of(e.pid, MOST_WORDS, mut room); if words.is_empty() { "" } else { run_by(past.name, words[1..]) } } else { "" }
+        }
+        let (cpu, disk): (Option<f64>, Option<f64>) = (.None, .None)
         if now_read.used is .Some(u) {
             // One that is new since then did all its work since then.
-            if w.rounds > 0 && elapsed > 0 { cpu = .Some(percent(u.0 - std.num.min(past.used, u.0), elapsed)) }
-            past.used = u.0
+            if w.rounds > 0 && elapsed > 0 {
+                cpu = .Some(percent(gained(u.ticks, past.used), elapsed))
+                // What it read before anybody looked is not from this second.
+                if past.used > 0 { disk = .Some(gained(u.disk, past.moved).to_f64() * TICKS_A_SECOND / elapsed.to_f64()) }
+            }
+            past.used = u.ticks
+            past.moved = u.disk
         }
         all.push(Process {
-            pid: e.pid, parent: e.parent, started: e.started, cpu
+            pid: e.pid, parent: e.parent, started: e.started, cpu, disk, paused: e.paused
             name: past.name.clone()
+            runs: past.runs.clone()
             folder: now_read.folder.clone()
-            memory: match now_read.used { .Some(u) => u.1, .None => 0 }
+            memory: match now_read.used { .Some(u) => u.memory, .None => 0 }
             ports: now_read.ports.clone()
             coalition: now_read.coalition
             path: past.path.clone()
@@ -145,8 +159,8 @@ priv fn name_of(pid: u32, path: str, short: str, mut room: Vec<u8>) -> str needs
     let file = std.path.file_name(path) ?? short.clone()
     if file.is_empty() { return short.clone() }
     if has_letter(file) { return file }
-    let word = called(pid, mut room)
-    let said = std.path.file_name(word) ?? ""
+    let words = words_of(pid, 1, mut room)
+    let said: str = if words.is_empty() { "" } else { std.path.file_name(words[0]) ?? "" }
     if has_letter(said) { said } else { file }
 }
 
@@ -168,41 +182,14 @@ priv fn is_own(pid: u32, path: str, own: str) -> bool {
     (std.path.parent(path) ?? "") == (std.path.parent(own) ?? "/") && name.starts_with("blast-")
 }
 
-priv const MEMORY_WORDS: u32 = 104
-
 /// Percent of all cores since the refresh before, and what memory holds.
 priv fn Watch.totals(mut w: Watch) -> Totals needs { Kernel, Power, blast.mac.base.Cf } {
-    let out = Totals { battery: battery(), installed: installed() }
     if w.host == 0 { w.host = Kernel.host() }
-    let load: [u8; 16] = [0; 16]
-    let words: u32 = 4
-    if Kernel.totals(w.host, 3, mut load, mut words) == 0 {
-        // User, system, idle and low priority.
-        let idle = std.bytes.load_u32_le(load, 8).to_u64()
-        let busy = std.bytes.load_u32_le(load, 0).to_u64() + std.bytes.load_u32_le(load, 4).to_u64() + std.bytes.load_u32_le(load, 12).to_u64()
+    if core_ticks(w.host) is .Some((busy, ticks)) {
         // All programs share a limit on this question. Past it macOS repeats itself, and so does this.
-        if w.rounds > 0 && busy + idle > w.spent && busy >= w.busy { w.load = .Some(percent(busy - w.busy, busy + idle - w.spent)) }
+        if w.rounds > 0 && ticks > w.ticks && busy >= w.busy { w.load = .Some(percent(busy - w.busy, ticks - w.ticks)) }
         w.busy = busy
-        w.spent = busy + idle
+        w.ticks = ticks
     }
-    out.cpu = w.load
-    let pages: [u8; 416] = [0; 416]
-    let count = MEMORY_WORDS
-    if Kernel.totals(w.host, 4, mut pages, mut count) == 0 {
-        // What apps hold less what they would give back, then wired and compressed.
-        let held = page_count(pages, 140) - std.num.min(page_count(pages, 88), page_count(pages, 140))
-        out.memory = (held + page_count(pages, 12) + page_count(pages, 128)) * PAGE
-    }
-    out
-}
-
-/// Bytes in a page on Apple silicon.
-priv const PAGE: u64 = 16384
-
-priv fn page_count(pages: [u8], at: u64) -> u64 { std.bytes.load_u32_le(pages, at).to_u64() }
-
-priv fn installed() -> u64 needs { Kernel } {
-    let name: [i32; 2] = [6, 24]
-    let to: [u8; 8] = [0; 8]
-    if read_table(name, mut to) == .Some(8) { std.bytes.load_u64_le(to, 0) } else { 0 }
+    Totals { cpu: w.load, memory: memory_in_use(w.host), installed: installed(), battery: battery() }
 }

@@ -308,3 +308,86 @@ test "the process that holds the session is never ended" {
     assert !is_vital("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")
     assert !is_vital("")
 }
+
+// What a program runs.
+
+test "a program that runs others says what it runs" {
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("node", ["/code/shop/node_modules/.bin/vite", "--port", "3000"], "vite"), ("node", ["/code/shop/node_modules/vite/bin/vite.js"], "vite")
+        ("node", ["/x/node_modules/@acme/tool/cli.js"], "@acme/tool"), ("node", ["--inspect", "server.js"], "server.js"), ("node", ["/opt/homebrew/bin/npm", "run", "dev"], "npm")
+        ("python3.12", ["train.py", "--epochs", "3"], "train.py"), ("Python", ["-m", "http.server", "8000"], "http.server"), ("python3", ["-u", "/a/b/train.py"], "train.py")
+        ("bun", ["run", "server.ts"], "server.ts"), ("java", ["-Xmx2g", "-jar", "/opt/shop.jar"], "shop.jar"), ("bash", ["./deploy.sh"], "deploy.sh"), ("ruby", ["bin/rails", "server"], "rails")
+        ("node", ["-r", "./setup.js", "server.js"], "server.js")
+    ]
+    for (name, words, says) in cases { assert run_by(name, words) == says }
+}
+
+test "nothing of the rest is ever shown, whatever stands there" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("python3", ["-c", "login('hunter2')"]), ("node", ["-e", "secret.js"]), ("node", ["--eval", "a.js"]), ("bash", ["-c", "curl -H token.sh"])
+        ("node", ["hunter2"]), ("node", ["TOKEN=abc.js"]), ("node", ["https://me:pass@example.com/a.js"]), ("python3", ["-m", "not a module"]), ("zsh", []), ("node", ["--token=abc"])
+    ]
+    for (name, words) in cases { assert run_by(name, words) == "" }
+    assert run_by("node", ["server.js", "--password", "hunter2.js"]) == "server.js"
+    assert !is_runner("nodemon") && !is_runner("postgres") && !is_runner("shortcuts") && is_runner("python3") && is_runner("node")
+}
+
+test "a row says what runs and that it is paused, and either word finds it" {
+    let p = one(9, 1, "/opt/bin/node")
+    p.runs = "vite"
+    p.paused = true
+    p.folder = "/Users/me/code/shop"
+    let l = listed([p])
+    assert l.row(0, "/Users/me").title == "node, vite" && l.row(0, "/Users/me").detail == "paused, ~/code/shop"
+    assert l.find("vite", .Cpu).len() == 1 && l.find("node", .Cpu).len() == 1 && l.find("vitest", .Cpu).is_empty()
+}
+
+test "an app's disk use is that of all its parts, and puts it in order" {
+    let l = editor()
+    l.all[1].disk = .Some(1000.0)
+    l.all[2].disk = .Some(500.0)
+    l.all[4].disk = .Some(1200.0)
+    let l = listed(l.all)
+    assert l.all[0].whole.disk == .Some(1500.0) && names(l, l.find("", .Disk)) == ["Ink Well", "node", "zsh"]
+}
+
+test "what every app waits for is never paused" {
+    for path in ["/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", "/usr/libexec/lsd", "/usr/sbin/cfprefsd", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", ""] { assert runs_the_mac(path) }
+    for path in ["/System/Applications/Mail.app/Contents/MacOS/Mail", "/Applications/Ink.app/Contents/MacOS/Ink", "/opt/homebrew/bin/node", "/usr/bin/python3", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"] { assert !runs_the_mac(path) }
+}
+
+test "a paused process stands still, says so, and goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let child = start("/bin/sleep", ["30"])?
+        let t = target_of(child.pid())
+        let before = is_paused(t)
+        let refused = try pause([t])
+        wait_ms(50)
+        let (still, shown) = (is_paused(t), match seen(t) { .Some((p, _)) => p.paused, .None => false })
+        // Whoever pauses a process that was replaced by another must not touch that one.
+        let stale = try pause([Target { pid: t.pid, started: t.started - 1 }])
+        let resumed = try go_on([t])
+        wait_ms(50)
+        let after = is_paused(t)
+        assert finish(move child)? is .Signal(_)
+        assert before == .Some(false) && refused is .Ok(_) && still == .Some(true) && shown
+        assert stale is .Err(.Gone) && resumed is .Ok(_) && after == .Some(false)
+    }
+}
+
+test "blast finds who has a file open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let folder = std.r#test.TempDir.with_prefix("held")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${std.sys.Fs.resolve(folder.path())?}/open.txt"
+        std.sys.write_text(path, "a")?
+        let nobody = holders(path)
+        let child = start("/usr/bin/tail", ["-f", path.clone()])?
+        let pid = child.pid()
+        wait_ms(300)
+        let found = holders(path)
+        let _ = finish(move child)?
+        assert nobody.is_empty() && found == [pid]
+        assert holders("/nowhere/at/all").is_empty() && holders("a\0b").is_empty()
+    }
+}
