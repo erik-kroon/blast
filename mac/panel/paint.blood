@@ -150,7 +150,7 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     add_rounded(c, rect(0.0, 0.0, w * scale, h * scale), round * scale)
     Mac.clip(c)
     match what {
-        .Burn(b) => paint_burn(c, b, w * scale, h * scale, (DOT * scale + 0.5).to_u64())
+        .Burn(b) => paint_burn(c, b, w * scale, h * scale, scale)
         .Plate(p) => {
             let parts: [f64; 8] = [p.top.r, p.top.g, p.top.b, p.top.a, p.bottom.r, p.bottom.g, p.bottom.b, p.bottom.a]
             Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, h * scale), point(0.0, 0.0), 0)
@@ -169,15 +169,15 @@ priv const DOT: f64 = 2.0
 
 /// Draws the ink of a picked row, in dots of one size. It fades as print does: not by a paler ink, but by dots that
 /// lie further and further apart. The way it looks follows dithercn (MIT, github.com/opencoredev/dithercn).
-priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, dot: u64) needs { Native } {
-    let side = dot.to_f64()
+priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, scale: f64) needs { Native } {
+    let side = (DOT * scale + 0.5).floor()
     let across = (w / side).ceil().to_u64()
     fill_with(c, b.ink)
     for j in 0..(h / side).ceil().to_u64() {
         let from: Option<u64> = .None
         // Dots that touch are one box, or the whole part would take thousands.
         for i in 0..=across {
-            let inked = i < across && tone_at(b, (i.to_f64() + 0.5) * side / w) > ordered(i, j)
+            let inked = i < across && tone_at(b, (i.to_f64() + 0.5) * side / scale, (j.to_f64() + 0.5) * side / scale, w / scale) > ordered(i, j)
             if inked && from is .None { from = .Some(i) }
             if inked { continue }
             if from is .Some(first) { Mac.fill_rect(c, rect(first.to_f64() * side, h - (j + 1).to_f64() * side, (i - first).to_f64() * side, side)) }
@@ -186,10 +186,39 @@ priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, dot: u64) nee
     }
 }
 
-/// How much of the ink there is `part` of the way along the row, from 0 to 1.
-priv fn tone_at(b: Burn, part: f64) -> f64 {
-    if part <= b.solid { return 1.0 }
-    std.f64.pow(std.f64.max(1.0 - (part - b.solid) / (1.0 - b.solid), 0.0), 1.2)
+/// How much of the ink there is at a point of a row `w` wide, from 0 to 1. A straight fade looks like a machine's, so
+/// this one goes in wisps. They are the same in every row: they depend on the place alone.
+priv fn tone_at(b: Burn, x: f64, y: f64, w: f64) -> f64 {
+    // From 0, where it begins to come apart, to 1 at the end of the row.
+    let way = (x / w - b.solid) / (1.0 - b.solid)
+    let wisp = (clouds(x / 120.0 + 7.3, y / 11.0 + 2.2) - 0.5) * 1.05 * eased(-0.25, 0.2, way) * (1.0 - eased(0.7, 1.1, way))
+    std.f64.pow(std.f64.clamp(1.0 - way * 0.96 - wisp, 0.0, 1.0), 1.2)
+}
+
+/// 0 up to `from`, 1 after `to`, and a soft S between them.
+priv fn eased(from: f64, to: f64, at: f64) -> f64 {
+    let t = std.f64.clamp((at - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Three layers of soft noise, each finer and fainter, from 0 to 1.
+priv fn clouds(x: f64, y: f64) -> f64 { soft(x, y) * 0.55 + soft(x * 2.1 + 5.0, y * 2.1) * 0.3 + soft(x * 4.3, y * 4.3 + 9.0) * 0.15 }
+
+/// Between four numbers that look like chance, one for each corner of the square that the point is in.
+priv fn soft(x: f64, y: f64) -> f64 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, v) = (eased(0.0, 1.0, x - i), eased(0.0, 1.0, y - j))
+    let (a, b) = (i.to_u32(), j.to_u32())
+    let above = scatter(a, b) + (scatter(a + 1, b) - scatter(a, b)) * u
+    let below = scatter(a, b + 1) + (scatter(a + 1, b + 1) - scatter(a, b + 1)) * u
+    above + (below - above) * v
+}
+
+/// A number from 0 to 1 that looks like chance, and is always the same for the same corner.
+priv fn scatter(x: u32, y: u32) -> f64 {
+    let n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263))
+    n = (n ^ n >> 13).wrapping_mul(1274126177)
+    ((n ^ n >> 16) & 65535).to_f64() / 65535.0
 }
 
 /// How much ink it takes to have a dot at `i`, `j`: Bayer's matrix of 4 by 4, from 0 to 1.
