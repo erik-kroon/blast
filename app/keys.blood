@@ -1,4 +1,6 @@
-/// What each key and click means, as events for `blast.core.update`.
+/// Whose a key is. While one writes, the keys that edit text are the text's. They are the picked row's once one has gone to
+/// it with an arrow or a click, or has opened its actions. blast itself has a few always. `KEPT` lists all that are not
+/// simply the row's, `Blast.whose` decides, and the settings refuse a key by the same list.
 namespace blast
 
 /// Forgets what was learned about the picked row.
@@ -8,33 +10,163 @@ pub const FORGET: str = "⌘⇧⌫"
 pub const SETTINGS_KEYS: str = "⌘,"
 pub const SETTINGS_ID: str = "blast.settings"
 
-/// What edits text in every app of a Mac. An action can have the same keys: see `Blast.writes`.
-pub const TEXT_KEYS: [str; 6] = ["⌘⌫", "⌘A", "⌘X", "⌘V", "⌘Z", "⌘⇧Z"]
-
 /// How an action spells the space bar, which is a letter in the text box and no chord.
 pub const SPACE: str = "Space"
 
-/// What `input` means while blast is in state `s`, with the keys that `own` has for the actions. Nothing means that the
+/// What blast does by itself, whatever the row can do.
+@derive(Copy, Eq)
+pub enum Wish {
+    Settings
+    /// Closes the window, from anywhere in it.
+    Close
+    Menu
+    /// Does what Return would on the row at this place.
+    Row(u64)
+    First, Last
+    /// The first row of the group before this one, and of the next.
+    GroupBefore, GroupAfter
+    Forget
+    /// Puts back what has just gone to the Trash.
+    PutBack
+    /// Another snippet or note, on their screens.
+    New
+}
+
+/// Who has a chord that is not simply the row's.
+@derive(Copy, Eq)
+pub enum Keeper {
+    /// blast, always.
+    Window(Wish)
+    /// The row, if it can do something with it, and otherwise blast.
+    RowOr(Wish)
+    /// The same once one has gone to the row. While one writes it is blast's: nobody who wants the window to close means
+    /// the tab that happens to be found first.
+    RowOnceThere(Wish)
+    /// What is typed, while one writes. Then the row, if it can do something with it.
+    Text
+    /// What is typed, while one writes and a part of it is selected.
+    Selection
+    /// What is typed, unless a file has just gone to the Trash.
+    Undo
+}
+
+pub struct KeptKey {
+    pub chord: str
+    pub by: Keeper
+    /// An action can have it too, for when it is the row's.
+    pub lent: bool = false
+}
+
+pub const KEPT: [KeptKey; 25] = [
+    KeptKey { chord: "⌘,", by: .Window(.Settings) }, KeptKey { chord: "⌘K", by: .Window(.Menu) }
+    KeptKey { chord: "⌘W", by: .RowOnceThere(.Close) }, KeptKey { chord: "⌘.", by: .RowOnceThere(.Close) }
+    KeptKey { chord: "⌘1", by: .Window(.Row(0)) }, KeptKey { chord: "⌘2", by: .Window(.Row(1)) }, KeptKey { chord: "⌘3", by: .Window(.Row(2)) }
+    KeptKey { chord: "⌘4", by: .Window(.Row(3)) }, KeptKey { chord: "⌘5", by: .Window(.Row(4)) }, KeptKey { chord: "⌘6", by: .Window(.Row(5)) }
+    KeptKey { chord: "⌘7", by: .Window(.Row(6)) }, KeptKey { chord: "⌘8", by: .Window(.Row(7)) }, KeptKey { chord: "⌘9", by: .Window(.Row(8)) }
+    KeptKey { chord: "⌘↑", by: .Window(.First) }, KeptKey { chord: "⌘↓", by: .Window(.Last) }
+    KeptKey { chord: "⌥↑", by: .Window(.GroupBefore) }, KeptKey { chord: "⌥↓", by: .Window(.GroupAfter) }
+    KeptKey { chord: FORGET, by: .RowOr(.Forget) }
+    KeptKey { chord: "⌘⌫", by: .Text, lent: true }, KeptKey { chord: "⌘A", by: .Text }, KeptKey { chord: "⌘V", by: .Text }
+    KeptKey { chord: "⌘Z", by: .Undo }, KeptKey { chord: "⌘⇧Z", by: .Text }
+    KeptKey { chord: "⌘C", by: .Selection, lent: true }, KeptKey { chord: "⌘X", by: .Selection }
+]
+
+pub fn kept(chord: str) -> Option<KeptKey> { match KEPT.find_index({ k => k.chord == chord }) { .Some(i) => .Some(KEPT[i].clone()), .None => .None } }
+
+/// Whether every app of a Mac has it for the same, so that no hotkey may take it from them.
+pub fn Keeper.is_everywhere(k: Keeper) -> bool {
+    match k {
+        .Text | .Selection | .Undo => true
+        .Window(w) | .RowOr(w) | .RowOnceThere(w) => w is .Settings | .Close
+    }
+}
+
+/// Who gets a chord.
+@derive(Eq)
+pub enum Whose { Window(Wish), Row(blast.core.Verb), Text }
+
+/// Whether the keys are the picked row's: with nothing written there is nothing to edit, and with the menu open what is
+/// written stands in the menu.
+pub fn Blast.keys_act(b: Blast) -> bool {
+    match b.state.phase {
+        .Shown { menu: .Some(m), .. } => m.typed.is_empty()
+        .Shown { query, .. } | .Asking { query, .. } => b.browsing || query.is_empty()
+        .Hidden => false
+    }
+}
+
+/// Whether the row gets `chord` now, if it can do something with it. `marked`: a part of the text is selected.
+pub fn Blast.is_rows(b: Blast, chord: str, marked: bool) -> bool {
+    match kept(chord) {
+        .None => true
+        .Some(k) => match k.by {
+            .Window(_) => false
+            .RowOr(_) => true
+            .RowOnceThere(_) | .Text | .Undo => b.keys_act()
+            .Selection => !marked || b.keys_act()
+        }
+    }
+}
+
+/// Whose `chord` is just now. This is the one place that decides it.
+pub fn Blast.whose(b: Blast, chord: str, marked: bool) -> Whose {
+    let k = kept(chord)
+    // Over the rows lies something of its own: a question, or a form, which has keys of its own.
+    let covered = !(b.state.phase is .Shown { .. }) || b.form is .Some(_) || b.told is .Some(_)
+    if !covered && b.is_rows(chord, marked) && b.verb_on(chord) is .Some(verb) { return .Row(verb) }
+    match k {
+        .Some(k) => match k.by {
+            .Window(w) | .RowOr(w) | .RowOnceThere(w) => if !covered || w is .Settings | .Close { .Window(w) } else { .Text }
+            .Undo => if !covered && b.just_binned() { .Window(.PutBack) } else { .Text }
+            .Text | .Selection => .Text
+        }
+        .None => if !covered && (b.on(.Snippets) || b.on(.Notes)) && chord == b.settings.key_for(.New) { .Window(.New) } else { .Text }
+    }
+}
+
+/// What the picked row does for `chord`. What Return does as well has its own keys too where people press them all the
+/// same: the person moved it there, it copies, or it makes something new.
+priv fn Blast.verb_on(b: Blast, chord: str) -> Option<blast.core.Verb> {
+    let .Some(line) = b.picked() else { return .None }
+    let all = b.can_do(line.to_owned())
+    for i in 0..all.len() {
+        // By the keys it has, and not by those that show: Quick Look shows Space while that is free.
+        let verb = all[i].verb
+        if b.settings.key_for(verb) != chord { continue }
+        if i > 0 || verb is .Copy | .New || b.settings.ways.firsts.contains((line.row.kind, verb)) { return .Some(verb) }
+    }
+    .None
+}
+
+/// What the text box says: what was typed to find an action while their menu is open, and the query otherwise.
+pub fn Blast.box_says(b: Blast) -> str {
+    match b.state.phase { .Shown { menu: .Some(m), .. } => m.typed.clone(), .Shown { query, .. } | .Asking { query, .. } => query.clone(), .Hidden => "" }
+}
+
+/// What `input` means while blast is in state `s`, as events for `blast.core.update`. `can` is what can be done with the
+/// picked row. A key that is `held` down stops at the ends of a list. Chords are `Blast.whose`'s. Nothing means that the
 /// text box may have it.
-pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State, own: Settings) -> Vec<blast.core.Event> {
+pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State, can: [CanDo], held: bool = false) -> Vec<blast.core.Event> {
     if s.phase is .Asking { .. } {
         return match input {
             .Typed(text) => [.Typed { text: text.clone() }]
-            .Key(.Return) | .Click { on: .Agree, .. } => [.Return]
+            // Whoever holds Return for too long has not said yes.
+            .Key(.Return) => if held { [] } else { [.Return] }
+            .Click { on: .Agree, .. } => [.Return]
             .Key(.Escape) | .Click { on: .Cancel, .. } => [.Escape]
             .Left => [.Hotkey]
             _ => []
         }
     }
     let .Shown { screen, query, picked, menu } = s.phase else { return [] }
+    let open = menu is .Some(_)
     match input {
-        .Hotkey(_) | .Mode(_) | .Woken | .Held(_) | .Front(_) => []
-        .Typed(text) => if text == query { [] } else { [.Typed { text: text.clone() }] }
-        // A form hears its own first, and so does a long text.
-        .Filled { .. } | .Scrolled(_) => []
+        // A form hears its own first, and so does a long text. Those with a rule of their own are heard before.
+        .Hotkey(_) | .Mode(_) | .Woken | .Held(_) | .Front(_) | .Marked(_) | .Filled { .. } | .Scrolled(_) | .Again(_) | .ChordAgain(_) | .Chord(_) | .Dragged(_) => []
+        .Typed(text) => if text == (match menu { .Some(m) => m.typed, .None => query }) { [] } else { [.Typed { text: text.clone() }] }
         .Key(key) => match key {
-            .Up => [.Move { by: -1 }]
-            .Down => [.Move { by: 1 }]
+            .Up => [.Move { by: -1, round: !held }]
+            .Down => [.Move { by: 1, round: !held }]
             .PageUp => [.Move { by: -8 }]
             .PageDown => [.Move { by: 8 }]
             .Return => [.Return]
@@ -42,58 +174,89 @@ pub fn events_for(input: blast.mac.panel.Input, s: blast.core.State, own: Settin
             // A grid and a form hear these before.
             .Left | .Right | .BackTab | .Space => []
             // The mockup's last row: go on in file search with what was typed.
-            .Tab => if screen == .Search { [.Go { screen: .Files }, .Typed { text: query.clone() }] } else { [] }
-        }
-        .Chord(name) => {
-            if name == "⌘K" { return [.Menu] }
-            if row_number(name) is .Some(at) { return if at < s.rows.len() { do_row(at, picked, menu) } else { [] } }
-            let .Some(row) = s.rows.get_view(picked) else { return [] }
-            match own.action_for(row.kind, name) { .Some(at) => do_action(at, menu), .None => [] }
+            // In the clipboard it shows the next kind, with ⇧ the one before: `Blast.take_clip_key` hears it first.
+            .Tab => if screen == .Search && !open { [.Go { screen: .Files }, .Typed { text: query.clone() }] } else { [] }
         }
         .Click { on, twice } => match on {
             .Menu => [.Menu]
-            .Item(at) => if twice { do_row(at, picked, menu) } else {
-                let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
-                out.push(.Move { by: at.to_i64() - picked.to_i64() })
-                out
-            }
-            .Action(at) => do_action(at, menu)
+            .Item(at) => if twice { do_row(at, picked, open) } else { go_to_row(at, picked, open) }
+            .Action(at) => if at < can.len() { [.Do { verb: can[at].verb }] } else { [] }
             // Picking the row comes first, so that Return and the tick agree on which one it is.
             .Tick(at) => {
-                let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
-                out.push(.Move { by: at.to_i64() - picked.to_i64() })
-                if s.rows.get_view(at) is .Some(row) && space_action(row.kind, own) is .Some(tick) { out.append_move(do_action(tick, .None)) }
+                let out = go_to_row(at, picked, open)
+                if s.rows.get_view(at) is .Some(row) && s.ways.verbs(row.kind).contains(.Tick) { out.push(.Do { verb: .Tick }) }
                 out
             }
             .Agree | .Cancel | .Button(_) | .Field(_) | .Option { .. } | .Note | .Back => []
+        }
+        // The other button: the row and what can be done with it.
+        .RightClick(on) => match on {
+            .Item(at) | .Tick(at) => { let out = go_to_row(at, picked, open); out.push(.Menu); out }
+            _ => []
         }
         // Someone clicked elsewhere, so the window goes, as it does for a second press of the hotkey.
         .Left => [.Hotkey]
     }
 }
 
-/// The action of a `kind` that the space bar does.
-pub fn space_action(kind: blast.core.Kind, own: Settings) -> Option<u64> { actions(kind, own).find_index({ a => a.keys == SPACE }) }
-
-/// `⌘1` is the first row, and `⌘9` the ninth.
-priv fn row_number(chord: str) -> Option<u64> {
-    if !chord.starts_with("⌘") || chord.len() != "⌘".len() + 1 { return .None }
-    let digit = chord.byte("⌘".len())
-    if digit >= '1' && digit <= '9' { .Some((digit - '1').to_u64()) } else { .None }
+/// Picks the row at `at`. The menu was about another one, so it closes.
+priv fn go_to_row(at: u64, picked: u64, open: bool) -> Vec<blast.core.Event> {
+    let out: Vec<blast.core.Event> = if open { [.Menu] } else { [] }
+    out.push(.Move { by: at.to_i64() - picked.to_i64(), round: false })
+    out
 }
 
 /// Picks the row at `at` and does the first thing that can be done with it.
-priv fn do_row(at: u64, picked: u64, menu: Option<u64>) -> Vec<blast.core.Event> {
-    let out: Vec<blast.core.Event> = if menu is .Some(_) { [.Menu] } else { [] }
-    out.push(.Move { by: at.to_i64() - picked.to_i64() })
+priv fn do_row(at: u64, picked: u64, open: bool) -> Vec<blast.core.Event> {
+    let out = go_to_row(at, picked, open)
     out.push(.Return)
     out
 }
 
-/// The actions menu, its line `at`, and Return, whether or not the menu was open already at `menu`.
-priv fn do_action(at: u64, menu: Option<u64>) -> Vec<blast.core.Event> {
-    let out: Vec<blast.core.Event> = if menu is .None { [.Menu] } else { [] }
-    out.push(.Move { by: at.to_i64() - (menu ?? 0).to_i64() })
-    out.push(.Return)
-    out
+// ---- chords
+
+/// Farther than any list is long.
+priv const TO_THE_END: i64 = 1_000_000_000
+
+/// Does what blast itself has a chord for. False when that is nothing here.
+pub fn Blast.grant(mut b: Blast, w: Wish) -> bool {
+    let .Shown { picked, menu, .. } = b.state.phase.clone() else { return false }
+    let open = menu is .Some(_)
+    let events: Vec<blast.core.Event> = match w {
+        .Settings => { b.open_settings(b.page_for_here()); return true }
+        .Close => [.Hotkey]
+        .Menu => [.Menu]
+        .Row(at) => if at < b.state.rows.len() { do_row(at, picked, open) } else { [] }
+        .First => [.Move { by: -TO_THE_END }]
+        .Last => [.Move { by: TO_THE_END }]
+        .GroupBefore | .GroupAfter => {
+            if open { return true }
+            let to = group_step([s.lines.len() for s in b.page.sections], picked, w == .GroupAfter)
+            [.Move { by: to.to_i64() - picked.to_i64(), round: false }]
+        }
+        .Forget => { b.forget(); return true }
+        .PutBack => { b.put_back(); return true }
+        .New => { if b.on(.Notes) { b.new_note("") } else { b.new_snippet("") }; return true }
+    }
+    if events.is_empty() { return false }
+    // They lead to a row, as an arrow does.
+    if !open && w is .First | .Last | .GroupBefore | .GroupAfter { b.browsing = true }
+    b.said = ""
+    for event in move events { b.apply(move event) }
+    true
 }
+
+/// The first row of the group after the one with row `at`, or before it, in a list whose groups hold `sizes` rows. The
+/// first group has none before it, but a first row, and after the last there is nothing.
+pub fn group_step(sizes: [u64], at: u64, after: bool) -> u64 {
+    let (from, before): (u64, u64) = (0, 0)
+    for n in sizes {
+        if n == 0 { continue }
+        if at < from + n { return if !after { before } else if from + n < sizes_sum(sizes) { from + n } else { at } }
+        before = from
+        from += n
+    }
+    at
+}
+
+priv fn sizes_sum(sizes: [u64]) -> u64 { let all: u64 = 0; for n in sizes { all += n }; all }

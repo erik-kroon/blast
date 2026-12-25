@@ -24,7 +24,11 @@ pub struct Blast {
     pub pictures: Pictures
     /// The person wants blast to end. It does once nothing is left to save.
     pub quitting: bool = false
+    /// A new blast is in its place, and begins once `can_rest`.
+    pub replaced: bool = false
     pub saving: u64 = 0
+    /// Files for whoever drags a row away, which only the main thread can hand to macOS.
+    pub giving: Vec<str> = []
     /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press, and how
     /// far the caret goes back after it.
     pub pasting: Option<str> = .None
@@ -83,8 +87,16 @@ pub struct Blast {
     /// For each of `commands`, the shelf on which it lies unused.
     priv unused: Vec<Option<Shelf>> = []
 
-    /// Command, or Command and Shift, while they are down.
+    /// Command, or Command and Shift, while they are down, and since when. A key pressed with them ends that: whoever
+    /// presses a chord they know is looking for nothing.
     priv held: str = ""
+    priv held_since: Option<i64> = .None
+    /// The key that is heard now is held down, and comes again by itself.
+    priv held_down: bool = false
+    /// A part of the text is selected, for the chord that comes next.
+    priv marked: bool = false
+    /// The text box says what was typed the last time, and all of it is to be selected.
+    pub select_text: bool = false
     /// Shown at the bottom until the next key: what a command had to say.
     priv said: str = ""
     /// What the window waits for, and since when, in nanoseconds since 1970: see `note_wait`.
@@ -173,34 +185,57 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     // Whoever does something with the last word of a plugin wants to keep it.
     if !(input is .Mode(_) | .Woken | .Front(_)) { b.extras.word_until = .None }
     match input {
-        .Held(keys) => { b.held = keys.clone(); return true }
+        .Held(keys) => {
+            b.held_since = if keys.is_empty() { .None } else if b.held.is_empty() { .Some(b.now) } else { b.held_since }
+            b.held = keys.clone()
+            return true
+        }
+        .Marked(on) => { b.marked = on; return true }
+        .Again(key) => {
+            b.held_down = true
+            let used = b.hear(.Key(key))
+            b.held_down = false
+            return used
+        }
+        // What edits the text goes on for as long as it is held. Anything else is done once.
+        .ChordAgain(name) => return !(b.whose(name, false) is .Text)
+        .Chord(_) => b.held_since = .None
         .Mode(_) | .Woken => return true
         .Front(app) => { b.hear_front(app); return true }
+        .Dragged(at) => { b.drag(at); return true }
         .Hotkey(id) => { b.hear_hotkey(id); return true }
         _ => {}
     }
-    // As in every app, and from anywhere in blast. What stands in a form is there again afterwards.
-    if input is .Chord(keys) && keys == SETTINGS_KEYS { b.open_settings(b.page_for_here()); return true }
+    let marked = std.mem.replace(mut b.marked, false)
+    if input is .Chord(name) && b.is_open() {
+        let who = b.whose(name, marked)
+        // As in every app, and from anywhere in blast. What stands in a form is there again afterwards.
+        if who == .Window(.Settings) { b.open_settings(b.page_for_here()); return true }
+        if who == .Window(.Close) { b.apply(.Hotkey); return true }
+    }
     if b.told is .Some(_) && b.answer_trouble(input) { return true }
     if b.form is .Some(_) { return b.hear_form(input) }
-    if input is .Chord(name) && b.writes(name) { return false }
-    if b.hear_extra(input) { return true }
+    if b.hear_layer(input) { return true }
     if b.step_in_grid(input) is .Some(by) {
         b.said = ""
-        b.apply(.Move { by })
+        b.apply(.Move { by, round: !b.held_down })
         return true
     }
-    if input is .Chord(name) && name == FORGET { b.forget(); return true }
     // One step back from moving a window is the search it was chosen in.
     if input is .Key(.Escape) && b.moving is .Some(_) && b.state.phase is .Shown { query, menu: .None, .. } && query.is_empty() {
         b.moving = .None
         b.apply(.Typed { text: "" })
         return true
     }
-    if input is .Key(.Escape) && b.shelf is .Some(_) && b.extras.menu is .None && b.state.phase is .Shown { query: "", menu: .None, .. } { return b.leave_shelf() }
+    if input is .Key(.Escape) && b.shelf is .Some(_) && b.state.phase is .Shown { query: "", menu: .None, .. } { return b.leave_shelf() }
     if b.must_wait(input) { b.later.push(input.clone()); return true }
     if b.take_key(input) { return true }
-    let events = events_for(input, b.state, b.settings)
+    let events: Vec<blast.core.Event> = if input is .Chord(name) {
+        match b.whose(name, marked) { .Window(w) => return b.grant(w), .Row(verb) => [.Do { verb }], .Text => [] }
+    } else {
+        let can: Vec<CanDo> = if input is .Click { on: .Action(_), .. } && b.picked() is .Some(line) { b.can_do(line.to_owned()) } else { [] }
+        events_for(input, b.state, can, b.held_down)
+    }
     if events.is_empty() { return false }
     b.said = ""
     for event in move events { b.apply(move event) }
@@ -218,7 +253,7 @@ priv fn Blast.hear_hotkey(mut b: Blast, id: u32) {
         return
     }
     let line = b.line_for(key)
-    b.press(line, blast.core.verbs(line.row.kind)[0])
+    b.press(line, b.usual(line))
 }
 
 /// Does `verb` to `line` as if the person had picked it, without disturbing what the window shows. It goes
@@ -228,11 +263,7 @@ pub fn Blast.press(mut b: Blast, line: Line, verb: blast.core.Verb) {
     let _ = blast.core.update(mut s, .Hotkey)
     let turn = s.turn
     let _ = blast.core.update(mut s, .Landed { turn, rows: [line.row.clone()] })
-    let at = s.ways.verbs(line.row.kind).find_index({ v => v == verb }) ?? 0
-    let events: Vec<blast.core.Event> = if at > 0 { [.Menu, .Move { by: at.to_i64() }] } else { [] }
-    events.push(.Return)
-    let effects: Vec<blast.core.Effect> = []
-    for event in move events { effects.append_move(blast.core.update(mut s, move event)) }
+    let effects = blast.core.update(mut s, .Do { verb })
     if s.phase is .Asking { .. } {
         let was_open = b.is_open()
         b.page = Page { hint: HINT, sections: [Section { title: "", lines: [line.clone()] }] }
@@ -251,18 +282,19 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
     if was_open == b.is_open() { return }
     if was_open { b.keep_typed(typed); return }
     let before = b.typed_before()
-    if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Typed { text: before }) }
+    if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Typed { text: before }); b.select_text = true }
 }
 
 priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
     b.state.ends_work = b.visited == .Uninstall && b.removal.ends_app()
+    // Most keys are letters, and those look at no row.
+    if event is .Menu | .Return || event is .Move { .. } && b.state.phase is .Shown { menu: .Some(_), .. } { b.state.can = b.can_now() }
     for effect in blast.core.update(mut b.state, move event) {
         match effect {
             .Show => b.opened()
             .Hide => b.closed()
             .Load { screen, query, turn } => {
                 b.leave_form()
-                b.extras.menu = .None
                 if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
                 b.awaits = .None
@@ -273,8 +305,6 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             .Learn { query, key } => b.learn(query, key)
             .Do { verb, key } => {
                 let line = b.line_picked(key)
-                // The menu it was chosen from has done its work, and blast may stay open.
-                if b.state.phase is .Shown { menu: .Some(_), .. } { b.apply(.Menu) }
                 b.carry_out(verb, line)
             }
         }
@@ -287,6 +317,13 @@ pub fn Blast.picked(b: Blast) -> Option<view Line> {
         .Shown { picked, .. } | .Asking { picked, .. } => b.page.line(picked)
         .Hidden => b.page.line(0)
     }
+}
+
+/// What can be done with the picked row, and while the menu is open what is left of that.
+priv fn Blast.can_now(b: Blast) -> Vec<blast.core.Verb> {
+    let .Some(line) = b.picked() else { return [] }
+    let all = b.can_do(line.to_owned())
+    [all[i].verb for i in found_in(all, if b.state.phase is .Shown { menu: .Some(m), .. } { m.typed } else { "" })]
 }
 
 /// The picked line, which knows more than its key does.
@@ -308,6 +345,7 @@ priv fn Blast.opened(mut b: Blast) {
     // What was used long ago has faded.
     b.sort_shelves()
     b.held = ""
+    b.held_since = .None
     let opening = b.opening
     if b.settings.context { b.jobs.push(.Look { opening }) }
     b.jobs.push(.Front { opening })
@@ -389,6 +427,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
     match move done {
         .Listed { apps, panes } => b.take_lists(move apps, move panes)
         .Moved => b.jobs.push(.List)
+        .Replaced => b.replaced = true
         .Recalled(text) => match text {
             .Ok(text) => {
                 b.find.history.read(text, b.secs())
@@ -619,6 +658,8 @@ pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
 /// The person's answer to what went wrong. False when they went on typing instead.
 priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     match input {
+        // Whoever holds Return for too long has not said yes.
+        .Key(.Return) if b.held_down => {}
         .Key(.Return) | .Click { on: .Agree, .. } => {
             let .Some(told) = std.mem.take(mut b.told) else { return true }
             let line = match told.trouble.fix {
@@ -627,13 +668,13 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
                 .Automation => b.line_for(AUTOMATION)
                 .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
             }
-            b.press(line, blast.core.verbs(line.row.kind)[0])
+            b.press(line, b.usual(line))
         }
         .Key(.Escape) | .Click { on: .Cancel, .. } => b.told = .None
         .Left => b.apply(.Hotkey)
         .Typed(text) => {
             // The text box says so again when nothing was typed.
-            if !(b.state.phase is .Shown { query, .. } && query == text) {
+            if b.box_says() != text {
                 b.told = .None
                 return false
             }

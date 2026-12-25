@@ -52,6 +52,8 @@ pub struct Place {
     pub apart: bool = false
     /// The variables that hooks, commands, scripts and plugins get.
     pub environment: blast.extend.Environment
+    /// The app's own program, which an install can replace. Nothing in a test.
+    pub own: Option<Program> = .None
 }
 
 /// How wide a row's icon is, in pixels of a 2x display. macOS shrinks it on a 1x one.
@@ -74,7 +76,7 @@ pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { 
     for input in inputs {
         if input is .Mode(mode) { r.mode = mode }
         let used = r.blast.hear(input)
-        if input is .Chord(_) && !used { for change in r.panel.pass() { let _ = r.blast.hear(change) } }
+        if input is .Chord(_) | .ChordAgain(_) && !used { for change in r.panel.pass() { let _ = r.blast.hear(change) } }
     }
     r.blast.tick()
     r.wait_for_rows(lanes)
@@ -108,6 +110,9 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     r.panel.draw(r.blast.view())
     for p in gone { blast.mac.base.Cf.release(p) }
     if open && !r.shown { r.panel.show() }
+    let given = std.mem.take(mut r.blast.giving)
+    if !given.is_empty() { let _ = r.panel.drag_out(given) }
+    if std.mem.replace(mut r.blast.select_text, false) && open { r.panel.select_text() }
     r.shown = open
 }
 
@@ -278,9 +283,14 @@ priv fn serve_tabs(jobs: std.sync.Channel<blast.mac.browser.Job>, done: std.sync
     blast.mac.browser.work(jobs) { move d => hand_back(done, .Tabs(move d)) }
 }
 
-/// Tells the main thread each time the app folders change, until the watch ends.
-priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>) needs { blast.mac.panel.Native, std.os.Libc } {
-    while blast.mac.apps.next_change(w) is .Some(change) { if change is .Folders { hand_back(done, .Moved) } }
+/// Tells the main thread each time the app folders change, until the watch ends,
+/// and when a new blast is among them.
+priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>, own: Option<Program>) needs { blast.mac.panel.Native, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while blast.mac.apps.next_change(w) is .Some(change) {
+        if !(change is .Folders) { continue }
+        hand_back(done, .Moved)
+        if own is .Some(o) && was_replaced(o) { hand_back(done, .Replaced) }
+    }
 }
 
 /// Tells the main thread each time the person's folder changes, until `until` closes.
@@ -377,7 +387,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
         all.push_linear(fork { serve_hook(hooks, done, at) })
         all.push_linear(fork { serve_asked(files, done, at.folder) })
         all.push_linear(fork { serve_config(files, done, at.root) })
-        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done) }) }
+        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done, at.own) }) }
         r.hand_out(lanes)
         good = play_with_keepers(part, mut r, lanes, move keepers, done, at)
         lanes.close()
@@ -421,6 +431,7 @@ pub fn start(home: str, how: Start) -> u8
     let whose: str = match own { .Some(real) => real.clone(), .None => home.clone() }
     let at = match trial { .Some(folder) => Place { home: whose, folder: folder.clone(), root: "$folder/config", apart: true, environment: test_environment(folder) }, .None => Place { home: whose, folder: folder_in(home), root: root_in(home), environment: blast.extend.Environment.read() } }
     at.plugins = own_plugins()
+    if how.bundle is .Some(_) { at.own = own_program() }
     make_folder(at.folder)?
     std.sys.Fs.make_dir_all(at.root)?
     if trial is .None && !blast.mac.settings.keep_private(at.folder, true) { std.sys.Stdio.eprintln("blast: ${at.folder} is not this user's own folder."); return 1 }
@@ -469,14 +480,18 @@ priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.m
     r.hand_out(lanes)
 }
 
-priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     // What macOS says after the start is not the person's knock when blast was started without them.
     let o = Outside { door: blast.mac.settings.Door.open(), first: !show }
+    let next = false
     while !r.blast.quitting {
         if r.blast.listens() { listen_beside(mut r, lanes) { mut q => serve_turn(mut q, lanes, mut o) } } else { serve_turn(mut r, lanes, mut o) }
+        // macOS forgets that blast keeps the Mac awake when it ends, so that waits too.
+        if r.blast.replaced && !r.blast.quitting && r.blast.can_rest() && !blast.mac.apps.is_awake() { next = true; r.blast.quitting = true }
     }
     r.panel.unbind()
     finish(mut r, lanes)
+    if next { say_next() }
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
 }

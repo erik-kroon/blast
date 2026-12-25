@@ -1,0 +1,70 @@
+/// A new blast in the place of the one that runs.
+namespace blast
+
+/// As an install does it: a new file, and then its name.
+priv fn install(exe: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$exe.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.rename(next, exe)?
+}
+
+test "only a whole program that runs takes the place of this one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let exe = temp.join("blast")?
+        install(exe, "#!/bin/sh\nexit 0\n", 0o755)?
+        let .Some(build) = build_at(exe) else { assert false; return }
+        let own = Program { exe: exe.clone(), build }
+        assert !was_replaced(own)
+        // One that macOS will not run, and one that fails.
+        install(exe, "#!/bin/sh\nexit 0 # another\n", 0o644)?
+        assert !was_replaced(own)
+        install(exe, "#!/bin/sh\nexit 1\n", 0o755)?
+        assert !was_replaced(own)
+        install(exe, "#!/bin/sh\n[ \"$$1\" = version ]\n", 0o755)?
+        assert was_replaced(own)
+        std.sys.Fs.remove(exe)?
+        assert !was_replaced(own)
+    }
+}
+
+test "the new one waits for whatever would be lost" {
+    let b = ready()
+    assert b.can_rest()
+    let _ = b.hear(.Hotkey(1))
+    assert !b.can_rest()
+    let _ = b.hear(.Hotkey(1))
+    // What that opening asked the workers is still to be handed out.
+    assert !b.can_rest()
+    b.jobs = []
+    assert b.can_rest()
+    b.saving = 1
+    assert !b.can_rest()
+    b.saving = 0
+    b.pasting = .Some("clip:1")
+    assert !b.can_rest()
+    b.pasting = .None
+    b.expect(.Open, b.line_for("app:com.test.Slate"))
+    assert !b.can_rest()
+    b.doing = []
+    b.room.open = true
+    assert !b.can_rest()
+}
+
+test "a note that was left half written keeps the old one running" {
+    let b = ready()
+    open_it(mut b)
+    b.new_note("Trip")
+    let _ = b.hear(.Filled { at: 1, text: "half a thought" })
+    let _ = b.hear(.Hotkey(1))
+    b.jobs = []
+    assert !b.is_open() && !b.can_rest()
+}
+
+test "the process beside blast starts the new one only when told to" {
+    assert tells_of_next("2026-12-25 blast[1] Connection invalid\nblast: the new one begins\n")
+    for other in ["", "blast: another app has ⌥Space.", "said “blast: the new one begins” once"] { assert !tells_of_next(other) }
+}

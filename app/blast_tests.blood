@@ -434,6 +434,9 @@ test "while Command is held, the picked row names what Return would do" {
     type_text(mut b, "sl")
     assert b.view().item(0) is .Some(i) && i.row.side == "App"
     let _ = b.hear(.Held("⌘"))
+    // A chord is over before anything shows.
+    assert b.view().item(0) is .Some(i) && i.row.side == "App"
+    b.now += HELD_LONG
     assert b.view().item(0) is .Some(i) && i.row.side == "Show in Finder"
     let _ = b.hear(.Held(""))
     assert b.view().item(0) is .Some(i) && i.row.side == "App"
@@ -473,6 +476,7 @@ test "closing a tab keeps blast open and takes the row away" {
     type_text(mut b, "bread")
     let rows = b.page.len()
     let key = keys_shown(b)[0].clone()
+    to_row(mut b)
     let _ = b.hear(.Chord("⌘W"))
     let .Some(at) = blast.mac.browser.at_of(key) else { assert false; return }
     b.land(.Tabs(.Closed { at, trouble: .None }))
@@ -569,7 +573,7 @@ test "keys that edit text are the text's while one writes, and the row's once on
     open_it(mut b)
     type_text(mut b, "sla")
     // False: the text box has it.
-    for name in TEXT_KEYS { assert !b.hear(.Chord(name.clone())) && b.on(.Search) && b.view().ask is .None }
+    for k in KEPT { if k.by is .Text | .Undo { assert !b.hear(.Chord(k.chord.clone())) && b.on(.Search) && b.view().ask is .None } }
     assert shown_keys(b, "Uninstall") == ""
     to_row(mut b)
     assert shown_keys(b, "Uninstall") == "⌘⌫" && b.hear(.Chord("⌘⌫")) && b.on(.Uninstall)
@@ -580,4 +584,234 @@ test "keys that edit text are the text's while one writes, and the row's once on
     to_row(mut c)
     type_text(mut c, "sla")
     assert !c.hear(.Chord("⌘⌫")) && c.hear(.Chord("⌘K")) && c.hear(.Chord("⌘⌫")) && c.on(.Uninstall)
+}
+
+test "every kept key has one owner, and settings refuse it unless an action comes with it" {
+    let seen: Set<str> = []
+    for k in KEPT {
+        assert seen.insert(k.chord.clone())
+        let keys = as_hotkey(k.chord)
+        // Nothing but the action that has it from the start can have it.
+        for a in ACTIONS { if usual_key(a.1) != keys && k.chord.contains("⌘") { assert "${k.chord} ${unfit_act(a.1, keys) is .None}" == "${k.chord} ${k.lent}" } }
+        // A hotkey works in every app, so it cannot take what every app has.
+        assert "${k.chord} ${unfit_keys(keys) is .Some(_)}" == "${k.chord} ${k.by.is_everywhere()}"
+    }
+}
+
+/// `⌘⇧Z` as hotkeys are spelled: `⇧⌘Z`.
+priv fn as_hotkey(chord: str) -> str { match keys_of(chord) { .Ok(keys) => keys, .Err(_) => "" } }
+
+test "Pin on a command that asks pins it, and asks nothing" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "restart")
+    assert keys_shown(b)[0] == "cmd:system.restart"
+    let _ = b.hear(.Chord("⌘P"))
+    assert b.view().ask is .None && b.jobs.any({ j => j is .ChangeConfig(_) }) && acts(b).is_empty()
+}
+
+test "Command-W and Command-period close blast from anywhere, and never a tab that is only found" {
+    for chord in ["⌘W", "⌘."] {
+        let b = ready()
+        open_it(mut b)
+        b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(9)) }))
+        type_text(mut b, "bread")
+        assert b.hear(.Chord(chord.clone())) && !b.is_open() && !b.jobs.any({ j => j is .Tabs(.Close(_)) })
+        // Over a question, in a tool, in the open menu and in a form, where what was written stays.
+        let c = ready()
+        open_it(mut c)
+        c.press(c.line_for("cmd:system.restart"), .Run)
+        assert c.view().ask is .Some(_) && c.hear(.Chord(chord.clone())) && !c.is_open() && acts(c).is_empty()
+        open_it(mut c)
+        c.apply(.Go { screen: .Emoji })
+        let _ = c.hear(.Chord("⌘K"))
+        assert c.hear(.Chord(chord.clone())) && !c.is_open()
+        open_it(mut c)
+        c.new_note("Trip")
+        let _ = c.hear(.Filled { at: 1, text: "sea" })
+        assert c.hear(.Chord(chord.clone())) && !c.is_open() && c.has_draft("note.new")
+    }
+}
+
+test "Command-C is the text's when a part of it is selected, and the row's otherwise" {
+    let b = in_files("notes", ["/w/notes.txt"])
+    let _ = b.hear(.Marked(true))
+    for chord in ["⌘C", "⌘X"] { let _ = b.hear(.Marked(true)); assert !b.hear(.Chord(chord.clone())) && acts(b).is_empty() }
+    // The file itself, for Finder, and Copy Path has its own keys still.
+    assert b.hear(.Chord("⌘C")) && acts(b) == ["copy the file /w/notes.txt"]
+    let c = in_files("notes", ["/w/notes.txt"])
+    assert shown_keys(c, "Copy") == "⌘C" && shown_keys(c, "Copy Path") == "⌘⇧C"
+    // Once one has gone to the row, it is the row's whatever is selected.
+    to_row(mut c)
+    let _ = c.hear(.Marked(true))
+    assert c.hear(.Chord("⌘C")) && acts(c) == ["copy the file /w/notes.txt"]
+}
+
+test "typing in the open actions finds one, Escape takes the words back first, and Return does the first" {
+    let b = in_files("notes", ["/w/notes.txt", "/w/more notes.txt"])
+    hit_down(mut b)
+    let _ = b.hear(.Chord("⌘K"))
+    type_text(mut b, "path")
+    let v = b.view()
+    assert v.query == "notes" && v.picked == 1 && left_in(b) == ["Copy Path", "Paste Path"] && v.menu is .Some(m) && m.typed == "path"
+    // What is typed is edited with the usual keys, and none of them does something to the row.
+    assert !b.hear(.Chord("⌘⌫")) && shown_keys(b, "Move to Trash") == ""
+    type_text(mut b, "path q")
+    assert left_in(b).is_empty()
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.is_open()
+    let _ = b.hear(.Key(.Escape))
+    assert left_in(b).len() == v.actions.len() && b.view().menu is .Some(_)
+    type_text(mut b, "cp")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["copy “/w/more notes.txt”"]
+}
+
+priv fn hit_down(mut b: Blast) { let _ = b.hear(.Key(.Down)) }
+
+test "the other button picks the row and opens its actions, also those of another row" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt", "/w/c.txt"])
+    for at in [1u64, 2, 0] {
+        let _ = b.hear(.RightClick(.Item(at)))
+        assert b.view().picked == at && pointed_at(b) == .Some(0)
+    }
+    let _ = b.hear(.Click { on: .Item(2), twice: false })
+    assert b.view().picked == 2 && b.view().menu is .None
+}
+
+test "Quick Look has both its keys once Space is free, and a click hands the row its keys from the menu too" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    assert shown_keys(b, "Quick Look") == "⌘Y"
+    hit_down(mut b)
+    assert shown_keys(b, "Quick Look") == "Space" && b.hear(.Chord("⌘Y")) && acts(b) == ["quick look at /w/b.txt"]
+    let c = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    let _ = c.hear(.Chord("⌘K"))
+    let _ = c.hear(.Click { on: .Item(1), twice: false })
+    assert c.view().menu is .None && c.hear(.Chord("⌘⌫")) && c.view().ask is .Some(q) && q.text.contains("b.txt")
+}
+
+test "every action does what its line says, by its own keys, on a row that has it" {
+    // Rows of every kind that blast can make up here, once one has gone to them.
+    for (kind, id) in [(blast.core.Kind.App, "com.test.Slate"), (.Pane, "com.test.Sound"), (.File, "/w/a.txt"), (.Clip, "3"), (.Process, "5/1"), (.Snippet, "a.txt"), (.Emoji, "x"), (.Note, "Trip.md"), (.Tab, "w0/t1"), (.Answer, "2+2"), (.Leftover, "/x")] {
+        let b = ready()
+        open_it(mut b)
+        b.page = Page { hint: "", sections: [Section { title: "", lines: [Line { row: blast.core.Row { kind, key: blast.core.key_of(kind, id), title: id.clone() }, art: .Of(".txt") }] }] }
+        let turn = b.state.turn
+        b.show_rows(turn)
+        let .Some(line) = b.picked() else { assert false; return }
+        let all = b.can_do(line.to_owned())
+        assert [c.verb for c in all] == [v for v in blast.core.verbs(kind)]
+        for i in 1..all.len() {
+            let keys = b.settings.key_for(all[i].verb)
+            // A tick goes by the space bar, which is a letter and no chord.
+            assert all[i].verb == .Tick || "${kind.name()} $keys ${b.whose(keys, false) == .Row(all[i].verb)}" == "${kind.name()} $keys true"
+        }
+    }
+}
+
+test "what was typed before comes back selected, and a new search does not" {
+    let b = ready()
+    b.settings.keep_typed = 30
+    open_it(mut b)
+    assert !b.select_text
+    type_text(mut b, "sl")
+    let _ = b.hear(.Hotkey(1))
+    let _ = b.hear(.Hotkey(1))
+    assert b.view().query == "sl" && b.select_text
+}
+
+test "with Command held for a moment the first nine rows show their numbers, and a chord ends that" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "window")
+    let _ = b.hear(.Held("⌘"))
+    assert !b.view().numbers && b.nap() is .Some(s) && s <= 0.31
+    b.now += HELD_LONG
+    assert b.view().numbers && !(b.held_wait() is .Some(_))
+    let _ = b.hear(.Chord("⌘P"))
+    assert !b.view().numbers
+    b.now += HELD_LONG * 2
+    // Still held, after a chord: whoever knows one looks for nothing.
+    assert !b.view().numbers
+    let _ = b.hear(.Held(""))
+    let _ = b.hear(.Held("⌘⇧"))
+    b.now += HELD_LONG
+    assert !b.view().numbers
+}
+
+test "Command and Option with an arrow go to the ends and through the groups" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "s")
+    let sizes = [s.lines.len() for s in b.page.sections]
+    assert sizes.len() > 1
+    let last = b.page.len() - 1
+    for (chord, to) in [("⌘↓", last), ("⌘↓", last), ("⌘↑", 0u64), ("⌘↑", 0), ("⌥↓", sizes[0]), ("⌥↑", 0), ("⌥↑", 0)] {
+        assert b.hear(.Chord(chord.clone())) && "$chord ${b.view().picked}" == "$chord $to"
+    }
+    // In the text these are nobody else's.
+    for chord in ["⌘←", "⌘→", "⌘⇧←", "⌘⇧→"] { assert !b.hear(.Chord(chord.clone())) }
+}
+
+test "the groups are gone through from their first rows" {
+    let sizes: [u64; 4] = [3, 0, 2, 4]
+    for (at, after, to) in [(0u64, true, 3u64), (2, true, 3), (3, true, 5), (4, true, 5), (5, true, 5), (8, true, 8), (8, false, 3), (4, false, 0), (2, false, 0), (0, false, 0)] {
+        assert "$at $after ${group_step(sizes, at, after)}" == "$at $after $to"
+    }
+    assert group_step([], 0, true) == 0
+}
+
+test "a key that is held down stops at the end of the list, and only a new press goes round" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    for _ in 0..5u64 { let _ = b.hear(.Again(.Down)) }
+    assert b.view().picked == 1
+    hit_down(mut b)
+    assert b.view().picked == 0
+    let _ = b.hear(.Again(.Up))
+    assert b.view().picked == 0
+    // Held down, Return says yes to nothing, and an action is done once.
+    type_text(mut b, "")
+    let c = ready()
+    open_it(mut c)
+    type_text(mut c, "restart")
+    assert c.hear(.ChordAgain("⌘P")) && !c.hear(.ChordAgain("⌘Z")) && !c.jobs.any({ j => j is .ChangeConfig(_) })
+    let _ = c.hear(.Key(.Return))
+    for _ in 0..3u64 { let _ = c.hear(.Again(.Return)) }
+    assert c.view().ask is .Some(_) && acts(c).is_empty()
+}
+
+test "a row that is a file gives it to whoever drags it away, and other rows give nothing" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    assert b.view().item(1) is .Some(i) && i.drags
+    let _ = b.hear(.Dragged(1))
+    assert b.giving == ["/w/b.txt"]
+    let c = ready()
+    open_it(mut c)
+    type_text(mut c, "sl")
+    assert c.view().item(0) is .Some(i) && !i.drags
+    c.jobs = []
+    let _ = c.hear(.Dragged(0))
+    assert c.giving.is_empty() && c.jobs.is_empty()
+}
+
+test "Command-N makes a new snippet or note, on the row for one, on any other, and with nothing there" {
+    for (screen, id) in [(blast.core.Screen.Snippets, "snippet.new"), (.Notes, "note.new")] {
+        let b = ready()
+        open_it(mut b)
+        b.apply(.Go { screen })
+        // They are still being read.
+        assert b.page.len() == 0 && b.hear(.Chord("⌘N")) && b.form is .Some(f) && f.form.id == id
+        let c = ready()
+        open_it(mut c)
+        c.apply(.Go { screen })
+        if screen == .Snippets { c.land(.Snippets(.Listed(.Ok(blast.texts.Snippets { folder: "", all: [] })))) } else {
+            c.land(.Notes(.Listed { turn: c.state.turn, lines: [], count: 0, next: .None }))
+        }
+        type_text(mut c, "trip")
+        assert c.page.len() == 1 && c.hear(.Chord("⌘N")) && c.form is .Some(g) && g.form.id == id && g.value(0) == "trip"
+    }
+    let d = ready()
+    open_it(mut d)
+    type_text(mut d, "sl")
+    assert !d.hear(.Chord("⌘N")) && d.form is .None
 }

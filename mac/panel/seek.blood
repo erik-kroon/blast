@@ -1,0 +1,82 @@
+/// The text box in the open menu, which finds an action by its name. It is macOS's own, as the one over the rows is, so
+/// input methods and dictation work in it. It is a second one, so that the query keeps its words and its caret while
+/// somebody looks for an action.
+namespace blast.mac.panel
+
+/// Shown while it is empty.
+pub const SEEK_HINT: str = "Find an action"
+
+/// The open menu.
+@derive(Eq)
+pub struct Menu {
+    /// What its text box says.
+    pub typed: str = ""
+    /// The picked line, counted among those that are left.
+    pub at: u64 = 0
+    /// The places in `View.actions` of those that it leaves.
+    pub left: Vec<u64>
+}
+
+/// The action that the open menu points at.
+pub fn View.pointed(v: View) -> Option<view Action> {
+    let .Some(m) = v.menu else { return .None }
+    let .Some(i) = m.left.get_cloned(m.at) else { return .None }
+    v.actions.get_view(i)
+}
+
+priv fn new_seek(ear: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native } {
+    let field = Mac.framed(Mac.alloc(Mac.c_field()), rect(0.0, 0.0, 200.0, 17.0))
+    plain_field(field)
+    Mac.set_font(field, font_of(style_of(.Menu)))
+    Mac.label(field, ns(SEEK_HINT))
+    Mac.delegate(field, ear)
+    Mac.hidden(field, 1)
+    field
+}
+
+/// Gives the keyboard back to whatever had it before the menu, with the caret where it was.
+fn Panel.leave_menu(mut p: Panel) needs { Native } {
+    if !p.seeks || p.view.menu is .Some(_) { return }
+    p.seeks = false
+    // Nothing that was typed there can be undone elsewhere.
+    if Mac.undoer(p.window) is .Some(m) { Mac.forget(m) }
+    Mac.hidden(p.seek, 1)
+    if p.open is .Some(_) { let _ = Mac.unfocus(p.window, .None); return }
+    let _ = Mac.focus(p.window, p.field)
+    p.dress_editor()
+    if Mac.editor(p.field) is .Some(e) { Mac.select(e, p.caret_was) }
+}
+
+/// Gives the keyboard to the text box of the menu, once that is open, and has it say what the view says.
+fn Panel.enter_menu(mut p: Panel) needs { Native } {
+    let .Some(m) = p.view.menu else { return }
+    let begins = !p.seeks
+    if begins {
+        p.seeks = true
+        if p.open is .None && Mac.editor(p.field) is .Some(e) { p.caret_was = Mac.selected(e) }
+        if Mac.undoer(p.window) is .Some(u) { Mac.forget(u) }
+        Mac.hidden(p.seek, 0)
+    }
+    let says = blast.mac.base.text_of(Mac.text(p.seek)) ?? ""
+    if says != m.typed { Mac.set_text(p.seek, ns(m.typed)) }
+    if begins { let _ = Mac.focus(p.window, p.seek) }
+    let .Some(e) = Mac.editor(p.seek) else { return }
+    if begins { dress_writer(e, p.theme) }
+    if begins || says != m.typed { Mac.to_end(e, .None) }
+}
+
+/// The first of `most` lines that show of a menu, so that the picked one is among them.
+priv fn first_line(at: u64, most: u64) -> u64 { if at < most { 0 } else { at + 1 - most } }
+
+/// The line with the menu's text box at the bottom of `at`, where it stays however many actions are left.
+fn Page.put_seek(mut p: Page, mut s: Setter, m: Menu, at: blast.mac.base.Rect, inset: f64) needs { Native } {
+    p.put_rule(at.x, at.y, at.w)
+    let middle = at.y + (at.h + HAIR) / 2.0
+    let (x, room) = (at.x + inset, at.w - inset * 2.0)
+    p.seek = rect(x, middle - SEEK_TEXT / 2.0, room, SEEK_TEXT)
+    if !p.typed { return }
+    let words = fitted(mut s, m.typed, .Menu, room - CARET_GAP - CARET_WIDE)
+    p.say(words, s, .Menu, .Typed, x, middle)
+    p.marks.push(.Box { at: rect(x + words.width + CARET_GAP, middle - SEEK_CARET / 2.0, CARET_WIDE, SEEK_CARET), round: 0.0, tint: .Caret })
+    if m.typed.is_empty() { p.say(one_line(mut s, SEEK_HINT, .Menu), s, .Menu, .Hint, x + CARET_GAP + CARET_WIDE, middle) }
+}
