@@ -1,0 +1,95 @@
+/// What search shows: which kinds, their order where two results fit equally well, and how many files are among them.
+/// A kind that is off is not in the index at all, and nobody is asked about it, so it costs neither time nor memory.
+namespace blast
+
+/// The kinds that search ranks together, by their words in `search.order`, in the usual order.
+pub const RANKED: [(str, blast.core.Kind, str); 8] = [
+    ("apps", .App, "Apps"), ("settings", .Pane, "System Settings pages"), ("commands", .Command, "Commands"), ("scripts", .Script, "Scripts")
+    ("links", .Link, "Quicklinks"), ("snippets", .Snippet, "Snippets"), ("plugins", .Plugin, "Commands of plugins"), ("tabs", .Tab, "Open tabs")
+]
+
+pub fn ranked_word(kind: blast.core.Kind) -> str { match RANKED.find_index({ r => r.1 == kind }) { .Some(i) => RANKED[i].0.clone(), .None => "" } }
+pub fn ranked_kind(word: str) -> blast.core.Kind { match RANKED.find_index({ r => r.0 == word }) { .Some(i) => RANKED[i].1, .None => .App } }
+pub fn usual_order() -> Vec<blast.core.Kind> { [r.1 for r in RANKED] }
+
+/// The person's order, and after it whatever they left out.
+pub fn Settings.whole_order(s: Settings) -> Vec<blast.core.Kind> {
+    let out = s.order.clone()
+    for r in RANKED { if !out.contains(r.1) { out.push(r.1) } }
+    out
+}
+
+/// Tells the index about the order. The usual one is its own.
+pub fn Blast.rank_kinds(mut b: Blast) { if b.settings.order == usual_order() { b.find.prefer([]) } else { b.find.prefer(b.settings.order) } }
+
+// ---- files among the results
+
+/// The files for the question on the screen, by its turn, and the turn that was asked about last.
+pub struct Beside { pub turn: u64 = 0, pub lines: Vec<Line> = [], pub asked: u64 = 0 }
+
+/// Files whose names answer `query`, as far as they are known. The first time it is asked, the finder is.
+pub fn Blast.files_beside(mut b: Blast, query: str) -> Vec<Line> {
+    if b.settings.files_among == 0 || !b.on(.Search) || !b.files.can_answer() { return [] }
+    let turn = b.state.turn
+    if b.beside.asked != turn {
+        b.beside.asked = turn
+        let folder: Option<str> = match b.seen { .Some(s) => s.context.folder.clone(), .None => .None }
+        // Copies of one name share a row that only file search can open, so some more are asked for.
+        b.jobs.push(.Files(.Find(FileAsk { turn, query: query.clone(), folder, most: b.settings.files_among * 2 })))
+    }
+    if b.beside.turn == turn { b.beside.lines.clone() } else { [] }
+}
+
+/// Whether the finder has yet to answer the question on the screen.
+pub fn Blast.files_awaited(b: Blast) -> bool { b.settings.files_among > 0 && b.on(.Search) && b.beside.asked == b.state.turn && b.beside.turn != b.beside.asked }
+
+/// Lets go of them when blast closes, and of what the finder keeps for searching.
+pub fn Blast.drop_beside(mut b: Blast) { if b.beside.asked > 0 { b.beside = Beside {}; b.jobs.push(.Files(.Rest)) } }
+
+/// Takes in what the finder found for the main search. False when the question was not the main search's.
+pub fn Blast.take_beside(mut b: Blast, turn: u64, lines: [Line]) -> bool {
+    if !b.on(.Search) || b.beside.asked != turn || turn != b.state.turn { return false }
+    let all = [l.clone() for l in lines if l.row.kind == .File && !b.files.has_gone(l.row.key)]
+    all.truncate(b.settings.files_among)
+    b.beside = Beside { turn, lines: move all, asked: turn }
+    b.catch_up()
+    true
+}
+
+/// A file went to the Trash, or came back from there, while its row shows in the main list.
+pub fn Blast.renew_beside(mut b: Blast) {
+    if !b.on(.Search) { return }
+    b.beside.lines = [l.clone() for l in b.beside.lines if !b.files.has_gone(l.row.key)]
+    b.answer_again()
+}
+
+// ---- in Settings
+
+/// The kinds that many people care about. The rest are behind More.
+pub fn Blast.kinds_group(b: Blast) -> blast.mac.settings.Group {
+    group("Find", [
+        b.flag("search", "apps", "Apps", "")
+        b.flag("search", "settings", "System Settings pages", "")
+        b.flag("search", "commands", "Commands", "")
+        b.flag("search", "links", "Quicklinks and scripts", "")
+        b.choice("search", "files", "Files", "Tab goes on in file search, whatever this says.", false)
+    ])
+}
+
+pub fn Blast.more_kinds(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let (order, all): (Vec<blast.mac.settings.Row>, Vec<blast.core.Kind>) = ([], b.settings.whole_order())
+    for i in 0..all.len() {
+        let at = RANKED.find_index({ r => r.1 == all[i] }) ?? 0
+        order.push(row_of(RANKED[at].2, "", movers("order", RANKED[at].0, RANKED[at].2, i, all.len())))
+    }
+    [
+        group("Find these too", [
+            b.flag("search", "answers", "Answers to sums, units and dates", "")
+            b.flag("search", "tabs", "Tabs open in Ardia", "")
+            b.flag("search", "menus", "Menus of the app in front", "")
+            b.flag("search", "snippets", "Snippets", "")
+            b.flag("search", "plugins", "Commands of plugins", "")
+        ])
+        tight("When two fit equally well, the upper one is first", move order)
+    ]
+}

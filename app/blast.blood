@@ -100,6 +100,7 @@ pub struct Blast {
     priv browsing: bool = false
     priv peek: Peek
     priv binned: Option<Bin> = .None
+    pub beside: Beside = Beside {}
     pub files: Files
     pub clips: Clips
     pub procs: Procs
@@ -295,7 +296,7 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(.Front { opening })
     // The person may have allowed it since.
     if b.permits.allowed.expand && !b.listens() { b.jobs.push(.Settings(.Facts)) }
-    b.jobs.push(.Tabs(.List { turn: opening }))
+    if b.settings.find_tabs { b.jobs.push(.Tabs(.List { turn: opening })) }
     // Someone may have changed one in an editor.
     b.jobs.push(.Snippets(.Read))
     b.open_extras()
@@ -319,6 +320,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.close_forms()
     b.close_extras()
     b.notes = .None
+    b.drop_beside()
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
     b.visit(.Search)
@@ -460,23 +462,25 @@ priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move 
 }
 
 /// What search knows of the row with `key`. One without a title is left out of it, and keeps its place.
-pub fn Blast.entry(b: Blast, key: str, title: str, words: str, wanted: bool) -> blast.find.Entry {
-    if !wanted || b.settings.hides(key) { return blast.find.Entry { key: key.clone(), title: "", words: "" } }
+pub fn Blast.entry(b: Blast, key: str, title: str, words: str) -> blast.find.Entry {
+    if b.settings.hides(key) { return blast.find.Entry { key: key.clone(), title: "", words: "" } }
     let (name, more) = b.settings.named(key, title, words)
     blast.find.Entry { title: name, words: more, alias: b.settings.alias_of(key), key: key.clone() }
 }
 
 pub fn Blast.put_apps(mut b: Blast) {
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.apps.len())
-    for a in b.apps { entries.push(b.entry(blast.core.key_of(.App, a.key), a.name, std.text.join(a.others, " "), b.settings.find_apps)) }
+    let entries: Vec<blast.find.Entry> = []
+    if b.settings.find_apps { for a in b.apps { entries.push(b.entry(blast.core.key_of(.App, a.key), a.name, std.text.join(a.others, " "))) } }
     b.find.put(.App, move entries)
 }
 
 pub fn Blast.put_panes(mut b: Blast) {
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.panes.len())
-    for p in b.panes {
-        let e = b.entry(blast.core.key_of(.Pane, p.key), p.name, p.words, b.settings.find_panes)
-        entries.push(blast.find.Entry { within: if e.title.is_empty() { "" } else { p.within.clone() }, ..e })
+    let entries: Vec<blast.find.Entry> = []
+    if b.settings.find_panes {
+        for p in b.panes {
+            let e = b.entry(blast.core.key_of(.Pane, p.key), p.name, p.words)
+            entries.push(blast.find.Entry { within: if e.title.is_empty() { "" } else { p.within.clone() }, ..e })
+        }
     }
     b.find.put(.Pane, move entries)
 }
@@ -484,11 +488,11 @@ pub fn Blast.put_panes(mut b: Blast) {
 /// Every command that has a row, and those that ask for something blast does not have yet.
 pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
-    if b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
+    if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.commands.len())
-    for c in b.commands { entries.push(b.entry(blast.core.key_of(.Command, c.id), c.title, c.words, b.settings.find_commands)) }
+    let entries: Vec<blast.find.Entry> = []
+    if b.settings.find_commands { for c in b.commands { entries.push(b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)) } }
     b.find.put(.Command, move entries)
 }
 
@@ -536,8 +540,8 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
     }
 }
 
-priv fn Blast.put_tabs(mut b: Blast, move tabs: Vec<blast.mac.browser.Tab>) {
-    b.tabs = move tabs
+pub fn Blast.put_tabs(mut b: Blast, move tabs: Vec<blast.mac.browser.Tab>) {
+    b.tabs = if b.settings.find_tabs { tabs } else { [] }
     let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.tabs.len())
     for t in b.tabs { entries.push(blast.find.Entry { key: t.at.key(), title: t.row().title, words: plain_address(t.address) }) }
     b.find.put(.Tab, move entries, .Private)
