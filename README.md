@@ -92,7 +92,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 
 While you type, the keys that edit text are the text's, as in every app. Go to a row with an arrow or a click, and they are the row's. The other mouse button opens the actions of a row, and files and copied pictures can be dragged out of theirs.
 
-These are the defaults. You can change the hotkeys and the keys of actions in Settings, and give a hotkey to anything else that blast finds.
+These are the defaults. You can change the hotkeys and the keys of actions in Settings. To give a hotkey to anything else that blast finds, press <kbd>⌘</kbd> <kbd>K</kbd> on its row and choose **Set a Hotkey…**. blast says at once if something has those keys already. **Set an Alias…** gives it a short word of yours, and **Hide From Search** leaves it out.
 
 ## Speed
 
@@ -130,11 +130,13 @@ scripts/bundle --install
 open /Applications/Blast.app
 ```
 
-Run `scripts/bundle --install` again for a newer version. A blast that is running starts the new one by itself, as soon as its window is closed and nothing in it is unsaved.
+Run `scripts/bundle --install` again for a newer version. A blast that is running starts the new one by itself, as soon as its window is closed and nothing in it is unsaved. Without a certificate, macOS then forgets that blast may use Accessibility, though its list still shows it as allowed. blast says so when that happens: take it off the list with the minus button, and add it again.
 
 `scripts/bundle --dmg` packs it into `build/Blast-0.1.0.dmg` as well. It runs on Macs with Apple silicon. blast is not signed with a certificate from Apple yet, so on a Mac that downloads it, macOS stops it the first time: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 
-Then open **Settings › Permissions**. Each permission is optional, and blast tells you what is missing without it.
+The first time, three rows help you to begin: the keys that open blast, opening at login, and the permission to move windows and paste. Press <kbd>Esc</kbd> to skip them, and they never come back.
+
+All permissions are in **Settings › Permissions**. Each one is optional, and blast tells you what is missing without it.
 
 | Permission | What it is for |
 | --- | --- |
@@ -161,7 +163,7 @@ Everything has a good default, and most of it can change:
 - **What it does:** what Return does with each kind of result, the keys of every action, what shows when blast opens, what search finds, and what comes when it finds nothing.
 - **What asks first:** questions whose answer blast can take back can go. What cannot be undone always asks.
 
-Pin what you need every day with <kbd>⌘</kbd> <kbd>P</kbd>. <kbd>⌘</kbd> <kbd>,</kbd> opens Settings from anywhere in blast.
+Pin what you need every day with <kbd>⌘</kbd> <kbd>P</kbd>. <kbd>⌘</kbd> <kbd>,</kbd> opens Settings from anywhere in blast, and <kbd>⌘</kbd> <kbd>F</kbd> finds a setting there by any word. blast's own search finds them too: type `row height` or `clipboard days`.
 
 <details>
 <summary><b>See the Appearance settings</b></summary>

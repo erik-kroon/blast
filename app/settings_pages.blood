@@ -52,27 +52,47 @@ pub fn Blast.settings_view(b: Blast, dark: bool) -> blast.mac.settings.View {
         tabs.push(blast.mac.settings.Tab { name: p.name(), lines, solid, color, dot: p == .Permissions && b.needs_permission() })
     }
     tabs.push(blast.mac.settings.Tab { name: "Edit as text", lines: "M9 7l-5 5 5 5M15 7l5 5-5 5", color: 0x5b6b78 })
-    let page = b.room.page
-    let (lead, groups): (str, Vec<blast.mac.settings.Group>) = match page {
-        .General => ("", b.general_settings())
-        .Appearance => ("", if b.is_making() { b.maker_settings() } else { b.appearance_settings(mode) })
-        .Hotkeys => ("Any command, app, script or snippet can have one.", b.hotkeys_settings())
-        .Search => ("", b.search_settings())
-        .Files => ("Press Tab in search to look for files by name.", b.files_settings())
-        .Clipboard => ("", b.clipboard_settings())
-        .Inbox => ("Things you come across and want to come back to.", b.inbox_settings())
-        .Windows => ("", b.windows_settings())
-        .Snippets => ("", b.snippets_settings())
-        .Extensions => ("", b.extensions_settings())
-        .Permissions => ("blast works without these. Each one turns on the features listed under it.", b.permissions_settings())
-    }
+    let (page, finds) = (b.room.page, !b.room.wanted().is_empty())
+    let (lead, groups): (str, Vec<blast.mac.settings.Group>) = if finds { ("", b.found_settings()) } else { (page.lead(), if page == .Appearance && b.is_making() { b.maker_settings() } else { b.page_groups(page, mode, false) }) }
     // What was just done is answered under its row.
     if b.room.say is .Some(s) && !s.under.is_empty() {
         for g in mut groups { for i in 0..g.rows.len() { if has_control(g.rows[i], s.under) { g.rows[i].say = .Some(s.says.clone()) } } }
     }
-    let v = blast.mac.settings.View { dark: theme.mode == .Dark, theme: b.settings.room_look.of(theme), tabs: move tabs, at: PAGES.find_index({ p => p == page }) ?? 0, title: page.name(), lead, groups: move groups, recording: b.room.recording.clone() }
-    b.dress_maker(mut v)
+    let v = blast.mac.settings.View { dark: theme.mode == .Dark, theme: b.settings.room_look.of(theme), tabs: move tabs, at: if finds { NO_PAGE } else { PAGES.find_index({ p => p == page }) ?? 0 }, title: if finds { "Results" } else { page.name() }, lead, groups: move groups, recording: b.room.recording.clone(), find: b.room.find.clone(), seek: b.room.seek.clone(), seek_times: b.room.seek_times }
+    if !finds { b.dress_maker(mut v) }
     v
+}
+
+/// The page that is open while what was found shows.
+priv const NO_PAGE: u64 = 1000
+
+/// A sentence under the name of a page.
+priv fn SettingsPage.lead(p: SettingsPage) -> str {
+    match p {
+        .Hotkeys => "Any command, app, script or snippet can have one."
+        .Files => "Press Tab in search to look for files by name."
+        .Permissions => "blast works without these. Each one turns on the features listed under it."
+        .Inbox => "Things you come across and want to come back to."
+        .General | .Appearance | .Search | .Clipboard | .Windows | .Snippets | .Extensions => ""
+    }
+}
+
+/// The rows of a page. `mode` is what blast is drawn in now. With `all` nothing is folded away, and the hotkeys of single
+/// things are left out: there are as many as there are apps.
+pub fn Blast.page_groups(b: Blast, p: SettingsPage, mode: blast.mac.panel.Mode, all: bool) -> Vec<blast.mac.settings.Group> {
+    match p {
+        .General => b.general_settings(all)
+        .Appearance => b.appearance_settings(mode)
+        .Hotkeys => b.hotkeys_settings(all)
+        .Search => b.search_settings(all)
+        .Files => b.files_settings()
+        .Clipboard => b.clipboard_settings()
+        .Inbox => b.inbox_settings()
+        .Windows => b.windows_settings()
+        .Snippets => b.snippets_settings()
+        .Extensions => b.extensions_settings()
+        .Permissions => b.permissions_settings()
+    }
 }
 
 priv fn has_control(r: blast.mac.settings.Row, id: str) -> bool { r.controls.any({ c => c.id() == id }) }
@@ -156,7 +176,7 @@ pub fn spaced_keys(keys: str) -> str {
 }
 
 /// A row with a hotkey to record. What blast could not bind is said under it for as long as that is so.
-priv fn Blast.keys_row(b: Blast, key: str, title: str, detail: str, clear: bool) -> blast.mac.settings.Row {
+pub fn Blast.keys_row(b: Blast, key: str, title: str, detail: str, clear: bool) -> blast.mac.settings.Row {
     let keys = b.settings.keys_of(key)
     let controls: Vec<blast.mac.settings.Control> = []
     if clear && !keys.is_empty() && key != OPEN { controls.push(quiet("clear:$key", "Clear", "Clear the hotkey of $title")) }
@@ -190,13 +210,13 @@ priv fn Blast.form_or(b: Blast, kind: FormKind, move row: blast.mac.settings.Row
 // ---- pages
 
 /// `groups`, and at their end what few people change, once they ask for it.
-priv fn Blast.with_more(b: Blast, move groups: Vec<blast.mac.settings.Group>, move more: Vec<blast.mac.settings.Group>) -> Vec<blast.mac.settings.Group> {
-    if b.room.more { groups.append_move(move more) }
+priv fn Blast.with_more(b: Blast, all: bool, move groups: Vec<blast.mac.settings.Group>, move more: Vec<blast.mac.settings.Group>) -> Vec<blast.mac.settings.Group> {
+    if b.room.more || all { groups.append_move(move more) }
     groups.push(group("", [adds(if b.room.more { "" } else { "More" }, press("more", if b.room.more { "Show Less" } else { "Show…" }))]))
     groups
 }
 
-priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+priv fn Blast.general_settings(b: Blast, all: bool) -> Vec<blast.mac.settings.Group> {
     let login = b.room.facts.login
     let detail: str = if login is .NeedsPerson | .NeedsApp { "${login.says()}." } else { "" }
     let more = b.opening_order()
@@ -204,7 +224,7 @@ priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     more.push(b.measures_group())
     more.push(group("Processes and ports", [b.choice(.Busiest, "In the list", "", true)]))
     more.push(b.asks_group())
-    b.with_more([
+    b.with_more(all, [
         group("", [row_of("", "", [.About { icon: b.settings.icon.id(), name: "blast", says: "Version $VERSION" }])])
         group("", [
             b.keys_row(OPEN, "Open blast", "Click, then press the keys you want.", false)
@@ -221,7 +241,9 @@ priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
 /// The most rows of the hotkeys page. Whoever looks for one of a thousand apps types its name.
 priv const MOST_HOTKEYS: u64 = 120
 
-priv fn Blast.hotkeys_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+priv fn Blast.hotkeys_settings(b: Blast, all: bool) -> Vec<blast.mac.settings.Group> {
+    let more: Vec<blast.mac.settings.Group> = [b.resting_group(), tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])]
+    if all { return more }
     let wanted = blast.find.Sought.new(b.room.filter)
     let (first, rest): (Vec<blast.mac.settings.Row>, Vec<blast.mac.settings.Row>) = ([], [])
     let shelved: Vec<(Shelf, blast.mac.settings.Row)> = []
@@ -247,7 +269,7 @@ priv fn Blast.hotkeys_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         let open = !wanted.is_empty() || b.room.shelves.contains(shelf)
         out.push(tight(title, if open { rows } else { [adds("${rows.len()} without a hotkey", press("shelf:$id", "Show…"))] }))
     }
-    b.with_more(move out, [b.resting_group(), tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])])
+    b.with_more(false, move out, move more)
 }
 
 /// Everything that can have a hotkey or an alias, by key and title: the commands, and with `all` the apps and
@@ -265,13 +287,13 @@ pub fn Blast.nameable(b: Blast, all: bool) -> Vec<(str, str)> {
     out
 }
 
-priv fn Blast.search_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+priv fn Blast.search_settings(b: Blast, all: bool) -> Vec<blast.mac.settings.Group> {
     let aliases: Vec<blast.mac.settings.Row> = []
     for a in b.settings.aliases { aliases.push(row_of(b.line_for(a.key).row.title, "", [quiet("alias-drop:${a.key}", "Remove", "Remove the alias ${a.typed}"), .Chip(a.typed.clone())])) }
     aliases.append_move(b.form_or(.Alias, adds("Add an alias", press("form:Alias", "Add…"))))
     let more = b.more_kinds()
     more.push(group("What Return does with", [b.return_row(r.kind, r.title) for r in returns() if !(r.kind is .Clip | .File | .Snippet)]))
-    b.with_more([
+    let groups: Vec<blast.mac.settings.Group> = [
         b.kinds_group()
         b.nothing_group()
         group("What comes first", [
@@ -280,7 +302,9 @@ priv fn Blast.search_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
             row_of("Forget everything learned", "", [press("forget", "Forget…")])
         ])
         tight("Aliases", move aliases)
-    ], more)
+    ]
+    groups.append_move(b.hidden_groups())
+    b.with_more(all, move groups, more)
 }
 
 /// A folder as a person calls it.
@@ -462,8 +486,10 @@ priv fn Blast.permissions_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         .Asks => [.State { text: "Asks each time", good: false }, press("open:Pasteboard", "Open System Settings")]
         .NotAsked => [.State { text: "Not asked yet", good: false }, press("open:Pasteboard", "Open System Settings")]
     }
+    let windows = row_of("Accessibility", "Moving windows, pasting for you, searching menus, reading selected text.", given(f.accessibility, "open:Accessibility"))
+    if b.was_forgotten() { windows.say = .Some(blast.mac.settings.Say { text: "macOS still lists the blast from before the update. Take that off the list with −, then add blast again." }) }
     [group("", [
-        row_of("Accessibility", "Moving windows, pasting for you, searching menus, reading selected text.", given(f.accessibility, "open:Accessibility"))
+        windows
         row_of("Full Disk Access", "Finding every file, and removing all of an app’s leftovers.", given(f.full_disk, "open:AllFiles"))
         row_of("Clipboard", "Keeping a history of what you copy. Choose “Always Allow”, or macOS asks each time.", move clipboard)
         row_of("Automation for Ardia", "Finding, showing and closing the tabs you have open.", move tabs)

@@ -92,17 +92,33 @@ pub fn Blast.is_making(b: Blast) -> bool { b.room.maker.now is .Some(_) && b.roo
 /// Gives the keyboard to the control `id`, once.
 priv fn Blast.hand_keyboard(mut b: Blast, id: str) { b.room.maker.focus = id.clone(); b.room.maker.focus_times += 1 }
 
+/// A theme before anyone has changed it: `of` as it is, or a new one from what is in use on `side`.
+priv fn Blast.first_draft(b: Blast, of: Option<MadeHere>, side: str) -> Draft {
+    match of {
+        .Some(m) => Draft { of: m.name.clone(), name: m.name.clone(), named: true, three: m.three, codes: m.three.codes(), both: m.files.len() > 1 && !m.other_by_hand }
+        .None => { let three = if side == "light" { b.three_in(b.settings.light, .Light) } else { b.three_in(b.settings.dark, .Dark) }; Draft { name: b.free_name("mine"), three, codes: three.codes() } }
+    }
+}
+
+/// Whether there is a theme, or a new name for one, that the person has changed and not saved. One that was only looked
+/// at is none.
+pub fn Blast.has_unsaved_theme(b: Blast) -> bool {
+    if b.room.maker.renaming is .Some((side, name)) && name != (if side == "light" { b.settings.light } else { b.settings.dark }) { return true }
+    let all = b.room.maker.kept.clone()
+    if b.room.maker.now is .Some(d) { all.push(d.clone()) }
+    all.any({ d =>
+        let of: Option<MadeHere> = if d.of.is_empty() { .None } else { b.config.made_here(d.of) }
+        // A new one began at either side, and nobody chose the name that it was given.
+        !["dark", "light"].any({ side => let first = b.first_draft(of, side); d.codes == first.codes && d.both == first.both && (d.name == first.name || !d.named) })
+    })
+}
+
 /// Opens the maker from the cards of `side`, for a new theme or to change `of`. What was left there is there again.
 priv fn Blast.open_maker(mut b: Blast, side: str, of: Option<MadeHere>) {
     let target: str = match of { .Some(m) => m.name.clone(), .None => "" }
     b.room.maker.side = side.clone()
     b.room.maker.renaming = .None
-    let at = b.room.maker.kept.find_index({ d => d.of == target })
-    let draft: Draft = match (at, of) {
-        (.Some(i), _) => b.room.maker.kept[i].clone()
-        (.None, .Some(m)) => Draft { of: target, name: m.name.clone(), named: true, three: m.three, codes: m.three.codes(), both: m.files.len() > 1 && !m.other_by_hand }
-        (.None, .None) => { let three = b.three_in(if side == "light" { b.settings.light } else { b.settings.dark }, b.maker_mode()); Draft { name: b.free_name("mine"), three, codes: three.codes() } }
-    }
+    let draft: Draft = match b.room.maker.kept.find_index({ d => d.of == target }) { .Some(i) => b.room.maker.kept[i].clone(), .None => b.first_draft(of, side) }
     if of is .Some(m) { draft.flipped = m.flipped }
     draft.trouble = ""
     b.room.maker.now = .Some(move draft)

@@ -11,11 +11,13 @@ pub fn Window.focused_id(w: Window) -> str needs { Native } {
     let .Some(now) = Ui.focused(w.window) else { return "" }
     for t in w.tabs { if t.part.ref == now { return t.part.id.clone() } }
     let inner = Ui.is_view(now, Run.selector(c"isDescendantOf:")) != 0
+    if w.finder is .Some(b) { for p in b.parts { if p.ref == now || inner && Ui.inside(now, p.ref) != 0 { return p.id.clone() } } }
     for b in w.built { for p in b.parts { if p.ref == now || inner && Ui.inside(now, p.ref) != 0 { return p.id.clone() } } }
     ""
 }
 
 pub fn Window.part(w: Window, id: str) -> Option<blast.mac.base.Ref> {
+    if id == FIND && w.finder is .Some(b) { for p in b.parts { return .Some(p.ref) } }
     for b in w.built { for p in b.parts { if p.id == id { return .Some(p.ref) } } }
     .None
 }
@@ -42,16 +44,22 @@ fn Window.mark_focus(mut w: Window) needs { Native } {
     let shown = false
     if !w.native && !now.is_empty() && (place_in(now) is .None || w.is_chip(now)) {
         for t in w.tabs { if t.part.id == now && w.by_key { w.ring_around(w.side, t.part); shown = true } }
-        for b in w.built {
-            for p in b.parts {
-                if p.id != now { continue }
-                let editor: Option<blast.mac.base.Ref> = if Ui.is_a(p.ref, Ui.c_text()) != 0 { Ui.editor(p.ref) } else { .None }
-                if editor is .Some(e) { w.dress_editor(e) }
-                if editor is .Some(_) || w.by_key { w.ring_around(b.box, p); shown = true }
-            }
-        }
+        if w.finder is .Some(b) { if w.ring_in(b, now) { shown = true } }
+        for b in w.built { if w.ring_in(b, now) { shown = true } }
     }
     if !shown { Ui.remove(w.ring) }
+}
+
+/// The same for the controls of one group.
+priv fn Window.ring_in(w: Window, b: Built, now: str) -> bool needs { Native } {
+    let shown = false
+    for p in b.parts {
+        if p.id != now { continue }
+        let editor: Option<blast.mac.base.Ref> = if Ui.is_a(p.ref, Ui.c_text()) != 0 { Ui.editor(p.ref) } else { .None }
+        if editor is .Some(e) { w.dress_editor(e) }
+        if editor is .Some(_) || w.by_key { w.ring_around(b.box, p); shown = true }
+    }
+    shown
 }
 
 priv fn Window.ring_around(w: Window, holder: blast.mac.base.Ref, p: Part) needs { Native } {
@@ -156,16 +164,17 @@ fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> bo
         return w.takes_pointer(kind, Ui.place(e), std.perf.now_ns())
     }
     if kind != KEY_DOWN { return false }
-    // Tab has to know every control there is.
-    w.go_on(.None)
-    w.by_key = true
     let (code, mods) = (Ui.key_code(e).to_u32(), Ui.mods(e))
+    // Tab and the arrows have to know every control there is. A letter in the search does not, and its answer replaces them.
+    if w.focused_id() != FIND || code is 36 | 48 | 76 | DOWN { w.go_on(.None) }
+    w.by_key = true
     if !w.recording.is_empty() {
         // Escape alone.
         if code == 53 && mods & (COMMAND | OPTION | CONTROL) == 0 { out.push(.Gave(w.recording.clone())); return true }
         out.push(.Recorded { id: w.recording.clone(), code, control: mods & CONTROL != 0, option: mods & OPTION != 0, shift: mods & SHIFT != 0, command: mods & COMMAND != 0 })
         return true
     }
+    if w.takes_for_search(e, code, mods, mut out) { return true }
     if mods & (COMMAND | OPTION | CONTROL) == 0 && w.takes_for_page(code, mut out) { return true }
     if mods & (COMMAND | OPTION | CONTROL) == 0 && (w.takes_for_card(code, mut out) || w.takes_arrow(code) || w.takes_space(code)) { return true }
     // ⌘1 to ⌘9 are the pages, and the arrows go through them.
@@ -183,6 +192,32 @@ fn Window.takes(mut w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> bo
 
 /// Whether `e` is about this window, and not about the color panel. One that a test makes can be about none.
 fn Window.is_here(w: Window, e: blast.mac.base.Ref) -> bool needs { Native } { match Ui.window_of(e) { .Some(o) => o == w.window, .None => true } }
+
+/// What the box over the pages has keys for: ⌘F goes there from anywhere, ↓ and Return go on to what was found, and Escape
+/// clears it and then goes back to the page.
+priv fn Window.takes_for_search(mut w: Window, e: blast.mac.base.Ref, code: u32, mods: u64, mut out: Vec<Input>) -> bool needs { Native } {
+    let .Some(ref) = w.part(FIND) else { return false }
+    let held = mods & (COMMAND | OPTION | CONTROL | SHIFT)
+    let here = w.focused_id() == FIND
+    if held == COMMAND && blast.mac.panel.key_called(code.to_u16(), blast.mac.base.text_of(Ui.letters(e)) ?? "", "", false).lower() == "f" { w.start_at(FIND); return true }
+    if held != 0 { return false }
+    let empty = (blast.mac.base.text_of(Ui.text(ref)) ?? "").is_empty()
+    if code == 53 {
+        // An input method has its own use for it.
+        if here && Ui.editor(ref) is .Some(editor) && Ui.composes(editor) != 0 { return false }
+        if empty {
+            if here { let _ = Ui.focus(w.window, .Some(w.tabs[w.open_tab()].part.ref)) }
+            return here
+        }
+        w.hopes.retain { h => h.id != FIND }
+        Ui.set_text(ref, ns(""))
+        out.push(.Typed { id: FIND, text: "" })
+        return true
+    }
+    if !here || empty || !(code is DOWN | 36 | 76) { return false }
+    for b in w.built { for p in b.parts { let first = p.id.clone(); w.focus_on(first); return true } }
+    true
+}
 
 /// Return and Escape on a page that has a use for them. Return on a button is that button, and on a card it picks.
 priv fn Window.takes_for_page(w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
@@ -208,6 +243,19 @@ fn Window.start_at(mut w: Window, id: str) needs { Native } {
     if Ui.is_a(ref, Ui.c_text()) != 0 && Ui.editor(ref) is .Some(e) { Ui.select_all(e, .None) }
     let _ = Ui.reveal(ref, Ui.bounds(ref))
 }
+
+/// Brings the control `id` into sight with its row, gives it the keyboard, and shows that it has it.
+fn Window.point_out(mut w: Window, id: str) needs { Native } {
+    w.go_on(.None)
+    // Of a group of cards it is the one that is chosen.
+    let own: str = if w.part(id) is .None { match w.control(id) { .Some(.Cards { at, .. }) => "$id#$at", _ => id.clone() } } else { id.clone() }
+    w.by_key = true
+    w.focus_on(own)
+    if w.part(own) is .Some(ref) { let at = Ui.bounds(ref); let _ = Ui.reveal(ref, rect(at.x, at.y - ROUND_IT, at.w, at.h + ROUND_IT * 2.0)) }
+}
+
+/// How much of what is around a control shows with it.
+priv const ROUND_IT: f64 = 70.0
 
 /// Where 1 to 9 sit, and the arrows.
 priv const NUMBERS: [u32; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
@@ -269,6 +317,7 @@ fn Window.act(w: Window, ref: blast.mac.base.Ref) needs { Native } { let _ = Ui.
 
 /// The control called `id` as the page has it.
 priv fn Window.control(w: Window, id: str) -> Option<Control> {
+    if id == FIND { return .Some(find_box("")) }
     for b in w.built { if control_in(b.group, id) is .Some(c) { return .Some(c) } }
     .None
 }
@@ -307,6 +356,7 @@ priv fn Window.takes_pointer(mut w: Window, kind: u64, at: blast.mac.base.Point,
 /// A field begins where its box does.
 priv fn Window.focus_field_at(mut w: Window, under: blast.mac.base.Ref) -> bool needs { Native } {
     let id = ""
+    if w.finder is .Some(b) { for u in b.unders { if u.0 == under { id = u.1.clone() } } }
     for b in w.built { for u in b.unders { if u.0 == under { id = u.1.clone() } } }
     if id.is_empty() { return false }
     w.focus_on(id)
@@ -378,10 +428,12 @@ fn Window.key_box_at(w: Window, at: blast.mac.base.Point) -> str needs { Native 
 priv fn Window.input_of(mut w: Window, note: (u64, i64)) -> Option<Input> needs { Native } {
     let (what, tag) = note
     if what == CLOSED { return .Some(.Closed) }
+    if what == FRONT { return .Some(.Front) }
     if what == NEEDS { w.serve(needs_now()); return .None }
     if what == DYED { return dyed_now(w.hand, Ui.color_panel(Ui.c_color_panel())) }
     for i in 0..w.tabs.len() { if w.tabs[i].part.tag == tag { return .Some(.Tab(i)) } }
     let found: Option<(str, blast.mac.base.Ref)> = .None
+    if w.finder is .Some(b) { for p in b.parts { if p.tag == tag { found = .Some((p.id.clone(), p.ref)) } } }
     for b in w.built { for p in b.parts { if p.tag == tag { found = .Some((p.id.clone(), p.ref)) } } }
     let .Some((id, ref)) = found else { return .None }
     if place_in(id) is .Some((cards, at)) { return .Some(.Chosen { id: cards, at }) }

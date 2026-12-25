@@ -1,0 +1,194 @@
+/// Finds a setting by a word, whatever page it is on. The pages are the one list of them: each row there is found by its
+/// title, its explanation, the heading and the page over it, and the other words of its definition. So a new setting is
+/// found without anyone thinking of it.
+///
+/// Two places ask: the search box of the settings window, for every row there is, and blast's own search, for the
+/// settings alone.
+namespace blast
+
+/// A row of a page, and where it stands.
+pub struct Placed { pub page: SettingsPage, pub heading: str, pub tight: bool, pub row: blast.mac.settings.Row, pub id: str }
+
+/// The box over the pages.
+pub const FIND: str = blast.mac.settings.FIND
+
+/// Other words for what no definition tells of, by the control.
+priv const OTHER_WORDS: [(str, str); 9] = [
+    ("login", "startup start launch boot automatically autostart")
+    ("keys:$OPEN", "shortcut hotkey keyboard spotlight raycast")
+    ("expand", "text expansion snippets shortcuts autocomplete")
+    ("allow-clipboard", "shell cli agent script privacy")
+    ("clips", "delete remove erase privacy")
+    ("forget", "reset history delete erase privacy")
+    ("index", "update refresh missing files spotlight")
+    ("open:Accessibility", "allow permission privacy")
+    ("open:AllFiles", "allow permission privacy")
+]
+
+/// The control that changes a setting, where that has not the name of the setting: a list grows by a button, and a hotkey
+/// is recorded.
+pub fn Setting.control(s: Setting) -> str {
+    match s {
+        .Folders => "folder-add"
+        .Skip => "form:Skip"
+        .ClipNever => "never-add"
+        .NotesFolder => "notes-add"
+        .NotIn => "rest-add"
+        .Shows => "part:${PARTS[0].0}"
+        .Order => "down:order:${RANKED[0].0}"
+        .Key(i) => "keys:$ACT${ACTIONS[i].0}"
+        _ => s.definition().control()
+    }
+}
+
+/// Whether the control only leads to others, or belongs to a form.
+priv fn leads_on(id: str) -> bool { id is "more" | "filter" | "form:ok" | "form:no" || id.starts_with("shelf:") || id.starts_with("field:") }
+
+/// The control that a row is about. A button that takes something away stands before it.
+priv fn main_control(r: blast.mac.settings.Row) -> str {
+    let out = ""
+    for c in r.controls { let id = c.id(); if !id.is_empty() { out = id } }
+    out
+}
+
+/// Every row of every page, what is folded away too. The hotkeys of single things are not among them: `things_called` has
+/// those.
+pub fn Blast.placed_rows(b: Blast) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    for page in PAGES {
+        for g in move b.page_groups(page, if b.config.dark { .Dark } else { .Light }, true) {
+            let (heading, tight) = (g.title.clone(), g.tight)
+            for row in move g.rows {
+                let id = main_control(row)
+                if !id.is_empty() && !leads_on(id) { out.push(Placed { page, heading: heading.clone(), tight, row: move row, id }) }
+            }
+        }
+    }
+    out
+}
+
+/// Words that say nothing of which setting is meant. Everything here is a setting of blast.
+priv const EMPTY_WORDS: [str; 16] = ["a", "an", "the", "of", "in", "for", "to", "my", "is", "i", "do", "how", "blast", "blast's", "setting", "settings"]
+
+/// `query` with only the words that count. Nothing when none do.
+priv fn words_that_count(query: str) -> str { std.text.join([w.clone() for w in query.lower().split(" ") if !w.is_empty() && !EMPTY_WORDS.any({ e => e == w.replace("’", "'") })], " ") }
+
+/// The least a match is worth: a whole word or the start of one for each word that was typed, in any order.
+priv const GOOD: u32 = 27
+
+priv fn is_good(score: u32) -> bool { blast.find.is_named(score) || score / blast.find.STEP % 32 >= GOOD }
+
+/// What people call each setting besides, and what it does, by its control.
+priv fn told_words() -> Map<str, (str, str)> {
+    let told: Map<str, (str, str)> = []
+    for s in every_setting() { let d = s.definition(); told.insert(s.control(), ("${d.table} ${d.name.replace("_", " ")} ${d.words}", d.says.clone())) }
+    for (id, words) in OTHER_WORDS { told.insert(id.clone(), (words.clone(), "")) }
+    told
+}
+
+/// An index of `rows`, in their order. `all` says that explanations count too.
+priv fn index_of(rows: [Placed], told: Map<str, (str, str)>, all: bool) -> blast.find.Index {
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(rows.len())
+    for p in rows {
+        let (words, says): (str, str) = match told.get_view(p.id) { .Some(t) => (t.0.clone(), t.1.clone()), .None => ("", "") }
+        // Only the start of a long text is looked at, so what tells most comes first.
+        entries.push(blast.find.Entry { key: p.id.clone(), title: if p.row.title.is_empty() { p.heading.clone() } else { p.row.title.clone() }, words: "${p.page.name()} ${p.heading} $words ${if all { "${p.row.detail} $says" } else { "" }}" })
+    }
+    let out = blast.find.Index.new()
+    out.put(.Choice, move entries, .Private)
+    out
+}
+
+// ---- in the settings window
+
+/// The most rows that are shown, and how many of them are hotkeys of single things. Whoever sees so many types another
+/// letter.
+priv const MOST_ANSWERS: u64 = 24
+priv const MOST_THINGS: u64 = 8
+
+/// Words that say that a hotkey is wanted, and not whose.
+priv const HOTKEY_WORDS: [str; 6] = ["hotkey", "hotkeys", "shortcut", "shortcuts", "key", "keys"]
+
+/// Rows to record a hotkey for the commands, apps and pages that `wanted` names.
+priv fn Blast.things_called(b: Blast, wanted: str) -> Vec<blast.mac.settings.Row> {
+    let name = std.text.join([w.clone() for w in wanted.split(" ") if !HOTKEY_WORDS.any({ k => k == w })], " ")
+    if name.is_empty() { return [] }
+    let (all, x) = (b.nameable(true), blast.find.Index.new())
+    x.put(.Choice, [blast.find.Entry { key: t.0.clone(), title: t.1.clone() } for t in all], .Private)
+    [b.keys_row(all[h.at.to_u64()].0, all[h.at.to_u64()].1, "", true) for h in x.search(blast.find.Query.new(name), 0, MOST_THINGS) if is_good(h.score)]
+}
+
+/// What was typed into the box, without the space around it.
+pub fn Room.wanted(r: Room) -> str { r.find.trim() }
+
+/// The rows that answer what was typed, as the controls they are, under the names of their pages.
+pub fn Blast.found_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let .Some(known) = b.setting_rows else { return [] }
+    let (rows, wanted) = (b.placed_rows(), words_that_count(b.room.wanted()))
+    if wanted.is_empty() { wanted = b.room.wanted() }
+    let out: Vec<blast.mac.settings.Group> = []
+    for h in index_of(rows, known.told, true).search(blast.find.Query.new(wanted), 0, MOST_ANSWERS) {
+        if !is_good(h.score) { continue }
+        let p: view Placed = rows[h.at.to_u64()]
+        let title: str = if p.heading.is_empty() || p.row.title.is_empty() && p.heading == p.page.name() { p.page.name() } else { "${p.page.name()} › ${p.heading}" }
+        match out.find_index({ g => g.title == title }) { .Some(i) => out[i].rows.push(p.row.clone()), .None => out.push(blast.mac.settings.Group { title, rows: [p.row.clone()], tight: p.tight }) }
+    }
+    let things = b.things_called(wanted)
+    // A hotkey can be on a page of its own as well.
+    things.retain { r => !out.any({ g => g.rows.any({ o => main_control(o) == main_control(r) }) }) }
+    if !things.is_empty() { out.push(tight(SettingsPage.Hotkeys.name(), move things)) }
+    if out.is_empty() { out.push(group("", [blast.mac.settings.Row { title: "No setting is called “${b.room.wanted()}”", quiet: true }])) }
+    out
+}
+
+// ---- in blast's own search
+
+/// What the key of a setting's row begins with, after `cmd:`. The control follows.
+pub const ONE_SETTING: str = "setting."
+
+/// The settings as blast's own search has them: where each one is, and its row.
+pub struct SettingRows { priv index: blast.find.Index, priv rows: Vec<(SettingsPage, str, str)>, priv told: Map<str, (str, str)> }
+
+/// How many letters it takes, and how many show.
+priv const LEAST_LETTERS: u64 = 3
+priv const MOST_SETTINGS: u64 = 3
+
+/// Makes that list. What the person has added themselves is not in it, nor what search has rows for already, so it stays
+/// as it is for as long as blast runs.
+pub fn Blast.list_settings(mut b: Blast) {
+    let known: Set<str> = []
+    for s in every_setting() { if !(s is .Key(_)) { let _ = known.insert(s.control()) } }
+    for (id, _) in OTHER_WORDS { let _ = known.insert(id.clone()) }
+    for (word, _, _, _) in PARTS { let _ = known.insert("part:$word") }
+    let kept: Vec<Placed> = []
+    for p in move b.placed_rows() { if known.contains(p.id) { kept.push(move p) } }
+    let told = told_words()
+    b.setting_rows = .Some(SettingRows { index: index_of(kept, told, false), rows: [(p.page, p.id.clone(), if p.heading.is_empty() || p.row.title.is_empty() { if p.row.title.is_empty() { p.heading.clone() } else { p.row.title.clone() } } else { "${p.heading} › ${p.row.title}" }) for p in kept], told: move told })
+}
+
+/// Rows for the settings that `query` names, below all that has a name of its own.
+pub fn Blast.settings_for(b: Blast, query: str) -> Vec<Line> {
+    let .Some(all) = b.setting_rows else { return [] }
+    let wanted = words_that_count(query)
+    if wanted.len() < LEAST_LETTERS || !b.settings.find_commands { return [] }
+    [b.setting_line(all.rows[h.at.to_u64()]) for h in all.index.search(blast.find.Query.new(wanted), 0, MOST_SETTINGS) if is_good(h.score)]
+}
+
+priv fn Blast.setting_line(b: Blast, r: (SettingsPage, str, str)) -> Line {
+    Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, "$ONE_SETTING${r.1}"), title: r.2.clone(), detail: r.0.name(), side: "Settings" }, art: b.own_art(), learned: false, called: [(blast.core.Verb.Run, "Open")] }
+}
+
+/// Opens the settings window with the control `id` in sight and the keyboard on it.
+pub fn Blast.open_setting(mut b: Blast, id: str) {
+    let all = b.placed_rows()
+    let .Some(at) = all.find_index({ p => p.id == id }) else { b.open_settings(""); return }
+    let page = all[at].page
+    b.room.find = ""
+    b.room.form = .None
+    b.room.page = page
+    b.room.more = false
+    b.room.more = !b.page_groups(page, if b.config.dark { .Dark } else { .Light }, false).any({ g => g.rows.any({ r => main_control(r) == id }) })
+    b.room.seek = id.clone()
+    b.room.seek_times += 1
+    b.open_settings(page.name())
+}

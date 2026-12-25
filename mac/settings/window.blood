@@ -33,6 +33,8 @@ pub struct Window {
     priv painter: blast.mac.panel.Painter
     /// What is there on every page.
     priv worn: Vec<Worn> = []
+    /// The box over the pages, built like a group of one field.
+    priv finder: Option<Built> = .None
     priv tabs: Vec<Tabbed> = []
     priv heads: Vec<Worn> = []
     priv built: Vec<Built> = []
@@ -62,6 +64,7 @@ pub struct Window {
     priv elsewhere: bool = false
     /// How often blast has said who gets the keyboard.
     priv focus_times: u64 = 0
+    priv seek_times: u64 = 0
 }
 
 /// A group as it was built. `done` of its rows are there, and the ones below what can be seen come a moment later.
@@ -114,8 +117,9 @@ priv const SIDE: f64 = 172.0
 priv const EDGE: f64 = 20.0
 priv const PAGE: f64 = WIDE - SIDE - EDGE * 2.0
 priv const TAB: f64 = 30.0
-/// Where the first tab is: under the window's three buttons.
-priv const TABS_TOP: f64 = 40.0
+/// The box over the pages is under the window's three buttons, and the first page under that.
+priv const FIND_TOP: f64 = 38.0
+priv const TABS_TOP: f64 = FIND_TOP + 28.0 + 8.0
 priv const TAB_ROUND: f64 = 8.0
 
 priv fn rect(x: f64, y: f64, w: f64, h: f64) -> blast.mac.base.Rect { blast.mac.base.Rect { x, y, w, h } }
@@ -160,7 +164,7 @@ pub fn Window.open(stage: Stage) -> Window needs { Native } {
     Ui.clear_bar(window, 1)
     Ui.title_shown(window, 1)
     Ui.hears_moves(window, 1)
-    Ui.least(window, Size { w: WIDE, h: 360.0 })
+    Ui.least(window, Size { w: WIDE, h: TABS_TOP + 11.0 * TAB + 16.0 })
     Ui.most(window, Size { w: WIDE, h: 1400.0 })
     Run.delegate(window, hand)
     let flipped = own_class(Ui.c_view(), c"BlastSheet") { made => { let _ = Ui.class_yes(made, Run.selector(c"isFlipped"), Ui.yes_work(), c"B@:") } }
@@ -232,12 +236,23 @@ pub fn Window.show(w: Window) needs { Native } {
     Ui.front(w.window, .None)
 }
 
+/// Puts the window behind the one that the person works in, and leaves the keyboard there.
+pub fn Window.show_behind(w: Window) needs { Native } {
+    if w.stage == .Away { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if Ui.visible(w.window) == 0 { Ui.center(w.window) }
+    Ui.order_front(w.window, .None)
+}
+
 // ---- drawing a view
 
 pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let before = std.mem.take(mut w.view)
+    // Other results begin at the top, as another page does.
+    let asked = match before { .Some(b) => b.find != view.find, .None => false }
     let (restyled, turned, moved, led): (bool, bool, bool, bool) = match before {
         .Some(b) => ((b.theme is .None) != (view.theme is .None), b.dark != view.dark, b.at != view.at || b.title != view.title, b.lead != view.lead)
         .None => (true, true, true, true)
@@ -248,7 +263,9 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     w.recording = view.recording.clone()
     w.mind_colors(view)
     if turned { if Ui.appearance(Ui.c_appearance(), ns(if view.dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" })) is .Some(look) { Ui.wear(w.window, look) } }
-    if restyled || moved { w.clear() } else { w.go_on(.None) }
+    // The rows that nobody can see yet are not worth building for a page that is about to go.
+    if restyled || moved { w.clear() } else if !asked { w.go_on(.None) }
+    if restyled { w.build_finder() }
     w.set_tabs(view)
     let colors = colors_for(view, w.needs)
     let scale = Ui.pixels(w.window)
@@ -260,20 +277,24 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     w.due = std.perf.now_ns() + PICTURES_NS
     // As far down as can be seen now.
     let seen = Ui.seen(w.scroll)
-    let bottom = (if moved { 0.0 } else { seen.y }) + seen.h + 40.0
+    let bottom = (if moved || asked { 0.0 } else { seen.y }) + seen.h + 40.0
     let y: f64 = 60.0
     let kept = std.mem.take(mut w.built)
+    // What a letter finds comes from the top down. The next letter is on its way already, and `go_on` builds what is left.
+    let end: Option<u64> = if asked { .Some(std.perf.now_ns() + LETTER_NS) } else { .None }
     let at: u64 = 0
     for old in move kept {
-        if at < view.groups.len() && alike(old.group, view.groups[at]) { w.bring_up_to_date(mut old, view.groups[at]); y += old.tall; w.built.push(move old) } else {
-            old.remove()
-            if at < view.groups.len() { let made = w.build(view.groups[at], bottom - y); y += made.tall; w.built.push(move made) }
+        if at < view.groups.len() && (!asked || old.is_whole()) && alike(old.group, view.groups[at]) { w.bring_up_to_date(mut old, view.groups[at]); y += old.tall + BETWEEN; w.built.push(move old) } else {
+            w.take_away(move old)
+            if at < view.groups.len() { let made = w.build(view.groups[at], bottom - y, end); y += made.tall + BETWEEN; w.built.push(move made) }
         }
         at += 1
     }
-    for i in at..view.groups.len() { let made = w.build(view.groups[i], bottom - y); y += made.tall + 34.0; w.built.push(move made) }
+    for i in at..view.groups.len() { let made = w.build(view.groups[i], bottom - y, end); y += made.tall + BETWEEN; w.built.push(move made) }
+    let (seek, seeks) = (view.seek.clone(), std.mem.replace(mut w.seek_times, view.seek_times) != view.seek_times)
+    if w.part(FIND) is .Some(ref) { w.bring_to(ref, find_box(view.find)) }
     w.view = .Some(move view)
-    w.stack(moved)
+    w.stack(moved || asked)
     w.show_boxes(false)
     Ui.key_loop(w.window)
     if focus.starts_with("tab:") && moved { let _ = Ui.focus(w.window, .Some(w.tabs[w.open_tab()].part.ref)) } else if !moved && !focus.is_empty() && w.focused_id() != focus { w.focus_on(focus) }
@@ -282,6 +303,7 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
         w.focus_times = times
         if !fresh { w.start_at(given) }
     }
+    if seeks { w.point_out(seek) }
     w.mark_focus()
 }
 
@@ -315,6 +337,20 @@ priv fn slab(at: blast.mac.base.Rect, round: f64) -> blast.mac.base.Ref needs { 
 }
 
 // ---- the sidebar
+
+fn find_box(says: str) -> Control { .Field { id: FIND, text: says.clone(), hint: "Search settings", says: "Search settings", wide: true, tall: false } }
+
+/// Makes the box over the pages, in the look that the window has now.
+priv fn Window.build_finder(mut w: Window) needs { Native } {
+    let old = std.mem.replace(mut w.finder, .None)
+    if old is .Some(b) { b.remove() }
+    let box = Ui.later(Ui.framed(Run.alloc(flipped_class()), rect(8.0, FIND_TOP, SIDE - 16.0, 28.0)))
+    let b = Built { group: Group { rows: [Row { title: "", controls: [find_box("")] }], bare: true }, title: .None, box }
+    let made = w.build_control(mut b, find_box(""), SIDE - 16.0)
+    w.place(mut b, made, rect(0.0, 0.0, SIDE - 16.0, 28.0), 28.0)
+    Ui.add(w.side, box)
+    w.finder = .Some(move b)
+}
 
 /// Makes the buttons of the pages, once, and has them say which page is open and which needs the person.
 priv fn Window.set_tabs(mut w: Window, view: View) needs { Native } {
@@ -381,10 +417,13 @@ priv fn Window.clear(mut w: Window) needs { Native } {
     w.grip = .None
     w.hopes = []
     w.over = ""
-    for b in move std.mem.take(mut w.built) {
-        w.gone.push(blast.mac.base.Cf.retain(b.box))
-        b.remove()
-    }
+    for b in move std.mem.take(mut w.built) { w.take_away(move b) }
+}
+
+/// Takes a group off the page. What was in it is freed once nothing else happens.
+priv fn Window.take_away(mut w: Window, move b: Built) needs { Native } {
+    w.gone.push(blast.mac.base.Cf.retain(b.box))
+    b.remove()
 }
 
 /// Frees what was on the page before.
@@ -434,8 +473,11 @@ priv fn Window.stack(w: Window, from_top: bool) needs { Native } {
     if from_top { Ui.scroll(w.sheet, blast.mac.base.Point { x: 0.0, y: 0.0 }) }
 }
 
-/// Builds a group, and its rows as far as `room` goes.
-priv fn Window.build(mut w: Window, g: Group, room: f64) -> Built needs { Native } {
+/// How long the rows of a letter may take at once. macOS takes as long again to lay out what is new.
+priv const LETTER_NS: u64 = 3_000_000
+
+/// Builds a group, and its rows as far as `room` goes, or until it is `end`.
+priv fn Window.build(mut w: Window, g: Group, room: f64, end: Option<u64>) -> Built needs { Native } {
     let worn: Vec<Worn> = []
     let title: Option<blast.mac.base.Ref> = if g.title.is_empty() { .None } else { .Some(w.label(mut worn, g.title, 12.0, 0.3, .Quiet, false)) }
     if title is .Some(t) { Ui.role(t, ns("AXHeading")); Ui.add(w.sheet, t) }
@@ -449,7 +491,7 @@ priv fn Window.build(mut w: Window, g: Group, room: f64) -> Built needs { Native
         w.wear(mut worn, box, .Boxed { ground: .Box, line: .Line })
     }
     let b = Built { group: g.clone(), title, box, worn: move worn }
-    w.build_rows(mut b, room, .None)
+    w.build_rows(mut b, room, end)
     Ui.add(w.sheet, box)
     b
 }
@@ -469,7 +511,10 @@ priv fn Window.build_rows(mut w: Window, mut b: Built, room: f64, end: Option<u6
     }
 }
 
-fn Window.is_whole(w: Window) -> bool { !w.built.any({ b => b.done < b.group.rows.len() || b.pictures.any({ p => p.waits }) || b.covers.any({ c => c.ref is .None }) }) }
+/// Whether every row, control and picture of a group is there.
+priv fn Built.is_whole(b: Built) -> bool { b.done == b.group.rows.len() && !b.pictures.any({ p => p.waits }) && !b.covers.any({ c => c.ref is .None }) }
+
+fn Window.is_whole(w: Window) -> bool { w.built.all({ b => b.is_whole() }) }
 
 /// Goes on with the rows that nobody can see yet, until it is `end`, or to the last.
 fn Window.go_on(mut w: Window, end: Option<u64>) needs { Native } {
@@ -498,6 +543,8 @@ priv fn flipped_class() -> blast.mac.base.Ref needs { Native } {
 }
 
 priv const GAP: f64 = 8.0
+/// From one group to the next, with the heading: what `stack` leaves there.
+priv const BETWEEN: f64 = 18.0 + 22.0
 /// The mockup sets its lines this much further apart than macOS does.
 priv const LOOSE: f64 = 2.0
 

@@ -12,6 +12,10 @@ pub struct Blast {
     /// The settings window, and what the person has allowed there.
     pub room: Room
     pub permits: Permits
+    pub first: FirstRun = FirstRun {}
+    pub standing: Standing = Standing {}
+    /// The settings as rows of the search, once they are listed.
+    pub setting_rows: Option<SettingRows> = .None
     pub expanding: Expanding
     /// Commands from the socket that wait for a worker.
     pub pending: Vec<Pending> = []
@@ -156,6 +160,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
     b.find.put(.Tab, [], .Private)
     b.find.put(.Answer, [], .Private)
     b.list_commands()
+    b.list_settings()
     b.page = b.fill(.Search, "")
     b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), b.note_names(), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
     b
@@ -350,11 +355,14 @@ pub fn Blast.show_rows(mut b: Blast, turn: u64) {
     let rows = b.page.rows()
     let _ = blast.core.update(mut b.state, .Landed { turn, rows })
     b.want_icons()
+    b.ask_switches()
 }
 
 priv fn Blast.opened(mut b: Blast) {
     b.opening += 1
     b.opened_at = b.now
+    b.standing = Standing {}
+    b.look_again()
     // What was used long ago has faded.
     b.sort_shelves()
     b.held = ""
@@ -380,6 +388,7 @@ priv fn Blast.opened(mut b: Blast) {
 
 /// Forgets everything that belonged to this opening.
 priv fn Blast.closed(mut b: Blast) {
+    b.end_greeting()
     b.seen = .None
     b.offers = []
     b.front = .None
@@ -401,6 +410,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.awaits = .None
     b.tabs = []
     b.find.put(.Tab, [], .Private)
+    b.standing = Standing {}
     b.page = b.fill(.Search, "")
     b.want_icons()
     b.jobs.push(.Rest)
@@ -484,6 +494,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             if refused != b.no_windows { b.no_windows = refused; b.list_commands() }
             b.show_seen()
         }
+        .Switches { opening, all } => b.land_switches(opening, all)
         .Front { opening, window } => if opening == b.opening && b.is_open() { b.front = window }
         .WindowOf { key, app, window } => {
             let doing = b.done_with(key)
@@ -500,6 +511,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Did { key, said } => {
             let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
+            b.switch_used(key)
             if b.answer_cli(key, said) { return }
             let pasted = doing is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item
             if pasted { b.pasted_items(said is .Ok(_)) }

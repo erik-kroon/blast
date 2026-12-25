@@ -1,0 +1,163 @@
+/// What a person sets about a row from the row itself: its hotkey, the word they type for it, and whether search shows it.
+/// They are settings of the file like any other, and the settings window changes the same ones by the same rules.
+namespace blast
+
+/// What `weigh_keys` found out.
+pub enum Weighed {
+    /// Why they cannot be its keys.
+    Unfit(str)
+    /// It has them already.
+    Same
+    Free(Vec<Edit>)
+    /// Something else in blast has them. The edits take them from there.
+    Held { says: str, edits: Vec<Edit> }
+}
+
+/// Whether `keys` can be those of the row or the action with `key`, and who has them. Wherever keys are recorded, this
+/// says what comes of it.
+pub fn Blast.weigh_keys(b: Blast, key: str, keys: str) -> Weighed {
+    if keys.is_empty() { return .Unfit("blast can’t use that key.") }
+    if (match act_of(key) { .Some(verb) => unfit_act(verb, keys), .None => unfit_keys(keys) }) is .Some(why) { return .Unfit(why) }
+    if b.settings.keys_of(key) == keys { return .Same }
+    let (shown, holders) = (spaced_keys(keys), b.settings.holders(keys, key))
+    // Nothing can take the one that opens blast.
+    if holders.contains(OPEN) { return .Unfit("$shown opens blast. Change that one first.") }
+    let edits: Vec<Edit> = [edit_hotkey(h, "") for h in holders]
+    edits.push(edit_hotkey(key, keys))
+    if holders.is_empty() { .Free(move edits) } else { .Held { says: "$shown is used by ${b.title_for(holders[0])}.", edits: move edits } }
+}
+
+/// Why `typed` cannot be the alias of the row with `key`.
+pub fn Blast.unfit_alias(b: Blast, key: str, typed: str) -> Option<str> {
+    if typed.is_empty() || typed.contains(" ") { return .Some("An alias is one word.") }
+    match b.settings.aliases.find({ a => a.typed == typed && a.key != key }) { .Some(a) => .Some("“$typed” is the alias of ${b.line_for(a.key).row.title} already."), .None => .None }
+}
+
+// ---- from the actions of a row
+
+/// Whether these can be set about the row. One that comes and goes has nothing of its own.
+pub fn can_be_set(r: blast.core.Row) -> bool { lasts(r) && !(r.kind is .File | .Note) }
+
+/// Asks for the alias of `line`. The one that it has is there to change.
+pub fn Blast.ask_alias(mut b: Blast, line: Line) {
+    let old = b.settings.alias_of(line.row.key) ?? ""
+    let row = blast.core.Row { kind: .Choice, key: blast.core.key_of(.Choice, "$ALIAS_FOR${line.row.key}"), title: line.row.title.clone() }
+    b.ask_text(Line { row, art: line.art.clone(), called: [(blast.core.Verb.Choose, "Save")], learned: false }, "Alias for ${line.row.title}", if old.is_empty() { "A short word that finds it first" } else { "Nothing, to take it away" })
+    if !old.is_empty() { b.apply(.Typed { text: old }); b.select_text = true }
+}
+
+/// Leaves `line` out of search, or shows it there again.
+pub fn Blast.hide_or_show(mut b: Blast, line: Line) {
+    let hide = !b.settings.hides(line.row.key)
+    b.change([edit_hidden(line.row.key, hide)])
+    b.say(if hide { word_after(.Hide, line, 1) } else { "Search shows it again" })
+}
+
+/// What the key of the row begins with that takes an alias, after `choice:`. The key of what it is for follows.
+pub const ALIAS_FOR: str = "alias:"
+
+/// The person typed an alias and pressed Return.
+pub fn Blast.take_alias(mut b: Blast, line: Line) {
+    let (key, typed) = (id_of(line.row.key)[ALIAS_FOR.len()..].clone(), line.gives.trim())
+    let old = b.settings.alias_of(key)
+    if typed.is_empty() && old is .Some(_) { b.change([edit_item(key, "alias", .None)]) } else {
+        if b.unfit_alias(key, typed) is .Some(why) { b.said = why; return }
+        b.change([edit_item(key, "alias", .Some(typed.clone()))])
+    }
+    b.step_back_over()
+    b.said = if typed.is_empty() { "The alias is gone" } else { "“$typed” finds ${line.row.title} first now" }
+}
+
+// ---- recording a hotkey in blast's own window
+
+/// The row that gets a hotkey, what there is to say of the keys that were pressed, and what taking them from something
+/// else changes.
+pub struct Recorder { pub line: Line, pub says: str = "", priv take: Option<(str, Vec<Edit>)> = .None }
+
+/// Asks for the keys of `line`. Every key goes to the question then, and blast's own hotkeys rest, or macOS would keep
+/// them.
+pub fn Blast.record_for(mut b: Blast, line: Line) {
+    b.put_over(.Keys(Recorder { line: line.clone() }))
+    b.config.rebind = true
+}
+
+pub fn Blast.is_recording(b: Blast) -> bool { b.layer() is .Some(l) && l.over is .Keys(_) }
+
+/// Whose hotkey it is, in the middle of a sentence.
+priv fn Recorder.name(r: Recorder) -> str { if r.line.row.key == OPEN { "blast" } else { r.line.row.title.clone() } }
+
+/// The question in the middle of the window.
+pub fn Blast.show_recorder(b: Blast, r: Recorder, mut v: blast.mac.panel.View) {
+    let now = b.settings.keys_of(r.line.row.key)
+    v.reading = .Some(blast.mac.panel.Reading { title: "Hotkey for ${r.name()}", back: true, paper: blast.mac.panel.Paper { lines: [], of: 0 } })
+    v.records = true
+    v.sign = .Some(b.icon_of(r.line.art))
+    v.actions = []
+    // The reason is the headline, and what to do about it goes under that.
+    let (headline, note): (str, str) = match (try r.says.split_once(". ")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (if r.says.ends_with(".") { r.says[..r.says.len() - 1].clone() } else { r.says.clone() }, "") }
+    if r.take is .Some(_) {
+        v.empty = headline
+        v.more = "Return uses it here instead. Or press other keys."
+        v.actions = [blast.mac.panel.Action { title: "Use It Here", keys: "↵" }]
+        return
+    }
+    v.empty = if headline.is_empty() { "Press the keys you want" } else { headline }
+    v.more = if !note.is_empty() { note } else if r.line.row.key == OPEN { "It is ${spaced_keys(now)} now. macOS keeps ⌘ Space for Spotlight. To use it here, turn that off first: System Settings, Keyboard, Keyboard Shortcuts, Spotlight." } else if now.is_empty() { "Hold ⌘, ⌥ or ⌃ with a key. It then works in every app." } else { "It is ${spaced_keys(now)} now. ⌫ takes that away." }
+    if !now.is_empty() && r.line.row.key != OPEN { v.actions = [blast.mac.panel.Action { title: "Take It Away", keys: "⌫" }] }
+}
+
+/// What the person does while blast waits for keys. All of it is about them.
+pub fn Blast.hear_recorder(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    let .Some(l) = b.layer() else { return false }
+    let .Keys(r) = l.over else { return false }
+    let (line, take) = (r.line.clone(), r.take.clone())
+    let clears = line.row.key != OPEN && !b.settings.keys_of(line.row.key).is_empty()
+    match input {
+        // Someone clicked elsewhere, and the window goes as ever.
+        .Left => return false
+        .Click { on: .Back, .. } => b.step_back_over()
+        .Click { on: .Action(_), .. } => match take { .Some(t) => b.record(line, t.1, t.0), .None => if clears { b.record(line, [edit_hotkey(line.row.key, "")], "") } }
+        .Recorded(c) => {
+            let alone = !c.command && !c.option && !c.control && !c.shift
+            if alone && c.code == ESCAPE { b.step_back_over(); return true }
+            if alone && c.code == RETURN && take is .Some(t) { b.record(line, t.1, t.0); return true }
+            if alone && c.code == DELETE && clears { b.record(line, [edit_hotkey(line.row.key, "")], ""); return true }
+            let keys = b.name_of(c)
+            match b.weigh_keys(line.row.key, keys) {
+                .Same => b.step_back_over()
+                .Free(edits) => b.record(line, edits, keys)
+                .Unfit(why) => b.ask_again(Recorder { line, says: why })
+                .Held { says, edits } => b.ask_again(Recorder { line, says, take: .Some((keys, edits.clone())) })
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Where these keys sit on every keyboard.
+priv const RETURN: u32 = 36
+priv const DELETE: u32 = 51
+priv const ESCAPE: u32 = 53
+
+priv fn Blast.ask_again(mut b: Blast, move r: Recorder) {
+    let n = b.extras.layers.len()
+    b.extras.layers[n - 1].over = .Keys(move r)
+}
+
+/// Gives `line` the keys `keys`, or none, and goes back to where it was asked for.
+priv fn Blast.record(mut b: Blast, line: Line, edits: Vec<Edit>, keys: str) {
+    let name: str = if line.row.key == OPEN { "blast" } else { line.row.title }
+    b.change(edits.clone())
+    b.step_back_over()
+    b.said = if keys.is_empty() { "$name has no hotkey now" } else if line.row.key == OPEN { "${spaced_keys(keys)} opens blast now" } else { "${spaced_keys(keys)} is the hotkey for $name now" }
+}
+
+// ---- in Settings
+
+/// What the person has hidden from search, each with a way back. Nothing while there is nothing.
+pub fn Blast.hidden_groups(b: Blast) -> Vec<blast.mac.settings.Group> {
+    let rows: Vec<blast.mac.settings.Row> = []
+    for c in b.settings.changes { if c.hidden { let title = b.line_for(c.key).row.title; rows.push(row_of(title, "", [quiet("unhide:${c.key}", "Show Again", "Show $title in search again")])) } }
+    if rows.is_empty() { [] } else { [tight("Hidden from search", move rows)] }
+}

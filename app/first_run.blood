@@ -1,0 +1,137 @@
+/// The first minute with blast, and the one thing to do after some updates. Both are rows of the page that shows before
+/// anything is typed, so there is nothing to click away: whoever types goes on at once.
+///
+/// What blast has to remember for them is a small file of its own, and not a setting.
+namespace blast
+
+/// What blast knows from the times before.
+@derive(Eq, std.Json)
+pub struct Past {
+    /// The first rows were there, and never come back.
+    pub greeted: bool = false
+    /// The build that was last allowed to use Accessibility.
+    pub trusted: str = ""
+    /// The build in which the person was told that macOS has forgotten that.
+    pub told: str = ""
+}
+
+pub struct FirstRun {
+    pub past: Past = Past { greeted: true }
+    /// Which build this is. Nothing when macOS keeps its permissions for another program, such as a terminal.
+    pub build: str = ""
+    /// The person went to System Settings from one of the rows, and comes back to them.
+    priv away: bool = false
+    /// Whether this opening says that macOS has forgotten blast. It is settled when blast opens, or the row would come in
+    /// below the others where nobody looks.
+    priv tells: bool = false
+    /// One of the rows was on the screen since then.
+    priv seen: bool = false
+}
+
+priv fn past_path(folder: str) -> str { "$folder/past.json" }
+
+/// Reads it. Call it before anything else touches the two folders: with no such file, only someone in whose folders there
+/// is nothing at all is new to blast. A blast from before it kept this file left a lock, an index, a history or settings
+/// there, and whoever has any of them is not greeted. Neither is anyone whose folder cannot be read.
+pub fn read_past(folder: str, root: str) -> Past needs { std.sys.Fs } {
+    if blast.extend.read_text(past_path(folder), 65_536) is .Some(text) { return std.json.decode<Past>(text) ?? Past { greeted: true } }
+    Past { greeted: has_something(folder) || has_something(root) }
+}
+
+priv fn has_something(folder: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.list(folder)
+    match found { .Ok(all) => all.any({ e => e.name != ".DS_Store" }), .Err(why) => !(why.kind is .NotFound) }
+}
+
+/// If that fails, the rows show once more, and nothing worse happens.
+pub fn save_past(folder: str, p: Past) needs { std.sys.Fs } { let _ = try blast.extend.save_private(past_path(folder), std.json.encode(p)) }
+
+/// What blast begins with. The page that waits for the first press is drawn anew for it.
+pub fn Blast.begin_with(mut b: Blast, past: Past, build: str) {
+    b.first = FirstRun { past: past.clone(), build: build.clone() }
+    b.page = b.fill(.Search, "")
+    b.want_icons()
+}
+
+/// Counted like what was learned, so that blast does not end before it is in the file.
+priv fn Blast.keep_past(mut b: Blast) { b.jobs.push(.Settings(.KeepPast(b.first.past.clone()))); b.saving += 1 }
+
+pub fn Blast.greets(b: Blast) -> bool { !b.first.past.greeted }
+
+/// Whether macOS says no to this build after it said yes to an earlier one. Its list shows blast as allowed all the same:
+/// without a certificate, macOS knows a program by its very bytes, and the entry is about the old ones.
+pub fn Blast.was_forgotten(b: Blast) -> bool { !b.room.facts.accessibility && b.room.facts.known && !b.first.past.trusted.is_empty() && !b.first.build.is_empty() && b.first.past.trusted != b.first.build }
+
+/// Takes note of a yes, for the builds after this one.
+pub fn Blast.note_trust(mut b: Blast) {
+    if !b.room.facts.accessibility || b.first.build.is_empty() || b.first.past.trusted == b.first.build { return }
+    b.first.past.trusted = b.first.build.clone()
+    b.keep_past()
+}
+
+/// blast has opened: the person may have changed something since the rows were made.
+pub fn Blast.look_again(mut b: Blast) {
+    b.first.away = false
+    b.first.seen = false
+    // In one opening of each build. Settings says it for as long as it is so.
+    b.first.tells = b.was_forgotten() && b.first.past.told != b.first.build
+    if b.greets() || b.was_forgotten() { b.jobs.push(.Settings(.Facts)) }
+}
+
+/// blast closes. What has shown does not show again, unless the person went where one of the rows sent them.
+pub fn Blast.end_greeting(mut b: Blast) {
+    if b.first.away || !b.first.seen { return }
+    let before = b.first.past.clone()
+    b.first.past.greeted = true
+    if b.first.tells { b.first.past.told = b.first.build.clone() }
+    if b.first.past != before { b.keep_past() }
+}
+
+// ---- the rows
+
+/// What the keys of these rows begin with, after `choice:`.
+pub const FIRST: str = "first/"
+
+priv fn first_line(id: str, title: str, detail: str, side: str, tile: Tile, does: str) -> Line {
+    Line { row: blast.core.Row { kind: .Choice, key: blast.core.key_of(.Choice, "$FIRST$id"), title: title.clone(), detail: detail.clone(), side: side.clone() }, art: .Drawn(tile.icon()), learned: false, called: [(blast.core.Verb.Choose, does.clone())] }
+}
+
+/// The rows that show above all others, if there is something to say.
+pub fn Blast.first_sections(mut b: Blast) -> Vec<Section> {
+    let out = b.first_rows()
+    if b.is_open() && !out.is_empty() { b.first.seen = true }
+    out
+}
+
+priv fn Blast.first_rows(b: Blast) -> Vec<Section> {
+    let out: Vec<Section> = []
+    if b.first.tells && !b.greets() { out.push(Section { title: "After the update", lines: [first_line("again", "Allow blast once more", "macOS lost track. Remove blast with −, then add it", "Accessibility", .Allow, "Open the List")] }) }
+    if !b.greets() { return out }
+    let keys = spaced_keys(b.settings.keys_of(OPEN))
+    let taken = b.config.unbound.any({ u => u.0 == b.settings.keys_of(OPEN) })
+    let f: view Facts = b.room.facts
+    let open: Line = if taken { first_line("keys", "Pick the keys that open blast", "Another app has $keys", "Not set", .Alert, "Pick Keys") } else { Line { keys: true, ..first_line("keys", "Open blast from any app", "Return picks other keys", b.settings.keys_of(OPEN), .Search, "Pick Keys") } }
+    let login: Line = first_line("login", "Open blast at login", if f.login is .NeedsPerson | .NeedsApp { f.login.says() } else { "" }, if f.login is .On { "On" } else { "Off" }, .Power, if f.login is .On { "Turn Off" } else { "Turn On" })
+    let windows: Line = first_line("windows", "Move windows and paste for you", if f.accessibility { "" } else { "Needs Accessibility. The rest works without" }, if f.accessibility { "Allowed" } else { "Not allowed" }, .Allow, "Allow…")
+    out.push(Section { title: "Welcome to blast", lines: [open, login, windows] })
+    out
+}
+
+/// Does what one of the rows is for.
+pub fn Blast.do_first(mut b: Blast, line: Line) {
+    match id_of(line.row.key)[FIRST.len()..].clone() {
+        "keys" => b.record_for(b.line_for(OPEN))
+        "login" => { b.jobs.push(.Settings(.Login(!(b.room.facts.login is .On)))) }
+        "windows" => {
+            if b.room.facts.accessibility { b.said = "It is allowed already"; return }
+            b.first.away = true
+            b.start(.AllowWindows, .Choose, line)
+        }
+        "again" => {
+            // The old entry is still on the list, and asking would only show that.
+            if b.is_open() { b.apply(.Hotkey) }
+            b.jobs.push(.Settings(.OpenPlace { what: "open", name: "Accessibility" }))
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,152 @@
+/// What is set about a row from the row itself: a hotkey, an alias, and whether search shows it.
+namespace blast
+
+/// Opens blast at the first row for `text`, and does the action called `title` as the menu does.
+priv fn acts_on(mut b: Blast, text: str, title: str) {
+    if !b.is_open() { open_it(mut b) }
+    type_text(mut b, text)
+    let _ = b.hear(.Chord("⌘K"))
+    let _ = b.hear(.Typed(title.clone()))
+    assert b.view().menu is .Some(m) && m.left.len() > 0 && b.view().actions[m.left[0]].title == title
+    let _ = b.hear(.Key(.Return))
+}
+
+priv fn keyed() -> Blast {
+    let b = ready()
+    b.config.keys = [(0u32, "A"), (9, "V"), (40, "K"), (49, "Space")]
+    b
+}
+
+priv fn records(mut b: Blast, code: u32, option: bool) { let _ = b.hear(.Recorded(blast.mac.panel.Chord { code, option })) }
+
+/// The question that blast asks: its title, the headline, and the button.
+priv fn question_there(b: Blast) -> (str, str, str) {
+    let v = b.view()
+    (match v.reading { .Some(r) => r.title.clone(), .None => "" }, v.empty.clone(), if v.records && v.actions.len() > 0 { v.actions[0].title.clone() } else { "" })
+}
+
+test "a hotkey is recorded from the row, and the search is there again after it" {
+    let b = keyed()
+    acts_on(mut b, "sketch", "Set a Hotkey…")
+    assert question_there(b) == ("Hotkey for Sketch", "Press the keys you want", "") && b.view().records
+    // Meanwhile macOS keeps none of blast's own.
+    assert !b.may_bind() && b.config.rebind
+    b.config.rebind = false
+    b.jobs = []
+    records(mut b, 40, true)
+    assert edits(mut b) == ["items/app:com.test.Sketch/hotkey=\"option+k\""]
+    assert b.may_bind() && b.config.rebind && b.query_now() == .Some("sketch") && b.view().count == "⌥ K is the hotkey for Sketch now"
+}
+
+test "the settings window and the row weigh keys alike" {
+    let b = keyed()
+    b.wear(settings_from("[items.\"window.top-half\"]\nhotkey = \"option+a\"\n"))
+    for (code, option, headline, button) in [(40u32, false, "Add ⌘, ⌥ or ⌃, so normal typing still works", ""), (49, true, "⌥ Space opens blast", ""), (9, true, "⌥ V is used by Clipboard History", "Use It Here"), (0, true, "⌥ A is used by Top Half", "Use It Here"), (77, true, "blast can’t use that key", "")] {
+        acts_on(mut b, "sketch", "Set a Hotkey…")
+        b.jobs = []
+        records(mut b, code, option)
+        let (_, says, does_it) = question_there(b)
+        if says != headline { dbg("$says") }
+        assert says == headline && does_it == button && edits(mut b).is_empty()
+        let there = at_page("hotkeys")
+        there.config.keys = b.config.keys.clone()
+        there.wear(b.settings.clone())
+        does(mut there, .Pressed("keys:app:com.test.Pen"))
+        does(mut there, .Recorded { id: "keys:app:com.test.Pen", code, control: false, option, shift: false, command: false })
+        assert there.room.say is .Some(s) && s.says.text.starts_with(headline) && (s.says.button is .Some(_)) == !button.is_empty()
+        let _ = b.hear(.Recorded(blast.mac.panel.Chord { code: ESCAPE }))
+    }
+}
+
+test "keys that something else has move only after a yes, by key or by pointer, and other keys can still be pressed" {
+    for how in [blast.mac.panel.Input.Recorded(blast.mac.panel.Chord { code: RETURN }), .Click { on: .Action(0), twice: false }] {
+        let b = keyed()
+        acts_on(mut b, "sketch", "Set a Hotkey…")
+        b.jobs = []
+        records(mut b, 9, true)
+        assert edits(mut b).is_empty()
+        let _ = b.hear(how)
+        assert edits(mut b) == ["items/open.clipboard/hotkey=\"none\"", "items/app:com.test.Sketch/hotkey=\"option+v\""]
+    }
+    let b = keyed()
+    acts_on(mut b, "sketch", "Set a Hotkey…")
+    records(mut b, 9, true)
+    b.jobs = []
+    records(mut b, 40, true)
+    assert edits(mut b) == ["items/app:com.test.Sketch/hotkey=\"option+k\""]
+}
+
+test "⌫ gives a hotkey back, and never the one that opens blast" {
+    let b = keyed()
+    acts_on(mut b, "clipboard history", "Set a Hotkey…")
+    b.jobs = []
+    let _ = b.hear(.Recorded(blast.mac.panel.Chord { code: DELETE }))
+    assert edits(mut b) == ["items/open.clipboard/hotkey=\"none\""] && b.layer() is .None
+    b.record_for(b.line_for(OPEN))
+    let _ = b.hear(.Recorded(blast.mac.panel.Chord { code: DELETE }))
+    assert edits(mut b).is_empty() && b.layer() is .Some(_) && question_there(b).0 == "Hotkey for blast"
+}
+
+test "Escape, a click elsewhere and the hotkey end a recording, and blast's own hotkeys work again" {
+    for how in [blast.mac.panel.Input.Recorded(blast.mac.panel.Chord { code: ESCAPE }), .Click { on: .Back, twice: false }, .Left] {
+        let b = keyed()
+        acts_on(mut b, "sketch", "Set a Hotkey…")
+        b.config.rebind = false
+        b.jobs = []
+        let _ = b.hear(how)
+        assert b.may_bind() && b.config.rebind && edits(mut b).is_empty() && b.is_open() == !(how is .Left)
+    }
+}
+
+test "an alias is typed at the row, by the rules of Settings, and taken away with nothing" {
+    let b = keyed()
+    acts_on(mut b, "sketch", "Set an Alias…")
+    assert b.view().crumb == "Alias for Sketch"
+    b.jobs = []
+    type_text(mut b, "two words")
+    let _ = b.hear(.Key(.Return))
+    assert b.view().count == "An alias is one word." && edits(mut b).is_empty() && b.view().crumb == "Alias for Sketch"
+    type_text(mut b, "sk")
+    let _ = b.hear(.Key(.Return))
+    assert edits(mut b) == ["items/app:com.test.Sketch/alias=\"sk\""] && b.view().crumb.is_empty() && b.view().count == "“sk” finds Sketch first now"
+    b.wear(settings_from("[items.\"app:com.test.Sketch\"]\nalias = \"sk\"\n"))
+    // Another row cannot have the same one, and the old one is there to change.
+    acts_on(mut b, "weather", "Set an Alias…")
+    type_text(mut b, "sk")
+    let _ = b.hear(.Key(.Return))
+    assert b.view().count == "“sk” is the alias of Sketch already."
+    let _ = b.hear(.Key(.Escape))
+    let _ = b.hear(.Key(.Escape))
+    acts_on(mut b, "sketch", "Set an Alias…")
+    assert b.query_now() == .Some("sk") && b.select_text
+    b.jobs = []
+    type_text(mut b, "")
+    let _ = b.hear(.Key(.Return))
+    assert edits(mut b) == ["items/app:com.test.Sketch/alias="] && b.view().count == "The alias is gone"
+}
+
+test "what is hidden says where to find it again, and Settings shows it with a way back" {
+    let b = keyed()
+    acts_on(mut b, "sketch", "Hide From Search")
+    assert edits(mut b) == ["items/app:com.test.Sketch/hidden=true"] && b.view().count.contains("Settings")
+    b.wear(settings_from("[items.\"app:com.test.Sketch\"]\nhidden = true\n"))
+    type_text(mut b, "sketch")
+    assert !keys_shown(b).contains("app:com.test.Sketch")
+    b.room.page = .Search
+    let there = [g.rows[0].title.clone() for g in b.settings_view(true).groups if g.title == "Hidden from search"]
+    assert there == ["Sketch"]
+    does(mut b, .Pressed("unhide:app:com.test.Sketch"))
+    assert edits(mut b) == ["items/app:com.test.Sketch/hidden="]
+    // Nothing hidden, nothing said about it.
+    b.wear(Settings.new())
+    assert !b.settings_view(true).groups.any({ g => g.title == "Hidden from search" })
+}
+
+test "only what lasts offers it, and it is what the file takes" {
+    let b = keyed()
+    for (kind, key, yes) in [(blast.core.Kind.App, "app:com.test.Sketch", true), (.Pane, "pane:com.test.Sound", true), (.Command, "cmd:window.center", true), (.Command, "cmd:$ON_IN_FILES", false), (.Command, "cmd:${ONE_SETTING}set:windows.gap", false), (.File, "file:/tmp/a", false), (.Note, "note:a.md", false), (.Clip, "clip:4", false), (.Tab, "tab:1/2", false), (.Answer, "answer:1", false), (.Snippet, "snippet:a.txt", true), (.Link, "link:Google", true), (.Plugin, "plugin:t3.start", true), (.Plugin, "plugin:t3/#1", false)] {
+        let line = Line { row: blast.core.Row { kind, key: key.clone(), title: "x" }, art: .Drawn(Tile.Code.icon()) }
+        let offered = [c.verb for c in b.can_do(line) if c.verb is .SetHotkey | .SetAlias | .Hide]
+        assert offered.len() == (if yes { 3 } else { 0 }) && (!yes || faults_of("[items.\"${item_name(key)}\"]\nhidden = true\nhotkey = \"option+k\"\nalias = \"x\"\n").is_empty())
+    }
+}
