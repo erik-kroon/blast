@@ -15,6 +15,8 @@ pub enum Input {
     Hotkey(u32)
     /// The text box now says this.
     Typed(str)
+    /// A form's text field now says this. `at` is its place among the fields.
+    Filled { at: u64, text: str }
     Key(Key)
     /// A key held with Command, spelled as `Action.keys` is: `⌘K`, `⌘⇧C`, `⌘⌫`. The text box has not
     /// seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
@@ -42,7 +44,11 @@ pub struct Panel {
     priv window: blast.mac.base.Ref
     priv layer: blast.mac.base.Ref
     priv field: blast.mac.base.Ref
-    /// Where callbacks leave their notes.
+    /// What a form's text fields are in, and the form that has some.
+    priv holder: blast.mac.base.Ref
+    priv open: Option<OpenForm>
+    /// What macOS calls back, and where it leaves its notes.
+    priv ear: blast.mac.base.Ref
     priv box: blast.mac.base.Ref
     priv stage: Stage
     priv shown: bool
@@ -109,6 +115,8 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     Mac.add_view(blur, sheet)
     let field = new_field(ear)
     Mac.add_view(blur, field)
+    let holder = new_holder()
+    Mac.add_view(blur, holder)
     Mac.delegate(window, ear)
     let box = Mac.memory(ear)
     let _ = hear_hotkeys(box)
@@ -117,13 +125,14 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let scale: f64 = match screen { .Some(s) => Mac.screen_scale(s), .None => 2.0 }
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
-        app, window, layer, field, box, stage, theme: theme.clone(), view: move view
+        app, window, layer, field, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
         drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0)
         pool: new_pool(scale), setter: new_setter(), shade: .None, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
     let _ = Mac.focus(window, field)
     p.dress()
+    p.follow_form()
     p.flush()
     p
 }
@@ -160,6 +169,15 @@ priv const UNDER_WINDOW: i64 = 21
 
 priv fn new_field(ear: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native } {
     let field = Mac.framed(Mac.alloc(Mac.c_field()), rect(16.0, 420.0, 640.0, 22.0))
+    plain_field(field)
+    Mac.set_font(field, font_of(style_of(.Query)))
+    Mac.label(field, ns("Search"))
+    Mac.delegate(field, ear)
+    field
+}
+
+/// One line that scrolls, with nothing drawn but its text.
+priv fn plain_field(field: blast.mac.base.Ref) needs { Native } {
     Mac.bezeled(field, 0)
     Mac.bordered(field, 0)
     Mac.backed(field, 0)
@@ -167,10 +185,6 @@ priv fn new_field(ear: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native 
     Mac.ring(field, 1)
     Mac.single(field, 1)
     Mac.scrolls(Mac.cell(field), 1)
-    Mac.set_font(field, font_of(style_of(.Query)))
-    Mac.label(field, ns("Search"))
-    Mac.delegate(field, ear)
-    field
 }
 
 /// Light or dark, as the person has set macOS.
@@ -196,13 +210,18 @@ priv fn Panel.dress(mut p: Panel) needs { Native } {
     Mac.text_color(p.field, ns_color(p.theme.foreground))
     p.dress_editor()
     p.put_hint()
+    if p.open is .Some(o) { for b in o.boxes { dress_box(b, p.theme) } }
+    if p.writer() is .Some(e) { dress_writer(e, p.theme) }
 }
 
 /// The editor is macOS's own text view, lent to the text box. It must take what is typed as it is: a
 /// curled quote or a corrected word would find nothing.
-priv fn Panel.dress_editor(p: Panel) needs { Native } {
-    let .Some(e) = Mac.editor(p.field) else { return }
-    Mac.caret_color(e, ns_color(p.theme.accent))
+fn Panel.dress_editor(p: Panel) needs { Native } {
+    if Mac.editor(p.field) is .Some(e) { dress_writer(e, p.theme) }
+}
+
+priv fn dress_writer(e: blast.mac.base.Ref, theme: Theme) needs { Native } {
+    Mac.caret_color(e, ns_color(theme.accent))
     Mac.corrects(e, 0)
     Mac.checks(e, 0)
     Mac.replaces(e, 0)
@@ -242,7 +261,8 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
     if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
     p.view = move view
-    if hinted {
+    p.follow_form()
+    if hinted && p.open is .None {
         p.put_hint()
         // A text box that is being edited keeps the hint it began with, so it begins again.
         let _ = Mac.focus(p.window, p.field)
@@ -254,6 +274,7 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
         Mac.set_text(p.field, ns(p.view.query))
         if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
     }
+    if hinted && p.open is .Some(_) { p.put_hint() }
     p.stale = true
     p.flush()
 }
@@ -271,7 +292,7 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     Mac.begin(Mac.c_commit())
     Mac.still(Mac.c_commit(), 1)
     Mac.contents(p.layer, p.pool.all[i].shared)
-    p.place_field(page.field)
+    if p.open is .None { p.place_field(page.field) } else { p.place_boxes(page.boxes) }
     Mac.commit(Mac.c_commit())
     Mac.display(p.window)
     Mac.flush(Mac.c_commit())
@@ -307,7 +328,7 @@ pub fn Panel.show(mut p: Panel) needs { Native } {
     if p.stale { p.flush() }
     Mac.front(p.window)
     if p.stage == .Desktop { Mac.key_window(p.window) }
-    if Mac.editor(p.field) is .None {
+    if p.open is .None && Mac.editor(p.field) is .None {
         let _ = Mac.focus(p.window, p.field)
         p.dress_editor()
     }
@@ -407,8 +428,9 @@ pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Nati
 }
 
 /// Turns what the callbacks noted into inputs.
-priv fn Panel.hear(p: Panel, mut out: Vec<Input>) needs { Native } {
+priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
     for note in collect(p.box) {
+        if note is .Typed && p.open is .Some(_) { p.hear_boxes(mut out); continue }
         out.push(match note {
             .Typed => .Typed(blast.mac.base.text_of(Mac.text(p.field)) ?? "")
             .Key(key) => .Key(key)
@@ -426,7 +448,9 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             if !p.shown { return }
             let mods = Mac.mods(event)
             if mods & COMMAND == 0 {
-                p.type_key(event)
+                if p.open is .Some(_) && p.writer() is .None {
+                    if drawn_key(blast.mac.base.text_of(Mac.plain(event)) ?? "") is .Some(key) { out.push(.Key(key)) }
+                } else { p.type_key(event) }
                 return
             }
             if p.chord is .Some(old) { blast.mac.base.Cf.release(old) }
@@ -441,11 +465,20 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             let at = Mac.pointer(event)
             let hit = if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, HEIGHT - at.y) } else { Option<Spot>.None }
             match hit {
+                // macOS puts the caret where the click was.
+                .Some(.Field(i)) if p.view.form is .Some(f) && f.fields[i].kind.is_text() => {
+                    if p.open is .Some(o) && o.focus != .Some(i) { p.open = .Some(OpenForm { focus: .Some(i), ..o.clone() }) }
+                    Mac.send(p.app, event)
+                    if p.writer() is .Some(e) { dress_writer(e, p.theme) }
+                    out.push(.Click { on: .Field(i), twice: false })
+                }
                 .Some(on) => out.push(.Click { on, twice: Mac.clicks(event) == 2 })
                 .None => Mac.send(p.app, event)
             }
         }
         WHEEL => {
+            let at = Mac.pointer(event)
+            if p.over_area(at.x, HEIGHT - at.y) { Mac.send(p.app, event); return }
             // A wheel that clicks counts lines, not points.
             let by = Mac.wheel(event) * (if Mac.precise(event) != 0 { 1.0 } else { 20.0 })
             p.scroll = Scroll { top: p.scroll.top - by, follow: false }
@@ -460,7 +493,7 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
 /// pointer and waits for its answer, which can take 3 ms on a busy Mac. This is the step after that, so
 /// input methods and dead keys work the same, and the pointer is hidden once the frame is out.
 priv fn Panel.type_key(mut p: Panel, event: blast.mac.base.Ref) needs { Native } {
-    let .Some(e) = Mac.editor(p.field) else {
+    let .Some(e) = p.writer() else {
         Mac.send(p.window, event)
         return
     }
@@ -514,7 +547,7 @@ pub fn Panel.pass(mut p: Panel) needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     let mods = Mac.mods(event)
     let name = chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")
-    if Mac.editor(p.field) is .Some(e) {
+    if p.writer() is .Some(e) {
         // An accessory app has no Edit menu to give these their meaning.
         match name {
             "⌘A" => Mac.select_all(e, .None)

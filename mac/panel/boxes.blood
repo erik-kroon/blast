@@ -1,0 +1,258 @@
+/// The text fields of a form: macOS's own, laid over the boxes that `form.blood` draws. They live as long as
+/// their form shows. What is typed in one is an `Input.Filled`, and the app's next view says it again.
+namespace blast.mac.panel
+
+priv struct TextBox {
+    /// Its place among the form's fields.
+    field: u64
+    kind: FieldKind
+    /// What has a place on the panel, and what is written in. They differ for a long text, which scrolls.
+    outer: blast.mac.base.Ref
+    inner: blast.mac.base.Ref
+    /// What it said when it was last looked at.
+    text: str
+    at: blast.mac.base.Rect
+}
+
+priv struct OpenForm {
+    id: str
+    boxes: Vec<TextBox>
+    /// The field that has the keyboard now, whether macOS draws it or blast does.
+    focus: Option<u64> = .None
+}
+
+/// What the text box and the rows make room for: the keys that mean something to blast change with it.
+@derive(Copy, Eq)
+enum Keyboard { Rows, Grid, Form }
+
+fn Keyboard.code(k: Keyboard) -> u64 { match k { .Rows => 0, .Grid => 1, .Form => 2 } }
+
+/// Everything outside it is cut off, so a field that is scrolled away does not lie over the bars.
+priv fn new_holder() -> blast.mac.base.Ref needs { Native } {
+    let holder = Mac.framed(Mac.alloc(Mac.c_view()), rect(FORM.x, HEIGHT - FORM.y - FORM.h, FORM.w, FORM.h))
+    Mac.cuts(holder, 1)
+    Mac.hidden(holder, 1)
+    holder
+}
+
+priv fn new_box(field: u64, x: Field, ear: blast.mac.base.Ref) -> TextBox needs { Native } {
+    let font = font_of(style_of(.Name))
+    let (outer, inner) = if x.kind == .Area { new_area(font) } else {
+        let one = Mac.framed(Mac.alloc(if x.kind == .Secret { Mac.c_secret() } else { Mac.c_field() }), rect(0.0, 0.0, 200.0, 18.0))
+        plain_field(one)
+        Mac.set_font(one, font)
+        (one, one)
+    }
+    Mac.label(inner, ns(x.title))
+    Mac.delegate(inner, ear)
+    TextBox { field, kind: x.kind, outer, inner, text: "", at: rect(0.0, 0.0, 0.0, 0.0) }
+}
+
+/// A text view in a scroll view.
+priv fn new_area(font: blast.mac.base.Ref) -> (blast.mac.base.Ref, blast.mac.base.Ref) needs { Native } {
+    let outer = Mac.framed(Mac.alloc(Mac.c_scroll()), rect(0.0, 0.0, 200.0, 100.0))
+    Mac.backed(outer, 0)
+    Mac.border(outer, 0)
+    Mac.scroller(outer, 1)
+    // `NSScrollerStyleOverlay`: it takes no room from the text.
+    Mac.scroller_style(outer, 1)
+    Mac.hides_scroller(outer, 1)
+    let inner = Mac.framed(Mac.alloc(Mac.c_text()), rect(0.0, 0.0, 200.0, 100.0))
+    Mac.backed(inner, 0)
+    Mac.rich(inner, 0)
+    Mac.takes_pictures(inner, 0)
+    Mac.undoes(inner, 1)
+    Mac.grows_down(inner, 1)
+    Mac.grows_across(inner, 0)
+    // `NSViewWidthSizable`.
+    Mac.stretches(inner, 2)
+    Mac.most_size(inner, point(1e7, 1e7))
+    Mac.inset(inner, point(0.0, 0.0))
+    if Mac.container(inner) is .Some(c) { Mac.padding(c, 0.0) }
+    Mac.set_font(inner, font)
+    Mac.holds(outer, inner)
+    (outer, inner)
+}
+
+priv fn TextBox.says(b: TextBox) -> str needs { Native } {
+    blast.mac.base.text_of(if b.kind == .Area { Mac.string(b.inner) } else { Mac.text(b.inner) }) ?? ""
+}
+
+priv fn TextBox.set(mut b: TextBox, text: str) needs { Native } {
+    if b.kind == .Area { Mac.set_string(b.inner, ns(text)) } else { Mac.set_text(b.inner, ns(text)) }
+    b.text = text.clone()
+}
+
+/// Whether `f` is the form that shows, with the same fields.
+priv fn OpenForm.is(o: OpenForm, f: Form) -> bool {
+    if o.id != f.id { return false }
+    let n: u64 = 0
+    for i in 0..f.fields.len() {
+        if !f.fields[i].kind.is_text() { continue }
+        if n == o.boxes.len() || o.boxes[n].field != i || o.boxes[n].kind != f.fields[i].kind { return false }
+        n += 1
+    }
+    n == o.boxes.len()
+}
+
+/// Makes the text fields those of the view's form, puts the view's words in them, and gives the keyboard to
+/// the one that should have it. Without a form, the text box over the rows is back.
+fn Panel.follow_form(mut p: Panel) needs { Native } {
+    let wanted = p.view.form.clone()
+    let kept = match wanted { .Some(f) => p.open is .Some(o) && o.is(f), .None => p.open is .None }
+    if !kept { p.change_form(wanted) }
+    let keys: Keyboard = if wanted is .Some(_) { .Form } else if p.view.layout is .Grid { .Grid } else { .Rows }
+    poke(p.box.offset(KEYBOARD_AT), keys.code())
+    let .Some(f) = wanted else { return }
+    let .Some(o) = std.mem.take(mut p.open) else { return }
+    for b in mut o.boxes { if b.text != f.fields[b.field].value { b.set(f.fields[b.field].value) } }
+    p.open = .Some(o)
+    // The question lies over the fields, which macOS would draw on top of it.
+    let asked = p.view.ask is .Some(_)
+    Mac.hidden(p.holder, if asked { 1 } else { 0 })
+    p.focus_form(if asked { .None } else { .Some(f.focus) })
+}
+
+priv fn Panel.change_form(mut p: Panel, wanted: Option<Form>) needs { Native } {
+    // Nothing that was typed elsewhere can be undone here.
+    if Mac.undoer(p.window) is .Some(m) { Mac.forget(m) }
+    if std.mem.take(mut p.open) is .Some(old) {
+        let _ = Mac.unfocus(p.window, .None)
+        for b in old.boxes {
+            Mac.leave_view(b.outer)
+            blast.mac.base.Cf.release(b.outer)
+            if b.inner != b.outer { blast.mac.base.Cf.release(b.inner) }
+        }
+    }
+    p.scroll = Scroll {}
+    let .Some(f) = wanted else {
+        Mac.hidden(p.holder, 1)
+        Mac.hidden(p.field, 0)
+        let _ = Mac.focus(p.window, p.field)
+        p.dress_editor()
+        if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
+        return
+    }
+    Mac.hidden(p.field, 1)
+    let o = OpenForm { id: f.id.clone(), boxes: [] }
+    for i in 0..f.fields.len() {
+        if !f.fields[i].kind.is_text() { continue }
+        let b = new_box(i, f.fields[i], p.ear)
+        b.set(f.fields[i].value)
+        dress_box(b, p.theme)
+        Mac.add_view(p.holder, b.outer)
+        o.boxes.push(b)
+    }
+    p.open = .Some(o)
+}
+
+priv fn dress_box(b: TextBox, theme: Theme) needs { Native } {
+    Mac.text_color(b.inner, ns_color(theme.foreground))
+    if b.kind == .Area { dress_writer(b.inner, theme) }
+}
+
+/// Gives the keyboard to a field. One that blast draws itself has no text in it, so macOS gets no key.
+priv fn Panel.focus_form(mut p: Panel, to: Option<u64>) needs { Native } {
+    let .Some(o) = std.mem.take(mut p.open) else { return }
+    if o.focus != to {
+        o.focus = to
+        let found = false
+        for b in o.boxes {
+            if to != .Some(b.field) { continue }
+            found = true
+            let _ = Mac.focus(p.window, b.inner)
+            // A long text begins where it left off, or at the end of what it was given.
+            if b.kind == .Area { Mac.to_end(b.inner, .None) }
+        }
+        if !found { let _ = Mac.unfocus(p.window, .None) }
+    }
+    p.open = .Some(o)
+    if p.writer() is .Some(e) { dress_writer(e, p.theme) }
+}
+
+/// macOS's text view that a key goes to, if one has the keyboard.
+fn Panel.writer(p: Panel) -> Option<blast.mac.base.Ref> needs { Native } {
+    let .Some(o) = p.open else { return Mac.editor(p.field) }
+    for b in o.boxes { if o.focus == .Some(b.field) { return if b.kind == .Area { .Some(b.inner) } else { Mac.editor(b.inner) } } }
+    .None
+}
+
+/// What has been typed in the fields since they were last looked at.
+fn Panel.hear_boxes(mut p: Panel, mut out: Vec<Input>) needs { Native } {
+    let .Some(o) = std.mem.take(mut p.open) else { return }
+    for b in mut o.boxes {
+        let now = b.says()
+        if now == b.text { continue }
+        b.text = now.clone()
+        out.push(.Filled { at: b.field, text: now })
+    }
+    p.open = .Some(o)
+}
+
+/// Puts each text field where the form has its box.
+fn Panel.place_boxes(mut p: Panel, places: Vec<(u64, blast.mac.base.Rect)>) needs { Native } {
+    let .Some(o) = std.mem.take(mut p.open) else { return }
+    let under = HEIGHT - FORM.y - FORM.h
+    for b in mut o.boxes {
+        for (field, at) in places {
+            if field != b.field || at == b.at { continue }
+            b.at = at
+            if b.kind == .Area {
+                Mac.set_frame(b.outer, rect(at.x, HEIGHT - at.y - at.h - under, at.w, at.h))
+                continue
+            }
+            let tall = Mac.frame(b.outer).h
+            let base = to_pixel(at.y + at.h / 2.0 + p.setter.drops[slot_of(.Name)], p.pool.scale)
+            // A text box keeps 2 points clear on each side of its text.
+            Mac.set_frame(b.outer, rect(at.x - 2.0, HEIGHT - base + Mac.first_base(b.outer) - tall - under, at.w + 4.0, tall))
+        }
+    }
+    p.open = .Some(o)
+}
+
+/// Whether a point, counted from the top left, lies in a long text, which scrolls by itself.
+fn Panel.over_area(p: Panel, x: f64, y: f64) -> bool {
+    let .Some(o) = p.open else { return false }
+    o.boxes.any({ b => b.kind == .Area && x >= b.at.x && x < b.at.x + b.at.w && y >= b.at.y && y < b.at.y + b.at.h })
+}
+
+/// A key for a field that blast draws, or for a question over the form. No text is typed there.
+priv fn drawn_key(plain: str) -> Option<Key> {
+    match plain {
+        "\r" | "\u{3}" => .Some(.Return)
+        "\u{1b}" => .Some(.Escape)
+        "\t" => .Some(.Tab)
+        "\u{19}" => .Some(.BackTab)
+        " " => .Some(.Space)
+        "\u{f700}" => .Some(.Up)
+        "\u{f701}" => .Some(.Down)
+        "\u{f702}" => .Some(.Left)
+        "\u{f703}" => .Some(.Right)
+        _ => .None
+    }
+}
+
+/// The panel as it is now, with macOS's own text fields in it, as a PNG. It shows nothing on a display: a test
+/// compares it with what `snap` draws.
+pub fn Panel.photo(p: Panel) -> Option<Vec<u8>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let scale = p.pool.scale
+    let .Some(c) = new_canvas(.None, (WIDTH * scale).to_u64(), (HEIGHT * scale).to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    fill_with(c, if p.theme.mode == .Dark { rgb(0x202124, 1.0) } else { rgb(0xfaf9f8, 1.0) })
+    Mac.fill_rect(c, rect(0.0, 0.0, WIDTH * scale, HEIGHT * scale))
+    let .Some(panel) = draw_panel(p.view, p.theme, scale, false) else { return .None }
+    Mac.draw_picture(c, rect(0.0, 0.0, WIDTH * scale, HEIGHT * scale), pooled(panel))
+    let parts = if p.open is .Some(_) { [p.holder] } else { [p.field] }
+    for part in parts {
+        let at = Mac.frame(part)
+        let whole = rect(0.0, 0.0, at.w, at.h)
+        let .Some(rep) = Mac.photo_rep(part, whole) else { continue }
+        Mac.photo_into(part, whole, rep)
+        if Mac.photo_picture(rep) is .Some(picture) { Mac.draw_picture(c, rect(at.x * scale, at.y * scale, at.w * scale, at.h * scale), picture) }
+    }
+    let .Some(picture) = Mac.picture_of(c) else { return .None }
+    defer blast.mac.base.Cf.release(picture)
+    png(picture)
+}
