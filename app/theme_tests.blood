@@ -1,0 +1,62 @@
+namespace blast
+
+priv const EMBER: str = "mode = \"dark\"\naccent = \"#e0885a\"\nselection = \"#3a2a24\"\nmuted = \"#8a746a\"\nbackground = \"#1d1614\"\nforeground = \"#ecdcd2\"\n"
+
+priv fn ember_with(from: str, to: str) -> ReadTheme { read_theme("ember.toml", EMBER.replace(from, to)) }
+
+test "a theme needs five colors, and the rest follow from them" {
+    let r = read_theme("ember.toml", EMBER)
+    assert r.faults.is_empty() && r.notes.is_empty()
+    let .Some(t) = r.theme else { assert false; return }
+    assert t.mode == .Dark && t.accent == blast.mac.panel.rgb(0xe0885a, 1.0) && t.dark_background == t.background
+    assert contrast(t.dark_foreground, t.background) >= 4.5
+}
+
+test "without a mode, the colors say whether it is dark" {
+    assert ember_with("mode = \"dark\"\n", "").theme is .Some(t) && t.mode == .Dark
+    let light = "accent = \"#0a58c0\"\nselection = \"#d8dde4\"\nmuted = \"#6b7078\"\nbackground = \"#f7f7f5\"\nforeground = \"#1c1d20\"\n"
+    assert read_theme("day.toml", light).theme is .Some(t) && t.mode == .Light
+}
+
+test "text that is hard to read is corrected, and it says so" {
+    // Real themes have details as faint as this.
+    let r = ember_with("muted = \"#8a746a\"", "muted = \"#4a3f3a\"\ndark_foreground = \"#6a5850\"")
+    assert r.notes == ["dark_foreground", "muted"]
+    let .Some(t) = r.theme else { assert false; return }
+    for b in [t.background, t.lighter_background, t.selection] { assert contrast(t.dark_foreground, b) >= 4.5 }
+    assert contrast(t.muted, t.background) >= 3.0
+    assert ember_with("#3a2a24", "#e0d0c8").notes.contains("selection")
+}
+
+test "a theme that nobody could read is refused with the reason" {
+    let r = ember_with("#ecdcd2", "#3b302c")
+    assert r.theme is .None && r.faults.len() == 1 && r.faults[0].code == "unreadable" && r.faults[0].line == 6
+    assert r.faults[0].what.contains("1.3 to 1") || r.faults[0].what.contains("1.4 to 1")
+}
+
+test "mistakes are named with their line" {
+    assert ember_with("#e0885a", "orange").faults[0].line == 2
+    assert ember_with("accent", "acent").faults[0].closest == .Some("accent")
+    assert ember_with("muted = \"#8a746a\"\n", "").faults[0].what == "it has no muted"
+    assert ember_with("\"dark\"", "\"dim\"").faults[0].code == "bad-value"
+    assert read_theme("x.toml", "accent = #fff").faults[0].code == "not-toml"
+    // Colors for other programs are nobody's mistake.
+    assert ember_with("mode", "bright_red = \"#ff0000\"\nhyprland_active_border = \"rgba(1)\"\nmode").faults.is_empty()
+}
+
+test "contrast is counted as WCAG counts it" {
+    let (white, black) = (blast.mac.panel.rgb(0xffffff, 1.0), blast.mac.panel.rgb(0, 1.0))
+    assert contrast(white, black) > 20.99 && contrast(white, white) == 1.0
+    let gray = contrast(blast.mac.panel.rgb(0x767676, 1.0), white)
+    assert gray > 4.53 && gray < 4.55
+}
+
+test "blast follows the Mac until it is told otherwise" {
+    let named = NamedTheme { name: "ember", theme: read_theme("ember.toml", EMBER).theme ?? blast.mac.panel.LIGHT }
+    let s = Settings.new()
+    assert s.theme([], .Dark) == blast.mac.panel.DARK && s.theme([], .Light) == blast.mac.panel.LIGHT
+    s.dark = "ember"
+    assert s.theme([named.clone()], .Dark) == named.theme && s.theme([], .Dark) == blast.mac.panel.DARK
+    s.appearance = .Light
+    assert s.theme([named.clone()], .Dark) == blast.mac.panel.LIGHT
+}

@@ -1,0 +1,147 @@
+/// The person's folder, `~/.config/blast`, on disk: `settings.toml`, its schema, and `themes/`. A worker reads
+/// and writes it. Each function here waits for the disk.
+///
+/// The rest of the folder belongs to `blast.extend` and `blast.texts`: quicklinks, scripts, plugins, hooks and
+/// snippets. `data/` is blast's own, and what it holds is no setting.
+namespace blast
+
+pub fn settings_path(root: str) -> str { "$root/settings.toml" }
+priv fn schema_path(root: str) -> str { "$root/settings.schema.json" }
+pub fn themes_folder(root: str) -> str { "$root/themes" }
+pub fn snippets_folder(root: str) -> str { "$root/snippets" }
+
+/// What the folder holds now.
+@derive(Eq)
+pub struct Config {
+    /// The settings file, as `.Ok("")` when there is none, or why it cannot be read.
+    pub text: Result<str, str>
+    /// The theme files, by name.
+    pub themes: Vec<(str, str)> = []
+}
+
+/// Nobody writes a longer one by hand.
+priv const CONFIG_BYTES: u64 = 1_048_576
+
+pub fn read_config(root: str) -> Config needs { std.sys.Fs } {
+    let c = Config { text: read_file(settings_path(root)) }
+    for e in std.sys.Fs.list(themes_folder(root)) ?? [] {
+        if e.name.starts_with(".") || !e.name.ends_with(".toml") { continue }
+        if read_file("${themes_folder(root)}/${e.name}") is .Ok(text) { c.themes.push((e.name[..e.name.len() - 5].clone(), text)) }
+    }
+    c
+}
+
+priv fn read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Ok("") }
+    match blast.extend.read_text(path, CONFIG_BYTES) { .Some(text) => .Ok(text), .None => .Err("blast can’t read $path, so the last good settings stay.") }
+}
+
+/// Puts `edits` into the settings file as it is now, and answers what the folder holds then.
+pub fn change_config(root: str, edits: [Edit]) -> Config needs { std.sys.Fs } fails { Trouble } {
+    let path = settings_path(root)
+    let text = match read_file(path) { .Ok(t) => t, .Err(why) => fail Trouble { text: why } }
+    let new = try { edited(text, edits)? } catch { blast.toml.Bad { line, why } => fail Trouble { text: "blast can’t change settings.toml until line $line is right: $why." } }
+    if new != text { save_file(path, new) catch { std.sys.IoError { .. } => fail Trouble { text: "blast can’t write $path." } } }
+    read_config(root)
+}
+
+/// Makes the settings file when there is none, so that an editor has one to open.
+pub fn make_config(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(settings_path(root))? { save_file(settings_path(root), NEW_FILE)? }
+}
+
+/// Replaces the file whole, or the one it links to: many keep their settings elsewhere and link them here.
+priv fn save_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let mode: u32 = match (try std.sys.Fs.stat(target)) { .Ok(s) => (s.mode & 0o777).to_u32(), .Err(_) => 0o644 }
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let spare = "${std.path.parent(target) ?? "/"}/.blast-$pid-$nonce"
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(spare), .CreateNew, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+    errdefer drop_file(spare)
+    std.sys.Fs.rename(spare, target)?
+}
+
+/// A spare that stays behind does no harm.
+priv fn drop_file(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove(path)) is .Err(_) { return } }
+
+/// Writes the schema when the one there is another version's.
+pub fn write_schema(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = settings_schema()
+    if read_file(schema_path(root)) == .Ok(text.clone()) { return }
+    save_file(schema_path(root), text)?
+}
+
+// ---- noticing changes
+
+/// How long the watch sleeps when nothing happens, so that it can end when blast does.
+priv const NAP_MS: i32 = 1_000
+
+/// Calls `changed` when something in the folder is not as it was, until `over`. macOS says so at once. Where it
+/// allows no watch, as in a sandbox, blast looks for itself every second.
+///
+/// A settings file that is a link is watched where it leads as well.
+pub fn watch_config(root: str, over: () -> bool, changed: () -> ()) needs { std.sys.Fs, std.sys.Clock } {
+    let last = stamps(root)
+    let watched: Vec<WatchedFolder> = []
+    for folder in folders_of(root) { if WatchedFolder.open(folder) is .Some(w) { watched.push(move w) } }
+    while !over() {
+        if watched.is_empty() { std.sys.Clock.sleep(std.time.millis(NAP_MS.to_i64())) } else {
+            let (woke, nap): (bool, i32) = (false, NAP_MS / watched.len().to_i32())
+            for w in mut watched { if w.wait(if woke { 0 } else { nap }) { woke = true } }
+            if !woke { continue }
+            // One save can be several changes.
+            std.sys.Clock.sleep(std.time.millis(15))
+            for w in mut watched { w.drain() }
+        }
+        let now = stamps(root)
+        if now != last { last = now; changed() }
+    }
+    for w in move watched { w.close() }
+}
+
+priv fn folders_of(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [root.clone()]
+    let real = std.path.parent(std.sys.Fs.resolve(settings_path(root)) ?? "") ?? root
+    if real != (std.sys.Fs.resolve(root) ?? root) { out.push(real) }
+    out
+}
+
+/// When the files that matter last changed.
+priv fn stamps(root: str) -> Vec<(str, i64, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, i64, u64)> = []
+    let files: Vec<str> = [settings_path(root)]
+    for e in std.sys.Fs.list(themes_folder(root)) ?? [] { if e.name.ends_with(".toml") { files.push("${themes_folder(root)}/${e.name}") } }
+    for f in move files {
+        let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))
+        if found is .Ok(s) { out.push((f, s.modified.ns, s.inode)) }
+    }
+    out
+}
+
+priv struct WatchedFolder { handles: std.sys.DarwinWatchHandles, stream: std.sys.DarwinWatchCtx, path: std.bytes.Bytes }
+
+priv fn WatchedFolder.open(folder: str) -> Option<WatchedFolder> needs { std.sys.Fs } {
+    let .Some(real) = std.sys.pal_watch_darwin_canonical(folder) else { return .None }
+    let .Ok(handles) = move (try std.sys.pal_watch_darwin_open()) else { return .None }
+    match move std.sys.pal_watch_darwin_stream_open(handles, real) {
+        .Some(stream) => .Some(WatchedFolder { handles: move handles, stream: move stream, path: std.bytes.Bytes.new() })
+        .None => { std.sys.pal_watch_darwin_close(move handles); .None }
+    }
+}
+
+priv fn WatchedFolder.wait(w: WatchedFolder, ms: i32) -> bool needs { std.sys.Fs } { std.sys.pal_watch_darwin_wait(w.handles, ms) ?? false }
+
+priv fn WatchedFolder.drain(mut w: WatchedFolder) needs { std.sys.Fs } { while std.sys.pal_watch_darwin_next(w.stream, mut w.path) is .Some(_) {} }
+
+priv fn WatchedFolder.close(move w: WatchedFolder) needs { std.sys.Fs } {
+    let WatchedFolder { handles, stream, .. } = move w
+    std.sys.pal_watch_darwin_stream_stop(handles, stream)
+    std.sys.pal_watch_darwin_queue_barrier(handles)
+    std.sys.pal_watch_darwin_ctx_free(move stream)
+    std.sys.pal_watch_darwin_close(move handles)
+}

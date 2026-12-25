@@ -94,3 +94,7 @@ authorization of the copyright holder.
 
 SPDX-License-Identifier: Unicode-3.0
 ```
+
+## Omarchy
+
+<https://github.com/omacom/omarchy>, MIT, Copyright (c) David Heinemeier Hansson. No code or theme of it is here. `app/theme.blood` reads the names and the layout of its `colors.toml`, so that its themes work in blast.

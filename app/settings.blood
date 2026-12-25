@@ -1,0 +1,113 @@
+/// How blast takes in what the person's folder holds, and what changes at once when it does. The settings file is
+/// the only place where a setting lives: the window changes the file, and blast then reads it like any other
+/// change. So the two can never disagree.
+namespace blast
+
+pub struct Configured {
+    /// What the folder held when it was last read.
+    pub last: Option<Config> = .None
+    pub themes: Vec<NamedTheme> = []
+    /// Every mistake in the settings file and the themes.
+    pub faults: Vec<blast.extend.Fault> = []
+    /// Themes whose colors were changed so that they can be read, and which colors.
+    pub notes: Vec<(str, Vec<str>)> = []
+    /// The hotkeys have to be bound again. The loop does that.
+    pub rebind: bool = false
+    /// Hotkeys that could not be bound: the keys, and why.
+    pub unbound: Vec<(str, str)> = []
+    /// What was typed when blast closed, and until when it is kept, in nanoseconds since 1970.
+    priv typed: Option<(str, i64)> = .None
+}
+
+/// The names of every theme there is.
+pub fn Configured.theme_names(c: Configured) -> Vec<str> {
+    let out: Vec<str> = [DARK_THEME, LIGHT_THEME]
+    for t in c.themes { out.push(t.name.clone()) }
+    out
+}
+
+/// What the files come to, apart from any running blast. `blast config check` uses it too.
+pub fn read_all(found: Config) -> (Option<Settings>, Configured) {
+    let c = Configured {}
+    for (name, text) in found.themes {
+        let file = "themes/$name.toml"
+        if name == DARK_THEME || name == LIGHT_THEME { c.faults.push(mistake("bad-value", file, 0, "blast has a theme called $name of its own", "Give the file another name")); continue }
+        let r = read_theme(file, text)
+        if r.theme is .Some(theme) { c.themes.push(NamedTheme { name: name.clone(), theme: theme.clone() }) }
+        if !r.notes.is_empty() { c.notes.push((name.clone(), r.notes.clone())) }
+        c.faults.append_cloned(r.faults)
+    }
+    let file = "settings.toml"
+    let settings: Option<Settings> = match found.text {
+        .Ok(text) => match (try read_settings(file, text, c.theme_names())) {
+            .Ok(r) => { c.faults.append_cloned(r.faults); .Some(r.settings.clone()) }
+            .Err(f) => { c.faults.push(f.clone()); .None }
+        }
+        .Err(why) => { c.faults.push(mistake("unreadable-file", file, 0, why, "Make sure that it is a text file which you may read")); .None }
+    }
+    (settings, c)
+}
+
+/// Takes in what a worker read. What cannot be used leaves things as they were, and the person hears of it once.
+pub fn Blast.take_config(mut b: Blast, move found: Config) {
+    if b.config.last is .Some(last) && last == found { return }
+    let (settings, new) = read_all(found)
+    let news = !new.faults.is_empty() && new.faults != b.config.faults
+    new.last = .Some(move found)
+    new.rebind = b.config.rebind
+    new.unbound = b.config.unbound.clone()
+    new.typed = b.config.typed.clone()
+    b.config = move new
+    if settings is .Some(s) { b.wear(s.clone()) }
+    if news { b.report(first_of(b.config.faults)) }
+}
+
+/// The first mistake in a line, and how many more there are.
+priv fn first_of(faults: [blast.extend.Fault]) -> str {
+    let f: view blast.extend.Fault = faults[0]
+    let place = if f.line > 0 { "${f.file}, line ${f.line}" } else { f.file.clone() }
+    let more = if faults.len() > 1 { " And ${faults.len() - 1} more." } else { "" }
+    "$place: ${f.what}.$more"
+}
+
+/// Changes to `settings`, and brings up to date whatever goes by them.
+pub fn Blast.wear(mut b: Blast, move settings: Settings) {
+    if settings == b.settings { return }
+    if settings.hotkeys != b.settings.hotkeys { b.config.rebind = true }
+    if settings.rows != b.settings.rows {
+        b.px = icon_px(settings.rows)
+        b.pictures.doubt()
+    }
+    b.settings = move settings
+    b.put_apps()
+    b.put_panes()
+    b.list_commands()
+    if b.is_open() { b.answer_again() } else { b.page = b.fill(.Search, "") }
+    b.want_icons()
+}
+
+/// Asks a worker to change the settings file. It takes effect once the file has changed.
+pub fn Blast.change(mut b: Blast, move edits: Vec<Edit>) { b.jobs.push(.ChangeConfig(move edits)) }
+
+/// The title and the other words of the row with `key`, as the person wants them.
+pub fn Settings.named(s: Settings, key: str, title: str, words: str) -> (str, str) {
+    let .Some(c) = s.change_of(key) else { return (title.clone(), words.clone()) }
+    // blast's own title still finds a row that was renamed.
+    let more = if c.title is .Some(_) { "$words $title" } else { words.clone() }
+    (c.title.clone() ?? title, c.words.clone() ?? more)
+}
+
+pub fn Settings.hides(s: Settings, key: str) -> bool { s.change_of(key) is .Some(c) && c.hidden }
+
+/// Keeps what was typed for as long as the person wants, when blast closes with it.
+pub fn Blast.keep_typed(mut b: Blast, typed: str) {
+    b.config.typed = if b.settings.keep_typed > 0 && !typed.is_empty() { .Some((typed.clone(), b.now + b.settings.keep_typed.to_i64() * 1_000_000_000)) } else { .None }
+}
+
+/// What was typed the last time, if that is still kept. Asking for it takes it.
+pub fn Blast.typed_before(mut b: Blast) -> str {
+    match std.mem.take(mut b.config.typed) { .Some(t) => if b.now < t.1 { t.0.clone() } else { "" }, .None => "" }
+}
+
+/// Opens the settings window at the page called `page`, or where it was.
+pub fn Blast.open_settings(mut b: Blast, page: str) { let _ = page; b.report("The settings window isn’t here yet") }

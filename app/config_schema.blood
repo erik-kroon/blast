@@ -1,0 +1,44 @@
+/// The schema that blast writes beside the settings file, so that an editor offers every setting, says what it
+/// does and marks mistakes. It is made from `settings_table`.
+namespace blast
+
+priv fn words_json(words: [str]) -> str { std.json.encode(words.to_vec()) }
+
+priv fn holds_json(k: Holds) -> str {
+    match k {
+        .Flag => "\"type\":\"boolean\""
+        .One(words) => "\"enum\":${words_json(words)}"
+        .Whole { least, most } => "\"type\":\"integer\",\"minimum\":$least,\"maximum\":$most"
+        .Texts => "\"type\":\"array\",\"items\":{\"type\":\"string\"}"
+        .Theme => "\"type\":\"string\""
+    }
+}
+
+/// `v` as JSON. The settings hold nothing that TOML and JSON write differently.
+priv fn value_json(v: blast.toml.Value) -> str {
+    match v {
+        .Text(t) => std.json.encode(t)
+        .List(all) => {
+            let parts = [value_json(one) for one in all]
+            "[${std.text.join(parts, ",")}]"
+        }
+        _ => v.text()
+    }
+}
+
+pub fn settings_schema() -> str {
+    let usual = Settings.new()
+    let tables: Vec<str> = []
+    let done: Vec<str> = []
+    for s in settings_table() {
+        if done.contains(s.table) { continue }
+        done.push(s.table.clone())
+        let fields = ["${std.json.encode(f.name)}:{${holds_json(f.kind)},\"description\":${std.json.encode(f.says)},\"default\":${value_json(usual.get(f.table, f.name))}}" for f in settings_table() if f.table == s.table]
+        tables.push("${std.json.encode(s.table)}:{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(fields, ",")}}}")
+    }
+    let item = ["${std.json.encode(f.0)}:{\"type\":\"${if f.0 == "hidden" { "boolean" } else { "string" }}\",\"description\":${std.json.encode(f.1)}}" for f in ITEM_FIELDS]
+    let commands = ["${std.json.encode(c.id)}:{\"$$ref\":\"#/$$defs/item\",\"description\":${std.json.encode(c.title)}}" for c in blast.core.commands() if !(c.does is .Ask)]
+    tables.push("\"items\":{\"type\":\"object\",\"description\":\"Changes to one command by its name, or to anything else by its key, such as app:com.apple.Safari.\",\"properties\":{${std.text.join(commands, ",")}},\"additionalProperties\":{\"$$ref\":\"#/$$defs/item\"}}")
+    let text = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"blast settings\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(tables, ",")}},\"$$defs\":{\"item\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(item, ",")}}}}}"
+    "${std.json.format_pretty(text) ?? text}\n"
+}
