@@ -2,7 +2,8 @@
 const { visible, line } = require("./text.js");
 
 // What went wrong, so that the caller can tell the cases apart:
-// `off` T3 Code is not running, `gone` no such project, `late` it took too long, `big` too much output.
+// `off` T3 Code is not running, `gone` no such project, `late` it took too long, `big` too much output, `old` this
+// version of t3 has no such command.
 const trouble = (kind, text) => Object.assign(new Error(text), { kind });
 
 const KINDS = [
@@ -10,8 +11,34 @@ const KINDS = [
   ["gone", /No T3 Code project matches/],
   ["late", /took longer than/],
   ["big", /wrote more than/],
+  ["old", /unknown (sub)?command/i],
 ];
 const kindOf = (text) => (KINDS.find((k) => k[1].test(text)) || ["other"])[0];
+
+// ---- what this version can do
+
+const NEW = ["thread settle"]; // not in every version that blast has met
+
+// The names that a help text lists.
+const listed = (help) => Array.from((visible(help).split(/^SUBCOMMANDS\s*$/m)[1] || "").matchAll(/^ {2}([a-z][a-z-]*) {2,}\S/gm), (m) => m[1]);
+
+// Keeps what `--help` lists, and asks again only when the version is another one.
+exports.learn = async (blast) => {
+  const ask = async (...args) => (await blast.run("t3", args)).text;
+  const kept = await blast.storage.get("t3");
+  const version = line(await ask("--version"), 200);
+  if (kept && kept.version === version) return;
+  const [all, threads] = [listed(await ask("--help")), listed(await ask("thread", "--help"))];
+  await blast.storage.set("t3", { version, can: all.length && threads.length ? [...all, ...threads.map((n) => "thread " + n)] : null });
+};
+
+// Whether this t3 has a command, such as `can("thread settle")`. When its help cannot be read, it is taken to have
+// all but the newest.
+exports.abilities = async (blast) => {
+  if (!(await blast.storage.get("t3"))) try { await exports.learn(blast); } catch (e) { /* The command itself will say what is wrong. */ }
+  const { can } = (await blast.storage.get("t3")) || {};
+  return (what) => (can ? can.includes(what) : !NEW.includes(what));
+};
 
 // The line of an error output that says what went wrong, without the stack and the noise around it.
 const reason = (errors) => {
@@ -32,7 +59,8 @@ const run = async (blast, args, input) => {
   }
   if (answer.code === 0) return answer.text;
   const why = reason(answer.errors);
-  throw trouble(kindOf(why), why);
+  const kind = kindOf(why);
+  throw trouble(kind, kind === "old" ? "This version of t3 cannot do that. Update T3 Code." : why);
 };
 
 const UNKNOWN = "t3 answered with something this plugin does not know. T3 Code and blast may be too far apart in age.";
@@ -101,7 +129,7 @@ exports.settle = async (blast, id) => {
   try {
     if (json(await run(blast, ["thread", "settle", id, "--json"])).settled === true) return;
   } catch (e) {
-    if (e.message !== UNKNOWN && !/subcommand|unknown command/i.test(e.message)) throw e;
+    if (e.message !== UNKNOWN && e.kind !== "old") throw e;
   }
   throw trouble("other", "This version of t3 cannot settle a thread. Update T3 Code.");
 };

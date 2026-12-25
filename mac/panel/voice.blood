@@ -36,6 +36,7 @@ priv fn spoken_pick(v: View) -> str {
     if v.form is .Some(f) { return spoken_form(f) }
     if v.telling { return v.count.clone() }
     if v.menu is .Some(at) && v.actions.get_view(at) is .Some(a) { return "${a.title}, action" }
+    if v.reading is .Some(r) { return "${r.title}, ${if r.paper.of == 0 { v.empty.clone() } else { v.count.clone() }}" }
     match v.item(v.picked) { .Some(i) => spoken_item(i), .None => v.empty.clone() }
 }
 
@@ -46,7 +47,7 @@ priv fn spoken_form(f: Form) -> str {
     let .Some(x) = f.fields.get_view(f.focus) else { return f.title.clone() }
     match x.kind {
         .Check => "${x.title}, ${if x.value == "true" { "ticked" } else { "not ticked" }}, Space changes it"
-        .Choice => "${x.title}: ${x.value}, left and right arrows change it"
+        .Choice => "${x.title}: ${x.says()}, left and right arrows change it"
         .Text | .Area | .Secret => ""
     }
 }
@@ -60,15 +61,22 @@ priv fn describe(mut o: Voice, v: View, spots: Vec<(blast.mac.base.Rect, Spot)>)
                 match v.item(at) { .Some(item) => spoken_item(item), .None => continue }
             }
             // The text fields are macOS's own, and describe themselves.
-            .Field(at) => match v.form { .Some(f) if f.fields[at].kind == .Check => "${f.fields[at].title}, ${if f.fields[at].value == "true" { "ticked" } else { "not ticked" }}", _ => continue }
-            .Option { field, at } => match v.form { .Some(f) => "${f.fields[field].title}: ${f.fields[field].options[at]}${if f.fields[field].options[at] == f.fields[field].value { ", chosen" } else { "" }}", .None => continue }
+            .Field(at) => match v.form { .Some(f) if f.fields[at].kind == .Check => "${f.fields[at].title}, ${if f.fields[at].value == "true" { "ticked" } else { "not ticked" }}", .Some(f) if f.fields[at].is_fixed() => "${f.fields[at].title}: ${f.fields[at].says()}", _ => continue }
+            .Option { field, at } => match v.form { .Some(f) => "${f.fields[field].title}: ${f.fields[field].options[at].title}${if f.fields[field].chosen() == .Some(at) { ", chosen" } else { "" }}", .None => continue }
             .Button(at) => match v.form { .Some(f) => "${f.buttons[at].title}, ${f.buttons[at].keys}", .None => continue }
             .Agree => match v.ask { .Some(q) => "${q.agree}, Return", .None => continue }
             .Cancel => "Cancel, Escape"
+            .Note => match v.form { .Some(f) => f.note.clone(), .None => continue }
             // Read out as they are picked.
             .Action(_) | .Menu | .Tick(_) => continue
         }
         set_part(mut o, n, label, rect(s.0.x, HEIGHT - s.0.y - s.0.h, s.0.w, s.0.h))
+        n += 1
+    }
+    // The lines of a long text that show, by itself or above the fields of a form.
+    let lines: Vec<str> = match v.form { .Some(f) => match f.paper { .Some(p) => p.lines.clone(), .None => [] }, .None => match v.reading { .Some(r) => r.paper.lines.clone(), .None => [] } }
+    if !lines.is_empty() {
+        set_part(mut o, n, std.text.join(lines, "\n"), rect(PAPER.x, HEIGHT - PAPER.y - PAPER.h, PAPER.w, PAPER.h))
         n += 1
     }
     if n != o.used {

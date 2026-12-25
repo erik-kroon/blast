@@ -123,8 +123,8 @@ priv fn look_screen(mut b: Blast, mut desk: Desk, name: str, query: str, theme: 
     blast.mac.panel.snap(b.view(), theme, 2.0)
 }
 
-/// What a plugin's function shows, drawn as blast draws rows and texts. It runs as a trial: nothing is saved, and
-/// it can neither send nor open nor start anything.
+/// What a plugin's function shows, on the very screen that the person would get. It runs as a trial: nothing is
+/// saved, and it can neither send nor open nor start anything.
 priv fn look_plugin(desk: Desk, id: str, function: str, query: str, theme: blast.mac.panel.Theme) -> Result<Option<Vec<u8>>, Reply> needs { blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let folders = plugin_folders(desk, id)
     let source = blast.extend.read_plugin("${folders.plugins()}/$id")
@@ -136,7 +136,22 @@ priv fn look_plugin(desk: Desk, id: str, function: str, query: str, theme: blast
     let seen = host.look(id, run, blast.extend.Input { query: query.clone() }, blast.extend.Environment.read())
     host.close()
     if seen.shown is .None && seen.rows.is_empty() { return .Err(faults_reply(seen.faults)) }
-    .Ok(blast.mac.panel.snap(plugin_view(p.name, seen), theme, 2.0))
+    let v = match seen.shown { .Some(s) => plugin_screen(p, run, s.clone()), .None => plugin_rows_view(p.name, seen.rows) }
+    .Ok(blast.mac.panel.snap(v, theme, 2.0))
+}
+
+/// blast as it is once `function` of `p` has answered with `shown`.
+pub fn plugin_screen(p: blast.extend.Plugin, function: str, shown: blast.extend.Shown) -> blast.mac.panel.View needs { blast.mac.panel.Native, std.sys.Clock } {
+    if shown.view is .Nothing { return blast.mac.panel.View { crumb: p.name.clone(), empty: "It is done, and shows nothing." } }
+    let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
+    b.land(.Extra(.Plugin(prepared(.Listed { plugins: [p.clone()], faults: [] }))))
+    b.apply(.Hotkey)
+    let title = p.name.clone()
+    for c in p.commands { if c.run == function { title = on_one_line(c.title, 200) } }
+    b.run_plugin(p.id, title, function, blast.extend.Input {}, [])
+    let run = b.extras.plugins.runs[0].id
+    b.land(.Extra(.Plugin(prepared(.Shown { run, plugin: p.id.clone(), shown: shown.clone(), faults: [] }))))
+    b.view()
 }
 
 /// The folders that hold the plugin `id`: the person's, or those of blast itself.
@@ -145,37 +160,10 @@ pub fn plugin_folders(desk: Desk, id: str) -> blast.extend.Folders needs { std.s
     blast.extend.Folders { root: std.path.parent(desk.plugins) ?? "/", home: desk.home.clone() }
 }
 
-priv fn plugin_row(title: str, detail: str, side: str) -> blast.mac.panel.Item {
-    blast.mac.panel.Item { row: blast.core.Row { kind: .Plugin, key: "plugin:look", title: title.clone(), detail: detail.clone(), side: side.clone() }, icon: Tile.More.icon() }
-}
-
-priv fn plugin_view(name: str, seen: blast.extend.Looked) -> blast.mac.panel.View {
-    let v = blast.mac.panel.View { crumb: name.clone() }
-    let items: Vec<blast.mac.panel.Item> = []
-    match seen.shown {
-        .Some(s) => {
-            let heading = if s.title.is_empty() { name.clone() } else { s.title.clone() }
-            match s.view {
-                .Nothing => v.empty = "It is done, and shows nothing."
-                .Said(text) => v.empty = text.clone()
-                .List(l) => {
-                    for i in l.items { items.push(plugin_row(i.title, i.detail, i.side)) }
-                    if l.items.is_empty() { v.empty = l.empty.clone() } else { for a in l.items[0].actions { v.actions.push(blast.mac.panel.Action { title: a.title.clone(), keys: if v.actions.is_empty() { "↵" } else { "" } }) } }
-                }
-                .Detail(d) => {
-                    v.layout = .Split { preview: blast.mac.panel.Preview { body: .Text(d.markdown.clone()), facts: [blast.mac.panel.Fact { name: f.0.clone(), value: f.1.clone() } for f in d.facts] } }
-                    items.push(plugin_row(heading, "", ""))
-                }
-                .Form(f) => for field in f.fields { items.push(plugin_row(field.title, if field.value.is_empty() { field.hint.clone() } else { field.value.clone() }, if field.options.is_empty() { "" } else { std.text.join(field.options, " · ") })) }
-            }
-            v.groups = [blast.mac.panel.Group { title: heading, items: move items }]
-        }
-        .None => {
-            for r in seen.rows { items.push(plugin_row(r.item.title, r.item.detail, r.item.side)) }
-            v.groups = [blast.mac.panel.Group { title: name.clone(), items: move items }]
-        }
-    }
-    v.count = "${v.len()} shown"
+/// The rows that a plugin keeps in the main list, by themselves.
+priv fn plugin_rows_view(name: str, rows: [blast.extend.PluginRow]) -> blast.mac.panel.View {
+    let v = blast.mac.panel.View { crumb: name.clone(), count: "${rows.len()} shown" }
+    v.groups = [blast.mac.panel.Group { title: name.clone(), items: [blast.mac.panel.Item { row: blast.core.Row { kind: .Plugin, key: "plugin:look", title: on_one_line(r.item.title), detail: on_one_line(r.item.detail), side: on_one_line(r.item.side) }, icon: Tile.Plugin.icon() } for r in rows] }]
     v
 }
 

@@ -1,0 +1,260 @@
+/// The screens that go over the main list: what a command prints, and the lists and pages of plugins. They lie on
+/// each other, and Escape takes off the one that shows. The list below is then as it was.
+namespace blast
+
+pub enum Over {
+    /// Wants the text that a link, a command or a plugin gets. `line` is what it is for.
+    Ask { line: Line, title: str, hint: str }
+    /// What a command prints, by its number among `Extras.runs`.
+    Output(u64)
+    /// A plugin's function is at work, by its number among `PluginDesk.runs`.
+    Working { run: u64, title: str }
+    List(ListScreen)
+    Page(PageScreen)
+    /// The last line of something that is done.
+    Said { title: str, text: str }
+}
+
+pub struct Layer {
+    pub over: Over
+    pub plugin: str = ""
+    /// Where it was started, what was typed there, and which row was picked.
+    pub screen: blast.core.Screen = .Search
+    pub query: str = ""
+    pub picked: u64 = 0
+    /// The forms that were sent to get here. They are kept until something says that it is done.
+    pub wrote: Vec<str> = []
+    /// The form that Escape leads back to, when this is its answer.
+    pub form: str = ""
+}
+
+/// A plugin's list.
+pub struct ListScreen {
+    pub title: str
+    pub items: Vec<blast.extend.PluginItem>
+    pub index: blast.find.Index
+    /// The function that finds rows for what is typed. Without one, blast filters them.
+    pub search: str = ""
+    pub empty: str = ""
+    /// What the rows were last asked for, and the run that finds them.
+    pub asked: str = ""
+    pub run: Option<u64> = .None
+}
+
+/// A plugin's page, or why something of a plugin's came to nothing.
+pub struct PageScreen {
+    pub title: str
+    pub text: LongText
+    pub facts: Vec<(str, str)> = []
+    pub actions: Vec<blast.extend.PluginAction> = []
+    /// What to run once more when this says why it failed.
+    pub again: Option<PluginRun> = .None
+    pub failed: bool = false
+}
+
+/// A search in a list shows this many rows at most.
+priv const MOST_MATCHES: u64 = 200
+
+/// The layer that shows, if one does.
+pub fn Blast.layer(b: Blast) -> Option<view Layer> {
+    if !(b.state.phase is .Shown { screen: .Search, .. } | .Asking { screen: .Search, .. }) || b.extras.layers.is_empty() { return .None }
+    b.extras.layers.get_view(b.extras.layers.len() - 1)
+}
+
+/// Puts `over` on top, and opens blast for it if need be.
+pub fn Blast.put_over(mut b: Blast, move over: Over, plugin: str = "", wrote: Vec<str> = []) {
+    if !b.is_open() { b.apply(.Hotkey) }
+    let (screen, query, picked): (blast.core.Screen, str, u64) = match b.state.phase { .Shown { screen, query, picked, .. } => (screen, query.clone(), picked), _ => (.Search, "", 0) }
+    if screen != .Search { b.apply(.Go { screen: .Search }) }
+    b.moving = .None
+    b.extras.layers.push(Layer { over: move over, plugin: plugin.clone(), screen, query, picked, wrote: wrote.clone() })
+    b.apply(.Typed { text: "" })
+}
+
+/// Puts `over` in place of the layer on top. What was typed stays when `typing`.
+pub fn Blast.replace_over(mut b: Blast, move over: Over, wrote: Vec<str>, typing: bool) {
+    let n = b.extras.layers.len()
+    if n == 0 { return }
+    b.extras.layers[n - 1].over = move over
+    b.extras.layers[n - 1].wrote = wrote.clone()
+    if typing { b.answer_again() } else { b.apply(.Typed { text: "" }) }
+}
+
+/// Takes the top layer off, without showing what is below.
+pub fn Blast.take_off(mut b: Blast) -> Option<Layer> {
+    let .Some(l) = b.extras.layers.try_pop() else { return .None }
+    b.left_layer(l)
+    .Some(move l)
+}
+
+/// One step back.
+pub fn Blast.step_back_over(mut b: Blast) {
+    let .Some(l) = b.take_off() else { return }
+    if l.screen != .Search { b.apply(.Go { screen: l.screen }) }
+    b.apply(.Typed { text: l.query })
+    if l.picked > 0 { b.apply(.Move { by: l.picked.to_i64() }) }
+    if !l.form.is_empty() && b.drafts.find_index({ d => d.form.id == l.form }) is .Some(i) { b.open_draft(i) }
+}
+
+/// All of them go, because blast closes or shows another screen.
+pub fn Blast.drop_layers(mut b: Blast) {
+    b.extras.menu = .None
+    while b.extras.layers.try_pop() is .Some(l) { b.left_layer(l) }
+}
+
+/// What the person has seen of a layer is over, and nobody waits any more for what it waited for.
+priv fn Blast.left_layer(mut b: Blast, l: Layer) {
+    match l.over {
+        .Output(id) => b.extras.runs.retain { r => r.id != id || !r.now.is_over() }
+        // A command that was only started, such as one that sends something, goes on when blast closes.
+        .Working { run, .. } => if b.is_open() { b.drop_plugin_run(run) }
+        .List(s) => if s.run is .Some(run) { b.drop_plugin_run(run) }
+        _ => {}
+    }
+}
+
+/// Asks for the text that `line` gets.
+pub fn Blast.ask_text(mut b: Blast, line: Line, title: str, hint: str) { b.put_over(.Ask { line: Line { learned: false, ..line.clone() }, title: on_one_line(title, 120), hint: on_one_line(hint, 200) }) }
+
+/// Whether the person has been asked for the text of `line` just now, and so may have wanted none.
+pub fn Blast.has_asked(b: Blast, line: Line) -> bool { b.layer() is .Some(l) && l.over is .Ask { line: about, .. } && about.row.key == line.row.key }
+
+/// The page of the top layer for `query`.
+pub fn Blast.fill_layer(mut b: Blast, query: str) -> Page {
+    b.search_in_list(query)
+    b.layer_page(b.extras.layers[b.extras.layers.len() - 1], query)
+}
+
+priv fn Blast.layer_page(b: Blast, l: Layer, query: str) -> Page {
+    match l.over {
+        .Ask { line, title, hint } => {
+            let text = query.trim()
+            let row = blast.core.Row { detail: on_one_line(text), ..line.row.clone() }
+            Page { crumb: title.clone(), hint: hint.clone(), sections: [Section { title: "Return goes on with what you type", lines: [Line { row, gives: text, keys: false, ..line.clone() }] }] }
+        }
+        .Output(id) => match b.run_at(id) { .Some(i) => Page { crumb: b.extras.runs[i].title.clone(), hint: "", sections: [Section { title: "", lines: [run_line(b.extras.runs[i])] }] }, .None => Page { hint: "", empty: "That command is over." } }
+        .Working { title, .. } => Page { crumb: title.clone(), hint: "", empty: "Working… Escape stops it." }
+        .List(s) => list_page(s, l.plugin, b.plugin_name(l.plugin), query, b.secs())
+        .Page(p) => subject_page(p.title)
+        .Said { title, .. } => subject_page(title)
+    }
+}
+
+/// A page that is read has one line, which is what it is about, so that its actions work like a row's.
+priv fn subject_page(title: str) -> Page { Page { crumb: title.clone(), hint: "", sections: [Section { title: "", lines: [Line { row: blast.core.Row { kind: .Plugin, key: SUBJECT, title: title.clone() }, art: .Drawn(Tile.Plugin.icon()), learned: false }] }] } }
+
+/// The heading says whose rows these are.
+priv fn list_page(s: ListScreen, plugin: str, name: str, query: str, now: u64) -> Page {
+    let out = Page { crumb: s.title.clone(), hint: "Search in ${s.title}" }
+    let lines: Vec<Line> = []
+    let whole = !s.search.is_empty() || query.trim_view().is_empty()
+    if whole { for i in 0..s.items.len() { lines.push(item_line(plugin, i, s.items[i])) } } else {
+        for h in s.index.search(blast.find.Query.new(query), now, MOST_MATCHES) { lines.push(item_line(plugin, h.at.to_u64(), s.items[h.at.to_u64()])) }
+    }
+    let n = lines.len()
+    out.count = if s.run is .Some(_) { "Looking…" } else if n == 1 { "1 row" } else { "$n rows" }
+    if n > 0 { out.sections.push(Section { title: name.clone(), lines: move lines }); return out }
+    out.empty = if s.run is .Some(_) { "Looking…" } else if s.items.is_empty() || !s.search.is_empty() { if s.empty.is_empty() { "Nothing here" } else { s.empty.clone() } } else { "Nothing here is called “${on_one_line(query, 80)}”" }
+    out
+}
+
+/// A plugin's row. Its title, detail and side are plain text of one line by now.
+pub fn item_line(plugin: str, at: u64, i: blast.extend.PluginItem) -> Line {
+    Line { row: blast.core.Row { kind: .Plugin, key: "plugin:$plugin/#$at", title: i.title.clone(), detail: i.detail.clone(), side: i.side.clone() }, art: .Drawn(Tile.Plugin.icon()), learned: false }
+}
+
+/// Has the plugin find the rows for what is typed, if it is the one that searches.
+priv fn Blast.search_in_list(mut b: Blast, query: str) {
+    let plugin: str = match b.extras.layers.get_view(b.extras.layers.len() - 1) { .Some(l) => if l.over is .List(s) && !s.search.is_empty() && s.asked != query { l.plugin.clone() } else { return }, .None => return }
+    let .Some(s) = b.take_list() else { return }
+    if s.run is .Some(run) { b.drop_plugin_run(run) }
+    s.asked = query.clone()
+    s.run = .Some(b.start_run_of(plugin, s.title, s.search, blast.extend.Input { query: query.clone() }, .Search, []))
+    b.put_list(move s)
+}
+
+/// The list on top, to change it. `put_list` puts it back.
+pub fn Blast.take_list(mut b: Blast) -> Option<ListScreen> {
+    let n = b.extras.layers.len()
+    if n == 0 || !(b.extras.layers[n - 1].over is .List(_)) { return .None }
+    match move std.mem.replace(mut b.extras.layers[n - 1].over, .Output(0)) { .List(s) => .Some(move s), _ => .None }
+}
+
+pub fn Blast.put_list(mut b: Blast, move s: ListScreen) {
+    let n = b.extras.layers.len()
+    b.extras.layers[n - 1].over = .List(move s)
+}
+
+// ---- what is read
+
+/// Puts what the layer has to show in the view: a text to read, how it stands, and the open menu.
+pub fn Blast.show_layer(b: Blast, mut v: blast.mac.panel.View) {
+    if b.extras.menu is .Some(at) && !v.actions.is_empty() { v.menu = .Some(std.num.min(at, v.actions.len() - 1)) }
+    let .Some(l) = b.layer() else { return }
+    match l.over {
+        .Output(id) => if b.run_at(id) is .Some(i) {
+            let r: view Started = b.extras.runs[i]
+            v.reading = .Some(blast.mac.panel.Reading { title: r.title.clone(), paper: r.text.paper(blast.mac.panel.reading_lines(0)) })
+            v.empty = match r.now { .Never(why) => why.clone(), .On => "Nothing printed yet", .Stopping => "Stopping…", _ => "It printed nothing" }
+            if !v.telling { v.count = if r.text.cut { "${r.now.words()}${if r.now.is_over() { "." } else { "" }} The first lines were let go" } else { r.now.words() } }
+            v.failed = r.now.failed() && !v.telling
+        }
+        .Page(p) => {
+            let facts = [blast.mac.panel.Fact { name: f.0.clone(), value: f.1.clone() } for f in p.facts]
+            v.reading = .Some(blast.mac.panel.Reading { title: p.title.clone(), paper: p.text.paper(blast.mac.panel.reading_lines(facts.len())), facts })
+            v.empty = "Nothing here"
+        }
+        .Said { title, text } => {
+            v.reading = .Some(blast.mac.panel.Reading { title: title.clone(), paper: blast.mac.panel.Paper { lines: [], of: 0 } })
+            v.empty = text.clone()
+        }
+        _ => {}
+    }
+}
+
+/// Moves the text on the screen by `by` lines, or by pages. False when there is none.
+priv fn Blast.scroll_layer(mut b: Blast, by: i64, pages: bool) -> bool {
+    let n = b.extras.layers.len()
+    let over: view Over = b.extras.layers[n - 1].over
+    let (room, run): (u64, Option<u64>) = match over { .Page(p) => (blast.mac.panel.reading_lines(p.facts.len()), .None), .Output(id) => (blast.mac.panel.reading_lines(0), .Some(id)), .Said { .. } => return true, _ => return false }
+    // A line of the page before stays, to go on from.
+    let lines = if pages { by * (room.to_i64() - 1) } else { by }
+    if run is .Some(id) { if b.run_at(id) is .Some(i) { b.extras.runs[i].text.scroll(lines, room) }; return true }
+    match move std.mem.replace(mut b.extras.layers[n - 1].over, .Output(0)) {
+        .Page(p) => { p.text.scroll(lines, room); b.extras.layers[n - 1].over = .Page(move p) }
+        _ => {}
+    }
+    true
+}
+
+// ---- keys
+
+/// Lets the rows' own actions and the layers hear `input` before the rest of blast.
+pub fn Blast.hear_extra(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    if b.awaits is .Some(_) { return false }
+    if b.hear_own(input) { return true }
+    let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
+    if b.layer() is .None { return false }
+    let reads = b.layer() is .Some(l) && l.over is .Output(_) | .Page(_) | .Said { .. }
+    if input is .Key(.Escape) && query.is_empty() {
+        let said = b.layer() is .Some(l) && l.over is .Said { .. }
+        b.said = ""
+        // There is nothing left to go back to.
+        if said { b.apply(.Hotkey) } else { b.step_back_over() }
+        return true
+    }
+    // Nothing below may hear what has no meaning here.
+    if input is .Key(.Tab) { return true }
+    if !reads { return false }
+    match input {
+        .Key(.Up) => b.scroll_layer(-1, false)
+        .Key(.Down) => b.scroll_layer(1, false)
+        .Key(.PageUp) => b.scroll_layer(-1, true)
+        .Key(.PageDown | .Space) => b.scroll_layer(1, true)
+        .Chord("⌘↑") => b.scroll_layer(-1_000_000, false)
+        .Chord("⌘↓") => b.scroll_layer(1_000_000, false)
+        .Scrolled(by) => b.scroll_layer(by, false)
+        .Key(.Left | .Right | .BackTab) => true
+        _ => false
+    }
+}

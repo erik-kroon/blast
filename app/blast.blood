@@ -45,6 +45,7 @@ pub struct Blast {
     pub notes: Option<Result<NoteList, str>> = .None
     pub notes_asked: u64 = 0
     pub menus: MenuDesk = MenuDesk {}
+    pub extras: Extras = Extras {}
 
     pub apps: Vec<blast.mac.apps.App> = []
     priv panes: Vec<blast.mac.apps.Pane> = []
@@ -126,7 +127,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), .Files(.Wake), .Settings(.Permits), .Settings(.Facts)]
+    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Snippets(.Read), .Files(.Wake), .Settings(.Permits), .Settings(.Facts), .Extra(.Read), .Extra(.Ask(.List))]
     b
 }
 
@@ -166,6 +167,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     }
     if b.told is .Some(_) && b.answer_trouble(input) { return true }
     if b.form is .Some(_) { return b.hear_form(input) }
+    if b.hear_extra(input) { return true }
     if b.step_in_grid(input) is .Some(by) {
         b.said = ""
         b.apply(.Move { by })
@@ -241,6 +243,8 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             .Hide => b.closed()
             .Load { screen, query, turn } => {
                 b.leave_form()
+                b.extras.menu = .None
+                if screen != .Search { b.drop_layers() }
                 b.visit(screen)
                 b.awaits = .None
                 b.page = b.fill(screen, query)
@@ -290,6 +294,7 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(.Tabs(.List { turn: opening }))
     // Someone may have changed one in an editor.
     b.jobs.push(.Snippets(.Read))
+    b.open_extras()
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
     if !b.news.is_empty() {
@@ -308,6 +313,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.said = ""
     b.told = .None
     b.close_forms()
+    b.close_extras()
     b.notes = .None
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
@@ -330,6 +336,7 @@ pub fn Blast.catch_up(mut b: Blast) {
         }
         .Shown { screen, query, .. } | .Asking { screen, query, .. } => (screen, query.clone())
     }
+    if b.layer() is .Some(_) { b.answer_again(); return }
     // A tool hears from its own worker.
     if b.tool_page(screen, query) is .Some(_) { return }
     let fresh = b.fill(screen, query)
@@ -384,6 +391,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             let refused = seen.trouble == .Some(.NotAllowed)
             b.seen = .Some(seen)
             b.offers = move offers
+            b.send_held()
             if refused != b.no_windows { b.no_windows = refused; b.list_commands() }
             b.catch_up()
         }
@@ -399,6 +407,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             }
         }
         .Tabs(told) => b.land_tabs(move told)
+        .Did { key, said } if key.starts_with(TICKET) => b.did_for_plugin(key, said)
         .Did { key, said } => {
             let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
@@ -420,6 +429,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Snippets(what) => b.land_snippets(move what)
         .Notes(what) => b.land_notes(move what)
         .Menus(what) => b.land_menus(move what)
+        .Extra(what) => b.land_extra(move what)
         .Rested => {}
         .Peeked(new) => b.land_peek(move new)
         .Binned { key, out } => b.land_binned(key, out)
@@ -446,7 +456,7 @@ priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move 
 }
 
 /// What search knows of the row with `key`. One without a title is left out of it, and keeps its place.
-priv fn Blast.entry(b: Blast, key: str, title: str, words: str, wanted: bool) -> blast.find.Entry {
+pub fn Blast.entry(b: Blast, key: str, title: str, words: str, wanted: bool) -> blast.find.Entry {
     if !wanted || b.settings.hides(key) { return blast.find.Entry { key: key.clone(), title: "", words: "" } }
     let (name, more) = b.settings.named(key, title, words)
     blast.find.Entry { title: name, words: more, alias: b.settings.alias_of(key), key: key.clone() }
@@ -575,7 +585,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
         .Key(.Return) | .Click { on: .Agree, .. } => {
             let .Some(told) = std.mem.take(mut b.told) else { return true }
             let line = match told.trouble.fix {
-                .Again | .Open => { b.press(told.line, told.verb); return true }
+                .Again | .Open | .Sure => { b.press(told.line, told.verb); return true }
                 .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
                 .Automation => b.line_for(AUTOMATION)
                 .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")

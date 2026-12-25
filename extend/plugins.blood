@@ -24,8 +24,12 @@ pub enum PluginAsk {
     Did { ticket: u64, why: Option<str> }
     /// A file in the plugin's folder changed.
     Changed { plugin: str }
-    /// The person changed permissions in the settings window.
+    /// The person changed permissions, in the settings window or in answer to `PluginNews.Asks`.
     Allowed { grants: Grants }
+    /// The person answered `PluginNews.Asks` for this plugin and allowed nothing new.
+    Declined { plugin: str }
+    /// The person wants to see what the plugin may do. `PluginNews.Asks` answers, with no `permission`.
+    Permissions { plugin: str }
     /// `serve_plugins` sends this to itself.
     Worked { ticket: u64, answer: Result<std.json.Value, str> }
 }
@@ -47,7 +51,11 @@ pub enum PluginNews {
     On { plugin: str, title: str, awake: bool }
     /// It is over. `why` is set when the plugin did not end it itself.
     Off { plugin: str, why: Option<str> }
-    /// Something was refused because the person has not allowed it. The settings window is the place for that.
+    /// The person started something that needs `permission`, and has not allowed it. It waits: show `all`, and send
+    /// `Allowed` or `Declined`. It comes once for each run, since the question shows everything the plugin asks for.
+    /// `run` is 0 for an action that was picked.
+    Asks { run: u64, plugin: str, permission: str, all: Vec<Permission> }
+    /// Something was refused because the person has not allowed it, and nobody was there to ask.
     /// `permission` is as `Plugin.asks` gives it, for `permission_text`.
     NotAllowed { plugin: str, permission: str }
     /// Something the person picked could not be done.
@@ -77,11 +85,14 @@ pub struct Host {
     priv program: Vec<str>
     /// One, or none.
     priv helper: Vec<Helper>
+    /// The last one did not even start, which is no plugin's fault.
+    priv missing: bool = false
     priv used: u64
     priv known: Vec<Plugin>
     priv kept: Vec<Kept>
     priv runs: Vec<Run>
     priv waiting: Vec<Waiting>
+    priv held: Vec<Held>
     priv switches: Vec<Switch>
     /// When each plugin was last asked for rows.
     priv asked: Vec<(str, u64)>
@@ -105,6 +116,22 @@ priv struct Kept {
 
 @derive(Copy, Eq) priv enum By { Person, Rows, Timer, Trial }
 
+/// Whether the person has been asked about what a run is not allowed.
+@derive(Copy, Eq) priv enum Asked { No, Waits, Answered }
+
+/// What waits for the person's yes or no.
+priv enum Held {
+    /// A call of the plugin's own code.
+    Call { name: str, call: blast.plugins.Call }
+    /// An action that cannot begin.
+    Begin { run: Run, id: str, input: Input }
+    /// Something the person picked that only blast can do.
+    Pick { plugin: str, act: Act }
+}
+
+priv fn Held.plugin(x: Held) -> str { match x { .Call { name, .. } => plain_id(name), .Begin { id, .. } => id.clone(), .Pick { plugin, .. } => plugin.clone() } }
+priv fn Held.run(x: Held) -> u64 { match x { .Call { call, .. } => call.run, .Begin { run, .. } => run.run, .Pick { .. } => 0 } }
+
 priv struct Run {
     run: u64
     name: str
@@ -116,6 +143,7 @@ priv struct Run {
     /// What a trial sees as its storage. None of it is saved.
     store: Option<Store> = .None
     began: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    asked: Asked = .No
 }
 
 priv struct Waiting { ticket: u64, name: str, call: u64, run: u64 }
@@ -127,26 +155,32 @@ priv struct Switch { plugin: str, function: str, every_ms: u64, due: u64 }
 
 /// `program` is the path of `blast-plugins`, then any arguments.
 pub fn Host.new(folders: Folders, program: Vec<str>, move grants: Grants) -> Host {
-    Host { folders: folders.clone(), program: program.clone(), helper: [], used: 0, known: [], kept: [], runs: [], waiting: [], switches: [], asked: [], stores: [], grants: move grants, count: 0, news: [] }
+    Host { folders: folders.clone(), program: program.clone(), helper: [], used: 0, known: [], kept: [], runs: [], waiting: [], held: [], switches: [], asked: [], stores: [], grants: move grants, count: 0, news: [] }
 }
 
 /// Does one ask and says what came of it. It waits for the plugin's own code, so it belongs on a worker.
 pub fn Host.perform(mut h: Host, move ask: PluginAsk) -> Vec<PluginNews> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move ask {
         .List => {
-            let (plugins, faults) = list_plugins(h.folders.plugins())
+            let (plugins, faults) = all_plugins(h.folders)
             h.known = plugins.clone()
             h.news.push(.Listed { plugins, faults })
         }
         .Opened => h.ask_for_rows()
         .Run { run, plugin, name, input, context } => h.run_for_person(run, plugin, name, input, context)
         .Drop { run } => h.drop_run(run)
-        .Act { plugin, act } => h.act(plugin, act)
+        .Act { plugin, act } => h.act(plugin, act, .No)
         .TurnOff { plugin } => h.turn_off(plugin, .None)
         .Did { ticket, why } => h.settle(ticket, match why { .Some(w) => .Err(w), .None => .Ok(.Null) })
         .Worked { ticket, answer } => h.settle(ticket, answer)
         .Changed { plugin } => h.changed(plugin)
-        .Allowed { grants } => { h.grants = move grants; h.asked = [] }
+        .Allowed { grants } => {
+            let before = std.mem.replace(mut h.grants, move grants)
+            h.asked = []
+            for plugin in h.held_plugins() { if !before.same_for(h.grants, plugin) { h.go_on(plugin) } }
+        }
+        .Declined { plugin } => h.go_on(plugin)
+        .Permissions { plugin } => if read_plugin(h.folders.plugin(plugin)).plugin is .Some(p) { h.news.push(.Asks { run: 0, plugin: p.id.clone(), permission: "", all: h.grants.permissions(p, read_preferences(h.folders, p)) }) }
     }
     h.told()
 }
@@ -223,6 +257,8 @@ priv fn Host.let_go(mut h: Host, why: str, force: bool) needs { std.sys.Process 
     for x in move std.mem.replace(mut h.helper, []) { if force { x.kill() } else { x.end() } }
     for k in mut h.kept { k.up = false }
     h.waiting = []
+    // An action that had not begun, or was picked, needs no helper yet.
+    h.held.retain { x => !(x is .Call { .. }) }
     for r in std.mem.replace(mut h.runs, []) { h.failed(r, why) }
 }
 
@@ -240,6 +276,7 @@ priv fn Host.failed(mut h: Host, r: Run, why: str) {
 
 priv fn Host.fail_runs(mut h: Host, name: str, why: str) {
     h.waiting.retain { w => w.name != name }
+    h.held.retain { x => !(x is .Call { name: whose, .. } && whose == name) }
     let all = std.mem.replace(mut h.runs, [])
     for r in move all { if r.name == name { h.failed(r, why) } else { h.runs.push(move r) } }
 }
@@ -251,12 +288,14 @@ priv fn Host.exchange(mut h: Host, ask: blast.plugins.Ask) -> Option<blast.plugi
         Result.Ok(h.helper[0].ask(ask, ANSWER_MS)?)
     } catch { Lost { why } => Result.Err(why) }
     h.used = std.sys.Clock.now()
+    h.missing = got is .Err(_) && h.helper.is_empty()
     match got {
         .Ok(a) => .Some(a)
         .Err(why) => { h.let_go(why, true); .None }
     }
 }
 
+priv const NO_HELPER: str = "blast's own program for plugins, blast-plugins, is missing or cannot start, so no plugin runs"
 priv const UNASKED: str = "the plugin program sent something blast did not ask for"
 
 /// Sends `first`, and then every answer that blast can give at once, until the plugin waits or is done.
@@ -272,10 +311,7 @@ priv fn Host.talk(mut h: Host, name: str, first: blast.plugins.Ask) needs { std.
                 if !h.is_sound(name, calls, done) { h.let_go(UNASKED, true); return }
                 for l in logs { h.news.push(.Said { plugin: plain_id(name), line: l.clone() }) }
                 for c in calls {
-                    if h.serve(name, c) is .Some(r) {
-                        let (ok, value): (bool, std.json.Value) = match r { .Ok(v) => (true, v), .Err(why) => (false, .Str(why)) }
-                        asks.push(.Settle { plugin: name.clone(), call: c.id, ok, value })
-                    }
+                    if h.serve_or_ask(name, c) is .Some(r) { asks.push(settled(name, c.id, r)) }
                 }
                 for d in done { h.finished(name, d) }
             }
@@ -305,7 +341,7 @@ priv fn Host.is_sound(h: Host, name: str, calls: [blast.plugins.Call], done: [bl
 
 /// Loads the plugin from disk under `name`. A version with a mistake changes nothing but is reported.
 priv fn Host.load(mut h: Host, id: str, name: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let folder = "${h.folders.plugins()}/$id"
+    let folder = h.folders.plugin(id)
     let Source { plugin, modules, faults } = read_plugin(folder)
     let .Some(p) = plugin else { return faults }
     if faults.len() > 0 { return faults }
@@ -360,6 +396,7 @@ priv fn Host.ready(mut h: Host, id: str, name: str) -> Result<u64, str> needs { 
         if !plain_name(id) { return .Err("there is no plugin called $id") }
         let faults = h.load(id, name)
         if faults.is_empty() { return .Ok(h.kept.len() - 1) }
+        if h.missing { return .Err(NO_HELPER) }
         let why = faults[0].text()
         h.news.push(.Faulty { plugin: id.clone(), faults, kept: false })
         return .Err(why)
@@ -369,13 +406,13 @@ priv fn Host.ready(mut h: Host, id: str, name: str) -> Result<u64, str> needs { 
     match h.exchange(.Load { plugin: name.clone(), modules: h.kept[i].modules.clone() }) {
         .Some(.Loaded { .. }) => { h.kept[i].up = true; .Ok(i) }
         .Some(.Broken { why }) => .Err(why)
-        _ => .Err("the plugin program ended")
+        _ => .Err(if h.missing { NO_HELPER.clone() } else { "the plugin program ended" })
     }
 }
 
 priv fn Host.changed(mut h: Host, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !plain_name(id) { return }
-    if !(std.sys.Fs.exists("${h.folders.plugins()}/$id") ?? false) {
+    if !(std.sys.Fs.exists(h.folders.plugin(id)) ?? false) {
         h.fail_runs(id, "the plugin was removed")
         h.turn_off(id, .Some("the plugin was removed"))
         h.kept.retain { k => k.name != id }
@@ -386,6 +423,7 @@ priv fn Host.changed(mut h: Host, id: str) needs { std.sys.Fs, std.sys.Process, 
         return
     }
     let faults = h.load(id, id)
+    if h.missing { return }
     if faults.len() > 0 { h.news.push(.Faulty { plugin: id.clone(), faults, kept: h.kept.any({ k => k.name == id }) }); return }
     let .Some(i) = h.kept.find_index({ k => k.name == id }) else { return }
     let p = h.kept[i].plugin.clone()
@@ -415,7 +453,10 @@ priv fn Host.run(mut h: Host, move r: Run, id: str, input: Input) needs { std.sy
         let kind = item.thing()
         if !p.actions.any({ a => a.run == r.function && a.on == kind }) { h.failed(r, "`${r.function}` is no action for a ${kind.name()}"); return }
         if !p.actions.any({ a => a.run == r.function && a.fits(item) }) { h.failed(r, "`${r.function}` is not for this ${kind.name()}"); return }
-        if h.forbids(p, kind.name(), "this action") is .Some(why) { h.failed(r, why); return }
+        if h.forbids(p, kind.name(), "this action") is .Some(why) {
+            if r.by == .Person && r.asked != .Answered && h.asks_person(p, r.run) { h.held.push(.Begin { run: Run { asked: .Answered, ..r }, id: id.clone(), input: input.clone() }) } else { h.failed(r, why) }
+            return
+        }
     }
     let values = read_preferences(h.folders, p)
     for w in p.preferences { if w.needed && values.any({ v => v.0 == w.id && v.1.is_empty() }) { h.failed(r, "fill in `${w.title}` in blast's settings first"); return } }
@@ -438,6 +479,7 @@ priv fn Host.ask_for_rows(mut h: Host) needs { std.sys.Fs, std.sys.Process, std.
 }
 
 priv fn Host.drop_run(mut h: Host, run: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    h.held.retain { x => x.run() != run || run == 0 }
     let .Some(i) = h.runs.find_index({ r => r.run == run && r.by == .Person }) else { return }
     let name = h.runs[i].name.clone()
     h.runs.retain { r => r.run != run }
@@ -445,16 +487,17 @@ priv fn Host.drop_run(mut h: Host, run: u64) needs { std.sys.Fs, std.sys.Process
     if !h.helper.is_empty() { h.talk(name, .Drop { plugin: name.clone(), run }) }
 }
 
-priv fn Host.finished(mut h: Host, name: str, d: blast.plugins.Done) {
+priv fn Host.finished(mut h: Host, name: str, d: blast.plugins.Done) needs { std.sys.Fs } {
     let (.Some(i), .Some(at)) = (h.kept.find_index({ k => k.name == name }), h.runs.find_index({ r => r.run == d.run })) else { return }
     let r = h.runs[at].clone()
     h.runs.retain { o => o.run != r.run }
+    h.held.retain { x => x.run() != r.run || r.run == 0 }
     if d.error is .Some(why) { h.failed(r, why); return }
     if r.by == .Timer { return }
     let k: view Kept = h.kept[i]
     let code: str = match k.modules.find_index({ m => m.path == "main.js" }) { .Some(m) => k.modules[m].text.clone(), .None => "" }
     let plugin = plain_id(name)
-    let file = "${h.folders.plugins()}/$plugin/main.js"
+    let file = "${h.folders.plugin(plugin)}/main.js"
     let line = line_of_function(code, r.function)
     let json = std.json.encode(d.value)
     let gives_rows = match k.plugin.rows { .Some(w) => w.run == r.function, .None => false }
@@ -472,8 +515,61 @@ priv fn Host.settle(mut h: Host, ticket: u64, result: Result<std.json.Value, str
     let .Some(i) = h.waiting.find_index({ w => w.ticket == ticket }) else { return }
     let (name, call) = (h.waiting[i].name.clone(), h.waiting[i].call)
     h.waiting.retain { w => w.ticket != ticket }
+    h.talk(name, settled(name, call, result))
+}
+
+priv fn settled(name: str, call: u64, result: Result<std.json.Value, str>) -> blast.plugins.Ask {
     let (ok, value): (bool, std.json.Value) = match result { .Ok(v) => (true, v.clone()), .Err(why) => (false, .Str(why.clone())) }
-    h.talk(name, .Settle { plugin: name.clone(), call, ok, value })
+    .Settle { plugin: name.clone(), call, ok, value }
+}
+
+// ---- asking the person
+
+/// Asks about what was just refused, if the only reason is that the person has not allowed it. The question
+/// replaces the news of the refusal.
+priv fn Host.asks_person(mut h: Host, p: Plugin, run: u64) -> bool needs { std.sys.Fs } {
+    if h.news.is_empty() || !(h.news[h.news.len() - 1] is .NotAllowed { .. }) { return false }
+    let .Ok(.NotAllowed { permission, .. }) = try h.news.pop() else { return false }
+    h.news.push(.Asks { run, plugin: p.id.clone(), permission, all: h.grants.permissions(p, read_preferences(h.folders, p)) })
+    true
+}
+
+/// Serves a call, or keeps it until the person has answered. A run asks once, whatever else it needs.
+priv fn Host.serve_or_ask(mut h: Host, name: str, c: blast.plugins.Call) -> Option<Result<std.json.Value, str>> needs { std.sys.Fs, std.sys.Clock } {
+    let before = h.news.len()
+    let answer = h.serve(name, c)
+    if !(answer is .Some(.Err(_))) || h.news.len() == before { return answer }
+    let (.Some(k), .Some(r)) = (h.kept.find_index({ k => k.name == name }), h.runs.find_index({ r => r.run == c.run })) else { return answer }
+    if h.runs[r].by != .Person || h.runs[r].asked == .Answered { return answer }
+    let p = h.kept[k].plugin.clone()
+    if h.runs[r].asked == .Waits {
+        if !(h.news[h.news.len() - 1] is .NotAllowed { .. }) { return answer }
+        let _ = try h.news.pop()
+    } else if !h.asks_person(p, c.run) { return answer }
+    h.runs[r].asked = .Waits
+    h.held.push(.Call { name: name.clone(), call: c.clone() })
+    .None
+}
+
+priv fn Host.held_plugins(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in h.held { if !out.contains(x.plugin()) { out.push(x.plugin()) } }
+    out
+}
+
+/// Takes up again what waited for an answer about `plugin`. What is still not allowed is refused now.
+priv fn Host.go_on(mut h: Host, plugin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = std.mem.replace(mut h.held, [])
+    let mine: Vec<Held> = []
+    for x in move all { if x.plugin() == plugin { mine.push(move x) } else { h.held.push(move x) } }
+    for x in mine { for r in mut h.runs { if r.run == x.run() { r.asked = .Answered } } }
+    for x in move mine {
+        match move x {
+            .Call { name, call } => if h.serve_or_ask(name, call) is .Some(r) { h.talk(name, settled(name, call.id, r)) }
+            .Begin { run, id, input } => h.run(move run, id, input)
+            .Pick { plugin: id, act } => h.act(id, act, .Answered)
+        }
+    }
 }
 
 // ---- services
@@ -595,11 +691,12 @@ priv fn Host.turn_off(mut h: Host, id: str, why: Option<str>) {
 }
 
 /// What the person picked goes through the same check as what the plugin's own code asks for.
-priv fn Host.act(mut h: Host, id: str, act: Act) needs { std.sys.Fs } {
+priv fn Host.act(mut h: Host, id: str, act: Act, asked: Asked) needs { std.sys.Fs } {
     let .Some(i) = h.kept.find_index({ k => k.name == id }) else { h.news.push(.Refused { plugin: id.clone(), why: "the plugin is gone" }); return }
     let p = h.kept[i].plugin.clone()
     let no: Option<str> = match act.needs() { .Ok(permission) => h.forbids(p, permission, "this action"), .Err(why) => .Some(why) }
-    if no is .Some(why) { h.news.push(.Refused { plugin: id.clone(), why }) } else { h.news.push(.Do { ticket: 0, plugin: id.clone(), act: act.clone() }) }
+    let .Some(why) = no else { h.news.push(.Do { ticket: 0, plugin: id.clone(), act: act.clone() }); return }
+    if asked == .No && h.asks_person(p, 0) { h.held.push(.Pick { plugin: id.clone(), act: act.clone() }) } else { h.news.push(.Refused { plugin: id.clone(), why }) }
 }
 
 /// Every plugin has storage of its own, and can reach no other.
@@ -688,7 +785,7 @@ priv fn preferences_json(p: Plugin, values: [(str, str)]) -> std.json.Value {
 
 /// Every mistake in the plugin that can be found without running a command. The version that runs is left alone.
 pub fn Host.check(mut h: Host, id: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let folder = "${h.folders.plugins()}/$id"
+    let folder = h.folders.plugin(id)
     let Source { plugin, modules, faults } = read_plugin(folder)
     if plugin is .Some(p) { for m in modules { faults.append_move(read_code("$folder/${m.path}", m.text, p)) } }
     if faults.is_empty() || (plugin is .Some(_) && modules.any({ m => m.path == "main.js" })) {
@@ -709,7 +806,7 @@ pub fn Host.look(mut h: Host, id: str, function: str, input: Input, e: Environme
     let _ = h.told()
     if out.faults.len() > 0 { return out }
     h.count += 1
-    let file = "${h.folders.plugins()}/$id/main.js"
+    let file = "${h.folders.plugin(id)}/main.js"
     let _ = h.save()
     h.run(Run { run: OWN_RUNS + h.count, name: "?$id", function: function.clone(), by: .Trial, store: .Some(Store.load(storage_path(h.folders, id))) }, id, input)
     loop {

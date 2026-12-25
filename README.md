@@ -1,0 +1,263 @@
+<div align="center">
+
+<img src="docs/images/icon.png" width="128" height="128" alt="The blast icon: a burst of white and red pixels on black">
+
+# blast
+
+**Press a key, type a few letters, and it is done.**
+
+A launcher for macOS that finds anything on your Mac and does things with it.<br>
+Built to be the fastest there is. Private by design. Written entirely in [Blood](https://blood-lang.org).
+
+[What it does](#what-it-does) · [Speed](#speed) · [Install](#install) · [Make it yours](#make-it-yours) · [Extend it](#extend-it) · [Privacy](#privacy)
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">
+  <img src="docs/images/search-light.png" width="728" alt="blast with the word window typed in, listing Center, Restore, Maximize and other window positions with their hotkeys">
+</picture>
+
+</div>
+
+## Why blast
+
+- **It keeps up with you.** A key press takes under 3 milliseconds, and nothing slow is allowed to hold up typing.
+- **It is one app instead of seven.** Search, clipboard history, window positions, an uninstaller, a process killer, snippets and notes, with the same keys everywhere.
+- **It is yours.** Every hotkey can change. Settings, themes, snippets and notes are plain files that you can read, copy and keep in git.
+- **It stays on your Mac.** No account, no telemetry, no cloud.
+
+## What it does
+
+| Tool | What you get |
+| --- | --- |
+| **Apps and settings** | Open any app or any page of System Settings. What you pick often moves up. |
+| **Files** | Find a file by name among hundreds of thousands, with a preview beside it. Press Tab to take a search into files. |
+| **Clipboard history** | Text, links, colors, images and files from the last 30 days. Pin what you need. Copies that an app marks as a password are never kept. |
+| **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
+| **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
+| **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` there to find what is holding that port. |
+| **Menus** | Search every menu item of the app in front, and the icons in your menu bar. |
+| **Calculator** | Math, units, currencies, dates and time zones, answered as you type. |
+| **Snippets** | Text you use often, with places to fill in. Type a keyword such as `;sig` in any app to expand it, once you turn that on. |
+| **Notes** | Markdown files in a folder of yours. `note buy milk` adds a line without opening anything. |
+| **Emoji and symbols** | Find them by name or by feeling. |
+| **Text formats** | Pretty JSON, change case, Base64, URL encoding, a new UUID. |
+| **Your Mac** | Lock, sleep, restart, dark mode, volume, Wi-Fi, Bluetooth, keep awake, pick a color, eject disks, empty the Trash. |
+
+<div align="center">
+<br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/snippets-dark.png">
+  <img src="docs/images/snippets-light.png" width="49%" alt="Snippets, with a preview and the actions for the picked one">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/notes-dark.png">
+  <img src="docs/images/notes-light.png" width="49%" alt="Notes, with a preview and the actions for the picked one">
+</picture>
+</div>
+
+### Ask it something
+
+| Type | Get |
+| --- | --- |
+| `15% of 340` | 51 |
+| `72f in c` | 22.222222 °C |
+| `45 usd in eur` | today's rate |
+| `days until 1 june` | how long you have to wait |
+| `today + 3 weeks` | the date |
+| `time in tokyo` | the time there |
+
+### Keys
+
+| Press | To |
+| --- | --- |
+| <kbd>⌥</kbd> <kbd>Space</kbd> | open blast |
+| <kbd>⌥</kbd> <kbd>V</kbd> | open the clipboard history |
+| <kbd>↵</kbd> | do the main thing |
+| <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do |
+| <kbd>Tab</kbd> | look for files instead |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>←</kbd> or <kbd>→</kbd> | put the window on that half. Again makes it two thirds, then one third |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>↵</kbd> | maximize |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>C</kbd> | center |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌫</kbd> | put the window back where it was |
+
+These are the defaults. You can change each one in Settings, and give a hotkey to anything else that blast finds.
+
+## Speed
+
+blast has limits that every feature has to fit in. These are the latest measurements, on an Apple M6 with a 120 Hz display.
+
+| | Measured | Limit |
+| --- | --- | --- |
+| Work for one key press, 99th percentile | **2.4 ms** | 4 ms |
+| From the hotkey reaching blast to the window being there, median | **4.4 ms** | 10 ms |
+| Finding a file among 898,000, median | **under 0.5 ms** | 2 ms, 99th percentile |
+| CPU while hidden | **0.04%** of one core | 0.1% |
+| Memory while hidden | **36 MB** | 40 MB |
+
+Memory is the one still being worked on: after you have used every tool it settles at 49 MB, which is over the limit.
+
+How it gets there:
+
+- The window is built once, at startup, and the empty screen is drawn before you press the hotkey.
+- One thread owns everything you see. Whatever has to wait happens elsewhere, and an answer that comes too late is dropped.
+- Opening, closing and typing have no animation.
+- There is no web view. blast draws every pixel of its window itself.
+
+Measure it on your own Mac with `blast bench keys` and `blast bench show`. Both run off screen.
+
+## Install
+
+blast is young, and there is no download yet. Building it takes about a minute, and longer on a busy Mac.
+
+You need macOS 15 or later and [Blood](https://blood-lang.org). It takes Blood 0.0.23. If you have another version, run `blood toolchain install 0.0.23` first, and blast picks it by itself.
+
+```sh
+git clone https://github.com/erik-kroon/blast.git
+cd blast
+scripts/bundle
+ditto build/Blast.app /Applications/Blast.app
+open /Applications/Blast.app
+```
+
+Then open **Settings › Permissions**. Each permission is optional, and blast tells you what is missing without it.
+
+| Permission | What it is for |
+| --- | --- |
+| Accessibility | Moving windows, pasting, searching menus, using the text you selected |
+| Full Disk Access | Finding all of your files, and all that an app leaves behind |
+| Clipboard | Clipboard history. Choose “Always Allow”, or macOS asks each time |
+
+macOS also asks before blast may tell Finder or System Events to do something, such as emptying the Trash.
+
+> [!TIP]
+> macOS ties permissions to an app's signature. If you have a signing certificate, build with `scripts/bundle --sign "NAME"` and your permissions last through every new build. Without one you have to give them again after each build.
+
+To use blast from the terminal, add this to your shell's profile:
+
+```sh
+alias blast=/Applications/Blast.app/Contents/MacOS/blast
+```
+
+## Make it yours
+
+Everything has a good default, and most of it can change: the theme, the icon, the shape of the picked row, how much of the desktop shows through, how close the rows are.
+
+<details>
+<summary><b>See the Appearance settings</b></summary>
+<br>
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
+  <img src="docs/images/appearance-light.png" width="560" alt="The Appearance page in Settings, with themes, seven app icons and eight choices for the picked row">
+</picture>
+</div>
+</details>
+
+Use the settings window, or edit `~/.config/blast/settings.toml`. They are the same thing. The file holds only what you changed, and blast applies it the moment you save.
+
+```toml
+[look]
+rows = "compact"
+row = "smoke"
+
+[windows]
+gap = 12
+
+[items."window.top-half"]
+hotkey = "control+option+up"
+
+[items."app:com.apple.Safari"]
+alias = "web"
+```
+
+A theme is a small file of colors in `~/.config/blast/themes/`:
+
+```toml
+mode = "dark"
+accent = "#e0885a"
+selection = "#3a2a24"
+muted = "#8a746a"
+background = "#1d1614"
+foreground = "#ecdcd2"
+```
+
+If a color would make text hard to read, blast adjusts it. `blast config check` finds every mistake in your files, with the line it is on and how to fix it.
+
+## Extend it
+
+**Quicklinks** open an address or a folder. With this one in `~/.config/blast/links.json`, `w black holes` searches Wikipedia:
+
+```json
+[
+  {
+    "name": "Search Wikipedia",
+    "keyword": "w",
+    "target": "https://en.wikipedia.org/w/index.php?search={query}"
+  }
+]
+```
+
+**Shell commands** run when you start with `>`, as in `> df -h`. Save the ones you use often and give them a keyword.
+
+**Scripts** in any language show up in search. Put an executable file in `~/.config/blast/scripts/`.
+
+**Plugins** are a folder with a `plugin.json` and a `main.js`. They can add commands, rows in search, lists, pages, forms, and actions on files, processes and text. blast draws them, so they look and feel like the rest.
+
+```js
+exports.top = async (input, blast) => {
+  const answer = await blast.web("https://api.example.com/stories");
+  return {
+    list: answer.json().map((s) => ({
+      title: s.title,
+      actions: [{ title: "Open", open: s.url }, { title: "Copy address", copy: s.url }],
+    })),
+  };
+};
+```
+
+A plugin has no access of its own. It names each thing it needs, down to the single website or program, and gets nothing until you allow it in Settings. [Writing a plugin](extend/PLUGINS.md) has the whole contract.
+
+## From the terminal, and for agents
+
+Everything blast does has a name, and you can call it from anywhere.
+
+```sh
+blast window.left-half            # move the front window
+blast files invoice --json        # find files, as JSON
+blast calc "45 usd in eur"
+blast note "call the dentist"
+blast look search out.png --dark  # draw a screen into a file
+```
+
+A command that ends work or removes something is refused unless you add `--yes`.
+
+Your coding agent can set blast up for you. `blast skill` prints a guide that tells it what to edit, what to leave alone and how to check its work. It cannot give itself or a plugin a permission. Only you can, in Settings.
+
+## Privacy
+
+- There is no account, no telemetry and no sync.
+- blast itself uses the network for one thing: a public table of exchange rates. It downloads that once a day at most, and only after you type an amount of money.
+- The folder and the selected text of the window in front are used once, when you open blast, and never saved. You can turn that off.
+- Clipboard history stays on your Mac. You choose how long it is kept, and which apps it ignores.
+- Files that you remove with blast go to the Trash, so you can put them back.
+- Other programs can only reach blast as you, on your Mac, and they cannot read the clipboard through it unless you allow it.
+
+## What it will not be
+
+There will be no AI chat, no accounts, no cloud sync, no extension store, and no Windows or Linux version. blast does one job on one platform.
+
+## Work on blast
+
+```sh
+blood pkg fetch                             # what it depends on, once
+blood check                                 # types
+blood test                                  # all tests
+blood build blast.main -o build/blast       # the program
+build/blast start --test /tmp/blast-trial   # run it off screen, away from your real files
+```
+
+Use `--test` while you work. It takes no hotkeys, does nothing to your Mac, and reads steps such as `open`, `type window` and `rows` from standard input.
+
+Found a bug, or something that feels slow? Open an issue and say which Mac and which version of macOS you have. Slow counts as a bug.

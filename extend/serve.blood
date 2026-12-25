@@ -1,63 +1,92 @@
-/// The workers behind plugins: one that talks to the helper, and a few that wait for the web and for programs.
+/// The workers behind plugins: one that talks to the helper, and for as long as a plugin waits for the web or for a
+/// program, a few that do that work.
 namespace blast.extend
 
-/// Answers `asks` until the app closes them, and tells the app what came of each. Give it a thread of its own.
+/// How many of those there are. A plugin's code can count on three programs at once.
+priv const AT_ONCE: u64 = 3
+
+/// Answers `asks` until the app closes them, and tells the app what came of each. Give it a thread of its own. The app
+/// hears it on whatever channel it likes: `wrapped` makes the news one of its messages.
 ///
 /// It sleeps until there is an ask or a timer is due, so it costs nothing while blast is hidden. `program` is the
 /// path of `blast-plugins`.
-pub fn serve_plugins(asks: std.sync.Channel<PluginAsk>, news: std.sync.Sink<PluginNews>, folders: Folders, program: str, grants: Grants, e: Environment) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn serve_plugins<T: std.Portable>(asks: std.sync.Channel<PluginAsk>, news: std.sync.Sink<T>, wrapped: fn(move PluginNews) -> T, folders: Folders, program: str, grants: Grants, e: Environment) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let host = Host.new(folders, [program.clone()], grants.clone())
-    let home = folders.home.clone()
     let jobs = std.sync.Channel.unbounded<(u64, Work)>()
+    // The tickets that somebody still waits for, and the path that the person's shell sets up, once it is known.
     let wanted = std.sync.Shared.new_mutex<Vec<u64>>([])
     let path = std.sync.Shared.new_mutex<str>("")
+    loop {
+        let got = host.next_ask(asks)
+        if got is .Err(.Closed) { break }
+        let begun = host.hear(move got, news, wrapped, jobs, wanted)
+        // The workers are there while there is something for them to do, and gone again after it.
+        if begun > 0 && !work_through(mut host, begun, asks, news, wrapped, jobs, wanted, path, folders.home, e) { break }
+    }
+    host.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move wanted)
+    std.sync.Shared.release_mutex(move path)
+}
+
+/// Serves the host with workers beside it until all that was begun is done. False when the app has closed the asks.
+priv fn work_through<T: std.Portable>(mut h: Host, begun: u64, asks: std.sync.Channel<PluginAsk>, news: std.sync.Sink<T>, wrapped: fn(move PluginNews) -> T, jobs: std.sync.Channel<(u64, Work)>, wanted: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, path: std.sync.Shared<std.sync.Mutex<str>>, home: str, e: Environment) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (left, open) = (begun, true)
+    let over = std.sync.Shared.new_mutex<bool>(false)
     scope {
-        let first = fork { work_on(jobs, asks, wanted, path, home, e) }
-        let second = fork { work_on(jobs, asks, wanted, path, home, e) }
-        let third = fork { work_on(jobs, asks, wanted, path, home, e) }
-        loop {
-            let got = match host.tick_in_ms() { .Some(ms) => asks.recv_timeout(ms * MS), .None => next_ask(asks) }
-            if got is .Err(.Closed) { break }
-            let asked: Vec<PluginAsk> = []
-            match move got { .Ok(ask) => asked.push(move ask), .Err(_) => {} }
-            let came: Vec<PluginNews> = []
-            for ask in move asked { came.append_move(host.perform(move ask)) }
-            came.append_move(host.tick())
-            let still = host.wanted()
-            wanted.with_mutex { mut w => w = still.clone() }
-            for n in move came { match move n { .Start { ticket, work } => { let _ = jobs.send((ticket, move work)) }, other => { let _ = news.send(move other) } } }
-            for n in move host.save() { let _ = news.send(move n) }
+        let first = fork { work_on(asks, jobs, wanted, path, over, home, e) }
+        let second = fork { work_on(asks, jobs, wanted, path, over, home, e) }
+        let third = fork { work_on(asks, jobs, wanted, path, over, home, e) }
+        while left > 0 {
+            let got = h.next_ask(asks)
+            if got is .Err(.Closed) { open = false; break }
+            if got is .Ok(.Worked { .. }) { left -= 1 }
+            left += h.hear(move got, news, wrapped, jobs, wanted)
         }
-        wanted.with_mutex { mut w => w = [] }
-        std.sync.Channel.close(jobs)
+        over.with_mutex { mut o => o = true }
+        if !open { wanted.with_mutex { mut w => w = [] } }
         first.join_ok()
         second.join_ok()
         third.join_ok()
     }
-    host.close()
-    std.sync.Shared.release_mutex(move wanted)
-    std.sync.Shared.release_mutex(move path)
-    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move over)
+    open
 }
 
-priv fn next_ask(asks: std.sync.Channel<PluginAsk>) -> Result<PluginAsk, std.sync.RecvTimeoutError> {
+/// The next ask, or an error when a timer is due first or there will be no more.
+priv fn Host.next_ask(h: Host, asks: std.sync.Channel<PluginAsk>) -> Result<PluginAsk, std.sync.RecvTimeoutError> needs { std.sys.Clock } {
+    if h.tick_in_ms() is .Some(ms) { return asks.recv_timeout(ms * MS) }
     try { Result.Ok(asks.recv()?) } catch { std.sync.ChannelClosed {} => Result.Err(.Closed) }
 }
 
-/// Does jobs until there are no more. Work that nobody waits for any more is not started, and is stopped.
-priv fn work_on(jobs: std.sync.Channel<(u64, Work)>, asks: std.sync.Channel<PluginAsk>, wanted: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, path: std.sync.Shared<std.sync.Mutex<str>>, home: str, e: Environment) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    loop {
-        let (ticket, work) = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
-        if !holds(wanted, ticket) { continue }
-        // The shell is asked for its path once, the first time that a plugin runs a program.
-        let known = if work is .Program(_) { asked_once(path, home, e) } else { "" }
-        let step = work.clone()
-        loop {
-            match do_step(step, known, e, { => holds(wanted, ticket) }) {
-                .Done(answer) => { let _ = asks.send(.Worked { ticket, answer }); break }
-                .Next(next) => step = next
+/// Does one ask and what has become due, and tells the app. Answers how much work it began.
+priv fn Host.hear<T: std.Portable>(mut h: Host, move got: Result<PluginAsk, std.sync.RecvTimeoutError>, news: std.sync.Sink<T>, wrapped: fn(move PluginNews) -> T, jobs: std.sync.Channel<(u64, Work)>, wanted: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let came: Vec<PluginNews> = match move got { .Ok(ask) => h.perform(move ask), .Err(_) => [] }
+    came.append_move(h.tick())
+    let still = h.wanted()
+    wanted.with_mutex { mut w => w = still.clone() }
+    let begun: u64 = 0
+    for n in move came { match move n { .Start { ticket, work } => { begun += 1; let _ = jobs.send((ticket, move work)) }, other => { let _ = news.send(wrapped(move other)) } } }
+    for n in move h.save() { let _ = news.send(wrapped(move n)) }
+    begun
+}
+
+/// How long a worker waits before it looks whether it is still needed.
+priv const LOOK_AGAIN: u64 = 20 * MS
+
+/// Does jobs until the host says that it is over. Work that nobody waits for any more is not begun, and is stopped.
+priv fn work_on(asks: std.sync.Channel<PluginAsk>, jobs: std.sync.Channel<(u64, Work)>, wanted: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, path: std.sync.Shared<std.sync.Mutex<str>>, over: std.sync.Shared<std.sync.Mutex<bool>>, home: str, e: Environment) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while !over.with_mutex({ mut o => o }) {
+        let .Ok((ticket, step)) = jobs.recv_timeout(LOOK_AGAIN) else { continue }
+        let answer: Result<std.json.Value, str> = .Err("nobody waits for it any more")
+        if holds(wanted, ticket) {
+            // The shell is asked for its path once, the first time that a plugin runs a program.
+            let known = if step is .Program(_) { asked_once(path, home, e) } else { "" }
+            loop {
+                match do_step(step, known, e, { => holds(wanted, ticket) }) { .Done(a) => { answer = a; break }, .Next(next) => step = next }
             }
         }
+        let _ = asks.send(.Worked { ticket, answer })
     }
 }
 

@@ -25,12 +25,15 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
         .Processes => return b.fill_procs(query)
         .Uninstall => return b.removal_page(query)
     }
+    if !b.extras.layers.is_empty() { return b.fill_layer(query) }
     if b.moving is .Some(m) { return b.fill_positions(query, m.app) }
+    if query.starts_with(">") { return b.fill_typed(query) }
     if query.trim_view().is_empty() { b.fill_empty() } else { b.fill_found(query) }
 }
 
 priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
     let out = Page { hint: HINT }
+    out.sections.append_move(b.extra_found(query))
     if b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
     if quick_note(query) is .Some(line) { out.sections.push(Section { title: "Notes", lines: [line.clone()] }) }
     let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
@@ -47,7 +50,7 @@ priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
 /// What is used most, a way on into files, and below them what suits the moment: that is only known once
 /// blast is open, and must not move the rest.
 priv fn Blast.fill_empty(mut b: Blast) -> Page {
-    let out = Page { hint: HINT }
+    let out = Page { hint: HINT, sections: b.extra_first() }
     out.sections.push(Section { title: "Suggestions", lines: b.suggestions() })
     out.sections.push(Section { title: "Elsewhere", lines: [on_in_files("")] })
     let selected: Vec<Line> = []
@@ -55,7 +58,9 @@ priv fn Blast.fill_empty(mut b: Blast) -> Page {
         selected.push(Line { row: blast.core.Row { kind: .Answer, key: "answer:selected/sum", title: a.text.clone(), detail: "", side: a.note.clone() }, art: .Drawn(Tile.Equals.icon()), gives: a.copy.clone(), learned: false })
     }
     for l in b.offers { selected.push(l.clone()) }
+    selected.append_move(b.selection_offers())
     if !selected.is_empty() { out.sections.push(Section { title: SELECTED, lines: move selected }) }
+    out.sections.append_move(b.extra_after())
     if b.no_tabs is .Some(.NotAsked) { out.sections.push(Section { title: "Not set up yet", lines: [b.line_for(blast.core.key_of(.Command, ALLOW_TABS))] }) }
     out
 }
@@ -134,13 +139,11 @@ priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit]) -> Vec<Section> {
 /// `hit` as a line, called what the person calls it.
 priv fn Blast.line_of(b: Blast, hit: blast.core.Hit) -> Option<Line> { match b.line_at(hit) { .Some(l) => .Some(l.called(b.settings)), .None => .None } }
 
-priv fn Line.called(move l: Line, s: Settings) -> Line {
+pub fn Line.called(move l: Line, s: Settings) -> Line {
     if s.change_of(l.row.key) is .Some(c) && c.title is .Some(title) { l.row.title = title.clone() }
     l
 }
 
-/// Sources that another part of blast brings, such as links and scripts, fall to the last arm
-/// until they have one of their own.
 priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
     let at = hit.at.to_u64()
     match hit.kind {
@@ -151,6 +154,7 @@ priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
             let row = blast.core.Row { detail: plain_address(t.address), ..t.row() }
             .Some(Line { row, art: match b.ardia() { .Some(a) => .Of(a.path.clone()), .None => .Drawn(Tile.Link.icon()) } })
         } else { .None }
+        .Link | .Script | .Plugin => b.extra_hit(hit)
         .Snippet => if b.snippets is .Some(.Ok(s)) && at < s.all.len() { .Some(b.found_snippet(s, hit.at)) } else { .None }
         _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
     }
@@ -167,6 +171,7 @@ priv fn Blast.line_with(b: Blast, key: str) -> Line {
     for c in b.commands { if c.id == id { return b.command_line(c) } }
     if key.starts_with("snippet:") && b.snippet_line_for(key) is .Some(l) { return l.clone() }
     if key.starts_with("note:") && b.note_line_for(key) is .Some(l) { return l.clone() }
+    if b.extra_for(key) is .Some(l) { return l.clone() }
     let kind = blast.core.KINDS.find_index({ k => key.starts_with(blast.core.key_of(k, "")) })
     b.command_line(own_command(id, id, "")).with_kind(match kind { .Some(i) => blast.core.KINDS[i], .None => .Command }, key)
 }

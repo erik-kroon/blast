@@ -100,7 +100,7 @@ Each folder is one Blood package with one owner per wave.
 
 ### Rules for every unit
 
-- Blood 0.0.19 only. No C, Objective-C, or Swift files.
+- Blood 0.0.23 only, as `workspace.blood` pins it. No C, Objective-C, or Swift files.
 - Code may be adapted from Blood Type and Psychoscript, which are MIT. Name them in a comment beside the code.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
 - Files that blast removes go to the Trash. blast never deletes a user's file.
@@ -355,14 +355,16 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U24 Extensions on screen
 
-- [ ] Needs: U13, U11, U12
-- [ ] Edits: `app/`
-- [ ] Builds: quicklinks, saved commands, `>` commands, scripts, snippets, and plugins in the main list. The output of a command as it arrives, with a way to stop it. The lists, details, and forms of plugins. The plugins that ship with blast
-- [ ] Result: `g blood language` searches the web, `> ls` shows its output, and "Start an Agent" shows its form
-- [ ] The settings window lists `Plugin.asks` with `permission_text` and passes exactly what it showed to `Grants.allow`. Actions appear only when `PluginOffer.fits` says so, and a form's text scrolls above its fields
-- [ ] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
-- [ ] Live: one of each, with the keyboard alone, with stand-ins
-- [ ] Perf: no key press waits for a script or a plugin
+- [x] Needs: U13, U11, U12
+- [x] Edits: `app/`
+- [x] Builds: quicklinks, saved commands, `>` commands, scripts, snippets, and plugins in the main list. The output of a command as it arrives, with a way to stop it. The lists, details, and forms of plugins. The plugins that ship with blast
+- [x] Result: `g blood language` searches the web, `> ls` shows its output, and "Start an Agent" shows its form
+- [x] A plugin asks in blast's own window when it first needs something, with nothing ticked, and what was ticked goes to the same sealed store as in Settings
+- [x] The settings window lists `Plugin.asks` with `permission_text` and passes exactly what it showed to `Grants.allow`. Actions appear only when `PluginOffer.fits` says so, and a form's text scrolls above its fields
+- [x] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
+- [x] Live: one of each, with the keyboard alone, with stand-ins
+- [ ] Live, by Erik: a real link in the browser, the real keychain, and real threads of T3 Code
+- [x] Perf: no key press waits for a script or a plugin
 
 ### U25 Icons and Appearance
 
@@ -388,7 +390,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Needs: U27
 - [ ] Edits: `app/`, `mac/settings/`
 - [ ] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
-- [ ] Unit: any three colors give a theme in which every word can be read
+- [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
+- [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
 - [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
 
 ### U26 Your own way

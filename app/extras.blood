@@ -1,0 +1,455 @@
+/// What the person adds to blast: quicklinks, saved commands, `>` commands, scripts and plugins, as rows of the
+/// main list. `blast.extend` reads and runs them. `layers.blood` has the screens that go over the list,
+/// `own.blood` the actions of these rows, `output.blood` what runs, and `plugins.blood` talks to the plugins.
+namespace blast
+
+pub struct Extras {
+    pub links: Vec<blast.extend.Link> = []
+    pub saved: Vec<blast.extend.Saved> = []
+    pub scripts: Vec<blast.extend.Script> = []
+    /// Typed after `>`, newest first.
+    pub history: Vec<str> = []
+    /// Every mistake in the person's own files.
+    pub faults: Vec<blast.extend.Fault> = []
+    /// Whether the files were read.
+    pub read: bool = false
+    pub folders: blast.extend.Folders = blast.extend.Folders { root: "", home: "" }
+    /// What programs get as their environment.
+    pub around: blast.extend.Environment = blast.extend.Environment.of([])
+    /// The place of each `.Script` and `.Plugin` hit: saved commands come after the scripts, and rows that plugins
+    /// keep in the list come after their commands.
+    pub placed: Vec<PluginPlace> = []
+
+    /// What lies over the main list, the one that shows last.
+    pub layers: Vec<Layer> = []
+    /// The picked line of the actions menu, for a row that has actions of its own.
+    pub menu: Option<u64> = .None
+    /// The action that `Effect.Do` is about, when it is not the row's first.
+    pub chosen: Option<u64> = .None
+
+    pub runs: Vec<Started> = []
+    pub next_run: u64 = 1
+    /// The first line of each inline script, when it last ran, and whether it runs now.
+    pub inline: Vec<Inline> = []
+    pub plugins: PluginDesk = PluginDesk {}
+    /// How often a command's output has arrived, for the measurements.
+    pub heard: u64 = 0
+    /// When the ages of rows were last looked at, in nanoseconds since 1970.
+    pub ticked: i64 = 0
+}
+
+pub struct Inline { pub file: str, pub said: str, pub at: i64, pub order: Option<u64> }
+
+/// Where the row of a `.Plugin` hit comes from.
+@derive(Copy, Eq)
+pub enum PluginPlace {
+    Command { plugin: u64, command: u64 }
+    Row { plugin: u64, row: u64 }
+}
+
+/// Everything here that waits, or reaches out of the main thread. One worker takes it all: `serve_extras`.
+pub enum ExtraJob {
+    /// Read the person's links, commands, scripts and the history.
+    Read
+    /// Put a command first in the history, or take it out.
+    Remember(str)
+    Unlearn(str)
+    Start(Order)
+    /// Ends an order and everything it started.
+    Stop(u64)
+    /// For the plugin host.
+    Ask(blast.extend.PluginAsk)
+    /// Keeps this Mac awake for a plugin, until its order is stopped.
+    StayAwake(Order)
+}
+
+pub enum ExtraDone {
+    Found(Added)
+    /// The history as it is now, or why it could not be kept.
+    Remembered(Result<Vec<str>, str>)
+    Order(OrderNews)
+    Plugin(PluginDone)
+    /// A file in the person's folder changed.
+    Touched
+    /// Nothing to say.
+    Handed
+}
+
+/// What the person's folder holds.
+pub struct Added { pub links: Vec<blast.extend.Link>, pub saved: Vec<blast.extend.Saved>, pub scripts: Vec<blast.extend.Script>, pub faults: Vec<blast.extend.Fault>, pub history: Vec<str> }
+
+/// Keys that begin like this are blast's own. No plugin or file can be called that.
+priv const OWN: str = "plugin:+"
+pub const TYPED: str = "plugin:+typed/"
+pub const PAST: str = "plugin:+past/"
+pub const RUN: str = "plugin:+run/"
+pub const DRAFT: str = "plugin:+draft/"
+pub const SWITCH: str = "plugin:+on/"
+pub const FAULT: str = "plugin:+fault/"
+pub const KEPT_PAGE: str = "plugin:+page/"
+/// The one line of a page that has no rows.
+pub const SUBJECT: str = "plugin:+this/"
+/// What a plugin offers for the text that is selected.
+pub const OFFERED: str = "plugin:+selected/"
+
+/// How many of the commands typed before are shown.
+priv const MOST_PAST: u64 = 12
+/// How many rows that wait for the person come before the suggestions.
+priv const MOST_WAITING: u64 = 5
+priv const MOST_FAULTS: u64 = 5
+
+// ---- taking them in
+
+pub fn Blast.land_extra(mut b: Blast, move done: ExtraDone) {
+    match move done {
+        .Found(all) => b.put_added(move all)
+        .Remembered(.Ok(all)) => { b.extras.history = all; if b.extras.layers.is_empty() { b.catch_up() } }
+        .Remembered(.Err(why)) => b.report(why)
+        .Order(news) => b.land_order(move news)
+        .Plugin(news) => b.land_plugin(move news)
+        .Touched => b.jobs.push(.Extra(.Read))
+        .Handed => {}
+    }
+}
+
+priv fn Blast.put_added(mut b: Blast, move all: Added) {
+    let same = b.extras.read && b.extras.links == all.links && b.extras.saved == all.saved && b.extras.scripts == all.scripts && b.extras.faults == all.faults
+    b.extras.history = move all.history
+    if same { return }
+    let news = !all.faults.is_empty() && all.faults != b.extras.faults
+    b.extras.read = true
+    b.extras.links = move all.links
+    b.extras.saved = move all.saved
+    b.extras.scripts = move all.scripts
+    b.extras.faults = move all.faults
+    b.extras.inline.retain { i => b.extras.scripts.any({ s => s.file == i.file }) }
+    b.put_extras()
+    if news { b.report(first_fault(b.extras.faults)) }
+    b.start_inline()
+    b.catch_up()
+}
+
+/// Puts all of it where search finds it, by the settings as they are now.
+pub fn Blast.put_extras(mut b: Blast) {
+    let wanted = b.settings.find_links
+    let (links, scripts): (Vec<blast.find.Entry>, Vec<blast.find.Entry>) = ([], [])
+    for f in blast.extend.link_rows(b.extras.links) { links.push(b.entry_of(f, f.words, wanted)) }
+    // The place of a hit is the place here: scripts, then saved commands.
+    for f in blast.extend.script_rows(b.extras.scripts) { scripts.push(b.entry_of(f, "", wanted)) }
+    for f in blast.extend.saved_rows(b.extras.saved) { scripts.push(b.entry_of(f, f.words, wanted)) }
+    b.find.put(.Link, move links)
+    b.find.put(.Script, move scripts)
+    b.put_plugins()
+}
+
+/// A keyword is what the person types for it, so it counts as an alias. One from the settings goes before it.
+pub fn Blast.entry_of(b: Blast, f: blast.extend.Found, keyword: str, wanted: bool) -> blast.find.Entry {
+    let e = b.entry(f.row.key, on_one_line(f.row.title), if keyword.is_empty() { "${f.words} ${f.row.detail}" } else { f.row.detail.clone() }, wanted)
+    if e.alias is .None && !e.title.is_empty() && !keyword.is_empty() { e.alias = .Some(keyword.clone()) }
+    e
+}
+
+/// The key and the title of everything in the person's folder that has a row of its own.
+pub fn Blast.added_names(b: Blast) -> Vec<(str, str)> {
+    let found = blast.extend.link_rows(b.extras.links)
+    found.append_move(blast.extend.script_rows(b.extras.scripts))
+    found.append_move(blast.extend.saved_rows(b.extras.saved))
+    for r in blast.extend.plugin_rows(b.extras.plugins.all) { found.push(r.0.clone()) }
+    [(f.row.key.clone(), b.settings.named(f.row.key, on_one_line(f.row.title), "").0) for f in found]
+}
+
+/// Whether the person wants to be asked before the row with `key` runs. `blast.core.asks_first` cannot see that.
+pub fn Blast.asks_too(b: Blast, key: str) -> bool { b.saved_of(key) is .Some(s) && s.confirm || b.script_of(key) is .Some(t) && t.confirm }
+
+/// The first mistake in a line, and how many more there are.
+priv fn first_fault(faults: [blast.extend.Fault]) -> str {
+    let f: view blast.extend.Fault = faults[0]
+    "${fault_place(f)}: ${on_one_line(f.what)}.${if faults.len() > 1 { " And ${faults.len() - 1} more." } else { "" }}"
+}
+
+priv fn fault_place(f: blast.extend.Fault) -> str { "${std.path.file_name(f.file) ?? f.file}${if f.line > 0 { ", line ${f.line}" } else { "" }}" }
+
+// ---- rows
+
+priv fn extra_line(kind: blast.core.Kind, key: str, title: str, detail: str, side: str, tile: Tile) -> Line {
+    Line { row: blast.core.Row { kind, key: key.clone(), title: title.clone(), detail: detail.clone(), side: side.clone() }, art: .Drawn(tile.icon()), learned: false }
+}
+
+/// A row that is learned as usual, with its hotkey in place of `side` when it has one.
+priv fn Blast.found_line(b: Blast, f: blast.extend.Found, side: str, tile: Tile) -> Line {
+    let keys = b.settings.keys_of(f.row.key)
+    Line { keys: !keys.is_empty(), learned: true, ..extra_line(f.row.kind, f.row.key, on_one_line(f.row.title), on_one_line(f.row.detail), if keys.is_empty() { side } else { keys }, tile) }
+}
+
+priv fn Blast.link_line(b: Blast, l: blast.extend.Link) -> Line {
+    let line = b.found_line(blast.extend.link_rows([l.clone()])[0], "Link", .Link)
+    // A folder or a file has an icon of its own.
+    if blast.extend.scheme(l.target) is .None && !l.takes_text() { line.art = .Of(blast.extend.at_home(l.target, b.extras.folders.home)) }
+    line
+}
+
+priv fn Blast.saved_line(b: Blast, s: blast.extend.Saved) -> Line { b.found_line(blast.extend.saved_rows([s.clone()])[0], "Shell", .Terminal) }
+
+priv fn Blast.script_line(b: Blast, s: blast.extend.Script) -> Line {
+    let line = b.found_line(blast.extend.script_rows([s.clone()])[0], "Script", .Terminal)
+    if b.extras.inline.find_index({ i => i.file == s.file }) is .Some(i) && !b.extras.inline[i].said.is_empty() { line.row.detail = b.extras.inline[i].said.clone() }
+    line
+}
+
+/// The line of a hit among links, scripts and plugins.
+pub fn Blast.extra_hit(b: Blast, hit: blast.core.Hit) -> Option<Line> {
+    let at = hit.at.to_u64()
+    match hit.kind {
+        .Link => if b.extras.links.get_view(at) is .Some(l) { .Some(b.link_line(l)) } else { .None }
+        .Script => {
+            let n = b.extras.scripts.len()
+            if at < n { return .Some(b.script_line(b.extras.scripts[at])) }
+            if b.extras.saved.get_view(at - n) is .Some(s) { .Some(b.saved_line(s)) } else { .None }
+        }
+        .Plugin => if at < b.extras.placed.len() { b.placed_line(b.extras.placed[at]) } else { .None }
+        _ => .None
+    }
+}
+
+/// The line with `key`, for a hotkey and for whatever is picked again.
+pub fn Blast.extra_for(b: Blast, key: str) -> Option<Line> {
+    for l in b.extras.links { if key == blast.core.key_of(.Link, l.name) { return .Some(b.link_line(l)) } }
+    if b.script_of(key) is .Some(s) { return .Some(b.script_line(s)) }
+    if b.saved_of(key) is .Some(s) { return .Some(b.saved_line(s)) }
+    b.plugin_for(key)
+}
+
+pub fn Blast.script_of(b: Blast, key: str) -> Option<blast.extend.Script> { b.extras.scripts.find { s => key == blast.core.key_of(.Script, s.file) } }
+pub fn Blast.saved_of(b: Blast, key: str) -> Option<blast.extend.Saved> { b.extras.saved.find { s => key == blast.core.key_of(.Script, "saved/${s.name}") } }
+pub fn Blast.link_of(b: Blast, key: str) -> Option<blast.extend.Link> { b.extras.links.find { l => key == blast.core.key_of(.Link, l.name) } }
+
+/// The rows for a query that begins with the keyword of something that takes text: `g blood language`.
+pub fn Blast.extra_found(b: Blast, query: str) -> Vec<Section> {
+    let (word, rest) = blast.extend.after_keyword(query)
+    if word.is_empty() || rest.is_empty() { return [] }
+    let line: Option<Line> = .None
+    for l in b.extras.links { if l.takes_text() && b.calls(word, blast.core.key_of(.Link, l.name), l.keyword) { line = .Some(b.link_line(l)) } }
+    if line is .None { for s in b.extras.saved { if takes_text(s) && b.calls(word, blast.core.key_of(.Script, "saved/${s.name}"), s.keyword) { line = .Some(b.saved_line(s)) } } }
+    if line is .None { line = b.plugin_called(word) }
+    let .Some(l) = line else { return [] }
+    [Section { title: "With what you typed", lines: [with_text(l.clone().called(b.settings), rest)] }]
+}
+
+/// Whether `word` is what the person types for the row with `key`.
+pub fn Blast.calls(b: Blast, word: str, key: str, keyword: str) -> bool { !keyword.is_empty() && keyword.lower() == word || b.settings.alias_of(key) is .Some(a) && a.lower() == word }
+
+/// `line` with the text it gets. That is never learned.
+priv fn with_text(move line: Line, text: str) -> Line { Line { row: blast.core.Row { detail: on_one_line(text), ..line.row }, gives: text.clone(), learned: false, ..line } }
+
+/// Whether a saved command uses the text that is typed after its keyword.
+pub fn takes_text(s: blast.extend.Saved) -> bool { s.command.contains("$$1") || s.command.contains("$${1") || s.command.contains("$$@") || s.command.contains("$$*") }
+
+/// `> ls`: the command, and those that were typed before.
+pub fn Blast.fill_typed(b: Blast, query: str) -> Page {
+    let out = Page { hint: HINT }
+    let command = blast.extend.typed_command(query) ?? ""
+    if !command.is_empty() { out.sections.push(Section { title: "Run in your shell", lines: [Line { gives: command.clone(), ..extra_line(.Plugin, TYPED, on_one_line(command), "", "Shell", .Terminal) }] }) }
+    let low = command.lower()
+    let past: Vec<Line> = []
+    for i in 0..b.extras.history.len() {
+        let c: view str = b.extras.history[i]
+        if past.len() == MOST_PAST { break }
+        if c == command || !low.is_empty() && !c.lower().contains(low) { continue }
+        past.push(Line { gives: c.to_owned(), ..extra_line(.Plugin, "$PAST$i", on_one_line(c), "", "", .Wait) })
+    }
+    if !past.is_empty() { out.sections.push(Section { title: "Ran before", lines: move past }) }
+    if out.sections.is_empty() { out.empty = "Type a command, and press Return to run it in your shell." }
+    out
+}
+
+/// Above the suggestions: what waits for the person.
+pub fn Blast.extra_first(b: Blast) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let running = [run_line(r) for r in b.extras.runs if r.shows]
+    if !running.is_empty() { out.push(Section { title: "Your commands", lines: move running }) }
+    let waiting = b.pages_kept()
+    waiting.append_move(b.waiting_rows(MOST_WAITING))
+    if !waiting.is_empty() { out.push(Section { title: "Waits for you", lines: move waiting }) }
+    out
+}
+
+/// Below them: what was left unfinished, what a plugin has turned on, and what has a mistake in it.
+pub fn Blast.extra_after(b: Blast) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let unfinished = b.unfinished_rows()
+    if !unfinished.is_empty() { out.push(Section { title: "Not finished", lines: move unfinished }) }
+    let on = b.switch_rows()
+    if !on.is_empty() { out.push(Section { title: "Turned on by a plugin", lines: move on }) }
+    let wrong: Vec<Line> = []
+    let faults = b.all_faults()
+    for i in 0..std.num.min(faults.len(), MOST_FAULTS) { wrong.push(extra_line(.Plugin, "$FAULT$i", "${fault_place(faults[i])}: ${on_one_line(faults[i].what)}", on_one_line(faults[i].fix), "", .Alert)) }
+    if !wrong.is_empty() { out.push(Section { title: if faults.len() > MOST_FAULTS { "Mistakes in your files, $MOST_FAULTS of ${faults.len()}" } else { "Mistakes in your files" }, lines: move wrong }) }
+    out
+}
+
+pub fn Blast.all_faults(b: Blast) -> Vec<blast.extend.Fault> {
+    let all = b.extras.faults.clone()
+    for (_, faults) in b.extras.plugins.faults { all.append_cloned(faults) }
+    all
+}
+
+pub fn run_line(r: Started) -> Line { extra_line(.Plugin, "$RUN${r.id}", r.title, "", r.now.words(), if r.now.failed() { .Alert } else { .Terminal }) }
+
+/// `2 min old`, for rows that a plugin gave a while ago. Nothing for those of the last 30 seconds.
+pub fn age(made: i64, now: i64) -> str {
+    let s = std.num.max(now - made, 0) / 1_000_000_000
+    if s <= 30 { "" } else if s < 60 { "$s s old" } else if s < 3600 { "${s / 60} min old" } else if s < 172_800 { "${s / 3600} h old" } else { "${s / 86_400} days old" }
+}
+
+// ---- doing them
+
+pub fn Blast.do_link(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let .Some(l) = b.link_of(line.row.key) else { b.gone(verb, line); return }
+    if l.takes_text() && line.gives.is_empty() && !b.has_asked(line) { b.ask_text(line, l.name, "What goes into the link?"); return }
+    let to: str = match l.open(line.gives, b.extras.folders.home) { .Address(a) => a, .Path(p) => p }
+    b.start(.Open(to), verb, line)
+}
+
+pub fn Blast.do_script(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    if b.saved_of(line.row.key) is .Some(s) {
+        if takes_text(s) && line.gives.is_empty() && !b.has_asked(line) { b.ask_text(line, s.name, "What the command gets"); return }
+        if s.confirm && !line.sure { b.confirm("Run “${on_one_line(s.name, 80)}”?", verb, line); return }
+        b.start_run(.Saved { name: s.name.clone(), text: line.gives.clone() })
+        return
+    }
+    let .Some(s) = b.script_of(line.row.key) else { b.gone(verb, line); return }
+    if !s.arguments.is_empty() { b.open_form(arguments_form(s)); return }
+    if s.confirm && !line.sure { b.confirm("Run “${on_one_line(s.title, 80)}”?", verb, line); return }
+    b.start_run(.Script { file: s.file.clone(), values: [] })
+}
+
+/// It was there when the row was drawn.
+pub fn Blast.gone(mut b: Blast, verb: blast.core.Verb, line: Line) { b.tell(Trouble { text: "“${line.row.title}” isn’t there any more." }, .Some(Doing { verb, line: line.clone(), at: b.now })) }
+
+/// Asks before something the person marked that way. The yes does the same again.
+priv fn Blast.confirm(mut b: Blast, question: str, verb: blast.core.Verb, line: Line) {
+    if !b.is_open() { b.apply(.Hotkey) }
+    b.told = .Some(Told { trouble: Trouble { text: question.clone(), fix: .Sure }, verb, line: Line { sure: true, ..line.clone() } })
+}
+
+/// The blanks of a script, one for each argument.
+priv fn arguments_form(s: blast.extend.Script) -> Filling {
+    let (fields, needed): (Vec<blast.mac.panel.Field>, Vec<u64>) = ([], [])
+    for i in 0..s.arguments.len() {
+        let a: view blast.extend.Argument = s.arguments[i]
+        let title = if a.hint.is_empty() { "Argument ${i + 1}" } else { on_one_line(a.hint, 120) }
+        if !a.optional { needed.push(i) }
+        let kind: blast.mac.panel.FieldKind = match a.ask { .Text => .Text, .Password => .Secret, .Choice => .Choice }
+        // Named by its place: two choices may well have the same title.
+        let options = [blast.mac.panel.FieldOption { value: "$n", title: on_one_line(a.choices[n].0, 120) } for n in 0..a.choices.len()]
+        fields.push(blast.mac.panel.Field { id: "$i", title, kind, value: if kind == .Choice && !a.optional { "0" } else { "" }, hint: if a.optional { "Optional" } else { "" }, options })
+    }
+    let title = on_one_line(s.title, 120)
+    Filling { purpose: .Arguments { file: s.file.clone(), sure: !s.confirm }, form: blast.mac.panel.Form { id: "arguments:${s.file}", title, text: on_one_line(s.detail), fields: move fields, buttons: [blast.mac.panel.Action { title: "Run", keys: "⌘↵" }] }, needed: move needed }
+}
+
+/// Runs the script whose blanks are filled in. One that asks first takes a second press for its yes.
+pub fn Blast.submit_arguments(mut b: Blast, file: str) {
+    let .Some(f) = std.mem.take(mut b.form) else { return }
+    let .Some(s) = b.script_of(blast.core.key_of(.Script, file)) else {
+        f.form.trouble = "That script isn’t there any more."
+        b.form = .Some(f)
+        return
+    }
+    if f.purpose is .Arguments { sure: false, .. } {
+        f.purpose = .Arguments { file: file.clone(), sure: true }
+        f.form.buttons[0].title = "Yes, Run It"
+        f.form.trouble = "This one asks first. Run it?"
+        b.form = .Some(f)
+        return
+    }
+    let values: Vec<str> = []
+    for i in 0..std.num.min(s.arguments.len(), f.form.fields.len()) {
+        let (a, typed): (view blast.extend.Argument, str) = (s.arguments[i], f.value(i))
+        values.push(if a.ask == .Choice { match f.form.fields[i].chosen() { .Some(n) if n < a.choices.len() => a.choices[n].1.clone(), _ => "" } } else { typed })
+    }
+    b.drafts.retain { d => d.form.id != f.form.id }
+    b.start_run(.Script { file: file.clone(), values })
+}
+
+/// The command after `>`, or one of those before.
+pub fn Blast.do_typed(mut b: Blast, command: str) {
+    let c = command.clone()
+    b.extras.history.retain { h => h != c }
+    if b.extras.history.is_empty() { b.extras.history.push(c.clone()) } else { let _ = try b.extras.history.insert(0, c.clone()) }
+    b.jobs.push(.Extra(.Remember(c.clone())))
+    b.start_run(.Typed(c))
+}
+
+// ---- on a worker
+
+/// Reads all that the person's folder holds, but for the plugins, which the plugin host reads.
+pub fn read_added(f: blast.extend.Folders) -> Added needs { std.sys.Fs } {
+    let (links, wrong) = read_list(f.links(), blast.extend.read_links)
+    let (saved, more) = read_list(f.commands(), blast.extend.read_commands)
+    let (scripts, others) = blast.extend.list_scripts(f.scripts(), f.home)
+    wrong.append_move(move more)
+    wrong.append_move(move others)
+    Added { links: move links, saved: move saved, scripts: move scripts, faults: move wrong, history: blast.extend.History.load(f).commands }
+}
+
+/// A file that is not there yet holds nothing, and that is no mistake.
+priv fn read_list<T>(file: str, read: fn(str, str) -> (Vec<T>, Vec<blast.extend.Fault>)) -> (Vec<T>, Vec<blast.extend.Fault>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(file) ?? true) { return ([], []) }
+    match blast.extend.read_text(file, 4_194_304) {
+        .Some(text) => read(file, text)
+        .None => ([], [blast.extend.fault(.TooLarge, file, 0, "the file can’t be read as text", "Look at it in a text editor")])
+    }
+}
+
+/// Does what is done with files. `serve_extras` has other ways for the rest.
+pub fn work_extra(job: ExtraJob, f: blast.extend.Folders) -> ExtraDone needs { std.sys.Fs } {
+    match job {
+        .Read => .Found(read_added(f))
+        .Remember(c) => {
+            let h = blast.extend.History.load(f)
+            .Remembered(match (try h.add(c, f)) { .Ok(_) => .Ok(h.commands.clone()), .Err(_) => .Err("blast can’t keep the commands you type.") })
+        }
+        .Unlearn(c) => {
+            let h = blast.extend.History.load(f)
+            .Remembered(match (try h.remove(c, f)) { .Ok(_) => .Ok(h.commands.clone()), .Err(_) => .Err("blast can’t change the list of commands you typed.") })
+        }
+        _ => .Handed
+    }
+}
+
+// ---- when blast opens and closes
+
+/// blast has opened: what the person's folder holds may have changed, and rows may be old.
+pub fn Blast.open_extras(mut b: Blast) {
+    b.jobs.push(.Extra(.Read))
+    b.jobs.push(.Extra(.Ask(.Opened)))
+    b.extras.ticked = b.now
+    b.start_inline()
+}
+
+/// blast has closed. What runs goes on, and what was typed is kept, but for passwords.
+pub fn Blast.close_extras(mut b: Blast) {
+    b.drop_layers()
+    b.send_held()
+    if std.mem.take(mut b.extras.plugins.parked) is .Some(f) { b.drafts.push(f) }
+    for d in mut b.drafts { d.forget_secrets() }
+    b.drafts.retain { d => d.has_words() }
+}
+
+/// How often the ages of rows are looked at while blast shows: as fast as they can begin to matter.
+priv const TICK: i64 = 30_000_000_000
+
+/// How long the loop may sleep, in seconds. Hidden, blast has nothing to look at.
+pub fn Blast.nap(b: Blast) -> Option<f64> {
+    if !b.is_open() || b.extras.plugins.rows.is_empty() && !b.extras.scripts.any({ s => s.mode == .Inline }) { return .None }
+    .Some(std.f64.clamp((b.extras.ticked + TICK - b.now).to_f64() / 1e9, 0.05, 30.0))
+}
+
+/// Brings what goes by the clock up to date.
+pub fn Blast.tick(mut b: Blast) {
+    if !b.is_open() || b.now - b.extras.ticked < TICK { return }
+    b.extras.ticked = b.now
+    b.start_inline()
+    if b.extras.layers.is_empty() && b.on(.Search) { b.catch_up() }
+}

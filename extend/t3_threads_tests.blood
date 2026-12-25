@@ -169,6 +169,65 @@ test "an answer is typed under the agent's whole message, and goes on Return" {
     }
 }
 
+test "only what this t3 can do is offered, and it is asked once for each version" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            let _ = every_call(d)
+            // The one on Erik's Mac: no `settle`.
+            is_version(d, "t3 v0.0.3", ["list", "start", "send", "show", "configure"])
+            assert actions_of(rows_now(mut d), "Alpha") == "Open in T3 Code, Read the Last Messages, Send a Message"
+            assert every_call(d) == ["--help", "--version", "thread --help", "thread list --project p-1 --json"]
+            assert titles_of(list_in(go(mut d, "threads"))[0].actions) == "Open in T3 Code, Read the Last Messages, Send a Message"
+            assert actions_of(rows_now(mut d), "Alpha") == "Open in T3 Code, Read the Last Messages, Send a Message"
+            assert every_call(d) == ["--version", "thread list --project p-1 --json", "thread list --project p-1 --json"]
+            // A newer one has it, and blast finds out by itself.
+            is_version(d, "t3 v0.0.4", ["list", "start", "send", "show", "settle"])
+            assert actions_of(rows_now(mut d), "Alpha") == "Open in T3 Code, Read the Last Messages, Send a Message, Settle"
+            assert every_call(d).contains("thread --help")
+            // An older one lacks more than that.
+            is_version(d, "t3 v0.0.1", ["list", "show"])
+            says(d, "--help", help_with(["thread"]))
+            let _ = try set_preference(d.f, "t3", "opens", "Opens its project")
+            assert actions_of(rows_now(mut d), "Alpha") == "Read the Last Messages"
+            let _ = every_call(d)
+            assert titles_of(item_called(list_in(go(mut d, "projects")), "garden").actions) == "Stop Showing It"
+            assert every_call(d) == []
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "a t3 whose help cannot be read is taken to have all but the newest, and is not asked again and again" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            follows(mut d, "p-1", "/w/garden", [a_thread("a", "p-1", "Alpha")])
+            says(d, "--help", "Try the manual.")
+            let _ = every_call(d)
+            assert titles_of(list_in(go(mut d, "threads"))[0].actions) == "Open in T3 Code, Read the Last Messages, Send a Message"
+            assert every_call(d) == ["--help", "--version", "thread --help", "thread list --project p-1 --json"]
+            let _ = rows_now(mut d)
+            assert every_call(d) == ["--version", "thread list --project p-1 --json"]
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+priv fn titles_of(all: [PluginAction]) -> str { std.text.join([a.title.clone() for a in all], ", ") }
+priv fn actions_of(rows: Option<Vec<PluginRow>>, title: str) -> str { titles_of(row_called(rows ?? [], title).actions) }
+
 test "a thread can be read, opened and settled" {
     provide { Real, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("blast")?
