@@ -1,0 +1,74 @@
+/// Makes the index file: list, write beside its final name, rename.
+namespace blast.files
+
+/// What a finished listing found.
+@derive(Copy, Eq)
+pub struct Built {
+    pub entries: u64
+    pub names: u64
+    pub folders: u64
+    /// Folders that macOS would not let us read.
+    pub closed: u64
+    pub bytes: u64
+    pub list_ns: u64
+    pub write_ns: u64
+}
+
+/// Lists `s` and puts the index at `path`. A reader sees the old file or the new one, never a part.
+pub fn build(s: Scope, path: str) -> Built needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, Mac } fails { std.sys.IoError } {
+    let _ = never_download(.Process)
+    let begun = std.perf.now_ns()
+    let mark = now_mark(s)
+    let t = list_tree(s)
+    let listed = std.perf.now_ns()
+    let raw = t.encode(s.print(), mark)
+    let out = Built {
+        entries: t.held.len(), names: t.names.len(), folders: t.parents.len(), closed: t.closed, bytes: raw.len()
+        list_ns: listed - begun, write_ns: 0
+    }
+    put(path, raw)?
+    clear_unfinished(path)?
+    Built { write_ns: std.perf.now_ns() - listed, ..out }
+}
+
+/// How long an unfinished file may stand before it is certain that nobody is writing it.
+priv const ABANDONED: i64 = 3600
+
+/// Removes what a `blast-index` that was stopped halfway left beside `path`.
+priv fn clear_unfinished(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(folder)? {
+        let whole = std.path.join(folder, e.name)
+        if !whole.starts_with("$path.") || !whole.ends_with(".new") { continue }
+        if (now - std.sys.Fs.stat(whole)?.modified.ns) / 1_000_000_000 > ABANDONED { std.sys.Fs.remove(whole)? }
+    }
+}
+
+/// Writes `raw` where only the user can read it, then renames it to `path`.
+priv fn put(path: str, raw: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let beside = "$path.$pid.$nonce.new"
+    errdefer { let _ = try std.sys.Fs.remove(beside) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(beside), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, raw)?
+    std.sys.Fs.rename(beside, path)?
+}
+
+/// Runs the `blast-index` program at `helper` and waits for it. It exits when the file is in place.
+pub fn rebuild(helper: str, s: Scope, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command { args: s.args(path), ..std.sys.command(helper) })?
+}
+
+/// What makes `blast-index` list `s` into `path`.
+pub fn Scope.args(s: Scope, path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    if s.hidden { out.push("--hidden") }
+    if s.library { out.push("--library") }
+    if s.mounts { out.push("--mounts") }
+    if s.ignored { out.push("--ignored") }
+    out.push("--")
+    for r in s.roots { out.push(r.clone()) }
+    out
+}

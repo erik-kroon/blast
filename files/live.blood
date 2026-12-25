@@ -1,0 +1,250 @@
+/// Keeps an open index right while files change. Runs on a worker, because it waits and reads disks.
+///
+/// macOS names the folders that changed, not what changed in them. Each is listed again, and
+/// `Index.take` compares the listing with what it knows. A folder that is new, or whose ignore files
+/// changed, is listed with everything under it.
+///
+/// The worker owns the `Live` and the main thread owns the `Index`:
+///
+///     worker: live.next(wait)          -> listings, sent to the main thread
+///     main:   index.take(listings)     -> folders to list in full, sent to the worker
+///     worker: live.list_under(folder)  -> listings, sent to the main thread
+///
+/// Whoever has both can call `Index.follow`, which does all three.
+///
+/// When changes were lost, or `Index.is_worn`: the worker calls `rebuild`, the main thread
+/// `Index.reopen`, and the worker `Live.restart` with the new `Index.mark`. Searching goes on meanwhile.
+namespace blast.files
+
+/// Older than this, macOS may have forgotten some of the changes, and listing is as quick as catching up.
+priv const LONGEST_GAP: u64 = 7 * 86_400
+/// More changed folders than this at once are slower to list one by one than to list everything.
+priv const MOST_FOLDERS: u64 = 20_000
+
+/// Why changes cannot be followed from an index's mark.
+@derive(Copy, Eq, Show)
+pub enum Unfollowed {
+    /// Too long ago, or macOS started a new record. Build the index again.
+    Lost
+    /// macOS does not let this program watch files.
+    NotAllowed
+}
+
+pub enum News {
+    Quiet
+    Folders(Vec<Listing>)
+    /// Some changes can never be known. Build the index again.
+    Lost
+}
+
+/// One step down from a chosen folder.
+priv struct Step { name: Vec<u8>, rules: Option<walk.DirIgnore> }
+
+/// Lists single folders by the same rules as the whole listing.
+struct Lister {
+    scope: Scope
+    /// For each chosen folder, once this round of changes needs them.
+    rules: Vec<Option<(walk.RootIgnore, walk.DirIgnore)>> = []
+    /// The way to the last folder looked at, so its neighbours do not read the same ignore files again.
+    trail: Vec<Step> = []
+    trail_root: u32 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub linear struct Live { lister: Lister, events: Events }
+
+/// Whether macOS can no longer say what changed between `mark` and `now`.
+fn Mark.is_lost(mark: Mark, now: Mark) -> bool {
+    mark.event == 0 || mark.event > now.event || mark.record != now.record || now.at.saturating_sub(mark.at) > LONGEST_GAP
+}
+
+/// Follows every change since `mark`, which an index gives with `Index.mark`.
+pub fn Live.open(s: Scope, mark: Mark) -> Live needs { std.sys.Clock, Mac } fails { Unfollowed } {
+    let now = now_mark(s)
+    // Asking for a new index would not help where macOS says nothing at all.
+    if now.event == 0 { fail .NotAllowed }
+    if mark.is_lost(now) { fail .Lost }
+    let _ = never_download(.Thread)
+    let .Some(events) = Events.open(s, mark.event) else { fail .NotAllowed }
+    Live { lister: Lister { scope: s.clone() }, events: move events }
+}
+
+/// Follows from `mark` instead, after a new index was built. Without this the changes made while it was
+/// built would be missed.
+pub fn Live.restart(mut l: Live, mark: Mark) needs { std.sys.Clock, Mac } fails { Unfollowed } {
+    let new = Live.open(l.lister.scope, mark)?
+    Live.close(std.mem.replace(mut l, move new))
+}
+
+pub fn Live.close(move l: Live) needs { Mac } {
+    let Live { events, .. } = move l
+    Events.close(move events)
+}
+
+/// Waits up to `wait_ms` for changes and lists the folders they name.
+pub fn Live.next(mut l: Live, wait_ms: u64) -> News needs { std.sys.Fs, std.sys.Env, Mac } {
+    let changed: Vec<Changed> = []
+    if !l.events.next(wait_ms, mut changed) { return .Lost }
+    if changed.is_empty() { return .Quiet }
+    // Changes come in bursts. Taking a burst at once lists each of its folders once.
+    loop {
+        let before = changed.len()
+        if before > MOST_FOLDERS * 4 { return .Lost }
+        if !l.events.next(20, mut changed) { return .Lost }
+        if changed.len() == before { break }
+    }
+    match l.lister.look(changed) {
+        .None => .Lost
+        .Some(out) => if out.is_empty() { .Quiet } else { .Folders(move out) }
+    }
+}
+
+/// Lists every folder that `changed` names, once. `.None` when only a new index can tell what changed.
+fn Lister.look(mut l: Lister, changed: [Changed]) -> Option<Vec<Listing>> needs { std.sys.Fs, std.sys.Env, Mac } {
+    l.rules.clear()
+    l.trail.clear()
+    let folders: Map<Vec<u8>, bool> = Map.new()
+    for c in changed {
+        if c.lost { return .None }
+        let .Some(root) = l.scope.root_of(c.path) else {
+            // Above every chosen folder, all of them may have changed.
+            if c.all_under { return .None }
+            continue
+        }
+        if c.all_under && c.path.len() == l.scope.roots[root].len() { return .None }
+        if l.is_hidden(c.path, root) { continue }
+        folders.insert(c.path.clone(), c.all_under || (folders.lookup(c.path) ?? false))
+    }
+    if folders.len() > MOST_FOLDERS { return .None }
+    let paths = folders.keys()
+    paths.sort_by { a, b => std.bytes.cmp(a, b) }
+    let out: Vec<Listing> = []
+    for p in paths {
+        if folders.lookup(p) ?? false { l.list_all(p, mut out) } else { l.list_one(p, mut out) }
+    }
+    .Some(out)
+}
+
+/// Lists `folder` and everything under it, each folder before the ones in it.
+pub fn Live.list_under(mut l: Live, folder: str) -> Vec<Listing> needs { std.sys.Fs, std.sys.Env, Mac } {
+    let out: Vec<Listing> = []
+    l.lister.list_all(folder, mut out)
+    out
+}
+
+/// Whether a name on the way from the chosen folder starts with a dot, and so was never listed.
+priv fn Lister.is_hidden(l: Lister, path: [u8], root: u32) -> bool {
+    if !l.scope.library && l.scope.home_library != "" && inside(path, l.scope.home_library) && !inside(l.scope.roots[root], l.scope.home_library) { return true }
+    if l.scope.hidden { return false }
+    let rel = under(path, l.scope.roots[root])
+    for i in 0..rel.len() { if rel[i] == '.' && (i == 0 || rel[i - 1] == '/') { return true } }
+    false
+}
+
+/// Walks from the chosen folder to the folder above `rel`, reading ignore files on the way. `false`
+/// when something on the way, or the folder itself, is left out of the index.
+priv fn Lister.walk_to(mut l: Lister, root: u32, rel: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, Mac } {
+    while l.rules.len() < l.scope.roots.len() { l.rules.push(.None) }
+    if l.rules[root] is .None {
+        let own = root_rules(l.scope, l.scope.roots[root])
+        let start = walk.DirIgnore.root(own.in_repo)
+        l.rules[root] = .Some((move own, move start))
+    }
+    if l.trail_root != root || rel.is_empty() { l.trail.clear(); l.trail_root = root }
+    let (from, depth): (u64, u64) = (0, 0)
+    let scratch = walk.EntryScratch.new()
+    let whole: Vec<u8> = std.bytes.of_str(l.scope.roots[root])
+    let home = dev_of(whole)
+    while from < rel.len() {
+        let to = std.bytes.find_byte(rel, from, rel.len(), '/')
+        let name = rel[from..to]
+        whole = joined(whole, name)
+        let known = depth < l.trail.len() && std.bytes.eq(l.trail[depth].name, name)
+        if !known {
+            l.trail.truncate(depth)
+            let above = if from == 0 { rel[0..0] } else { rel[0..from - 1] }
+            scratch.reset()
+            let .Some((own, start)) = l.rules[root] else { return false }
+            if own.entry_verdict(rules_after(l.trail, start), above, name, .Dir, mut scratch) is .Some(true) { return false }
+            if to == rel.len() { return l.scope.mounts || dev_of(whole) == home }
+            let dir = try { std.os.DirFd.open_path_bytes(whole, false)? } catch { std.os.Errno { .. } => return false }
+            defer std.os.DirFd.close_quiet(move dir)
+            if !l.scope.mounts && walk.dir_dev(dir) != home { return false }
+            let next: Option<walk.DirIgnore> = if l.scope.ignored { .None } else { deeper(rules_after(l.trail, start), dir, whole, rel[0..to], rule_files(dir)) }
+            l.trail.push(Step { name: std.slice.to_vec(name), rules: move next })
+        }
+        depth += 1
+        from = to + 1
+    }
+    // The folder itself is on the trail: a neighbour below it was looked at first.
+    if depth > 0 { l.trail.truncate(depth - 1) }
+    true
+}
+
+priv fn dev_of(path: [u8]) -> Option<u64> needs { std.os.Libc } {
+    try { .Some(std.sys.stat_dev(std.os.lstat_bytes(path)?)) } catch { std.os.Errno { .. } => .None }
+}
+
+/// The rules at the end of `trail`: those of the last folder on it that has any.
+priv fn rules_after(trail: [Step], start: walk.DirIgnore) -> view walk.DirIgnore from { trail, start } {
+    let i = trail.len()
+    while i > 0 {
+        i -= 1
+        if trail[i].rules is .Some(own) { return own }
+    }
+    start
+}
+
+/// Lists the folder at `path` as it is now.
+priv fn Lister.list_one(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std.sys.Fs, std.sys.Env, Mac } {
+    let .Some(root) = l.scope.root_of(path) else { return }
+    let rel: Vec<u8> = std.slice.to_vec(under(path, l.scope.roots[root]))
+    if !l.walk_to(root, rel) { out.push(missing(path)); return }
+    let .Some((own, start)) = l.rules[root] else { return }
+    if listing_of(l.scope, path, rel, own, rules_after(l.trail, start), false, mut l.buf) is .Some(one) { out.push(one) }
+}
+
+priv fn missing(path: [u8]) -> Listing { Listing { path: std.slice.to_vec(path), there: false, deep: false, held: Held {} } }
+
+/// Nothing when the disk would not say, in which case what is known stays.
+priv fn listing_of(s: Scope, path: [u8], rel: [u8], own: walk.RootIgnore, rules: walk.DirIgnore, deep: bool, mut buf: std.bytes.Bytes) -> Option<Listing> needs { Mac } {
+    try { .Some(Listing { path: std.slice.to_vec(path), there: true, deep, held: list_folder(s, path, rel, own, rules, mut buf)? }) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { .Some(missing(path)) } else { .None }
+    }
+}
+
+fn Lister.list_all(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std.sys.Fs, std.sys.Env, Mac } {
+    let .Some(root) = l.scope.root_of(path) else { return }
+    let top = l.scope.roots[root].clone()
+    if !l.walk_to(root, under(path, top)) { out.push(missing(path)); return }
+    let .Some((own, start)) = l.rules[root] else { return }
+    let states: Vec<walk.DirIgnore> = [rules_after(l.trail, start).clone_state()]
+    let jobs: Vec<Job> = [Job { path: std.slice.to_vec(path), root, state: 0 }]
+    let at: u64 = 0
+    while at < jobs.len() {
+        let state = jobs[at].state
+        if listing_of(l.scope, jobs[at].path, under(jobs[at].path, top), own, states[state], true, mut l.buf) is .Some(one) {
+            if one.held.rules is .Some(next) { state = states.len().to_u32(); states.push(next.clone_state()) }
+            for i in one.held.items { if i.enter { jobs.push(Job { path: joined(one.path, one.held.name(i)), root, state }) } }
+            out.push(one)
+        }
+        at += 1
+    }
+}
+
+/// Waits up to `wait_ms` for changes and takes them all in. `false` when the index has to be built again.
+pub fn Index.follow(mut ix: Index, mut l: Live, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, Mac } {
+    let listings: Vec<Listing> = match l.next(wait_ms) {
+        .Quiet => return true
+        .Lost => return false
+        .Folders(some) => some
+    }
+    // Listing a new folder can meet newer ones, but not without end.
+    for _ in 0u64..16 {
+        let more = ix.take(move listings)
+        listings = []
+        if more.is_empty() { return true }
+        for f in more { listings.append_move(l.list_under(f)) }
+    }
+    true
+}

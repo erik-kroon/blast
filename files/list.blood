@@ -1,0 +1,292 @@
+/// Lists folders the way the index sees them: ignore files honoured, hidden files, `~/Library` and
+/// other disks left out, and nothing fetched from the cloud.
+namespace blast.files
+
+/// `SF_DATALESS`: only the name is on this Mac. Listing such a folder would download it.
+const IN_CLOUD: u32 = 0x4000_0000
+/// `UF_HIDDEN`: Finder does not show it.
+const FINDER_HIDES: u32 = 0x8000
+priv const CHUNK: u64 = 32_768
+
+@target(os: "macos")
+pub shareable extern service Policy {
+    fn set(kind: i32, reach: i32, value: i32) -> i32 = "setiopolicy_np"
+}
+
+/// Which threads a promise holds for.
+@derive(Copy, Eq)
+pub enum Reach { Process, Thread }
+
+/// Tells macOS to fail rather than download when a file or folder is only in the cloud. Call it once
+/// on every thread, or for the whole process, that lists folders. `false` when macOS refuses.
+pub fn never_download(reach: Reach) -> bool needs { Policy } {
+    if !(std.os.target() is .MacOs) { return false }
+    // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, and IOPOL_MATERIALIZE_DATALESS_FILES_OFF.
+    Policy.set(3, if reach == .Process { 0 } else { 1 }, 1) == 0
+}
+
+/// One name in a folder.
+@derive(Copy)
+struct Item {
+    off: u32
+    len: u32
+    /// When it last changed, in seconds since 1970.
+    time: u32
+    folder: bool
+    /// A folder whose own contents belong in the index.
+    enter: bool
+}
+
+/// What a folder holds, by name.
+struct Held {
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    items: Vec<Item> = []
+    /// Changes when the folder's ignore files do. 0 when it has none.
+    stamp: u32 = 0
+    /// The rules for the folders inside, when they differ from the folder's own.
+    rules: Option<walk.DirIgnore> = .None
+    /// macOS would not let us read it.
+    closed: bool = false
+    /// When the folder itself last changed.
+    time: u32 = 0
+}
+
+@inline fn Held.name(h: Held, i: Item) -> [u8] { h.names.view_range(i.off.to_u64(), i.off.to_u64() + i.len.to_u64()) }
+
+/// The ignore rules that hold everywhere under one chosen folder.
+priv fn root_rules(s: Scope, root: str) -> walk.RootIgnore needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if s.ignored { return walk.RootIgnore.empty() }
+    try {
+        let dir = std.os.DirFd.open_path_bytes(root, true)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let errors: Vec<str> = []
+        walk.build_root_ignore_options(root, dir, rule_files(dir), .RepoOnly, walk.resolve_global_ignore_env(), walk.IgnoreOptions.default(), mut errors)
+    } catch { std.os.Errno { .. } => walk.RootIgnore.empty() }
+}
+
+priv fn has(dir: std.os.DirFd, name: [u8]) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    try { .Some(std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Which ignore files stand in `dir`.
+priv fn rule_files(dir: std.os.DirFd) -> walk.DirMeta needs { std.os.Libc } {
+    walk.DirMeta {
+        local_git: match has(dir, b".git") { .Some(st) => .Some(st.kind), .None => .None }
+        has_gitignore: has(dir, b".gitignore") is .Some(_)
+        has_ignore: has(dir, b".ignore") is .Some(_)
+        has_rgignore: has(dir, b".rgignore") is .Some(_)
+        has_fdignore: false
+    }
+}
+
+/// `state` with the rules of `dir`'s own ignore files, or nothing when it adds none. `rel` is the
+/// folder's path under its chosen folder, whose own files are already in the root rules.
+priv fn deeper(state: walk.DirIgnore, dir: std.os.DirFd, path: [u8], rel: [u8], files: walk.DirMeta) -> Option<walk.DirIgnore> needs { std.os.Libc } {
+    if rel.is_empty() || files.local_git is .None && !files.has_gitignore && !files.has_ignore && !files.has_rgignore { return .None }
+    let own = state.clone_state()
+    let errors: Vec<str> = []
+    if walk.extend_dir_ignore_with_tool_options(mut own, dir, path, rel, files, .RepoOnly, .Rgignore, walk.IgnoreOptions.default(), mut errors) { .Some(own) } else { .None }
+}
+
+/// Lists the folder at `path`, or fails when it is gone, moved, or no folder any more.
+priv fn list_folder(s: Scope, path: [u8], rel: [u8], root: walk.RootIgnore, state: walk.DirIgnore, mut buf: std.bytes.Bytes) -> Held needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let out = Held {}
+    let dir = try { std.os.DirFd.open_path_bytes(path, rel.is_empty())? } catch {
+        std.os.Errno { code } if code == std.os.EACCES || code == std.os.EPERM || code == IS_IN_CLOUD => { out.closed = true; return out }
+        _ => ?
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    out.time = in_seconds(std.sys.stat_meta(dir.borrow().fstat()?).modified.ns / 1_000_000_000)
+    let files = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let whole = read_items(s, dir, mut buf, mut out, mut files)?
+    if !whole { out.closed = true }
+    let own: Option<walk.DirIgnore> = if s.ignored { .None } else { deeper(state, dir, path, rel, files) }
+    out.keep(s, path, rel, root, own, state)
+    out.rules = move own
+    let items = std.mem.take(mut out.items)
+    items.sort_by { a, b => std.bytes.cmp(out.name(a), out.name(b)) }
+    out.items = move items
+    out
+}
+
+priv fn in_seconds(sec: i64) -> u32 { std.num.clamp(sec, 0, 0xffff_ffff).to_u32() }
+
+/// `EDEADLK`: what `never_download` makes macOS answer.
+priv const IS_IN_CLOUD: i32 = 11
+
+/// Reads every name in `dir`, with its kind and time. `false` when macOS stopped halfway.
+priv fn read_items(s: Scope, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut out: Held, mut files: walk.DirMeta) -> bool needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let count: i32 = match walk.bulk_try_first_chunk(dir, .Metadata, mut buf, CHUNK) catch {
+        std.os.Errno { code } if code == std.os.EACCES || code == std.os.EPERM || code == IS_IN_CLOUD => return false
+        _ => ?
+    } {
+        .Count(n) => n
+        .Unsupported => return read_items_slowly(s, dir, mut buf, mut out, mut files)?
+    }
+    while count > 0 {
+        let at: u64 = 0
+        for _ in 0..count {
+            match walk.bulk_decode_rec(buf.view_of(), at, 0) {
+                .Truncated => return false
+                .DotSkip { rec_end } | .Malformed { rec_end } => at = rec_end
+                .Entry { rec_end, noff, raw_len, objtype, mtime_sec, mtime_ns, st_fl, mnt_status, asize, .. } => {
+                    at = rec_end
+                    let name = buf.view_range(noff, noff + raw_len)
+                    out.see(s, name, walk.darwin_objtype_kind(objtype), mtime_sec, mtime_ns, asize, st_fl, mnt_status != 0, mut files)
+                }
+            }
+        }
+        count = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, CHUNK)?
+    }
+    true
+}
+
+/// For disks that cannot answer for a whole folder at once.
+priv fn read_items_slowly(s: Scope, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut out: Held, mut files: walk.DirMeta) -> bool needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let names = std.bytes.Bytes.new()
+    let items: Vec<walk.RawDirItem> = []
+    let _ = walk.list_dir_raw(dir, walk.RawListConfig { sort_entries: false }, { _ => true }, mut buf, mut names, mut items)?
+    let here = walk.dir_dev(dir)
+    for i in items {
+        let name = names.view_range(i.off.to_u64(), (i.off + i.len).to_u64())
+        let st = try { dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+        let meta = std.sys.stat_meta(st)
+        out.see(s, name, meta.kind, meta.modified.ns / 1_000_000_000, meta.modified.ns, meta.len, 0, here is .Some(d) && d != std.sys.stat_dev(st), mut files)
+    }
+    true
+}
+
+/// Takes in one name, unless it is hidden or no file, folder or link.
+fn Held.see(mut h: Held, s: Scope, name: [u8], kind: std.sys.FileKind, sec: i64, ns: i64, size: u64, flags: u32, mounted: bool, mut files: walk.DirMeta) {
+    if name[0] == '.' {
+        let known = true
+        if std.bytes.eq(name, b".git") { files.local_git = .Some(kind) }
+        else if std.bytes.eq(name, b".gitignore") { files.has_gitignore = true }
+        else if std.bytes.eq(name, b".ignore") { files.has_ignore = true }
+        else if std.bytes.eq(name, b".rgignore") { files.has_rgignore = true }
+        else { known = false }
+        if known {
+            // A repository's own folder changes all the time. Only whether it is there matters.
+            let seen = if files.local_git is .Some(_) && name.len() == 4 { 1 } else { std.hash.mix64(ns.to_u64() ^ size) }
+            h.stamp ^= (std.hash.xxh64(name, seen) & 0xffff_ffff).to_u32() | 1
+        }
+    }
+    if !s.hidden && (name[0] == '.' || flags & FINDER_HIDES != 0) { return }
+    if !s.ignored && std.bytes.eq(name, b".git") || kind is .Other { return }
+    let folder = kind is .Dir
+    h.items.push(Item {
+        off: h.names.len().to_u32(), len: name.len().to_u32(), time: in_seconds(sec)
+        folder, enter: folder && flags & IN_CLOUD == 0 && (s.mounts || !mounted)
+    })
+    h.names.push_bytes(name)
+}
+
+/// Drops what the ignore rules leave out, and marks the folders that are not gone into.
+priv fn Held.keep(mut h: Held, s: Scope, path: [u8], rel: [u8], root: walk.RootIgnore, own: Option<walk.DirIgnore>, state: walk.DirIgnore) {
+    let scratch = walk.EntryScratch.new()
+    let kept: u64 = 0
+    let whole = std.bytes.Bytes.new()
+    for n in 0..h.items.len() {
+        let i = h.items[n]
+        let name = h.name(i)
+        scratch.reset()
+        let kind: walk.EntryKind = if i.folder { .Dir } else { .File }
+        let verdict = match own { .Some(d) => root.entry_verdict(d, rel, name, kind, mut scratch), .None => root.entry_verdict(state, rel, name, kind, mut scratch) }
+        if verdict is .Some(true) { continue }
+        if i.enter {
+            whole.clear()
+            whole.push_bytes(path)
+            if !path.ends_with(b"/") { whole.push_byte('/') }
+            whole.push_bytes(name)
+            if !s.library && std.bytes.eq(whole.view_of(), s.home_library) { continue }
+            // Another chosen folder has its own place in the index.
+            for r in s.roots { if std.bytes.eq(whole.view_of(), r) { i.enter = false } }
+        }
+        h.items[kept] = i
+        kept += 1
+    }
+    h.items.truncate(kept)
+}
+
+/// A folder still to list.
+priv struct Job { path: Vec<u8>, root: u32, state: u32 }
+
+/// `job`'s path under its chosen folder.
+priv fn Job.rel(j: Job, s: Scope) -> [u8] { under(j.path, s.roots[j.root]) }
+
+/// `path` without `root` and the slash after it.
+priv fn under(path: [u8], root: [u8]) -> [u8] {
+    if path.len() == root.len() { return path[path.len()..] }
+    path[root.len() + (if root.ends_with(b"/") { 0 } else { 1 })..]
+}
+
+priv fn joined(folder: [u8], name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(folder.len() + name.len() + 1)
+    out.push_bytes(folder)
+    if !folder.ends_with(b"/") { out.push_byte('/') }
+    out.push_bytes(name)
+    out.into_vec()
+}
+
+/// Lists everything in `s`, a level at a time, each level on every core.
+priv fn list_tree(s: Scope) -> Tree needs { std.sys.Fs, std.sys.Env, Mac, std.tasks.Tasks } {
+    let t = Tree { roots: s.roots.clone() }
+    let rules: Vec<walk.RootIgnore> = []
+    let states: Vec<walk.DirIgnore> = []
+    let jobs: Vec<Job> = []
+    for i in 0..s.roots.len().to_u32() {
+        rules.push(root_rules(s, s.roots[i]))
+        states.push(walk.DirIgnore.root(rules[i].in_repo))
+        jobs.push(Job { path: std.bytes.of_str(s.roots[i]), root: i, state: i })
+        t.parents.push(i)
+        t.called.push(0)
+    }
+    while !jobs.is_empty() {
+        let starts: Vec<u64> = []
+        for i in 0..jobs.len() { if i % 32 == 0 { starts.push(i) } }
+        let done = std.tasks.par_map_dynamic(starts, 1) { from => list_some(s, rules, states, jobs, from) }
+        let next: Vec<Job> = []
+        let at: u64 = 0
+        for some in move done {
+            for held in move some {
+                t.absorb(held, jobs[at], mut states, mut next)
+                at += 1
+            }
+        }
+        jobs = move next
+    }
+    t
+}
+
+priv fn list_some(s: Scope, rules: [walk.RootIgnore], states: [walk.DirIgnore], jobs: [Job], from: u64) -> Vec<Held> needs { std.os.Libc, walk.DarwinBulkSys } {
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let out: Vec<Held> = []
+    for i in from..std.num.min(from + 32, jobs.len()) {
+        let j = jobs[i]
+        out.push(try { list_folder(s, j.path, j.rel(s), rules[j.root], states[j.state], mut buf)? } catch { std.os.Errno { .. } => Held { closed: true } })
+    }
+    out
+}
+
+/// Adds the next folder's contents. Its own number is how many came before it.
+priv fn Tree.absorb(mut t: Tree, held: Held, job: Job, mut states: Vec<walk.DirIgnore>, mut next: Vec<Job>) {
+    let folder = t.starts.len().to_u32()
+    t.starts.push(t.held.len().to_u32())
+    if held.closed { t.closed += 1 }
+    if held.stamp != 0 { t.rules.push((folder, held.stamp)) }
+    let state = job.state
+    if held.rules is .Some(own) {
+        state = states.len().to_u32()
+        states.push(own.clone_state())
+    }
+    for i in held.items {
+        let name = t.names.add(held.name(i))
+        t.held.push(if i.folder { name | IS_FOLDER } else { name })
+        t.times.push(i.time)
+        if i.enter {
+            t.parents.push(folder)
+            t.called.push(name)
+            next.push(Job { path: joined(job.path, held.name(i)), root: job.root, state })
+        }
+    }
+}

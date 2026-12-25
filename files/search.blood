@@ -1,0 +1,476 @@
+/// Finds files by name, best first.
+///
+/// Each distinct name is scored once. A file's rank is its name's score, raised by up to three eighths
+/// when it is near the folder the person is in and by up to an eighth when it changed lately. So a name
+/// with less than two thirds of another's score never comes before it. The first word has to match the
+/// file's name. Each further word may match the name or a folder above the file, where it counts half.
+///
+/// Many files share a name because of old checkouts. Copies that are near or changed lately are shown,
+/// three at most, and one more row stands for the rest.
+namespace blast.files
+
+/// Ranks are scores in 256ths.
+priv const WHOLE: u64 = 256
+priv const NEAREST: u64 = 96
+priv const LATEST: u64 = 32
+priv const WEEK: u64 = 7 * 86_400
+priv const COPIES_SHOWN: u64 = 3
+/// With more names than this to keep in order, keeping them costs more than it saves.
+priv const MOST_KEPT: u64 = 1000
+/// How many parts the names are scored in, and how many neighbours stay together.
+priv const PARTS: u32 = 24
+priv const BLOCK: u32 = 128
+/// The most that a near, late file lifts its name's score.
+priv const LIFT: u64 = WHOLE + NEAREST + LATEST
+
+/// Where the person is and what time it is, when they search.
+pub struct Here {
+    /// The whole path of the folder they are working in.
+    pub folder: Option<str> = .None
+    /// Seconds since 1970.
+    pub now: u64 = 0
+}
+
+/// Memory that one search leaves for the next.
+struct Work {
+    /// Names that match, with their score above the number.
+    found: Vec<Vec<u64>> = []
+    sorted: Vec<u64> = []
+    /// For each folder, how far it is from the person's: steps up in the high bits, then down.
+    near: Vec<u8> = []
+    near_to: Option<u32> = .None
+    /// For each further word, each folder's best score for it, over the folder and all above it.
+    above: Vec<Vec<u32>> = []
+}
+
+fn Work.bytes(w: Work) -> u64 {
+    let n = (w.sorted.len() + w.count()) * 8 + w.near.len()
+    for a in w.above { n += a.len() * 4 }
+    n
+}
+
+/// How many names match.
+fn Work.count(w: Work) -> u64 {
+    let n: u64 = 0
+    for part in w.found { n += part.len() }
+    n
+}
+
+/// Gives back the memory that searching keeps. Call it when the window hides.
+pub fn Index.rest(mut ix: Index) { ix.work = Work {} }
+
+/// The words of `text`, the first of which names the file.
+priv fn words(text: str) -> Vec<blast.find.Query> {
+    let out: Vec<blast.find.Query> = []
+    for w in text.split(" ") { if w.len() > 0 { out.push(blast.find.Query.new(w)) } }
+    out
+}
+
+/// What each distance is worth: steps up to a shared folder, then steps down from it. Inside the
+/// person's folder is best, then right in a folder above it. Beside it, where other checkouts sit, is
+/// worth less than having changed today.
+priv fn nearness(code: u8) -> u64 {
+    let (up, down) = ((code >> 5).to_u64(), (code & 31).to_u64())
+    if up > 3 { return 0 }
+    if up == 0 { return NEAREST - std.num.min(down, 12) * 4 }
+    if down == 0 { 80 - up * 8 } else { 46 - up * 8 - std.num.min(down, 8) * 2 }
+}
+
+/// Whether a copy this near gets a row of its own.
+priv fn is_near(code: u8) -> bool { code >> 5 == 0 || code & 31 == 0 && code != FAR }
+
+/// No folder in common but the chosen one.
+priv const FAR: u8 = 0xe0
+
+/// The folder the person is in, or the nearest one above it that is in the index. Nothing when that is
+/// only a chosen folder, because then they are somewhere that is left out, and nothing is near.
+priv fn Index.place_of(ix: Index, here: Here) -> Option<u32> {
+    let .Some(path) = here.folder else { return .None }
+    match ix.nearest(path) {
+        .Some((f, exact)) if exact || f >= ix.lay.roots => .Some(f)
+        _ => .None
+    }
+}
+
+/// Fills in how far every folder is from `folder`. Only the first search in a place pays for it.
+priv fn Index.look_from(mut ix: Index, folder: Option<u32>) {
+    let count = ix.lay.folders.to_u64() + ix.added.len()
+    if ix.work.near.len() == count && ix.work.near_to == folder { return }
+    let near: Vec<u8> = Vec.filled(count, FAR)
+    if folder is .Some(here) {
+        // Sharing only the chosen folder says nothing, unless the person is in it.
+        let (at, up): (u32, u8) = (here, 0)
+        while up < 4 && (at >= ix.lay.roots || up == 0) {
+            near[at] = up << 5
+            if at < ix.lay.roots { break }
+            at = ix.parent(at)
+            up += 1
+        }
+        for f in ix.lay.roots..count.to_u32() {
+            if near[f] != FAR { continue }
+            let from = near[ix.parent(f)]
+            near[f] = if from >= 0x80 || from & 31 == 31 { from } else { from + 1 }
+        }
+    }
+    ix.work.near = move near
+    ix.work.near_to = folder
+}
+
+@inline priv fn lateness(time: u32, now: u64) -> u64 {
+    let age = now.saturating_sub(time.to_u64())
+    if age < 86_400 { LATEST } else if age < WEEK { 24 } else if age < 30 * 86_400 { 12 } else if age < 365 * 86_400 { 4 } else { 0 }
+}
+
+/// A file with its rank. Better ones compare greater.
+@derive(Copy)
+priv struct Pick { rank: u64, time: u32, at: u32, name: u32, near: bool }
+
+@inline priv fn Pick.beats(a: Pick, b: Pick) -> bool {
+    if a.rank != b.rank { return a.rank > b.rank }
+    if a.time != b.time { return a.time > b.time }
+    a.at < b.at
+}
+
+/// The rows for `text`, best first and `limit` at most. A hit's place goes to `Index.row`.
+pub fn Index.search(mut ix: Index, text: str, here: Here, limit: u64) -> Vec<blast.core.Hit> needs { std.tasks.Tasks } {
+    let asked = words(text)
+    if asked.is_empty() || limit == 0 { return [] }
+    ix.look_from(ix.place_of(here))
+    // This many better names keep a name off the list, however near and late its files are. An entry
+    // that went may have been a name's last. Further words can take any name off, so then all are kept.
+    let enough = if asked.len() > 1 { std.u64.MAX } else { limit + ix.went_count }
+    let top = ix.score_names(asked[0], enough)
+    if top == 0 { return [] }
+    let above = ix.score_folders(asked)
+    let extra: u64 = 0
+    // A word says nothing better than itself, so this is the most the further words can add.
+    for w in 1..asked.len() { extra += std.num.max(blast.find.score(asked[w].text, asked[w]).to_u64(), above[w - 1]) }
+    let count = ix.sort_names(top, enough)
+
+    let best: Vec<Pick> = Vec.with_capacity(limit + 1)
+    let sorted = std.mem.take(mut ix.work.sorted)
+    let gap = 1u64 << step_width(top)
+    for one in sorted.view_of()[0..count] {
+        let (score, name) = (one >> 32, (one & 0xffff_ffff).to_u32())
+        let most = (score + extra) * LIFT
+        if best.len() == limit && most <= best[limit - 1].rank {
+            // Names are in steps of score, so within a step a later one can still be better.
+            if (score + gap + extra) * LIFT <= best[limit - 1].rank { break }
+            continue
+        }
+        let in_name = ix.score_more(asked, name)
+        if best.len() == limit && asked.len() > 1 {
+            let more: u64 = 0
+            for w in 0..in_name.len() { more += std.num.max(in_name[w].to_u64(), above[w]) }
+            if (score + more) * LIFT <= best[limit - 1].rank { continue }
+        }
+        let .Some(p) = ix.best_copy(in_name, score, name, here.now) else { continue }
+        if best.len() == limit && !p.beats(best[limit - 1]) { continue }
+        let at = best.len()
+        best.push(p)
+        while at > 0 && p.beats(best[at - 1]) { best[at] = best[at - 1]; at -= 1 }
+        best[at] = p
+        best.truncate(limit)
+    }
+    ix.work.sorted = move sorted
+    ix.rows_of(asked, best, here.now, limit)
+}
+
+/// The parts that `count` folders are scored in, each on whichever core is free.
+priv fn parts_of(count: u32) -> Vec<(u32, u32)> {
+    let size = std.num.max(count / PARTS + 1, 4096)
+    let out: Vec<(u32, u32)> = []
+    let from: u32 = 0
+    while from < count {
+        out.push((from, std.num.min(from + size, count)))
+        from += size
+    }
+    out
+}
+
+/// Fills `found` with the names that answer `q` and may reach the list, and returns the best score.
+/// Nearly all of a search is spent here, so it uses every core.
+priv fn Index.score_names(mut ix: Index, q: blast.find.Query, enough: u64) -> u64 needs { std.tasks.Tasks } {
+    let raw = ix.map.view_of()
+    let l: view Layout = ix.lay
+    let parts = [p for p in 0..PARTS]
+    let found = std.tasks.par_map_dynamic(parts, 1) { p => score_part(l, raw, q, p, enough) }
+    let late: Vec<u64> = []
+    for i in 0..ix.masks.len() {
+        if ix.masks[i] & q.mask != q.mask { continue }
+        let s = blast.find.score(ix.names.get(i.to_u32()), q).to_u64()
+        if s > 0 { late.push(s << 32 | l.names.to_u64() + i) }
+    }
+    found.push(late)
+    let top: u64 = 0
+    for part in found { for one in part { top = std.num.max(top, one >> 32) } }
+    ix.work.found = move found
+    top
+}
+
+/// Scores every `PARTS`th block of names, from block `part` on. Names are in byte order, so blocks from
+/// all over show each part early what a good score is. Once it has seen `enough` good names, it drops
+/// those that can no longer matter.
+priv fn score_part(l: Layout, raw: [u8], q: blast.find.Query, part: u32, enough: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let best: Vec<u64> = []
+    let floor: u64 = 0
+    let first = part * BLOCK
+    while first < l.names {
+        let from = if first == 0 { l.text } else { l.text + num(raw, l.ends, first - 1).to_u64() }
+        for i in first..std.num.min(first + BLOCK, l.names) {
+            let to = l.text + num(raw, l.ends, i).to_u64()
+            let s = if std.bytes.load_u64_le(raw, l.masks + i.to_u64() * 8) & q.mask == q.mask { blast.find.score(raw[from..to], q).to_u64() } else { 0 }
+            from = to
+            if s == 0 || s * LIFT < floor { continue }
+            out.push(s << 32 | i.to_u64())
+            if enough > MOST_KEPT || best.len() == enough && s <= best[enough - 1] { continue }
+            let at = best.len()
+            best.push(s)
+            while at > 0 && s > best[at - 1] { best[at] = best[at - 1]; at -= 1 }
+            best[at] = s
+            best.truncate(enough)
+            if best.len() == enough { floor = best[enough - 1] * WHOLE }
+        }
+        first += PARTS * BLOCK
+    }
+    out
+}
+
+/// Scores each folder for the words after the first. Returns the most each word can add that way.
+priv fn Index.score_folders(mut ix: Index, asked: [blast.find.Query]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let above: Vec<Vec<u32>> = []
+    let tops: Vec<u64> = []
+    let l: view Layout = ix.lay
+    for w in 1..asked.len() {
+        let q: view blast.find.Query = asked[w]
+        let raw = ix.map.view_of()
+        let own = std.tasks.par_map_dynamic(parts_of(l.folders), 1) { p => score_folder_part(l, raw, q, p) }
+        let one: Vec<u32> = Vec.with_capacity(l.folders.to_u64() + ix.added.len())
+        for part in own { one.append_copy(part) }
+        for a in ix.added { one.push(blast.find.score(ix.name(a.name), q)) }
+        // A folder is numbered after its parent, so the parent's best is known by then.
+        let most: u32 = 0
+        for f in l.roots..one.len().to_u32() {
+            one[f] = std.num.max(one[f], one[ix.parent(f)])
+            most = std.num.max(most, one[f])
+        }
+        above.push(move one)
+        tops.push((most / 2).to_u64())
+    }
+    ix.work.above = move above
+    tops
+}
+
+priv fn score_folder_part(l: Layout, raw: [u8], q: blast.find.Query, part: (u32, u32)) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((part.1 - part.0).to_u64())
+    for f in part.0..part.1 {
+        let name = num(raw, l.called, f)
+        let may = f >= l.roots && std.bytes.load_u64_le(raw, l.masks + name.to_u64() * 8) & q.mask == q.mask
+        out.push(if may { blast.find.score(l.name(raw, name), q) } else { 0 })
+    }
+    out
+}
+
+/// Puts the names that match in `sorted`, best step of score first, and returns how many. Leaves out
+/// those that `enough` better names keep off the list.
+priv fn Index.sort_names(mut ix: Index, top: u64, enough: u64) -> u64 {
+    let wide = step_width(top)
+    let counts: [u64; 66] = [0u64; 66]
+    for part in ix.work.found { for one in part { counts[(top - (one >> 32) >> wide) + 1] += 1 } }
+    for i in 1u64..66 { counts[i] += counts[i - 1] }
+    let last: u64 = 0
+    while last < 64 && counts[last + 1] < enough { last += 1 }
+    // Even the worst score in the last step that is needed, if its file is far and old.
+    let floor = top.saturating_sub((last + 1) << wide) * WHOLE
+    let sorted = std.mem.take(mut ix.work.sorted)
+    // Never made shorter, so it is only as costly as the longest search was. The rest of it is old.
+    while sorted.len() < counts[65] { sorted.push(0) }
+    let from = counts
+    let kept: u64 = 0
+    for part in ix.work.found {
+        for one in part {
+            if (one >> 32) * LIFT < floor { continue }
+            let step = top - (one >> 32) >> wide
+            sorted[counts[step]] = one
+            counts[step] += 1
+            kept += 1
+        }
+    }
+    // A step that lost names leaves a gap, which only the last steps can: close it.
+    let to: u64 = 0
+    for s in 0u64..65 { for i in from[s]..counts[s] { sorted[to] = sorted[i]; to += 1 } }
+    ix.work.sorted = move sorted
+    kept
+}
+
+/// The power of two that puts every score up to `top` in one of 65 steps.
+priv fn step_width(top: u64) -> u64 {
+    let wide: u64 = 0
+    while top >> wide > 64 { wide += 1 }
+    wide
+}
+
+/// What the words after the first add for a file called `name` in `folder`, or nothing when one of
+/// them matches neither.
+@inline priv fn Index.more(ix: Index, in_name: [u32], folder: u32) -> Option<u64> {
+    let sum: u64 = 0
+    for w in 0..in_name.len() {
+        let s = std.num.max(in_name[w], ix.work.above[w][folder] / 2)
+        if s == 0 { return .None }
+        sum += s.to_u64()
+    }
+    .Some(sum)
+}
+
+/// How well a name answers each word after the first.
+priv fn Index.score_more(ix: Index, asked: [blast.find.Query], name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in 1..asked.len() { out.push(blast.find.score(ix.name(name), asked[w])) }
+    out
+}
+
+/// Calls `f` with every file called `name` that has all the words: first those in the file, then the
+/// ones that came later.
+@inline priv fn Index.copies(ix: Index, in_name: [u32], score: u64, name: u32, now: u64, f: Pick -> ()) {
+    let raw = ix.map.view_of()
+    let (at, end): (u32, u32) = if name < ix.lay.names { (num(raw, ix.lay.firsts, name), num(raw, ix.lay.firsts, name + 1)) } else { (0, 0) }
+    let next = if ix.extras_alive == 0 { NONE } else { ix.by_name.lookup(name) ?? NONE }
+    while at < end || next != NONE {
+        let (place, in_folder, time, there) = if at < end {
+            at += 1
+            (at - 1, num(raw, ix.lay.in_folder, at - 1), num(raw, ix.lay.times, at - 1), !bit(ix.went, at - 1))
+        } else {
+            let e = ix.extras[next]
+            let here = ix.lay.entries + next
+            next = e.same_name
+            (here, e.in_folder, e.time, e.alive)
+        }
+        if !there { continue }
+        if ix.more(in_name, in_folder & ~IS_FOLDER) is .Some(more) {
+            f(ix.pick(score + more, name, place, in_folder & ~IS_FOLDER, time, now))
+        }
+    }
+}
+
+@inline priv fn Index.pick(ix: Index, score: u64, name: u32, at: u32, folder: u32, time: u32, now: u64) -> Pick {
+    let far = ix.work.near[folder]
+    Pick { rank: score * (WHOLE + nearness(far) + lateness(time, now)), time, at, name, near: is_near(far) }
+}
+
+priv fn Index.best_copy(ix: Index, in_name: [u32], score: u64, name: u32, now: u64) -> Option<Pick> {
+    let best: Option<Pick> = .None
+    ix.copies(in_name, score, name, now) { p => if !(best is .Some(b)) || p.beats(b) { best = .Some(p) } }
+    best
+}
+
+/// Lays out the chosen names: each with its copies worth showing, then a row for the rest.
+priv fn Index.rows_of(ix: Index, asked: [blast.find.Query], best: [Pick], now: u64, limit: u64) -> Vec<blast.core.Hit> {
+    let out: Vec<blast.core.Hit> = Vec.with_capacity(limit)
+    for b in best {
+        if out.len() >= limit { break }
+        let score = blast.find.score(ix.name(b.name), asked[0]).to_u64()
+        // The best one always shows. One place more than are shown, so a lone leftover is known.
+        let shown: Vec<Pick> = []
+        let count: u64 = 0
+        ix.copies(ix.score_more(asked, b.name), score, b.name, now) { p =>
+            count += 1
+            let at = shown.len()
+            shown.push(p)
+            while at > 0 && p.beats(shown[at - 1]) { shown[at] = shown[at - 1]; at -= 1 }
+            shown[at] = p
+            shown.truncate(COPIES_SHOWN + 1)
+        }
+        let keep: u64 = 1
+        while keep < shown.len() && keep < COPIES_SHOWN && (shown[keep].near || now.saturating_sub(shown[keep].time.to_u64()) < WEEK) { keep += 1 }
+        // A row that says "1 more" takes the place of the file it hides.
+        if count == keep + 1 { keep = count }
+        for i in 0..keep { if out.len() < limit { out.push(hit(shown[i].at, shown[i].rank)) } }
+        if count > keep && out.len() < limit { out.push(hit(b.name | IS_GROUP, shown[keep - 1].rank)) }
+    }
+    out
+}
+
+@inline priv fn hit(at: u32, rank: u64) -> blast.core.Hit {
+    blast.core.Hit { kind: .File, at, score: std.num.min(rank / WHOLE, 0xffff_ffff).to_u32() }
+}
+
+/// Every file called `name`, nearest and latest first: what a group's row opens into.
+pub fn Index.copies_of(mut ix: Index, name: str, here: Here, limit: u64) -> Vec<blast.core.Hit> {
+    let .Some(number) = ix.find_name(name) else { return [] }
+    ix.look_from(ix.place_of(here))
+    let all: Vec<Pick> = []
+    ix.copies([], 1, number, here.now) { p => all.push(p) }
+    all.sort_by { a, b => if a.beats(b) { .Less } else if b.beats(a) { .Greater } else { .Equal } }
+    all.truncate(limit)
+    [hit(p.at, p.rank) for p in all]
+}
+
+/// What a row's key means.
+@derive(Eq)
+pub enum Picked { Path(str), Copies(str) }
+
+/// The place of a group's name in its key, where a file has its folder.
+priv const ANY_FOLDER: str = "*/"
+
+/// Reads the part of a file's key after `file:`.
+pub fn picked(id: str) -> Picked {
+    if !id.starts_with(ANY_FOLDER) { return .Path(id.clone()) }
+    let name: view str = id[ANY_FOLDER.len()..]
+    .Copies(name.to_owned())
+}
+
+/// The row for a hit. `home` is shown as `~`. `.None` when the file went since the search.
+pub fn Index.row(ix: Index, h: blast.core.Hit, home: str) -> Option<blast.core.Row> {
+    if h.at & IS_GROUP != 0 {
+        let name = h.at & ~IS_GROUP
+        if name >= ix.lay.names + ix.names.len().to_u32() { return .None }
+        let count: u64 = 0
+        ix.count(name) { count += 1 }
+        let title = std.text.from_utf8_lossy(ix.name(name))
+        return .Some(blast.core.Row { kind: .File, key: blast.core.key_of(.File, "$ANY_FOLDER$title"), title: move title, detail: "$count files with this name" })
+    }
+    let .Some((name, folder)) = ix.entry(h.at) else { return .None }
+    let base = ix.folder_path(folder)
+    let title = std.text.from_utf8_lossy(ix.name(name))
+    let path = std.text.from_utf8_lossy(joined(base.view_of(), ix.name(name)))
+    let short = std.text.from_utf8_lossy(base.view_of())
+    if home != "" && inside(short, home) { short = "~${short[home.len()..]}" }
+    .Some(blast.core.Row { kind: .File, key: blast.core.key_of(.File, path), title: move title, detail: move short })
+}
+
+/// When a hit's file last changed, in seconds since 1970, and whether it is a folder.
+pub fn Index.about(ix: Index, h: blast.core.Hit) -> Option<(u32, bool)> {
+    if h.at & IS_GROUP != 0 || ix.entry(h.at) is .None { return .None }
+    if h.at < ix.lay.entries {
+        let raw = ix.map.view_of()
+        return .Some((num(raw, ix.lay.times, h.at), num(raw, ix.lay.in_folder, h.at) & IS_FOLDER != 0))
+    }
+    let e = ix.extras[h.at - ix.lay.entries]
+    .Some((e.time, e.in_folder & IS_FOLDER != 0))
+}
+
+/// The name and folder of an entry that is still there.
+fn Index.entry(ix: Index, at: u32) -> Option<(u32, u32)> {
+    if at >= ix.lay.entries {
+        let x = (at - ix.lay.entries).to_u64()
+        if x >= ix.extras.len() || !ix.extras[x].alive { return .None }
+        return .Some((ix.extras[x].name, ix.extras[x].in_folder & ~IS_FOLDER))
+    }
+    if bit(ix.went, at) { return .None }
+    let raw = ix.map.view_of()
+    // The name whose entries include this one: the last that starts at or before it.
+    let (from, to) = (0u32, ix.lay.names)
+    while to - from > 1 {
+        let mid = from + (to - from) / 2
+        if num(raw, ix.lay.firsts, mid) <= at { from = mid } else { to = mid }
+    }
+    .Some((from, num(raw, ix.lay.in_folder, at) & ~IS_FOLDER))
+}
+
+priv fn Index.count(ix: Index, name: u32, f: () -> ()) {
+    let raw = ix.map.view_of()
+    if name < ix.lay.names { for at in num(raw, ix.lay.firsts, name)..num(raw, ix.lay.firsts, name + 1) { if !bit(ix.went, at) { f() } } }
+    let next = ix.by_name.lookup(name) ?? NONE
+    while next != NONE { if ix.extras[next].alive { f() }; next = ix.extras[next].same_name }
+}

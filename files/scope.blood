@@ -1,0 +1,59 @@
+/// Which folders are searched, and what is left out of them.
+namespace blast.files
+
+@derive(Eq)
+pub struct Scope {
+    /// Whole paths, as macOS spells them.
+    pub roots: Vec<str>
+    /// The folder left out unless `library` is on.
+    pub home_library: str = ""
+    /// List dot files, and files that Finder hides.
+    pub hidden: bool = false
+    pub library: bool = false
+    /// Go into other disks that are mounted inside a chosen folder.
+    pub mounts: bool = false
+    /// List what `.gitignore`, `.ignore` and `.rgignore` leave out.
+    pub ignored: bool = false
+}
+
+/// The scope for `folders`, spelled the way macOS reports them in file events. A folder that is not
+/// there is left out.
+pub fn Scope.of(folders: Vec<str>) -> Scope needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = []
+    for f in folders {
+        if std.sys.pal_watch_darwin_canonical(f) is .Some(path) && !roots.contains(path) { roots.push(path) }
+    }
+    roots.sort()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let library = if home == "" { "" } else { std.sys.pal_watch_darwin_canonical("$home/Library") ?? "" }
+    Scope { roots, home_library: library }
+}
+
+/// One number for everything that decides what is listed. An index made for another one is not used.
+fn Scope.print(s: Scope) -> u64 {
+    let text = std.bytes.Bytes.new()
+    for r in s.roots { text.push_str(r); text.push_byte(0) }
+    text.push_str(s.home_library)
+    for on in [s.hidden, s.library, s.mounts, s.ignored] { text.push_byte(if on { 1 } else { 0 }) }
+    std.hash.xxh64(text.view_of(), VERSION.to_u64())
+}
+
+/// The chosen folder that holds `path`, the nearest one when they are nested.
+fn Scope.root_of(s: Scope, path: [u8]) -> Option<u32> {
+    let best: Option<u32> = .None
+    for i in 0..s.roots.len() {
+        if !inside(path, s.roots[i]) { continue }
+        if best is .Some(b) && s.roots[b].len() > s.roots[i].len() { continue }
+        best = .Some(i.to_u32())
+    }
+    best
+}
+
+/// Whether `path` is `folder` or somewhere under it.
+fn inside(path: [u8], folder: [u8]) -> bool {
+    if !path.starts_with(folder) { return false }
+    path.len() == folder.len() || folder.ends_with(b"/") || path[folder.len()] == '/'
+}
+
+/// What this package asks of macOS. `main` names it once: `needs { blast.files.Mac }`.
+pub bundle Mac = { std.os.Libc, walk.DarwinBulkSys, FsEvents, Policy }

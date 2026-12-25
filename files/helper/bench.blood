@@ -1,0 +1,94 @@
+/// `blood run blast.index.bench.main -- INDEX KEYS FOLDER...`
+///
+/// Times opening an index and typing into it. What is typed comes from the index itself: the start of a
+/// name picked at random, one letter longer with each key, and then the start of a folder above it.
+/// Prints numbers only, because the names are private.
+namespace blast.index.bench
+
+/// Time this thread really ran. The clock on the wall also counts the time other programs took.
+@target(os: "macos")
+pub shareable extern service Ran { fn clock(id: i32) -> u64 = "clock_gettime_nsec_np" }
+priv const THREAD: i32 = 16
+
+pub fn main() -> u8 fails { std.sys.IoError, blast.files.Refused } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Ran } { run()? }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Ran } fails { std.sys.IoError, blast.files.Refused } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("usage: bench INDEX KEYS FOLDER..."); return 2 }
+    let wanted = std.num.parse_u64(args[1]) ?? 1000
+    let scope = blast.files.Scope.of([args[i].clone() for i in 2..args.len()])
+    let opened: Vec<u64> = []
+    for _ in 0u64..20 {
+        let t = std.perf.now_ns()
+        if blast.files.why_not(args[0], scope) is .Some(why) { std.sys.Stdio.eprintln("bench: the index is refused: $why"); return 1 }
+        opened.push(std.perf.now_ns() - t)
+    }
+    std.sys.Stdio.write_out("open and check, 20 runs: ${spread(move opened)}\n")?
+
+    let ix = blast.files.Index.open(args[0], scope)?
+    defer blast.files.Index.close(move ix)
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let random = Random { state: 0x9e37_79b9 }
+    let one: Vec<u64> = []
+    let two: Vec<u64> = []
+    let first: Vec<u64> = []
+    let ran: Vec<u64> = []
+    let (rows, keys): (u64, u64) = (0, 0)
+    while keys < wanted {
+        let .Some(path) = ix.sample(random.next()) else { continue }
+        let parts = path.split("/")
+        let name: str = parts[parts.len() - 1].clone()
+        let folder = std.path.parent(path) ?? "/"
+        let above: str = parts[parts.len() / 2].clone()
+        let here = blast.files.Here { folder: .Some(folder), now }
+        let typed = ""
+        for i in 0..std.num.min(name.len(), 8) {
+            if !name.is_char_boundary(i) || !name.is_char_boundary(i + 1) { continue }
+            let letter: str = name[i..i + 1]
+            typed.push(letter)
+            let (wall, t) = (std.perf.now_ns(), Ran.clock(THREAD))
+            rows += ix.search(typed, here, 50).len()
+            let took = std.perf.now_ns() - wall
+            ran.push(Ran.clock(THREAD) - t)
+            if i == 0 { first.push(took) } else { one.push(took) }
+            keys += 1
+        }
+        typed.push(" ")
+        for i in 0..std.num.min(above.len(), 4) {
+            if !above.is_char_boundary(i) || !above.is_char_boundary(i + 1) { continue }
+            let letter: str = above[i..i + 1]
+            typed.push(letter)
+            let (wall, t) = (std.perf.now_ns(), Ran.clock(THREAD))
+            rows += ix.search(typed, here, 50).len()
+            two.push(std.perf.now_ns() - wall)
+            ran.push(Ran.clock(THREAD) - t)
+            keys += 1
+        }
+    }
+    let all: Vec<u64> = []
+    for x in one { all.push(x) }
+    for x in two { all.push(x) }
+    for x in first { all.push(x) }
+    std.sys.Stdio.write_out("every key, ${all.len()}: ${spread(move all)}\n  of that, the calling thread ran: ${spread(move ran)}\n  first letter, ${first.len()}: ${spread(first.clone())}\n  later letters, ${one.len()}: ${spread(one.clone())}\n  second word, ${two.len()}: ${spread(two.clone())}\n")?
+    std.sys.Stdio.write_out("${ix.len()} entries, $rows rows, search memory ${ix.held_bytes() / 1024} KB\n")?
+    0
+}
+
+@derive(Copy)
+struct Random { state: u64 }
+
+/// SplitMix64, so every run types the same.
+@overflow(wrap) fn Random.next(mut r: Random) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    std.hash.mix64(r.state)
+}
+
+/// The median, the 99th percentile and the most, in microseconds.
+fn spread(move ns: Vec<u64>) -> str {
+    ns.sort()
+    if ns.is_empty() { return "nothing" }
+    let last = ns.len() - 1
+    "median ${ns[last / 2] / 1000} us, p99 ${ns[last * 99 / 100] / 1000} us, most ${ns[last] / 1000} us"
+}

@@ -1,0 +1,210 @@
+namespace blast.files
+
+priv const NOW: u64 = 1_800_000_000
+priv const OLD: u32 = 1_000_000_000
+
+/// An index of made-up files under `/r`, each with the time it changed.
+priv fn made(files: [(str, u32)]) -> Index fails { Refused } {
+    let t = Tree { roots: ["/r"], parents: [0], called: [0] }
+    let folders: Vec<str> = [""]
+    let at: u64 = 0
+    while at < folders.len() {
+        let inside: Vec<(str, u32, bool)> = []
+        for f in files {
+            let above = if folders[at] == "" { "" } else { "${folders[at]}/" }
+            if !f.0.starts_with(above) { continue }
+            let rest = f.0[above.len()..].clone()
+            let parts = rest.split("/")
+            let folder = parts.len() > 1
+            let known = false
+            for i in inside { if i.0 == parts[0] { known = true } }
+            if !known { inside.push((parts[0].clone(), if folder { OLD } else { f.1 }, folder)) }
+        }
+        inside.sort_by { a, b => a.0.cmp(b.0) }
+        t.starts.push(t.held.len().to_u32())
+        for i in inside {
+            let name = t.names.add(i.0)
+            t.held.push(if i.2 { name | IS_FOLDER } else { name })
+            t.times.push(i.1)
+            if i.2 {
+                t.parents.push(at.to_u32())
+                t.called.push(name)
+                folders.push(if folders[at] == "" { i.0.clone() } else { "${folders[at]}/${i.0}" })
+            }
+        }
+        at += 1
+    }
+    let raw = t.encode(1, Mark {})
+    let lay = Layout.read(raw, 1)?
+    Index { map: std.ReadMap.from_vec(raw), lay, roots: ["/r"] }
+}
+
+/// The rows for `text` as `path`, or `name+count` for a group.
+priv fn rows(mut ix: Index, text: str, move folder: Option<str>, limit: u64) -> Vec<str> needs { std.tasks.Tasks } {
+    let hits = ix.search(text, Here { folder, now: NOW }, limit)
+    [shown(ix, h) for h in hits]
+}
+
+priv fn shown(ix: Index, h: blast.core.Hit) -> str {
+    let .Some(r) = ix.row(h, "") else { return "gone" }
+    if h.at & IS_GROUP != 0 { "${r.title}+${r.detail.split(" ")[0]}" } else { r.key[blast.core.key_of(.File, "/r/").len()..].clone() }
+}
+
+test "a good name comes first, and case and folders do not matter" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("a/schema.sql", OLD), ("a/some-cache-map.txt", OLD), ("Schema", OLD), ("b/other.txt", OLD)])?
+        defer Index.close(move ix)
+        assert rows(mut ix, "SCHEMA", .None, 10) == ["Schema", "a/schema.sql", "a/some-cache-map.txt"]
+        assert rows(mut ix, "zzz", .None, 10).is_empty()
+        assert rows(mut ix, "", .None, 10).is_empty()
+        assert rows(mut ix, "   ", .None, 10).is_empty()
+        assert rows(mut ix, "schema", .None, 1) == ["Schema"]
+    }
+}
+
+test "the file near the person comes first, then the one that changed last" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("old/one/readme.md", OLD), ("work/readme.md", OLD), ("work/app/src/main.rs", OLD), ("new/readme.md", NOW.to_u32() - 60)])?
+        defer Index.close(move ix)
+        assert rows(mut ix, "readme", .Some("/r/work"), 1) == ["work/readme.md"]
+        // Its own folder is nearer than the one above, and that is nearer than a stranger.
+        assert rows(mut ix, "readme", .Some("/r/work/app/src"), 1) == ["work/readme.md"]
+        assert rows(mut ix, "readme", .None, 1) == ["new/readme.md"]
+        // A place that is not in the index counts as the nearest folder above it that is.
+        assert rows(mut ix, "readme", .Some("/r/work/target/debug"), 1) == ["work/readme.md"]
+        assert rows(mut ix, "readme", .Some("/elsewhere"), 1) == ["new/readme.md"]
+    }
+}
+
+test "being near does not lift a poor match over a good one" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("far/readme.md", OLD), ("work/release-draft-metadata.txt", NOW.to_u32())])?
+        defer Index.close(move ix)
+        assert rows(mut ix, "readme", .Some("/r/work"), 1) == ["far/readme.md"]
+    }
+}
+
+test "a second word may match a folder, and has to match something" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("blast/docs/plan.md", OLD), ("other/docs/plan.md", OLD), ("other/blast-plan.md", OLD), ("other/notes.md", OLD)])?
+        defer Index.close(move ix)
+        // Both words in the name beat one in the name and one in a folder.
+        assert rows(mut ix, "plan blast", .None, 10) == ["other/blast-plan.md", "blast/docs/plan.md"]
+        assert rows(mut ix, "plan blast docs", .None, 10) == ["blast/docs/plan.md"]
+        assert rows(mut ix, "plan  zebra", .None, 10).is_empty()
+        // The first word names the file, never a folder.
+        assert rows(mut ix, "docs", .None, 10) == ["blast/docs", "other/docs"]
+    }
+}
+
+test "copies near or new are shown, and the rest fold into one row that opens" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, u32)> = [("work/readme.md", OLD), ("work/lib/readme.md", OLD), ("fresh/readme.md", NOW.to_u32() - 3600)]
+        for i in 0u64..20 { files.push(("old$i/readme.md", OLD + i.to_u32())) }
+        let ix = made(files)?
+        defer Index.close(move ix)
+        assert rows(mut ix, "readme", .Some("/r/work"), 10) == ["work/readme.md", "work/lib/readme.md", "fresh/readme.md", "readme.md+23"]
+        assert rows(mut ix, "readme", .None, 10) == ["fresh/readme.md", "readme.md+23"]
+        let hits = ix.search("readme", Here { folder: .Some("/r/work"), now: NOW }, 10)
+        let .Some(group) = ix.row(hits[3], "") else { fail NotFound {} }
+        assert picked(group.key.split(":")[1]) == Picked.Copies("readme.md")
+        let all = ix.copies_of("readme.md", Here { folder: .Some("/r/work"), now: NOW }, 100)
+        assert all.len() == 23
+        assert shown(ix, all[0]) == "work/readme.md"
+        assert shown(ix, all[3]) == "old19/readme.md"
+        assert ix.copies_of("nothing", Here {}, 100).is_empty()
+    }
+}
+
+test "another checkout beside the person's is not near" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, u32)> = [("code/mine/readme.md", OLD), ("code/mine/lib/main.rs", OLD), ("code/readme.md", OLD)]
+        for i in 0u64..5 { files.push(("code/mine$i/readme.md", OLD)) }
+        let ix = made(files)?
+        defer Index.close(move ix)
+        assert rows(mut ix, "readme", .Some("/r/code/mine/lib"), 10) == ["code/mine/readme.md", "code/readme.md", "readme.md+7"]
+    }
+}
+
+test "one copy more than is shown is shown too, because its row would take as much room" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("a/x.md", OLD), ("b/x.md", OLD)])?
+        defer Index.close(move ix)
+        assert rows(mut ix, "x", .None, 10) == ["a/x.md", "b/x.md"]
+    }
+}
+
+test "a row says where the file is, and its key opens it" {
+    provide { std.tasks.PoolTasks } {
+        let ix = made([("me/a/b.txt", OLD)])?
+        defer Index.close(move ix)
+        let hits = ix.search("b.txt", Here { now: NOW }, 10)
+        let .Some(r) = ix.row(hits[0], "/r/me") else { fail NotFound {} }
+        assert r == blast.core.Row { kind: .File, key: "file:/r/me/a/b.txt", title: "b.txt", detail: "~/a" }
+        assert picked("/r/me/a/b.txt") == Picked.Path("/r/me/a/b.txt")
+        assert ix.about(hits[0]) == .Some((OLD, false))
+        // Its folder is listed again, and it is not there.
+        assert ix.take([Listing { path: std.bytes.of_str("/r/me/a"), there: true, deep: false, held: Held {} }]).is_empty()
+        assert ix.row(hits[0], "") is .None
+        assert rows(mut ix, "b.txt", .None, 10).is_empty()
+    }
+}
+
+/// What `search` promises, the slow way: each file on its own, from its path alone.
+priv fn slow_rank(path: str, time: u32, q: blast.find.Query, here: str) -> u64 {
+    let parts = path.split("/")
+    let score = blast.find.score(parts[parts.len() - 1], q).to_u64()
+    let mine = if here == "" { [] } else { here.split("/") }
+    let same: u64 = 0
+    while same < mine.len() && same + 1 < parts.len() && mine[same] == parts[same] { same += 1 }
+    let (up, down) = (mine.len() - same, parts.len() - 1 - same)
+    let near: u64 = if same == 0 || up > 3 { 0 } else { nearness((up << 5 | std.num.min(down, 31)).to_u8()) }
+    score * (WHOLE + near + lateness(time, NOW))
+}
+
+test "a search finds what looking at every file would" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let w = World { home: "", state: seed + 77 }
+        let files: Vec<(str, u32)> = []
+        let seen: Set<str> = []
+        for i in 0u64..400 {
+            let depth = w.next(4)
+            let path = ""
+            for _ in 0..depth { path.push("d${w.next(4)}/") }
+            path.push(w.name())
+            if seen.insert(path.clone()) { files.push((move path, (NOW - w.next(500 * 86_400)).to_u32())) }
+        }
+        let ix = made(files)?
+        defer Index.close(move ix)
+        for text in ["r", "readme", "f1", "only", "o3", "log", "d", "file29.txt"] {
+            for here in ["", "d1", "d0/d2", "d3/d3/d3"] {
+                let q = blast.find.Query.new(text)
+                // A folder that is not there counts as the nearest one above it that is.
+                let real: str = here.clone()
+                while real != "" && !(ix.nearest("/r/$real") is .Some((_, true))) { real = std.path.parent(real) ?? "" }
+                if real == "." { real = "" }
+                // The best of each name, which is one row or the first of its group.
+                let best: Map<str, u64> = Map.new()
+                ix.each { whole, time, _ =>
+                    let path: str = whole[3..].clone()
+                    let rank = slow_rank(path, time, q, real)
+                    let name: str = path.split("/")[path.split("/").len() - 1].clone()
+                    if rank / WHOLE > 0 && rank > (best.lookup(name) ?? 0) { best.insert(name, rank) }
+                }
+                let want = [v / WHOLE for v in best.values()]
+                want.sort_by { a, b => b.cmp(a) }
+                want.truncate(7)
+                let got: Vec<u64> = []
+                let last = ""
+                let folder: Option<str> = if here == "" { .None } else { .Some("/r/$here") }
+                for h in ix.search(text, Here { folder, now: NOW }, 400) {
+                    let .Some(r) = ix.row(h, "") else { fail NotFound {} }
+                    if r.title != last { got.push(h.score.to_u64()) }
+                    last = r.title.clone()
+                }
+                got.truncate(7)
+                assert got == want
+            }
+        }
+    }
+}

@@ -1,0 +1,118 @@
+namespace blast.files
+
+/// A folder of its own for one test, by the path macOS uses for it.
+fn test_home(t: std.r#test.TempDir) -> str needs { std.sys.Fs } { std.sys.pal_watch_darwin_canonical(t.path()) ?? "" }
+
+fn put_file(home: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole = "$home/$path"
+    std.sys.Fs.make_dir_all(std.path.parent(whole) ?? home)?
+    jot(whole, text)?
+}
+
+/// What an index holds, one path under `home` per line, in order. Folders end in a slash.
+fn held_by(ix: Index, home: str) -> str {
+    let all: Vec<str> = []
+    ix.each { path, _, folder => all.push("${path[home.len() + 1..]}${if folder { "/" } else { "" }}") }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "a damaged, short, older or foreign index is refused, and a new one takes its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        for i in 0u64..40 { put_file(home, "in/d${i % 5}/file$i.txt", "x")? }
+        let s = Scope.of(["$home/in"])
+        let path = "$home/index"
+        assert why_not(path, s) == .Some(Refused.Missing)
+        let _ = build(s, path)?
+        assert why_not(path, s) == .None
+        let good = std.sys.Fs.read(path)?
+
+        // One wrong bit anywhere is noticed, whichever part of the file it is in.
+        for i in 0..good.len() {
+            if i % 37 != 0 && i > HEADER { continue }
+            // Four spare bytes between the version and the length mean nothing.
+            if i >= 12 && i < 16 { continue }
+            let bad = good.clone()
+            bad[i] ^= 0x10
+            jot(path, bad)?
+            assert why_not(path, s) is .Some(_)
+        }
+        for keep in [0u64, 7, 95, 96, good.len() / 2, good.len() - 1] {
+            jot(path, good.view_of()[0..keep])?
+            assert why_not(path, s) == .Some(Refused.Short)
+        }
+        let older = good.clone()
+        older[8] = 0
+        jot(path, older)?
+        assert why_not(path, s) == .Some(Refused.OtherVersion)
+        jot(path, "not an index, but a text of more than ninety-six bytes, which is how long the header of an index is.")?
+        assert why_not(path, s) == .Some(Refused.NotAnIndex)
+
+        let _ = build(s, path)?
+        assert why_not(path, s) == .None
+        assert why_not(path, Scope { hidden: true, ..s.clone() }) == .Some(Refused.OtherScope)
+        assert why_not(path, Scope.of([home])) == .Some(Refused.OtherScope)
+    }
+}
+
+test "numbers that lead outside the file are refused even when the checksum is right" {
+    let t = Tree { roots: ["/r"], parents: [0], called: [0], starts: [0] }
+    for name in ["a", "b", "c"] { let n = t.names.add(name); t.held.push(n); t.times.push(1) }
+    let good = t.encode(7, Mark {})
+    assert (try Layout.read(good, 7)) is .Ok(_)
+    let l = Layout.read(good, 7)?
+    for at in [l.firsts, l.in_folder, l.held, l.ends, l.starts, l.parents] {
+        let bad = good.clone()
+        bad[at + 2] = 0x7f
+        let sum = std.hash.xxh64(bad.view_of()[SUMMED_FROM..], 0)
+        bad.put_u64_le(24, sum)
+        assert (try Layout.read(bad, 7)) is .Err(.Damaged)
+    }
+}
+
+test "an index is written whole, for its owner only, and leaves nothing beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let t = std.r#test.TempDir.with_prefix("blast-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = test_home(t)
+        put_file(home, "in/a.txt", "x")?
+        std.sys.Fs.make_dir_all("$home/out")?
+        let s = Scope.of(["$home/in"])
+        // One that was stopped long ago is cleared away. One that may still be written is not.
+        for f in ["index.1.2.new", "index.3.4.new", "index.old"] { put_file(home, "out/$f", "x")? }
+        back_date("$home/out/index.1.2.new")?
+        let _ = build(s, "$home/out/index")?
+        assert [e.name.clone() for e in std.sys.Fs.list("$home/out")?] == ["index", "index.3.4.new", "index.old"]
+        for f in ["index.3.4.new", "index.old"] { std.sys.Fs.remove("$home/out/$f")? }
+        for _ in 0u64..2 { let _ = build(s, "$home/out/index")? }
+        assert [e.name.clone() for e in std.sys.Fs.list("$home/out")?] == ["index"]
+        assert std.sys.Fs.stat("$home/out/index")?.mode & 0o777 == 0o600
+        // An open index stays readable when a new file takes its place.
+        let ix = Index.open("$home/out/index", s)?
+        defer Index.close(move ix)
+        put_file(home, "in/b.txt", "x")?
+        let _ = build(s, "$home/out/index")?
+        assert held_by(ix, home) == "in/a.txt"
+        // Going over to it is one step, and a file that is refused changes nothing.
+        ix.reopen("$home/out/index", s)?
+        assert held_by(ix, home) == "in/a.txt in/b.txt"
+        assert (try ix.reopen("$home/none", s)) is .Err(.Missing)
+        assert held_by(ix, home) == "in/a.txt in/b.txt"
+        // A place that cannot be written keeps what was there.
+        assert (try build(s, "$home/none/index")) is .Err(_)
+    }
+}
+
+test "every name is stored once, and found by its number and its text" {
+    let n = Names {}
+    for round in 0u64..2 {
+        for i in 0u64..500 { assert n.add("name$i") == i.to_u32() }
+        assert n.len() == 500
+    }
+    assert std.bytes.eq(n.get(499), "name499")
+    assert n.find("name7") == .Some(7)
+    assert n.find("name500") == .None
+}

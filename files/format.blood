@@ -1,0 +1,290 @@
+/// The index file. It is written once, renamed into place, mapped read-only, and never changed.
+///
+/// 1. A header: magic, version, length, checksum, scope, the last file event before listing, counts.
+/// 2. Names in byte order, each once: its letters as a mask, where its text ends, its first entry.
+/// 3. Entries grouped by name, then by folder: the folder it is in, and when it last changed.
+/// 4. Folders, nearest the root first: parent, name, and the names it holds, in order.
+/// 5. Folders that have ignore files, the chosen folders, and the text of every name.
+///
+/// A name's number is its place in byte order, so a folder's names are in order too, and comparing a
+/// folder with a new listing of it is one merge.
+namespace blast.files
+
+priv const MAGIC: [u8; 8] = b"blastidx"
+priv const VERSION: u32 = 1
+priv const HEADER: u64 = 96
+/// The checksum covers everything after itself.
+priv const SUMMED_FROM: u64 = 32
+
+/// Set on an entry's folder number when the entry is itself a folder.
+const IS_FOLDER: u32 = 0x8000_0000
+/// The most of anything the file can count.
+const MOST: u64 = 0x7fff_ffff
+
+/// Why an index file is not used. Each one means it has to be built again.
+@derive(Copy, Eq, Show)
+pub enum Refused { Missing, NotAnIndex, OtherVersion, Short, Damaged, OtherScope }
+
+/// Where macOS's record of file events stood just before the listing began.
+@derive(Copy, Eq)
+pub struct Mark {
+    pub event: u64 = 0
+    /// Names the disk's event record. A new one means the old event numbers mean nothing.
+    pub record: u64 = 0
+    /// Seconds since 1970.
+    pub at: u64 = 0
+}
+
+/// How many of each, and where each table starts.
+struct Layout {
+    names: u32 = 0
+    entries: u32 = 0
+    folders: u32 = 0
+    ruled: u32 = 0
+    roots: u32 = 0
+    scope: u64 = 0
+    mark: Mark = Mark {}
+    masks: u64 = 0
+    ends: u64 = 0
+    firsts: u64 = 0
+    in_folder: u64 = 0
+    times: u64 = 0
+    parents: u64 = 0
+    called: u64 = 0
+    starts: u64 = 0
+    held: u64 = 0
+    rules: u64 = 0
+    root_ends: u64 = 0
+    root_text: u64 = 0
+    text: u64 = 0
+    total: u64 = 0
+}
+
+/// Places every table after the header. The widest numbers come first, so all are aligned.
+priv fn Layout.place(mut l: Layout, root_bytes: u64, name_bytes: u64) {
+    let (n, e, f) = (l.names.to_u64(), l.entries.to_u64(), l.folders.to_u64())
+    l.masks = HEADER
+    l.ends = l.masks + n * 8
+    l.firsts = l.ends + n * 4
+    l.in_folder = l.firsts + (n + 1) * 4
+    l.times = l.in_folder + e * 4
+    l.parents = l.times + e * 4
+    l.called = l.parents + f * 4
+    l.starts = l.called + f * 4
+    l.held = l.starts + (f + 1) * 4
+    l.rules = l.held + e * 4
+    l.root_ends = l.rules + l.ruled.to_u64() * 8
+    l.root_text = l.root_ends + l.roots.to_u64() * 4
+    l.text = l.root_text + root_bytes
+    l.total = l.text + name_bytes
+}
+
+/// The number at `at` of the table that starts at `table`.
+@inline(always) fn num(raw: [u8], table: u64, at: u32) -> u32 { std.bytes.load_u32_le(raw, table + at.to_u64() * 4) }
+
+@inline fn Layout.name(l: Layout, raw: [u8], at: u32) -> [u8] {
+    let from = if at == 0 { 0 } else { num(raw, l.ends, at - 1) }
+    raw[l.text + from.to_u64()..l.text + num(raw, l.ends, at).to_u64()]
+}
+
+fn Layout.root(l: Layout, raw: [u8], at: u32) -> [u8] {
+    let from = if at == 0 { 0 } else { num(raw, l.root_ends, at - 1) }
+    raw[l.root_text + from.to_u64()..l.root_text + num(raw, l.root_ends, at).to_u64()]
+}
+
+/// The number of `name`, by halving.
+fn Layout.find(l: Layout, raw: [u8], name: [u8]) -> Option<u32> {
+    let (from, to) = (0u32, l.names)
+    while from < to {
+        let mid = from + (to - from) / 2
+        match std.bytes.cmp(l.name(raw, mid), name) {
+            .Less => from = mid + 1
+            .Greater => to = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// The entry called `name` in `folder`. A name's entries are in order of their folders.
+fn Layout.entry(l: Layout, raw: [u8], folder: u32, name: u32) -> Option<u32> {
+    let (from, to) = (num(raw, l.firsts, name), num(raw, l.firsts, name + 1))
+    while from < to {
+        let mid = from + (to - from) / 2
+        let here = num(raw, l.in_folder, mid) & ~IS_FOLDER
+        if here == folder { return .Some(mid) }
+        if here < folder { from = mid + 1 } else { to = mid }
+    }
+    .None
+}
+
+/// The folder called `name` in `folder`. Folders are in order of parent, then name.
+fn Layout.child(l: Layout, raw: [u8], folder: u32, name: u32) -> Option<u32> {
+    let (from, to) = (l.roots, l.folders)
+    while from < to {
+        let mid = from + (to - from) / 2
+        let (p, n) = (num(raw, l.parents, mid), num(raw, l.called, mid))
+        if p == folder && n == name { return .Some(mid) }
+        if p < folder || p == folder && n < name { from = mid + 1 } else { to = mid }
+    }
+    .None
+}
+
+/// What the ignore files in `folder` looked like when it was listed, or 0 when it had none.
+fn Layout.stamp(l: Layout, raw: [u8], folder: u32) -> u32 {
+    let (from, to) = (0u32, l.ruled)
+    while from < to {
+        let mid = from + (to - from) / 2
+        let here = num(raw, l.rules, mid * 2)
+        if here == folder { return num(raw, l.rules, mid * 2 + 1) }
+        if here < folder { from = mid + 1 } else { to = mid }
+    }
+    0
+}
+
+/// Reads the header and checks every number that a search would follow, so nothing later can be led
+/// outside the file.
+fn Layout.read(raw: [u8], scope: u64) -> Layout fails { Refused } {
+    if raw.len() < HEADER { fail .Short }
+    if !std.bytes.eq(raw[0..8], MAGIC) { fail .NotAnIndex }
+    if std.bytes.load_u32_le(raw, 8) != VERSION { fail .OtherVersion }
+    let l = Layout {
+        names: std.bytes.load_u32_le(raw, 64)
+        entries: std.bytes.load_u32_le(raw, 68)
+        folders: std.bytes.load_u32_le(raw, 72)
+        ruled: std.bytes.load_u32_le(raw, 76)
+        roots: std.bytes.load_u32_le(raw, 80)
+        scope: std.bytes.load_u64_le(raw, 32)
+        mark: Mark { event: std.bytes.load_u64_le(raw, 40), record: std.bytes.load_u64_le(raw, 48), at: std.bytes.load_u64_le(raw, 56) }
+    }
+    l.place(std.bytes.load_u32_le(raw, 84).to_u64(), std.bytes.load_u32_le(raw, 88).to_u64())
+    if std.bytes.load_u64_le(raw, 16) != raw.len() || l.total != raw.len() { fail .Short }
+    if std.hash.xxh64(raw[SUMMED_FROM..], 0) != std.bytes.load_u64_le(raw, 24) { fail .Damaged }
+    if !l.sound(raw) { fail .Damaged }
+    if l.scope != scope { fail .OtherScope }
+    l
+}
+
+/// Whether `count` numbers never go down and end at `last`.
+priv fn climbs(raw: [u8], table: u64, count: u32, last: u64) -> bool {
+    let before: u32 = 0
+    for i in 0..count {
+        let n = num(raw, table, i)
+        if n < before { return false }
+        before = n
+    }
+    before.to_u64() == last
+}
+
+/// Whether `count` numbers are all below `most`, not counting the folder bit.
+priv fn below(raw: [u8], table: u64, count: u32, most: u32) -> bool {
+    let top: u32 = 0
+    for i in 0..count { top = std.num.max(top, num(raw, table, i) & ~IS_FOLDER) }
+    count == 0 || top < most
+}
+
+priv fn Layout.sound(l: Layout, raw: [u8]) -> bool {
+    if l.roots > l.folders { return false }
+    for i in l.roots..l.folders { if num(raw, l.parents, i) >= i { return false } }
+    for i in 0..l.roots { if num(raw, l.parents, i) != i { return false } }
+    climbs(raw, l.ends, l.names, l.total - l.text)
+        && climbs(raw, l.firsts, l.names + 1, l.entries.to_u64())
+        && climbs(raw, l.starts, l.folders + 1, l.entries.to_u64())
+        && climbs(raw, l.root_ends, l.roots, l.text - l.root_text)
+        && below(raw, l.in_folder, l.entries, l.folders)
+        && below(raw, l.held, l.entries, l.names)
+        && (l.folders == l.roots || below(raw, l.called + l.roots.to_u64() * 4, l.folders - l.roots, l.names))
+}
+
+/// Everything found under the chosen folders, in the order it was found: folders nearest the root
+/// first, and each folder's entries together, by name.
+struct Tree {
+    names: Names = Names {}
+    roots: Vec<str> = []
+    parents: Vec<u32> = []
+    called: Vec<u32> = []
+    /// Where each folder's entries start.
+    starts: Vec<u32> = []
+    /// Each entry's name, with `IS_FOLDER`.
+    held: Vec<u32> = []
+    times: Vec<u32> = []
+    rules: Vec<(u32, u32)> = []
+    /// Folders that macOS would not let us read.
+    pub closed: u64 = 0
+}
+
+/// The old number of each name, in byte order.
+priv fn in_order(names: Names) -> Vec<u32> {
+    let keyed: Vec<(u64, u32)> = Vec.with_capacity(names.len())
+    for i in 0..names.len().to_u32() { keyed.push((lead(names.get(i)), i)) }
+    keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.bytes.cmp(names.get(a.1), names.get(b.1)) } }
+    [k.1 for k in keyed]
+}
+
+/// The first eight bytes as one number that sorts the way they do.
+priv fn lead(name: [u8]) -> u64 {
+    let key: u64 = 0
+    for i in 0u64..8 { key = key << 8 | (if i < name.len() { name[i].to_u64() } else { 0 }) }
+    key
+}
+
+/// The whole file, ready to write.
+fn Tree.encode(t: Tree, scope: u64, mark: Mark) -> Vec<u8> {
+    let order = in_order(t.names)
+    let rank: Vec<u32> = Vec.filled(order.len(), 0)
+    for i in 0..order.len() { rank[order[i]] = i.to_u32() }
+    let root_bytes: u64 = 0
+    for r in t.roots { root_bytes += r.len() }
+    let l = Layout {
+        names: order.len().to_u32(), entries: t.held.len().to_u32(), folders: t.parents.len().to_u32()
+        ruled: t.rules.len().to_u32(), roots: t.roots.len().to_u32(), scope, mark
+    }
+    l.place(root_bytes, t.names.text.len())
+
+    // Where each name's entries start, then every entry in folder order, so each name's stay sorted.
+    let firsts: Vec<u32> = Vec.filled(order.len() + 1, 0)
+    for h in t.held { firsts[rank[h & ~IS_FOLDER] + 1] += 1 }
+    for i in 0..order.len() { firsts[i + 1] += firsts[i] }
+    let next = firsts.clone()
+    let in_folder: Vec<u32> = Vec.filled(t.held.len(), 0)
+    let times: Vec<u32> = Vec.filled(t.held.len(), 0)
+    for f in 0..t.parents.len() {
+        let to = if f + 1 < t.starts.len() { t.starts[f + 1].to_u64() } else { t.held.len() }
+        for i in t.starts[f].to_u64()..to {
+            let name = rank[t.held[i] & ~IS_FOLDER]
+            in_folder[next[name]] = f.to_u32() | t.held[i] & IS_FOLDER
+            times[next[name]] = t.times[i]
+            next[name] += 1
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(l.total)
+    out.push_bytes(MAGIC)
+    out.push_u32_le(VERSION)
+    out.push_u32_le(0)
+    out.push_u64_le(l.total)
+    out.push_u64_le(0)
+    for n in [scope, mark.event, mark.record, mark.at] { out.push_u64_le(n) }
+    for n in [l.names, l.entries, l.folders, l.ruled, l.roots, root_bytes.to_u32(), t.names.text.len().to_u32(), 0] { out.push_u32_le(n) }
+    for o in order { out.push_u64_le(blast.find.mask_of(t.names.get(o))) }
+    let end: u32 = 0
+    for o in order {
+        end += t.names.get(o).len().to_u32()
+        out.push_u32_le(end)
+    }
+    for n in firsts { out.push_u32_le(n) }
+    for n in in_folder { out.push_u32_le(n) }
+    for n in times { out.push_u32_le(n) }
+    for n in t.parents { out.push_u32_le(n) }
+    for i in 0..t.called.len() { out.push_u32_le(if i < t.roots.len() { 0 } else { rank[t.called[i]] }) }
+    for n in t.starts { out.push_u32_le(n) }
+    out.push_u32_le(l.entries)
+    for h in t.held { out.push_u32_le(rank[h & ~IS_FOLDER]) }
+    for r in t.rules { out.push_u32_le(r.0); out.push_u32_le(r.1) }
+    end = 0
+    for r in t.roots { end += r.len().to_u32(); out.push_u32_le(end) }
+    for r in t.roots { out.push_str(r) }
+    for o in order { out.push_bytes(t.names.get(o)) }
+    out.put_u64_le(24, std.hash.xxh64(out.view_of()[SUMMED_FROM..], 0))
+    out.into_vec()
+}
