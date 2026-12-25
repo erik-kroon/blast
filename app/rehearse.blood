@@ -20,17 +20,20 @@ pub struct Stand {
     pub slow: bool = false
     /// A home folder that was made for the test. What only touches files in there is really done.
     pub own: Option<str> = .None
+    /// Processes that the test started. Only these are really ended.
+    pub pids: Vec<u32> = []
     /// The test's own clipboard. A sandbox allows none.
     pub board: Option<blast.mac.clipboard.Board> = .None
     priv late: Vec<Done> = []
 }
 
-/// Whether `act` only touches files of the test itself.
+/// Whether `act` only touches files and processes of the test itself.
 pub fn Stand.may_do(s: Stand, act: Act) -> bool {
     let own = s.own ?? "/nowhere"
     match act {
         .Trash(paths) => paths.all({ p => p.starts_with("$own/") })
         .PutBack(moved) => moved.all({ m => m.from.starts_with("$own/") })
+        .End { targets, .. } => targets.all({ t => s.pids.contains(t.pid) })
         _ => false
     }
 }
@@ -98,6 +101,7 @@ pub fn Act.words(a: Act) -> str {
         .OpenWith { app, path } => "open $path with $app"
         .QuickLook(path) => "quick look at $path"
         .Trash(paths) => "trash ${std.text.join(paths, ", ")}"
+        .End { name, targets, force } => "${if force { "end" } else { "quit" }} $name, ${targets.len()} of them"
         .PutBack(moved) => "put back ${std.text.join([m.from.clone() for m in moved], ", ")}"
     }
 }
@@ -124,6 +128,7 @@ pub const HELP_STEPS: str = """
   refuse TEXT             The next thing to do fails, and says this
   copy TEXT               What another app copies, to the test's own clipboard
   board                   Print the text on that clipboard
+  mine PID                A process that the test started and may really end
   forbid, allow           Whether Accessibility is granted
   slow, late              Hold every answer back, and hand them over
   crash                   Crash a worker
@@ -176,6 +181,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "select" => s.selection = if rest.is_empty() { .None } else { .Some(rest.clone()) }
         "tabs" => { s.tabs = made_up_tabs(std.num.parse_u64(rest) ?? 0); s.no_tabs = .None }
         "no-tabs" => s.no_tabs = .Some(if rest == "Slow" { .Slow } else { .NotAsked })
+        "mine" => s.pids.push((std.num.parse_u64(rest) ?? 0).to_u32())
         "refuse" => s.refuse = .Some(rest.clone())
         "forbid" => s.allowed = false
         "allow" => s.allowed = true
@@ -212,7 +218,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
         "copy" => if board is .Some(b) { copy_as_app(b, rest) } else { out = "no clipboard to copy to" }
         "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
-        "in" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "in" | "mine" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out

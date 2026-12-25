@@ -1,0 +1,137 @@
+/// The processes screen with a made-up list. Nothing here looks at what runs.
+namespace blast
+
+/// `cpu` and `memory` in percent and megabytes.
+priv fn proc(pid: u32, name: str, cpu: Option<f64>, memory: u64) -> blast.procs.Process {
+    let bytes = memory * 1024 * 1024
+    blast.procs.Process { pid, parent: 1, started: pid.to_u64() * 10, name: name.clone(), path: "/bin/$name", folder: "/", cpu, memory: bytes, whole: blast.procs.Whole { cpu, memory: bytes } }
+}
+
+priv fn land_list(mut b: Blast, move all: Vec<blast.procs.Process>) { b.land(.Procs(.Listed { list: blast.procs.List { all: move all }, home: "/h" })) }
+
+priv fn titles(b: Blast) -> Vec<str> { [r.title.clone() for r in b.page.rows()] }
+
+/// blast on the processes screen, long after CPU was measured.
+priv fn in_procs(move all: Vec<blast.procs.Process>) -> Blast {
+    let b = ready()
+    b.apply(.Go { screen: .Processes })
+    land_list(mut b, move all)
+    b.now += SETTLING * 4
+    b.jobs = []
+    b
+}
+
+test "processes are read only while their screen shows" {
+    let b = ready()
+    open_it(mut b)
+    assert !b.jobs.any({ j => j is .Procs(_) })
+    b.apply(.Go { screen: .Processes })
+    assert b.jobs.any({ j => j is .Procs(.Open) }) && b.view().empty == "Looking at what runs…"
+    b.jobs = []
+    let _ = b.hear(.Key(.Escape))
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && b.on(.Search)
+    b.apply(.Go { screen: .Processes })
+    b.jobs = []
+    let _ = b.hear(.Left)
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && !b.is_open()
+    // One that was on its way is let go.
+    land_list(mut b, [proc(5, "late", .Some(1.0), 1)])
+    assert b.procs.list is .None
+}
+
+test "a refresh moves no row: values change in place, what ended says so, and new ones go below" {
+    let b = in_procs([proc(1, "one", .Some(90.0), 10), proc(2, "two", .Some(50.0), 10), proc(3, "three", .Some(10.0), 10)])
+    let _ = b.hear(.Key(.Down))
+    assert b.picked() is .Some(l) && l.row.title == "two"
+    land_list(mut b, [proc(2, "two", .Some(1.0), 20), proc(3, "three", .Some(99.0), 10), proc(4, "four", .Some(98.0), 10)])
+    assert titles(b) == ["one", "two", "three", "four"]
+    let rows = b.page.rows()
+    assert rows[0].side == "Ended" && rows[1].side == "1%  ·  20 MB" && rows[2].side == "99%  ·  10 MB"
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["quit two, 1 of them"]
+}
+
+test "typing or sorting puts the rows in order again" {
+    let b = in_procs([proc(1, "a one", .Some(90.0), 10), proc(2, "a two", .Some(5.0), 30)])
+    land_list(mut b, [proc(1, "a one", .Some(1.0), 10), proc(2, "a two", .Some(80.0), 30)])
+    assert titles(b) == ["a one", "a two"]
+    type_text(mut b, "a")
+    assert titles(b) == ["a two", "a one"]
+    type_text(mut b, "")
+    assert b.view().groups[0].title == "By CPU"
+    let _ = b.hear(.Chord("⌘⇧S"))
+    assert b.view().groups[0].title == "By memory" && b.view().actions[4].title == "Sort by CPU"
+}
+
+test "once CPU is known the first order is made again, and a key already on its way does nothing" {
+    let b = ready()
+    b.apply(.Go { screen: .Processes })
+    land_list(mut b, [proc(1, "big", .None, 90), proc(2, "busy", .None, 5)])
+    assert titles(b) == ["big", "busy"] && b.view().groups[0].title == "By memory"
+    b.now += 300_000_000
+    land_list(mut b, [proc(1, "big", .Some(1.0), 90), proc(2, "busy", .Some(80.0), 5)])
+    assert titles(b) == ["busy", "big"] && b.view().picked == 0 && b.view().groups[0].title == "By CPU"
+    b.jobs = []
+    for input in [blast.mac.panel.Input.Key(.Return), .Chord("⌘1"), .Chord("⌘⌫"), .Click { on: .Item(0), twice: true }] {
+        let _ = b.hear(input)
+        assert acts(b).is_empty() && b.view().count.contains("just changed")
+    }
+    b.now += SETTLING + 1
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["quit busy, 1 of them"]
+}
+
+test "whoever has touched the list keeps its order" {
+    let b = ready()
+    b.apply(.Go { screen: .Processes })
+    land_list(mut b, [proc(1, "big", .None, 90), proc(2, "busy", .None, 5)])
+    let _ = b.hear(.Key(.Down))
+    land_list(mut b, [proc(1, "big", .Some(1.0), 90), proc(2, "busy", .Some(80.0), 5)])
+    assert titles(b) == ["big", "busy"] && b.picked() is .Some(l) && l.row.title == "busy"
+    assert b.view().groups[0].title == "By memory"
+}
+
+test "a port or a number finds the one process, and nothing says what was not found" {
+    let server = proc(48, "node", .Some(1.0), 10)
+    server.ports = [3000]
+    server.whole.ports = [3000]
+    let b = in_procs([server, proc(7, "other", .Some(1.0), 10)])
+    type_text(mut b, ":3000")
+    assert titles(b) == ["node"] && b.page.rows()[0].detail == "port 3000" && b.view().count == "1 result"
+    type_text(mut b, "48")
+    assert titles(b) == ["node"]
+    type_text(mut b, ":4000")
+    assert b.view().empty == "Nothing listens on port 4000."
+    type_text(mut b, "zz")
+    assert b.view().empty == "No process is called “zz”."
+}
+
+test "ended at once, an app takes its helpers along, and quit asks only the app" {
+    let helper = proc(9, "helper", .Some(1.0), 1)
+    helper.helps = .Some(0)
+    let all: Vec<blast.procs.Process> = [proc(8, "app", .Some(9.0), 10), helper]
+    let b = in_procs(all.clone())
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert acts(b) == ["end app, 2 of them"]
+    let other = in_procs(all)
+    let _ = other.hear(.Chord("⌘C"))
+    assert acts(other) == ["copy “8”"] && !other.is_open()
+}
+
+test "a process that will not end says why, and can be tried again" {
+    let b = in_procs([proc(8, "app", .Some(9.0), 10)])
+    let _ = b.hear(.Key(.Return))
+    let key = b.page.rows()[0].key.clone()
+    b.land(.Did { key, said: .Err(Trouble { text: "app is still running. macOS needs this one." }) })
+    assert b.view().ask is .Some(q) && q.agree == "Try Again"
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["quit app, 1 of them"]
+}
+
+test "the totals stand where the count is until something is typed" {
+    let b = in_procs([proc(8, "app", .Some(9.0), 10)])
+    let totals = blast.procs.Totals { cpu: .Some(23.4), memory: 19_756_849_562, installed: 34_359_738_368, battery: .Some(blast.procs.Battery { percent: 81, plugged: true, charging: true }) }
+    b.land(.Procs(.Listed { list: blast.procs.List { all: [proc(8, "app", .Some(9.0), 10)], totals }, home: "/h" }))
+    assert b.view().count == "CPU 23%  ·  18.4 GB of 32 GB  ·  Battery 81%, charging"
+}
