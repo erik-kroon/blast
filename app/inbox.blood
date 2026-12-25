@@ -23,7 +23,7 @@ pub enum InboxDone {
 }
 
 /// The inbox after a change, how to take that back, and how many it was about.
-pub struct InboxNow { pub list: InboxList, pub was: Vec<blast.texts.Was>, pub found: u64 }
+pub struct InboxNow { pub list: InboxList, pub undo: Option<blast.texts.Undo> = .None, pub found: u64, pub again: bool = false }
 
 /// What came of looking for selected text.
 pub enum Caught {
@@ -55,7 +55,7 @@ pub struct InboxDesk {
     priv moving: Option<(Vec<blast.texts.Entry>, Line)> = .None
     priv typed: str = ""
     /// How to take the last change back, and whether ⌘Z is about that: until the person types something.
-    priv undo: Vec<blast.texts.Was> = []
+    priv undo: Option<blast.texts.Undo> = .None
     priv fresh: bool = false
     /// What is being pasted and is done once it is.
     priv pasted: Vec<blast.texts.Entry> = []
@@ -336,10 +336,10 @@ pub fn Blast.step_back_inbox(mut b: Blast) -> bool {
 }
 
 /// Whether ⌘Z is about the inbox now.
-pub fn Blast.can_undo_item(b: Blast) -> bool { b.inbox.fresh && !b.inbox.undo.is_empty() && (b.on(.Inbox) || b.on(.Search)) }
+pub fn Blast.can_undo_item(b: Blast) -> bool { b.inbox.fresh && b.inbox.undo is .Some(_) && (b.on(.Inbox) || b.on(.Search)) }
 
 /// Takes the last change back.
-pub fn Blast.undo_item(mut b: Blast) { b.to_inbox(.Change { edit: .Undo(std.mem.take(mut b.inbox.undo)), key: UNDO_ITEM, form: "" }) }
+pub fn Blast.undo_item(mut b: Blast) { if std.mem.take(mut b.inbox.undo) is .Some(u) { b.to_inbox(.Change { edit: .Back(u), key: UNDO_ITEM, form: "" }) } }
 
 /// The person typed, so ⌘Z is about that now. Or they did something else that ⌘Z takes back.
 pub fn Blast.settle_item_undo(mut b: Blast) { b.inbox.fresh = false }
@@ -393,13 +393,15 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
                 .Ok(n) => {
                     if !form.is_empty() { b.form_done(form) }
                     let words = inbox_word(key, doing, n, form)
-                    if !n.was.is_empty() {
-                        b.inbox.undo = n.was.clone()
+                    let added = key.contains(ADD_ITEM) || key == "note" || form == "inbox.new"
+                    // A new heading is no change that anyone would take back, and neither is what ⌘Z itself did.
+                    let kept = key == UNDO_ITEM || key.contains(TO_SECTION)
+                    if n.undo is .Some(_) || kept { b.inbox.undo = if kept { .None } else { n.undo.clone() } }
+                    if n.undo is .Some(_) && !kept {
                         b.inbox.fresh = true
                         if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
-                        if b.is_open() { words.push(". ⌘Z takes it back") }
+                        if b.is_open() && !added && !words.is_empty() { words.push(". ⌘Z takes it back") }
                     }
-                    let added = key.contains(ADD_ITEM) || !form.is_empty()
                     if b.is_open() {
                         // The newest is the first of its section.
                         let new = n.list.rows.find_index({ r => r.entry.section == n.list.into && !r.entry.done })
@@ -418,9 +420,9 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
 /// What there is to say of a change that worked.
 priv fn inbox_word(key: str, doing: Option<Doing>, n: InboxNow, form: str) -> str {
     let into = n.list.into.clone()
-    if key == UNDO_ITEM { return if n.found == 0 { "It isn’t there any more" } else { "Back as it was" } }
+    if key == UNDO_ITEM { return if n.found == 0 { "Another program has written in it since, so it stays as it is" } else { "Back as it was" } }
     if key.contains(TO_SECTION) && doing is .Some(d) && d.verb == .Choose { return if into.is_empty() { "New ones go to no section now" } else { "New ones go to “$into” now" } }
-    if key.contains(ADD_ITEM) || key == "note" || form == "inbox.new" { return if into.is_empty() { "Added to your inbox" } else { "Added to “$into”" } }
+    if key.contains(ADD_ITEM) || key == "note" || form == "inbox.new" { let how = if n.again { "Already in" } else { "Added to" }; return if into.is_empty() { "$how your inbox" } else { "$how “$into”" } }
     // Another program had changed that one, so both are there.
     if !form.is_empty() { return if n.found == 0 { "It had changed meanwhile, so yours is a new one" } else { "Saved" } }
     let .Some(d) = doing else { return "" }
@@ -472,7 +474,7 @@ pub fn work_inbox(job: InboxJob, desk: Desk) -> InboxDone needs { Hands, blast.m
 priv fn changed(desk: Desk, edit: blast.texts.InboxEdit, failed: str) -> Result<InboxNow, Trouble> needs { std.sys.Fs } {
     try {
         let done = blast.texts.change_inbox(notes_in(desk.folder), edit)?
-        .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read(done.file), into_of(desk.folder)), was: done.was.clone(), found: done.found })
+        .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read(done.file), into_of(desk.folder)), undo: done.undo.clone(), found: done.found, again: done.again })
     } catch {
         std.sys.IoError { kind, .. } => .Err(Trouble { text: "$failed ${inbox_says(kind)}" })
         std.Malformed { .. } => .Err(Trouble { text: "$failed $NOT_TEXT" })

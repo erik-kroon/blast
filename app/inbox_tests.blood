@@ -150,7 +150,7 @@ test "what is ticked goes together: a list to copy, one of several, another sect
         assert shown_in(b) == ["Move to/New section “Home”"]
         let _ = b.hear(.Key(.Return))
         sort_mail(mut b, desk)
-        assert b.view().count == "2 moved" && shown_in(b) == ["Inbox/x book the train", "Work/https://example.com/plan", "Work/write the plan", "Home/call Ann", "Home/buy milk"]
+        assert b.view().count == "2 moved. ⌘Z takes it back" && shown_in(b) == ["Inbox/x book the train", "Work/https://example.com/plan", "Work/write the plan", "Home/call Ann", "Home/buy milk"]
         for _ in 0..2u64 { let _ = b.hear(.Click { on: .Item(3), twice: false }); let _ = b.hear(.Chord("⌘T")); let _ = b.hear(.Key(.Down)); let _ = b.hear(.Chord("⌘T")); if b.inbox.ticked.len() == 2 { break } }
         let _ = b.hear(.Chord("⌘J"))
         sort_mail(mut b, desk)
@@ -165,6 +165,29 @@ test "what is ticked goes together: a list to copy, one of several, another sect
         let _ = b.hear(.Chord("⌘Z"))
         sort_mail(mut b, desk)
         assert file_in(temp.path()) == before
+    }
+}
+
+test "⌘Z takes back a move, but not what another program has written since" {
+    provide { Mailroom } {
+        for theirs in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("blast")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let (b, desk) = with_inbox(temp.path(), THINGS)?
+            let _ = b.hear(.Chord("⌘M"))
+            type_text(mut b, "Work")
+            let _ = b.hear(.Key(.Return))
+            sort_mail(mut b, desk)
+            assert b.view().count == "Moved. ⌘Z takes it back"
+            let now = file_in(temp.path())
+            if theirs { now.push("theirs\n"); std.sys.write_text("${notes_in(temp.path())}/Inbox.md", now)? }
+            let _ = b.hear(.Chord("⌘Z"))
+            sort_mail(mut b, desk)
+            assert file_in(temp.path()) == if theirs { now } else { THINGS }
+            assert b.view().count == if theirs { "Another program has written in it since, so it stays as it is" } else { "Back as it was" }
+            // There is one step back, and then ⌘Z is the text box's.
+            assert !b.hear(.Chord("⌘Z"))
+        }
     }
 }
 
@@ -236,9 +259,10 @@ test "what is selected is caught while blast stays closed, and the notice says s
             b.jobs = []
             b.land(.Inbox(.Caught { what: .Text("  an answer\n  worth keeping\n"), link: if shift { "https://example.com/a" } else { "" } }))
             sort_mail(mut b, desk)
-            assert !b.is_open() && b.notice() is .Some(n) && n.text == "Added to your inbox"
+            assert !b.is_open() && b.notice() is .Some(n) && n.text == if shift { "Already in your inbox" } else { "Added to your inbox" }
         }
-        assert file_in(temp.path()) == "- [ ] an answer\n  worth keeping\n- [ ] an answer\n  worth keeping\n  <https://example.com/a>\n"
+        // The same text twice is one thing, from the page that is known by now.
+        assert file_in(temp.path()) == "- [ ] an answer\n  worth keeping\n  <https://example.com/a>\n"
         // An app that does not say is made to copy, by the one who has the clipboard.
         b.land(.Inbox(.Caught { what: .Unsure, link: "" }))
         assert !b.is_open() && b.jobs.len() == 1 && b.jobs[0] is .Clips(.Catch { .. }) && b.jobs[0].reaches_out()
@@ -271,14 +295,17 @@ test "one is changed in a form, and a longer one is written there" {
         let _ = b.hear(.Filled { at: 0, text: "a\nand more" })
         let _ = b.hear(.Chord("⌘↵"))
         sort_mail(mut b, desk)
-        assert b.view().form is .None && b.view().count == "Saved" && file_in(temp.path()) == "- [ ] a\n  and more\n- [x] b\n"
+        assert b.view().form is .None && b.view().count == "Saved. ⌘Z takes it back" && file_in(temp.path()) == "- [ ] a\n  and more\n- [x] b\n"
+        let _ = b.hear(.Chord("⌘Z"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == "a\n- [x] b\n" && b.view().count == "Back as it was"
         // Another program changes it while the form is open: both stay.
         let _ = b.hear(.Chord("⌘E"))
         std.sys.write_text("${notes_in(temp.path())}/Inbox.md", "- [ ] theirs\n")?
         let _ = b.hear(.Filled { at: 0, text: "mine" })
         let _ = b.hear(.Chord("⌘↵"))
         sort_mail(mut b, desk)
-        assert file_in(temp.path()) == "- [ ] theirs\n- [ ] mine\n" && b.view().count == "It had changed meanwhile, so yours is a new one"
+        assert file_in(temp.path()) == "- [ ] theirs\n- [ ] mine\n" && b.view().count.starts_with("It had changed meanwhile, so yours is a new one")
         let _ = b.hear(.Chord("⌘N"))
         let _ = b.hear(.Filled { at: 0, text: "one\ntwo" })
         let _ = b.hear(.Chord("⌘↵"))

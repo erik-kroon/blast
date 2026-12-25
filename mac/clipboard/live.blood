@@ -237,14 +237,46 @@ priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast
 }
 
 /// An app in front that has `selected` and copies it on ⌘C, `late` milliseconds after the press.
-priv layer Keys.Copying(b: Board, selected: str, mark: str): Keys needs { blast.mac.base.Cf, Pb } {
+priv layer Keys.Copying(b: Board, selected: str, mark: str, beside: Vec<u8>): Keys needs { blast.mac.base.Cf, Pb } {
     fn allowed() -> bool { true }
     fn code_of(_letter: u8) -> Option<u16> { .None }
     fn press(p: Press) fails { Trouble } {
         if !p.down || p.code != USUAL_C || p.flags != COMMAND || selected.is_empty() { return }
         put_on(b, blast.clips.Copied.of(selected).pieces, if mark.is_empty() { [] } else { [mark.clone()] })?
+        if beside.is_empty() { return }
+        // As a browser does it: another kind on the item that has the text.
+        let item = Pb.new(Pb.item_class())
+        defer blast.mac.base.Cf.release(item)
+        set(item, blast.clips.Form.Text.uti(), std.bytes.of_str(selected))?
+        set(item, EDITOR_KINDS[0], beside)?
+        let list = Pb.array(Pb.array_class())
+        Pb.add(list, item)
+        let _ = Pb.clear(b.ref)
+        let _ = Pb.write(b.ref, list)
     }
 }
+
+/// What a page puts beside a copy, as a browser hands it to macOS: how long it all is, how many there are, and for each its
+/// kind and its text with their lengths, two bytes to a letter and filled up to four.
+priv fn web_data(all: [(str, str)]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(all.len().to_u32())
+    for (kind, text) in all {
+        for part in [kind.clone(), text.clone()] {
+            let units = std.utf16.utf8_to_utf16(part)
+            body.push_u32_le(units.len().to_u32())
+            for u in units { body.push_u16_le(u) }
+            if units.len() % 2 == 1 { body.push_u16_le(0) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Stands for what an editor says when it copies the line with the caret.
+priv const LINE: str = "line"
 
 /// Borrows the clipboard as the inbox does, with the watcher looking before and after.
 priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics } fails { std.sys.IoError } {
@@ -257,6 +289,7 @@ priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.
         ("a selection", true, "theirs", "", true, "theirs", false)
         ("a selection, just after a copy that nobody has seen yet", true, "theirs", "", false, "theirs", true)
         ("nothing selected", true, "", "", true, "nothing", false)
+        ("a whole line of an editor", true, "the line", LINE, true, "nothing", false)
         ("a secret", true, "hunter2", "org.nspasteboard.ConcealedType", true, "withheld", false)
         ("an empty clipboard", false, "theirs", "", true, "theirs", false)
     ] {
@@ -266,7 +299,8 @@ priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.
         if seen { let _ = look_with(mut w, app) }
         let lent = Lent {}
         let from = std.sys.Clock.now()
-        let got: str = provide { Keys.Copying(b, selected.clone(), mark.clone()) } {
+        let beside: Vec<u8> = if mark == LINE { web_data([(EDITOR_KINDS[1], "{\"version\":1,\"isFromEmptySelection\":true}")]) } else { [] }
+        let got: str = provide { Keys.Copying(b, selected.clone(), if mark == LINE { "" } else { mark.clone() }, beside) } {
             match try b.borrow_copy(USUAL_C, 1000, mut lent) { .Ok(.Text(t)) => t.clone(), .Ok(.Nothing) => "nothing", .Ok(.Withheld) => "withheld", .Err(why) => why.why() }
         }
         let ms = (std.sys.Clock.now() - from) / 1_000_000
@@ -280,7 +314,7 @@ priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.
     // What an app marked as private cannot be put back, so nothing is pressed.
     put_on(b, own, ["org.nspasteboard.ConcealedType"]) catch { _ => { failed += 1 } }
     let (count, lent) = (b.count(), Lent {})
-    let refused = provide { Keys.Copying(b, "theirs", "") } { try b.borrow_copy(USUAL_C, 1000, mut lent) }
+    let refused = provide { Keys.Copying(b, "theirs", "", []) } { try b.borrow_copy(USUAL_C, 1000, mut lent) }
     let good = refused is .Err(.Refused { .. }) && b.count() == count
     say("${if good { "ok  " } else { "FAIL" }} a private copy stays untouched")?
     if good { failed } else { failed + 1 }

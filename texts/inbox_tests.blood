@@ -109,27 +109,31 @@ test "entries move to another section in the order in which they came, and sever
     assert after(file, .Merge([entry(file, "a")])) == file
 }
 
-test "an edit is taken back to the last byte" {
-    let e = [entry(FILE, t) for t in ["buy milk", "call Ann", "write to Bob", "first", "later"]]
-    for edit in [InboxEdit.Finish { which: e.clone(), on: true }, .Drop(e.clone()), .Merge(e.clone()), .Drop([e[2].clone(), e[0].clone()]), .Merge([e[3].clone(), e[1].clone()])] {
-        let done = Inbox.read(FILE).edit(edit)
-        assert done.file != FILE && after(done.file, .Undo(done.was)) == FILE
-    }
-    // The last line has no line break, and two say the same.
-    for file in ["a\na\nb", "- [ ] a\n- [ ] a"] {
-        for edit in [InboxEdit.Drop(Inbox.read(file).entries), .Finish { which: Inbox.read(file).entries, on: true }, .Drop([Inbox.read(file).entries[1].clone()])] {
-            let done = Inbox.read(file).edit(edit)
-            assert (file.clone(), after(done.file, .Undo(done.was))) == (file.clone(), file.clone())
-        }
+test "whatever blast changed last is taken back to the last byte, as long as nobody else wrote since" {
+    let e = [entry(FILE, x) for x in ["buy milk", "call Ann", "write to Bob", "first", "later"]]
+    for edit in [
+        InboxEdit.Finish { which: e.clone(), on: true }, .Drop(e.clone()), .Merge(e.clone()), .Move { which: e.clone(), section: "Empty" }, .Move { which: [e[0].clone()], section: "New" }
+        .Change { which: e[2].clone(), text: "write\nto Cid" }, .Add { text: "eggs", link: "", section: "Work" }
+    ] {
+        let now = after(FILE, edit)
+        let back = InboxEdit.Back(Undo.of(FILE, now))
+        assert now != FILE && after(now, back) == FILE
+        // Theirs is not blast's to undo, and nothing of it is lost.
+        let theirs = Inbox.read("${now}theirs\n").edit(back)
+        assert theirs.file == "${now}theirs\n" && theirs.found == 0
     }
 }
 
-test "what is taken back finds its place when the file has changed since" {
-    let file = "a\nb\nc\n## Work\nd\n"
-    let done = Inbox.read(file).edit(.Drop([entry(file, "b"), entry(file, "d")]))
-    assert after("new\n${done.file}", .Undo(done.was.clone())) == "new\na\nb\nc\n## Work\nd\n"
-    // Its neighbor went as well, and the section too.
-    assert after("a\n", .Undo(done.was)) == "a\nb\n\n## Work\nd\n"
+test "what is caught again is there once, and comes to the top of its section" {
+    let again = Inbox.read("a\nb\n- [ ] c\n## Work\na\n").edit(add("a", ""))
+    assert again.again && again.file == "b\n- [ ] c\na\n## Work\na\n"
+    // At the top already, nothing changes, but for the page that it is from.
+    let top = Inbox.read("a\n- [ ] b\n").edit(add(" b ", ""))
+    assert top.again && top.file == "a\n- [ ] b\n"
+    assert after("a\n- [ ] b\n", .Add { text: "b", link: "https://b.example/", section: "" }) == "a\n- [ ] b\n  <https://b.example/>\n"
+    assert after("a\nb", add("a", "")) == "b\na\n"
+    // What is done, or in another section, is another thing.
+    for (file, section) in [("- [x] a\n", ""), ("a\n", "Work")] { assert !Inbox.read(file).edit(add("a", section)).again && Inbox.read(after(file, add("a", section))).entries.len() == 2 }
 }
 
 test "an entry is found by what it says, wherever another program has put it" {
@@ -174,7 +178,8 @@ test "whatever another program writes meanwhile, both changes are in the file" {
         assert std.sys.Fs.read_text("$folder/Inbox.md")? == "- [ ] one\n"
         provide { Busy(t.join("marker")?, 3) } {
             let done = change_inbox(folder, .Finish { which: Inbox.read("- [ ] one\n").entries, on: true })?
-            assert done.found == 1 && done.was.len() == 1
+            assert done.found == 1 && change_inbox(folder, .Back(done.undo ?? Undo.of("", "")))?.found == 1
+            assert change_inbox(folder, .Finish { which: Inbox.read("- [ ] one\n").entries, on: true })?.undo is .Some(_)
         }
         assert std.sys.Fs.read_text("$folder/Inbox.md")? == "- [x] one\ntheirs 0\ntheirs 1\ntheirs 2\n"
         assert std.sys.Fs.list(folder)?.len() == 1

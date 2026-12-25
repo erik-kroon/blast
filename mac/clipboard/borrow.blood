@@ -14,7 +14,7 @@ pub struct Lent { pub from: i64 = 0, pub to: i64 = 0 }
 @derive(Eq, Show)
 pub enum Borrowed {
     Text(str)
-    /// The app copied nothing, or no text.
+    /// The app copied nothing, or no text, or says that nothing was selected.
     Nothing
     /// What it copied is marked as a secret, or is longer than `most`.
     Withheld
@@ -58,6 +58,8 @@ priv fn Board.await_copy(b: Board, from: i64, most: u64) -> Borrowed needs { bla
         if b.count() == from { continue }
         match b.read(blast.clips.App {}, most) {
             .Ok(c) => {
+                // An editor that copies the whole line when nothing is selected.
+                if b.says_empty() { return .Nothing }
                 let text = blast.clips.plain(c)
                 // Finder names the files it copies, and a name is not what anyone selected.
                 return if text.trim_view().is_empty() || !c.paths().is_empty() { .Nothing } else { .Text(text) }
@@ -68,4 +70,28 @@ priv fn Board.await_copy(b: Board, from: i64, most: u64) -> Borrowed needs { bla
         }
     }
     .Nothing
+}
+
+/// The kinds in which VS Code, Cursor and whatever else is built on their editor say more about a copy. Browsers keep what a
+/// page puts beside one in the first.
+priv const EDITOR_KINDS: [str; 2] = ["org.chromium.web-custom-data", "vscode-editor-data"]
+
+/// Whether the app says that nothing was selected when it copied.
+priv fn Board.says_empty(b: Board) -> bool needs { blast.mac.base.Cf, Pb } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    for name in EDITOR_KINDS {
+        let .Some(kind) = blast.mac.base.string(name) else { continue }
+        defer blast.mac.base.Cf.release(kind)
+        if Pb.data(b.ref, kind) is .Some(d) && is_empty_selection(bytes_of(d)) { return true }
+    }
+    false
+}
+
+/// Whether what such an editor says of a copy, `{"version":1,"isFromEmptySelection":true,…}`, says so. A browser wraps it in
+/// lengths and writes it with two bytes to a letter. The text that was copied can be in there too, but only inside quotes,
+/// where each quote of its own has a backslash before it.
+fn is_empty_selection(data: [u8]) -> bool {
+    let plain: Vec<u8> = [c for c in data if c != 0 && c != ' ']
+    std.text.from_utf8_lossy(plain).contains("\"isFromEmptySelection\":true")
 }
