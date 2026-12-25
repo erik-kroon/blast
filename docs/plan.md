@@ -1,0 +1,328 @@
+# blast plan
+
+blast is a launcher for macOS, written in Blood. One box finds anything on the Mac, and everything it finds offers the right actions. This plan describes the finished program first, then the units that build it.
+
+A unit is one change with its own evidence. An owner works through its boxes in order. A unit is done when its **unit**, **live**, and **perf** boxes are all checked.
+
+## The finished program
+
+| Part | Contents |
+| --- | --- |
+| Things you find | Apps, files, settings pages, clipboard items, processes, ports, windows, menu items, snippets, emoji, notes |
+| Answers as you type | Math, units, currency, dates |
+| Things you do | Window positions and saved layouts, system commands, keep awake, color picker, format tools, quicklinks, shell commands |
+| Always on, if allowed | Clipboard history, text expansion |
+| Your additions | Scripts in any language, and JavaScript plugins with their own screens |
+
+Erik settled these on 2026-12-25:
+
+- The layout is Mixed. Search and processes use one column. Files, clipboard, and uninstall use a list with a preview beside it.
+- blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
+- blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
+
+blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
+
+## Limits
+
+Every unit keeps these limits with every feature switched on.
+
+| Limit | Fails when | Best figure so far |
+| --- | --- | --- |
+| Work per keystroke, p99 | over 4 ms | 3.4 to 3.7 ms, three runs of 783 keys in a throwaway panel |
+| Hotkey to window listed by macOS, median | over 10 ms | 6 to 7 ms, 240 shows of an empty panel |
+| Memory while hidden | over 40 MB | not measured. Tinycast showed 67 MB on the same Mac |
+| CPU while hidden, over 10 minutes | over 0.1% of one core | not measured. One clipboard check costs about 13 µs |
+
+## What the measurements decided
+
+All figures come from throwaway programs on an Apple M6 with a 120 Hz display, on 2026-12-25.
+
+| Finding | Decision |
+| --- | --- |
+| Blood calls AppKit, CoreText, and Carbon with no C file. 810 of 810 test keys reached a real text box and came back as the right text | All of blast is Blood. It uses AppKit directly and does not use the `ui` package |
+| Sending each frame as an image costs 3.4 ms. Sending it as an `IOSurface` costs 0.26 ms | Frames are drawn into shared surfaces |
+| With test keys about 2 ms apart, the next of three surfaces was still in use almost every time | Draw only into a free surface. If none is free, keep the newest state and draw it at the next refresh |
+| Showing a finished panel takes about one refresh | The panel is built once at startup, and the empty screen is drawn before the hotkey is pressed |
+| A simple search over 159,041 names takes 2.4 ms at p99, and ranks `readme` wrong | Ranking gets its own test cases before any screen exists |
+| 793,008 files under home share 161,426 names | The index stores each name once. Results group copies of one name |
+| Psychoscript starts in 0.2 to 2 ms and returns 50 rows in about 0.1 ms. The test program peaked at 15 MB | Plugins are allowed, in a separate process that exits when idle |
+
+## Design
+
+### One shape for everything
+
+The draft in this section compiles and passes its tests on Blood 0.0.19.
+
+- `Kind` is a closed list of what blast can find.
+- `Hit` is one match: a kind, a position in that kind's own store, and a score. It takes 12 bytes, so a search can sort many thousands.
+- `Row` is a match ready to draw. Only visible matches become rows.
+- `Row.key` names the same thing in history, hotkeys, and the command line, such as `app:com.apple.Safari`.
+- `Verb` is an action. `verbs(kind)` lists them, and the first is what Return does.
+- `Event` goes into `update`, which returns `Effect` values. `update` never touches the disk, the clock, or macOS.
+- `Phase` is `Hidden` or `Shown { screen, query, picked, menu, turn }`. A result that carries an old `turn` is dropped.
+
+The alternative was a registry where each feature registers its own callbacks. Two facts ruled it out. Blood closures cannot be stored, and a closed list makes the compiler name every place a new kind is missing.
+
+### Processes
+
+| Process | Job | Lifetime |
+| --- | --- | --- |
+| `blast` | Window, search, clipboard watcher, hotkeys, command socket | Starts at login |
+| `blast-index` | Lists files and writes one mapped index file | Exits when the file is written |
+| `blast-plugins` | Runs JavaScript plugins, with no file or network access of its own | Starts on first use and exits after 60 idle seconds |
+
+The main thread of `blast` owns all state. Workers send results back as events. No other thread writes state.
+
+### Folders
+
+Each folder is one Blood package with one owner per wave.
+
+| Folder | Contents | May reach |
+| --- | --- | --- |
+| `core/` | Types, `update`, the command table | nothing |
+| `find/` | Matching, ranking, learned history | nothing |
+| `calc/` | Calculator, units, dates, currency | nothing. Rates arrive as data |
+| `mac/*` | Every AppKit, CoreText, Accessibility, and Carbon call, in one package per area: `base`, `panel`, `apps`, `clipboard`, `access`, `trash`, and later `menus`, `login`, `typing` | macOS |
+| `files/` | Index format, search, live updates, `blast-index` | files |
+| `procs/` | Processes, ports, totals | macOS process calls |
+| `clips/` | Clipboard store and format tools | files |
+| `windows/` | Positions and layouts as pure geometry | nothing |
+| `remove/` | What an app leaves behind | files, read only |
+| `extend/` | Quicklinks, scripts, shell, plugins, `blast-plugins` | processes, files, network by permission |
+| `texts/` | Snippets, emoji, notes | files |
+| `app/` | Screens, settings, startup, command line | all of the above |
+
+### Rules for every unit
+
+- Blood 0.0.19 only. No C, Objective-C, or Swift files.
+- Code may be adapted from Blood Type and Psychoscript, which are MIT. Copy their notices into `THIRD-PARTY.md`.
+- Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
+- Files that blast removes go to the Trash. blast never deletes a user's file.
+- A shell command runs only when the query starts with `>`, or from a command the user saved.
+- Clipboard items that an app marks as concealed or temporary are never stored.
+- Tests use a temporary home folder. No test reads the user's clipboard, files, or running apps.
+
+## Order
+
+```
+Wave 0   U1 -> U2
+Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12     (all need U1)
+Wave 2   U13 (U2 U3 U6) -> U14  U15  U16  U17  U18
+Wave 3   U19
+```
+
+Units in one wave edit different folders, so they can run at the same time. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
+
+Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished, because each changes how blast feels.
+
+## Wave 0: the base
+
+### U1 Workspace and core
+
+- [x] Needs: nothing
+- [x] Edits: `workspace.blood`, every `package.blood`, `core/`, `AGENTS.md`, `THIRD-PARTY.md`
+- [x] Builds: the types above, `update`, the command table, and every package that wave 1 fills
+- [x] Result: `blast help` lists every command from the table
+- [x] Unit: every kind has verbs, an old `turn` is dropped, Escape goes back one step from every phase, and command names are unique
+- [x] Live: run `blast help`. It exits 0 and names the same commands as the table
+- [x] Perf: time a clean check and build. Baseline: see `AGENTS.md`. A later unit that doubles either one must say why
+
+### U2 Window
+
+- [ ] Needs: U1
+- [ ] Edits: `mac/panel/`, `app/`
+- [ ] Builds: the panel, text box, event loop, hotkey, surfaces, light and dark themes, and Mixed layout, filled with the sample rows
+- [ ] Result: Option-Space opens blast, and typing changes the text
+- [ ] Unit: the surface pool never returns a surface that is in use, and layout numbers match at 1x and 2x
+- [ ] Live: `blast snap SCREEN out.png` matches the agreed mockup for all five screens, light and dark. Type `schema` straight after the hotkey, 50 times. All 300 letters arrive
+- [ ] Perf: `blast bench keys` and `blast bench show`. Baseline 3.7 ms p99 and 7 ms median. Fails over 4 ms or 10 ms
+
+## Wave 1: the parts, without screens
+
+### U3 Search
+
+- [ ] Needs: U1
+- [ ] Edits: `find/`
+- [ ] Builds: matching, ranking, and learned history
+- [ ] Result: `find/cases.txt` lists what is typed and what must come first
+- [ ] Unit: every case passes, including `readme`, `schema`, initials such as `vsc`, accents, and an alias. Picking a result for `c` makes it first for `c`
+- [ ] Live: run the cases against the real app list and real file names. At least 95% of the expected results are first
+- [ ] Perf: search 161,426 names. Baseline 2.4 ms p99. Fails over 2 ms
+
+### U4 Calculator
+
+- [ ] Needs: U1
+- [ ] Edits: `calc/`
+- [ ] Builds: Blood Type's calculator adapted to blast, plus daily currency rates given to it as data
+- [ ] Result: `15% of 340`, `120 usd to eur`, and `3 days from now` give answers
+- [ ] Unit: exact decimals, unit conversions, leap days, time zones, and rates older than one day shown with their date
+- [ ] Live: `blast calc "120 usd to eur"` matches the downloaded rate. With no network, it uses the saved rate and shows its date
+- [ ] Perf: time 1,000 queries, including ones that are not math. Fails over 0.2 ms p99
+
+### U5 Files
+
+- [ ] Needs: U1
+- [ ] Edits: `files/`
+- [ ] Builds: `blast-index`, the mapped index, search over it, and live updates
+- [ ] Result: a new file appears in results within 2 seconds
+- [ ] Unit: create, rename, move, and delete each update the index. A damaged index is rebuilt. Ignore files and `~/Library` are skipped
+- [ ] Live: compare the index with a fresh listing of a 50,000-file test tree after 1,000 random changes. They match exactly
+- [ ] Perf: index the home folder. Fails if the index is over 25 MB, listing takes over 5 seconds, or a query takes over 2 ms p99
+
+### U6 Apps and system commands
+
+- [ ] Needs: U1
+- [ ] Edits: `mac/apps/`
+- [ ] Builds: apps, settings pages, icons, opening things, system commands, keep awake, and the color picker
+- [ ] Result: `blast run system.keep-awake` keeps the Mac awake until it is turned off
+- [ ] Unit: apps with two copies, apps in subfolders, and names in the user's language
+- [ ] Live: the app list matches the app folders on this Mac. Keep awake shows in `pmset -g assertions` and goes away. Restart and shut down are only checked up to their confirmation
+- [ ] Perf: list all apps and settings pages. Fails over 150 ms cold, or if icons use over 4 MB
+
+### U7 Processes and ports
+
+- [ ] Needs: U1
+- [ ] Edits: `procs/`
+- [ ] Builds: processes grouped by app, listening ports, CPU and memory totals, quit, and force quit
+- [ ] Result: `:3000` finds the process that listens on port 3000
+- [ ] Unit: grouping, port matching, and a process ID that was reused is never signalled
+- [ ] Live: start a test server, find it by port, and quit it. A second one that ignores quit is force quit. Memory is within 5% of `ps`
+- [ ] Perf: refresh the full list. Fails over 20 ms, or if anything refreshes while the screen is closed
+
+### U8 Clipboard
+
+- [ ] Needs: U1
+- [ ] Edits: `clips/`, `mac/clipboard/`
+- [ ] Builds: the watcher, the store, pinning, paste, and format tools for JSON, case, Base64, URLs, and UUIDs
+- [ ] Result: copied text, images, and files can be found again after a restart
+- [ ] Unit: concealed items are skipped, duplicates move to the top, old items expire, and each format tool round-trips
+- [ ] Live: on a private test clipboard, copy 100 mixed items, restart, and find all 100
+- [ ] Perf: watch for 10 minutes. Fails over 0.02% CPU. Search 10,000 items. Fails over 1 ms p99
+
+### U9 Windows
+
+- [ ] Needs: U1
+- [ ] Edits: `windows/`, `mac/access/`
+- [ ] Builds: every position as a table row (halves, quarters, thirds, fourths, sizes, center, maximize, next display, and restore), saved layouts, and the window list
+- [ ] Result: halves, maximize, and center have hotkeys. The rest are in search
+- [ ] Unit: every position on one and two displays, with gaps, and with a window that refuses its size
+- [ ] Live: move a test window through every position. Its frame is within 2 points of the target
+- [ ] Perf: time each move. Fails if blast's own work is over 5 ms
+
+### U10 Uninstall
+
+- [ ] Needs: U1
+- [ ] Edits: `remove/`, `mac/trash/`
+- [ ] Builds: finding what an app leaves behind, adapted from Blood Type, with sizes and reasons
+- [ ] Result: certain files start ticked, and uncertain ones do not
+- [ ] Unit: an app whose ID begins with another app's ID, a second copy of an app, a company-wide ID, and system apps
+- [ ] Live: install a made-up app with 12 files in a temporary home. All 12 are found, nothing else is, and all return from the Trash
+- [ ] Perf: scan for one app. Fails if the list takes over 200 ms. Sizes may arrive later
+
+### U11 Scripts and plugins
+
+- [ ] Needs: U1
+- [ ] Edits: `extend/`
+- [ ] Builds: quicklinks, shell commands, scripts in Raycast's open script command format, and `blast-plugins`
+- [ ] Result: a script in the scripts folder appears as a command with no restart
+- [ ] Unit: arguments are passed without a shell, a plugin without a permission is refused, and an endless loop is stopped
+- [ ] Live: run 10 of Raycast's public scripts and one plugin that shows a list. Kill `blast-plugins` during a call, and blast stays usable
+- [ ] Perf: open a plugin's list. Fails over 50 ms cold or 5 ms warm, or if `blast-plugins` is alive after 90 idle seconds
+
+### U12 Snippets, emoji, and notes
+
+- [ ] Needs: U1
+- [ ] Edits: `texts/`
+- [ ] Builds: snippets with placeholders, emoji and symbols with recents, and notes as Markdown files in a folder the user owns
+- [ ] Result: `note buy milk` adds a line to a file that any editor can open
+- [ ] Unit: placeholders, emoji skin tones, and a note changed by another program is never overwritten
+- [ ] Live: edit one note from blast and from a second program. Both changes survive
+- [ ] Perf: search every emoji. Fails over 0.5 ms p99
+
+## Wave 2: screens and behavior
+
+### U13 Main search
+
+- [ ] Needs: U2, U3, U6
+- [ ] Edits: `app/search.blood`, `app/menu.blood`, `app/context.blood`
+- [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
+- [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
+- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility
+- [ ] Live: run the U3 cases by typing them in the real window
+- [ ] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
+
+### U14 Tool screens
+
+- [ ] Needs: U13, U5, U7, U8, U10
+- [ ] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
+- [ ] Builds: the four tool screens with previews
+- [ ] Result: each screen matches the agreed mockup
+- [ ] Unit: arrow keys, ticks, filters, and empty and error states on each screen
+- [ ] Live: finish one whole task on each screen using only the keyboard, with test data
+- [ ] Perf: open each screen. Fails if the first rows take over 8 ms
+
+### U15 Text and menu screens
+
+- [ ] Needs: U13, U9, U12
+- [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`, `mac/menus/`
+- [ ] Builds: emoji, snippet, and note screens, and search over the front app's menus
+- [ ] Result: `export` finds and presses the front app's export item
+- [ ] Unit: a menu item that has gone is reported and nothing else is pressed
+- [ ] Live: press an item in a test app from its menu search
+- [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read
+
+### U16 Settings
+
+- [ ] Needs: U13
+- [ ] Edits: `app/settings.blood`, `app/config.blood`, `mac/login/`
+- [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions, and opening at login
+- [ ] Result: an edit in the window appears in the file, and the reverse
+- [ ] Unit: a broken settings file keeps the last good settings and says which line is wrong
+- [ ] Live: change every setting in the window, restart, and compare
+- [ ] Perf: hidden memory after the settings window closes. Fails if it stays over 2 MB above the figure before it opened
+
+### U17 Command line
+
+- [ ] Needs: U13
+- [ ] Edits: `app/cli.blood`, `app/socket.blood`
+- [ ] Builds: every command from the table over a socket that only the user can open, with `--json`
+- [ ] Result: scripts and agents can drive blast
+- [ ] Unit: every command in the table has a command line form, and secrets never appear in output
+- [ ] Live: search, run, and read back state from a shell
+- [ ] Perf: `blast search slack`. Fails over 15 ms, start to finish
+
+### U18 Text expansion
+
+- [ ] Needs: U12, U16
+- [ ] Edits: `mac/typing/`, `app/expand.blood`
+- [ ] Builds: snippet keywords that expand in any app. It is off until the user turns it on
+- [ ] Result: typing `;sig` in a test app writes the signature
+- [ ] Unit: typed text is kept only as long as the longest keyword and is never saved
+- [ ] Live: expand in a test text field. Nothing is read in a password field
+- [ ] Perf: time added to each key press in other apps. Fails over 0.1 ms p99
+
+## Wave 3: the whole program
+
+### U19 Proof and install
+
+- [ ] Needs: everything
+- [ ] Edits: `scripts/`, `README.md`
+- [ ] Builds: a signed `Blast.app` and the final measurements
+- [ ] Result: Erik can quit Tinycast
+- [ ] Unit: the full test suite passes from a clean checkout
+- [ ] Live: the ranking cases, one task per screen, and a restart of the Mac
+- [ ] Perf: all four limits, with every feature on, five runs each. Compare with Tinycast on the same Mac on the same day
+
+## Needs Erik
+
+1. Approve a signing certificate in the keychain. Without one, macOS can forget blast's permissions after each build.
+2. Grant Accessibility for window moves, pasting, menus, and reading the selected text. Grant Full Disk Access for all files and leftovers.
+3. Pick the hotkey. The plan uses Option-Space.
+
+## Not proven yet
+
+- The time from pressing the hotkey to macOS telling blast. No test has measured it.
+- The cost of background blur. The test panel sat off the desktop, so macOS did not draw it.
+- Finding the current folder in every terminal and editor. If an app does not report one, blast ranks as if it had no folder.
+- VoiceOver. blast draws its own rows, so U2 must also describe them to macOS.
+- Memory with everything on. The 40 MB limit is a goal.

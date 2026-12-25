@@ -1,0 +1,40 @@
+# blast
+
+A launcher for macOS, written in Blood. [`docs/plan.md`](docs/plan.md) has the goal, the limits, the design, and the units of work. Read it before you change anything.
+
+## Work here
+
+- Read the Blood skill first: `~/.claude/skills/blood/SKILL.md`, then `references/language.md` and `references/traps.md` beside it. `blood guide ffi` covers calls into macOS.
+- The compiler is 0.0.19: `export PATH="$HOME/.blood/bin:$PATH"`.
+- While you work, run `blood test PACKAGE_FOLDER`. At the end, run `blood check`, `blood lint`, `blood test`, and `blood build blast.main -o build/blast`.
+- Tests sit beside the code as `*_tests.blood`. Test what a user of the code can observe.
+- Baseline on an Apple M6: the whole check, test, and build each take under 2 seconds. If you double one of them, say why.
+
+## Keep to your unit
+
+- Edit only the folders your unit lists. Never edit `workspace.blood`, `core/`, `docs/plan.md`, or `package.lock`. If you need a change there, report it.
+- Need another package? Add it to your own `package.blood`. Blood's own packages use `source: .Blood`.
+- Each file starts with a `///` doc that says what it is for. Comment only what the code cannot say.
+
+## Never disturb the person at this Mac
+
+They are using it while you work.
+
+- Never take keyboard focus, show a window on their desktop, press keys, or move their windows. Test windows sit at -20000, -20000 and refuse focus.
+- Never read or write their clipboard, their notes, or their running apps' contents. Use a private pasteboard, a temporary home folder, and processes you started.
+- Never quit, signal, or uninstall anything you did not create for the test.
+- Never change a system setting. Check Restart, Shut Down, Log Out, Sleep, Lock, and Empty Trash up to the call, and do not make it.
+- If a check needs a permission or a real press, leave its box unchecked and say what the person must do.
+
+## Rules for the code
+
+- Blood only. No C, Objective-C, or Swift in the repository.
+- You may adapt MIT code from Blood Type and Psychoscript. Add the notice to `THIRD-PARTY.md`.
+- Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause). Do not open their source.
+- blast moves files to the Trash and never deletes a file that belongs to the user.
+- `blast.core.update` performs nothing. Anything that waits happens on a worker, and its result comes back as an event.
+- A null that C returns into a plain `Ref` stops the program. Use `Option<Ref>` for anything that may be null.
+
+## Measure honestly
+
+Give the number of runs, the median, the 99th percentile, and what limits the result. Check that the work really happened: the sandbox hides the display, the clipboard, other processes, and app icons, and a blocked call can look like a fast one.

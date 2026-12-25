@@ -1,0 +1,116 @@
+namespace blast.core
+
+priv fn row(kind: Kind, id: str) -> Row { Row { kind, key: key_of(kind, id), title: id.clone() } }
+
+/// A window showing `rows` for "s" on `screen`.
+priv fn shown(screen: Screen, move rows: Vec<Row>) -> State {
+    let s = State {}
+    let _ = update(mut s, .Go { screen })
+    let _ = update(mut s, .Typed { text: "s" })
+    let turn = s.turn
+    let _ = update(mut s, .Landed { turn, rows: move rows })
+    s
+}
+
+priv fn screen_of(s: State) -> Option<Screen> { if s.phase is .Shown { screen, .. } { .Some(screen) } else { .None } }
+priv fn picked(s: State) -> u64 { if s.phase is .Shown { picked: at, .. } { at } else { 99 } }
+
+test "every kind can be acted on, and has its own name" {
+    let seen: Set<str> = []
+    for k in KINDS {
+        assert verbs(k).len() > 0
+        assert seen.insert(k.name())
+    }
+}
+
+test "every command has its own id and a title" {
+    let seen: Set<str> = []
+    for c in commands() {
+        assert seen.insert(c.id.clone())
+        assert c.title.len() > 0
+    }
+    assert command("window.left-half") is .Some(_)
+    assert command("window.sideways") is .None
+}
+
+test "anything that ends work or empties the Trash asks first" {
+    for id in ["system.restart", "system.shut-down", "system.log-out", "system.empty-trash", "system.quit-all"] {
+        assert command(id) is .Some(c) && c.asks
+    }
+}
+
+test "a hit stays small" { assert std.mem.size_of<Hit>() <= 12 }
+
+test "the hotkey shows an empty search, and hides it again" {
+    let s = State {}
+    assert update(mut s, .Hotkey) == [Effect.Show, Effect.Load { screen: .Search, query: "", turn: 1 }]
+    assert update(mut s, .Hotkey) == [Effect.Hide]
+    assert s.phase == Phase.Hidden
+}
+
+test "an answer to an older query is dropped" {
+    let s = shown(.Search, [row(.App, "one")])
+    let old = s.turn
+    let _ = update(mut s, .Typed { text: "sl" })
+    let _ = update(mut s, .Landed { turn: old, rows: [row(.App, "late"), row(.App, "later")] })
+    assert s.rows.len() == 1
+    assert s.rows[0].title == "one"
+}
+
+test "an answer after hiding brings nothing back" {
+    let s = shown(.Search, [])
+    let old = s.turn
+    let _ = update(mut s, .Hotkey)
+    let _ = update(mut s, .Landed { turn: old, rows: [row(.App, "late")] })
+    assert s.rows.is_empty()
+    assert s.phase == Phase.Hidden
+}
+
+test "the pick stops at both ends" {
+    let s = shown(.Search, [row(.App, "one"), row(.App, "two")])
+    let _ = update(mut s, .Move { by: -1 })
+    assert picked(s) == 0
+    let _ = update(mut s, .Move { by: 5 })
+    assert picked(s) == 1
+}
+
+test "Return does the first action and remembers the pick" {
+    let s = shown(.Search, [row(.App, "one")])
+    assert update(mut s, .Return) == [Effect.Learn { query: "s", key: "app:one" }, Effect.Do { verb: .Open, key: "app:one" }]
+}
+
+test "the menu does the action it points at" {
+    let s = shown(.Search, [row(.App, "one")])
+    let _ = update(mut s, .Menu)
+    let _ = update(mut s, .Move { by: 1 })
+    assert update(mut s, .Return)[1] == Effect.Do { verb: .Reveal, key: "app:one" }
+}
+
+test "nothing happens on an empty list" {
+    let s = shown(.Search, [])
+    let _ = update(mut s, .Menu)
+    assert update(mut s, .Return).is_empty()
+    let _ = update(mut s, .Move { by: 1 })
+    assert picked(s) == 0
+}
+
+test "Escape goes back one step at a time" {
+    let s = shown(.Files, [row(.File, "one")])
+    let _ = update(mut s, .Menu)
+    assert update(mut s, .Escape).is_empty()
+    assert s.phase is .Shown { query, menu: .None, .. } && query == "s"
+    let _ = update(mut s, .Escape)
+    assert s.phase is .Shown { query, .. } && query == ""
+    let _ = update(mut s, .Escape)
+    assert screen_of(s) == .Some(Screen.Search)
+    assert update(mut s, .Escape) == [Effect.Hide]
+}
+
+test "Escape always ends hidden, from every screen" {
+    for screen in [Screen.Search, Screen.Files, Screen.Clipboard, Screen.Processes, Screen.Uninstall, Screen.Menus, Screen.Emoji, Screen.Snippets, Screen.Notes] {
+        let s = shown(screen, [row(.App, "one")])
+        let _ = update(mut s, .Menu)
+        for _ in 0..4u64 { let _ = update(mut s, .Escape) }
+        assert s.phase == Phase.Hidden
+    }
+}
