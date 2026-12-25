@@ -1,4 +1,330 @@
+/// Other apps' windows: listing them, moving them, and doing the `window.*` commands.
+///
+/// Nothing here asks for the Accessibility permission. Without it every call fails `.NotAllowed` before it
+/// touches a window. The order in which a window is moved is adapted from Blood Type (MIT, see
+/// `THIRD-PARTY.md`).
 namespace blast.mac.access
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U9"
+/// For one answer, and for one whole command.
+priv const ANSWER_NS: u64 = 500_000_000
+priv const COMMAND_NS: u64 = 1_500_000_000
+/// The same for the window list, where one app that hangs should not hold up the others for long.
+priv const LIST_ANSWER_NS: u64 = 200_000_000
+priv const LIST_NS: u64 = 1_000_000_000
+/// How often a window that has not arrived is looked at again, and for how long.
+priv const LOOK_NS: i64 = 15_000_000
+priv const LATE_NS: u64 = 150_000_000
+
+/// Until when a call may go on, and how long one answer may take.
+@derive(Copy) struct Limit { until: u64, each: u64 }
+
+priv fn limit(whole: u64, each: u64) -> Limit needs { std.sys.Clock } { Limit { until: std.sys.Clock.now() + whole, each } }
+
+/// How long the next answer may take. Fails once the time is up.
+fn Limit.wait(l: Limit) -> u64 needs { std.sys.Clock } fails { Refused } {
+    let now = std.sys.Clock.now()
+    if now >= l.until { fail .Silent }
+    std.num.min(l.each, l.until - now)
+}
+
+priv struct Facts {
+    role: str = ""
+    subrole: str = ""
+    title: str = ""
+    frame: Option<blast.windows.Rect> = .None
+    minimized: bool = false
+    full_screen: bool = false
+}
+
+priv const FACTS: [str; 7] = ["AXRole", "AXSubrole", "AXTitle", "AXPosition", "AXSize", "AXMinimized", "AXFullScreen"]
+
+priv fn facts_of(w: Element, l: Limit) -> Facts needs { Access, std.sys.Clock } fails { Refused } {
+    let v = Access.read(w, FACTS, l.wait()?)?
+    Facts { role: text_in(v, 0), subrole: text_in(v, 1), title: text_in(v, 2), frame: rect_in(v, 3), minimized: flag_in(v, 5), full_screen: flag_in(v, 6) }
+}
+
+fn text_in(v: [Value], i: u64) -> str { if i < v.len() && v[i] is .Text(t) { t.clone() } else { "" } }
+priv fn flag_in(v: [Value], i: u64) -> bool { i < v.len() && v[i] is .Flag(true) }
+fn element_in(v: [Value], i: u64) -> Option<Element> { if i < v.len() && v[i] is .One(e) { .Some(e) } else { .None } }
+priv fn elements_in(v: [Value], i: u64) -> Vec<Element> { if i < v.len() && v[i] is .Many(list) { list.clone() } else { [] } }
+
+/// A position at `i` and a size after it.
+priv fn rect_in(v: [Value], i: u64) -> Option<blast.windows.Rect> {
+    if i + 1 >= v.len() { return .None }
+    let .Point { x, y } = v[i] else { return .None }
+    let .Size { w, h } = v[i + 1] else { return .None }
+    .Some(blast.windows.Rect { x, y, w, h })
+}
+
+priv fn frame_of(w: Element, l: Limit) -> blast.windows.Rect needs { Access, std.sys.Clock } fails { Refused } {
+    match rect_in(Access.read(w, ["AXPosition", "AXSize"], l.wait()?)?, 0) { .Some(r) => r, .None => fail .Gone }
+}
+
+/// A window that can be worked with, not a sheet or a popover.
+priv fn Facts.is_window(f: Facts) -> bool { f.role == "AXWindow" && f.frame is .Some(_) }
+
+priv fn need_permission() needs { Access } fails { Refused } { if !Access.allowed() { fail .NotAllowed } }
+
+priv fn app_element(pid: i32) -> Element needs { Access } fails { Refused } {
+    match Access.app(pid) { .Some(e) => e, .None => fail .Gone }
+}
+
+/// What to ask an app for `candidates`.
+priv const FRONT: [str; 3] = ["AXFocusedWindow", "AXMainWindow", "AXWindows"]
+
+/// The app's windows with the one that is in front first: its focused one, else its main one, else the first
+/// of its list. `v` holds the answers to `FRONT`.
+fn candidates(v: [Value]) -> Vec<Element> {
+    let out: Vec<Element> = []
+    if element_in(v, 0) is .Some(w) { out.push(w) }
+    if element_in(v, 1) is .Some(w) { out.push(w) }
+    out.append_copy(elements_in(v, 2))
+    out
+}
+
+/// The window that a command acts on.
+priv fn front_of(app: Element, l: Limit) -> (Element, Facts) needs { Access, std.sys.Clock } fails { Refused } {
+    for w in move candidates(Access.read(app, FRONT, l.wait()?)?) {
+        let f = try { facts_of(w, l)? } catch { Refused.Gone => continue, _ => ? }
+        if f.is_window() && !f.minimized { return (w, f) }
+    }
+    fail .NoWindow
+}
+
+priv fn find(id: blast.windows.WindowId, l: Limit) -> Element needs { Access, std.sys.Clock } fails { Refused } {
+    for w in elements_in(Access.read(app_element(id.pid)?, ["AXWindows"], l.wait()?)?, 0) {
+        if id.number != 0 && Access.number(w, l.wait()?) == id.number { return w }
+    }
+    fail .Gone
+}
+
+priv fn window_of(app: App, number: u32, f: Facts, frame: blast.windows.Rect) -> blast.windows.Window {
+    blast.windows.Window {
+        id: blast.windows.WindowId { pid: app.pid, number }
+        app: app.id.clone(), app_name: app.name.clone(), title: f.title.clone()
+        frame, minimized: f.minimized, full_screen: f.full_screen
+    }
+}
+
+pub struct Listed {
+    pub windows: Vec<blast.windows.Window>
+    /// Apps that did not answer before the time was up, by name. Their windows are not in the list.
+    pub silent: Vec<str>
+}
+
+/// Every app's windows, each app's from front to back. macOS gives only the windows of the Space that
+/// shows, and the minimized ones.
+pub fn windows() -> Listed needs { Access, std.sys.Clock } fails { Refused } {
+    need_permission()?
+    let pool = Access.open()
+    defer Access.close(pool)
+    let l = limit(LIST_NS, LIST_ANSWER_NS)
+    let out = Listed { windows: [], silent: [] }
+    for app in Access.apps() {
+        match (try list_app(app, l, mut out.windows)) {
+            .Err(.NotAllowed) => { fail .NotAllowed }
+            .Err(.Silent) => out.silent.push(app.name.clone())
+            // Any other failure means that it quit while the list was read.
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn list_app(app: App, l: Limit, mut out: Vec<blast.windows.Window>) needs { Access, std.sys.Clock } fails { Refused } {
+    let found: Vec<blast.windows.Window> = []
+    for w in elements_in(Access.read(app_element(app.pid)?, ["AXWindows"], l.wait()?)?, 0) {
+        let f = try { facts_of(w, l)? } catch { Refused.Gone => continue, _ => ? }
+        let .Some(frame) = f.frame else { continue }
+        // Apps keep helper windows that nobody sees: no title, and no ordinary kind.
+        if !f.is_window() || (f.title == "" && f.subrole != "AXStandardWindow") { continue }
+        found.push(window_of(app, Access.number(w, l.wait()?), f, frame))
+    }
+    out.append_move(move found)
+}
+
+/// The front app's front window.
+pub fn front_window() -> blast.windows.Window needs { Access, std.sys.Clock } fails { Refused } {
+    need_permission()?
+    let pool = Access.open()
+    defer Access.close(pool)
+    let l = limit(COMMAND_NS, ANSWER_NS)
+    let .Some(app) = Access.front() else { fail .NoWindow }
+    let (w, f) = front_of(app_element(app.pid)?, l)?
+    let .Some(frame) = f.frame else { fail .NoWindow }
+    window_of(app, Access.number(w, l.wait()?), f, frame)
+}
+
+/// Shows a window, and brings it and its app to the front.
+pub fn focus(id: blast.windows.WindowId) needs { Access, std.sys.Clock } fails { Refused } {
+    need_permission()?
+    let pool = Access.open()
+    defer Access.close(pool)
+    let l = limit(COMMAND_NS, ANSWER_NS)
+    let w = find(id, l)?
+    if facts_of(w, l)?.minimized { Access.write(w, "AXMinimized", .Flag(false), l.wait()?)? }
+    // First the window, so the app does not come forward with another one.
+    attempt_write(w, "AXMain", .Flag(true), l)?
+    Access.act(w, "AXRaise", l.wait()?)?
+    let app = app_element(id.pid)?
+    let came = try { Access.write(app, "AXFrontmost", .Flag(true), l.wait()?)?; true } catch { Refused.Unwilling => false, _ => ? }
+    if !came && !Access.activate(id.pid) { fail .Unwilling }
+}
+
+/// Does the `window.*` command `id` to a window, or to the front one, and answers where it ended. Do one at
+/// a time: each needs what the last one left in `memory`.
+pub fn run(id: str, on: Option<blast.windows.WindowId>, displays: [blast.windows.Display], gap: f64, mut memory: blast.windows.Memory) -> blast.windows.Rect
+    needs { Access, std.sys.Clock } fails { Refused } {
+    let .Some(how) = blast.windows.position(id) else { fail .Unknown }
+    need_permission()?
+    let pool = Access.open()
+    defer Access.close(pool)
+    let l = limit(COMMAND_NS, ANSWER_NS)
+    let (pid, w, f) = match on {
+        .Some(window) => { let w = find(window, l)?; (window.pid, w, facts_of(w, l)?) }
+        .None => {
+            let .Some(app) = Access.front() else { fail .NoWindow }
+            let (w, f) = front_of(app_element(app.pid)?, l)?
+            (app.pid, w, f)
+        }
+    }
+    let .Some(now) = f.frame else { fail .NoWindow }
+    let window = blast.windows.WindowId { pid, number: Access.number(w, l.wait()?) }
+    match blast.windows.plan(how, window, now, displays, gap, memory) {
+        .Stay(.OneDisplay) => fail .OneDisplay
+        .Stay(.NoDisplay) => fail .NoDisplay
+        .Stay(.NeverMoved) => fail .NeverMoved
+        .FullScreen => { switch_full_screen(w, !f.full_screen, l)?; now }
+        .Minimize => { Access.write(w, "AXMinimized", .Flag(true), l.wait()?)?; now }
+        .Put { to, tiled } => {
+            // Before the move: an app can take it, hang, and never say so, and Restore must still undo it.
+            memory.keep(window, now, now, .None)
+            let landed = place(pid, w, f, now, to, l)?
+            memory.keep(window, now, landed, tiled)
+            landed
+        }
+        .Back { to } => {
+            let landed = place(pid, w, f, now, to, l)?
+            memory.forget(window)
+            landed
+        }
+    }
+}
+
+priv fn switch_full_screen(w: Element, on: bool, l: Limit) needs { Access, std.sys.Clock } fails { Refused } {
+    let asked = try { Access.write(w, "AXFullScreen", .Flag(on), l.wait()?)?; true } catch { Refused.Unwilling => false, _ => ? }
+    if asked { return }
+    // Apple does not document that attribute. The green button is what is left.
+    let .Some(button) = element_in(Access.read(w, ["AXFullScreenButton"], l.wait()?)?, 0) else { fail .Unwilling }
+    Access.act(button, "AXPress", l.wait()?)?
+}
+
+pub struct Applied {
+    pub moved: u64
+    pub missing: Vec<blast.windows.Missing>
+    /// Windows that did not go to their place: the app's name, and why.
+    pub refused: Vec<(str, Refused)>
+}
+
+/// The windows as they are now, as a layout to save.
+pub fn save_layout(name: str, displays: [blast.windows.Display], gap: f64) -> blast.windows.Layout needs { Access, std.sys.Clock } fails { Refused } {
+    blast.windows.capture(name, windows()?.windows, displays, gap)
+}
+
+/// Puts every window of `layout` in its place. One that will not go does not stop the others.
+pub fn apply_layout(layout: blast.windows.Layout, displays: [blast.windows.Display], gap: f64, mut memory: blast.windows.Memory) -> Applied
+    needs { Access, std.sys.Clock } fails { Refused } {
+    if displays.len() == 0 { fail .NoDisplay }
+    let now = windows()?
+    let plan = blast.windows.arrange(layout, now.windows, displays, gap)
+    let out = Applied { moved: 0, missing: plan.missing.clone(), refused: [] }
+    for m in plan.moves {
+        try {
+            let landed = move_window(m)?
+            memory.keep(m.window, m.from, landed, m.tiled)
+            out.moved += 1
+        } catch {
+            Refused.NotAllowed => fail .NotAllowed
+            why => for w in now.windows { if w.id == m.window { out.refused.push((w.app_name.clone(), why)) } }
+        }
+    }
+    out
+}
+
+priv fn move_window(m: blast.windows.Move) -> blast.windows.Rect needs { Access, std.sys.Clock } fails { Refused } {
+    let pool = Access.open()
+    defer Access.close(pool)
+    let l = limit(COMMAND_NS, ANSWER_NS)
+    let w = find(m.window, l)?
+    let f = facts_of(w, l)?
+    place(m.window.pid, w, f, f.frame ?? m.from, m.to, l)?
+}
+
+/// Moves `w`, which is at `now`, and answers where it ended.
+priv fn place(pid: i32, w: Element, f: Facts, now: blast.windows.Rect, to: blast.windows.Placement, l: Limit) -> blast.windows.Rect
+    needs { Access, std.sys.Clock } fails { Refused } {
+    if f.full_screen { fail .FullScreen }
+    if f.minimized { Access.write(w, "AXMinimized", .Flag(false), l.wait()?)? }
+    if now == to.frame { return now }
+    // Asked before anything is written, so a window that cannot move is left as it was.
+    if !Access.can_write(w, "AXPosition", l.wait()?)? { fail .Unwilling }
+    let sizes = Access.can_write(w, "AXSize", l.wait()?)?
+    let app = app_element(pid)?
+    // With this on, some apps animate every move. VoiceOver needs it, and then it stays.
+    let animates = flag_in(Access.read(app, ["AXEnhancedUserInterface"], l.wait()?)?, 0) && !Access.voice_over()
+    if animates { attempt_write(app, "AXEnhancedUserInterface", .Flag(false), l)? }
+    // An app that quit or hangs by now has no use for it.
+    defer { if animates { let _ = (try Access.write(app, "AXEnhancedUserInterface", .Flag(true), ANSWER_NS)).is_ok() } }
+    write_frame(w, now, to, sizes, l)?
+}
+
+/// Size, position, size. The first makes the window small enough for apps that keep it on its display as it
+/// moves. The last is for sizes that only the new place allows: a display smaller than the size cuts it, and
+/// AppKit does not shrink a window that is off the top or the left of every display. Then the window is read
+/// back, since only that says what the app did, and moved at most once more: a second correction would fight
+/// an app that fights back.
+priv fn write_frame(w: Element, now: blast.windows.Rect, to: blast.windows.Placement, sizes: bool, l: Limit) -> blast.windows.Rect
+    needs { Access, std.sys.Clock } fails { Refused } {
+    let want = if sizes { to.frame } else { to.seat(now.w, now.h) }
+    if sizes { attempt_write(w, "AXSize", .Size { w: want.w, h: want.h }, l)? }
+    attempt_write(w, "AXPosition", .Point { x: want.x, y: want.y }, l)?
+    if sizes { attempt_write(w, "AXSize", .Size { w: want.w, h: want.h }, l)? }
+    let landed = settled(w, now, want, l)?
+    let seat = to.seat(landed.w, landed.h)
+    if !landed.near(want) && !landed.near(seat) {
+        attempt_write(w, "AXPosition", .Point { x: seat.x, y: seat.y }, l)?
+        landed = settled(w, landed, seat, l)?
+        seat = to.seat(landed.w, landed.h)
+    }
+    if landed.near(want) || landed.near(seat) { return landed }
+    if landed.x == now.x && landed.y == now.y {
+        // It took a size and no position. Undone, so nothing seems to have happened.
+        if sizes { attempt_write(w, "AXSize", .Size { w: now.w, h: now.h }, l)? }
+        fail .Unwilling
+    }
+    landed
+}
+
+/// Writes, and leaves it to the next look whether the app did it: apps report failure for a size they took,
+/// and success for one they did not.
+priv fn attempt_write(e: Element, name: str, value: Value, l: Limit) needs { Access, std.sys.Clock } fails { Refused } {
+    let wait = l.wait()?
+    match (try Access.write(e, name, value, wait)) {
+        .Ok(_) | .Err(.Unwilling) => {}
+        .Err(why) => { fail why }
+    }
+}
+
+/// The frame of `w` once it is at `want` or has stopped changing. Some apps answer first and move after. One
+/// that is still at `from` may yet start, so it gets the longest.
+priv fn settled(w: Element, from: blast.windows.Rect, want: blast.windows.Rect, l: Limit) -> blast.windows.Rect needs { Access, std.sys.Clock } fails { Refused } {
+    let began = std.sys.Clock.now()
+    let seen = frame_of(w, l)?
+    while !seen.near(want) && std.sys.Clock.now() - began < LATE_NS {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS })
+        let again = frame_of(w, l)?
+        if again == seen && !(seen == from) { return seen }
+        seen = again
+    }
+    seen
+}

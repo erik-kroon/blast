@@ -1,0 +1,184 @@
+/// The front app, its folder and the selection, and the 50 ms they may take.
+namespace blast.mac.access
+
+/// An editor whose front window shows `document`, with `selected` selected.
+fn showing(document: str, selected: str) -> FakeApp {
+    FakeApp { windows: [FakeWindow { number: 11, frame: START, document: document.clone() }], selected: selected.clone(), ..editor() }
+}
+
+fn made() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work/blast/my docs")?
+    std.sys.Fs.make_dir_all("/work/App.xcodeproj")?
+    std.sys.write_text("/work/blast/readme.md", "x")?
+    std.sys.write_text("/work/blast/my docs/ä b.txt", "x")?
+}
+
+fn process(pid: i32, parent: i32, tty: u32, front: bool, name: str) -> Process {
+    Process { pid, parent, group: pid, tty, front_group: if front { pid } else { 0 }, name: name.clone() }
+}
+
+/// A terminal, pid 1, with a tab at `/work/blast` that runs an editor, and an idle one at `/work`.
+fn tabs() -> Vec<Process> {
+    [
+        process(1, 0, NO_TTY, false, "Terminal")
+        process(100, 1, 5, false, "login"), process(101, 100, 5, false, "zsh"), process(102, 101, 5, true, "vim")
+        process(200, 1, 6, false, "login"), process(201, 200, 6, true, "zsh")
+        // Another app's terminal, and a shell of nobody's.
+        process(9, 0, NO_TTY, false, "Other"), process(300, 9, 7, true, "bash"), process(400, 0, 8, true, "fish")
+    ]
+}
+fn terminal(mut w: World) {
+    w.processes = tabs()
+    w.folders = [(101, "/work/blast"), (102, "/elsewhere"), (201, "/work"), (300, "/other"), (400, "/nobody")]
+    w.typed = [(5, 900), (6, 100), (7, 5000), (8, 6000)]
+}
+
+test "the app, the document's folder and the selection are read" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([showing("file:///work/blast/readme.md", "hello there")])) } {
+        made()?
+        let seen = context()
+        assert seen.context == blast.core.Context { app: "Editor", folder: .Some("/work/blast"), selection: .Some("hello there") }
+        assert (seen.pid, seen.trouble) == (.Some(1), .None)
+        assert Desk.pools() == 0
+        // An app that does not say which window is focused still has a first one.
+        Desk.change { w => w.apps[0].tells_focus = false }
+        assert context().context.folder == .Some("/work/blast")
+        // Reading changes nothing in the app.
+        assert Desk.done().len() == 0
+    }
+}
+
+test "a document gives its folder, however the app writes it" {
+    provide { std.sys.MemFs } {
+        made()?
+        let cases: Vec<(str, Option<str>)> = [
+            ("file:///work/blast/my%20docs/%C3%A4%20b.txt", .Some("/work/blast/my docs"))
+            ("file:///work/blast/", .Some("/work/blast"))
+            ("file:///work/blast", .Some("/work/blast"))
+            ("/work/blast/readme.md", .Some("/work/blast"))
+            ("file://eriks-mac.local/work/blast/", .Some("/work/blast"))
+            ("file:///", .Some("/"))
+            ("file:///work/App.xcodeproj/", .Some("/work"))
+            // Not saved yet, in a folder that is there.
+            ("file:///work/blast/new.txt", .Some("/work/blast"))
+            // A remote shell reports its own machine's folder.
+            ("file://server/home/erik/src/", .None)
+            ("https://example.com/work/blast/", .None)
+            ("", .None), ("Untitled", .None), ("file://", .None), ("file:///work/%zz", .None)
+            // The disk is not asked about another volume.
+            ("file:///Volumes/Share/plan/", .Some("/Volumes/Share/plan")), ("file:///Volumes/Share/plan/a.txt", .Some("/Volumes/Share/plan"))
+        ]
+        for (document, folder) in cases { assert (document.clone(), folder_of(document)) == (document.clone(), folder.clone()) }
+    }
+}
+
+test "a terminal's folder is that of the shell typed in last, even while it runs a program" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        Desk.change { w => terminal(mut w) }
+        assert context().context.folder == .Some("/work/blast")
+        Desk.change { w => w.typed = [(5, 900), (6, 901)] }
+        assert context().context.folder == .Some("/work")
+        // A window that names its folder is believed over the shells.
+        Desk.change { w => w.apps[0].windows[0].document = "file:///Volumes/x/" }
+        assert context().context.folder == .Some("/Volumes/x")
+    }
+}
+
+test "shells that outlived their parent still belong to the app macOS holds responsible" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        Desk.change { w =>
+            terminal(mut w)
+            // A pane of a session server that launchd took over.
+            w.processes.push(process(500, 1, 5, true, "tmux"))
+            w.processes.push(process(600, 499, 9, true, "zsh"))
+            w.folders.push((600, "/work/pane"))
+            w.typed.push((9, 950))
+            w.held_by = [(600, 1)]
+        }
+        assert context().context.folder == .Some("/work/pane")
+    }
+}
+
+test "an app without shells or a document has no folder" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        Desk.change { w => w.processes = [process(9, 0, NO_TTY, false, "Other"), process(300, 9, 7, true, "bash")]; w.folders = [(300, "/other")] }
+        let seen = context()
+        assert (seen.context.folder.is_none(), seen.trouble) == (true, .None)
+    }
+}
+
+test "a circle or a gap among the processes ends the search" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        Desk.change { w => w.processes = [process(20, 21, 5, true, "vim"), process(21, 20, 5, false, "less"), process(30, 31, 6, true, "zsh")] }
+        assert context().context.folder.is_none()
+    }
+}
+
+test "a password field and an empty or endless selection are left out" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        let long = ""
+        for _ in 0..MOST_SELECTED / 10 + 1 { long.push("0123456789") }
+        for app in [
+            FakeApp { subrole: "AXSecureTextField", selected: "hunter2", ..editor() }, FakeApp { role: "AXSecureTextField", selected: "hunter2", ..editor() }
+            FakeApp { selected: "", ..editor() }, FakeApp { selected: " \n\t", ..editor() }, FakeApp { selected: long.clone(), ..editor() }
+        ] {
+            Desk.change { w => w.apps = [app.clone()] }
+            let seen = context()
+            assert (seen.context.selection.is_none(), seen.trouble) == (true, .None)
+        }
+        // The question that would carry the password is never put.
+        Desk.change { w => w.apps = [FakeApp { subrole: "AXSecureTextField", selected: "hunter2", ..editor() }]; w.questions = 0 }
+        let _ = context()
+        assert Desk.questions() == 3
+        // Some apps give the text and no range.
+        Desk.change { w => w.apps = [FakeApp { selected: "word", gives_range: false, ..editor() }] }
+        assert context().context.selection == .Some("word")
+    }
+}
+
+test "an app that hangs costs its share, and the rest is still known" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([FakeApp { hung: true, selected: "x", ..editor() }])) } {
+        Desk.change { w => terminal(mut w) }
+        let seen = context()
+        assert seen.context == blast.core.Context { app: "Editor", folder: .Some("/work/blast"), selection: .None }
+        assert seen.trouble == .Some(.Silent)
+        assert ms(0) == 30
+        assert Desk.pools() == 0
+    }
+}
+
+test "however slow the app is, it all fits in 50 milliseconds" {
+    let whole: u64 = 0
+    for slow in 0..60u64 {
+        provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([FakeApp { slow: slow * 1_000_000, ..showing("file:///work/blast/readme.md", "hello") }])) } {
+            made()?
+            let seen = context()
+            assert std.sys.Clock.now() <= CONTEXT_NS
+            assert seen.context.app == "Editor"
+            // What is missing is owned up to.
+            if seen.context.folder.is_none() || seen.context.selection.is_none() { assert seen.trouble == .Some(.Silent) } else { whole += 1 }
+        }
+    }
+    // Four answers of up to 11 ms each still fit.
+    assert whole >= 11
+}
+
+test "without the permission the app and a terminal's folder are still known, and nobody is asked" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([showing("file:///work/blast/readme.md", "hello")])) } {
+        made()?
+        Desk.change { w => terminal(mut w); w.allowed = false }
+        let seen = context()
+        assert seen.context == blast.core.Context { app: "Editor", folder: .Some("/work/blast"), selection: .None }
+        assert seen.trouble == .Some(.NotAllowed)
+        assert (Desk.questions(), Desk.asked()) == (0, 0)
+    }
+}
+
+test "with nothing in front the context is empty" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Access.Fake(world([editor()])) } {
+        Desk.change { w => w.front = 0 }
+        let seen = context()
+        assert seen.context == blast.core.Context {}
+        assert (seen.pid, seen.trouble) == (.None, .None)
+    }
+}

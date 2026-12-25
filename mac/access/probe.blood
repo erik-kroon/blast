@@ -1,0 +1,430 @@
+/// Checks this package against the real macOS, with windows and shells of its own:
+///
+///     blood build blast.mac.access.probe.main -o build/access-probe
+///     build/access-probe          its own window and shells. Needs no permission.
+///     build/access-probe other    a window of a second copy of itself, as with any other app. Needs the
+///                                 Accessibility permission for the terminal it runs in.
+///
+/// Run it outside a sandbox, which hides the display. Its windows are invisible, sit far off the desktop, and
+/// refuse the keyboard, and macOS may not activate it. It never asks for the permission, and it says nothing
+/// about processes or apps that it did not start.
+namespace blast.mac.access.probe
+
+@target(os: "macos")
+extern service Stage {
+    @objc_class("NSApplication") fn app_class() -> blast.mac.base.Ref
+    @objc("sharedApplication") fn app(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("setActivationPolicy:") fn policy(app: blast.mac.base.Ref, to: i64) -> u8
+    @objc("finishLaunching") fn launched(app: blast.mac.base.Ref)
+    @objc("isActive") fn is_active(app: blast.mac.base.Ref) -> u8
+    @objc_class("NSPanel") fn panel_class() -> blast.mac.base.Ref
+    @objc_class("NSView") fn view_class() -> blast.mac.base.Ref
+    @objc_class("NSTextView") fn text_class() -> blast.mac.base.Ref
+    @objc_class("NSSecureTextField") fn secret_class() -> blast.mac.base.Ref
+    @objc("alloc") fn alloc(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("initWithContentRect:styleMask:backing:defer:") fn window(o: blast.mac.base.Ref, move r: blast.mac.base.Rect, style: u64, backing: u64, later: u8) -> blast.mac.base.Ref
+    @objc("initWithFrame:") fn framed(o: blast.mac.base.Ref, move r: blast.mac.base.Rect) -> blast.mac.base.Ref
+    @objc("setContentView:") fn set_content(window: blast.mac.base.Ref, view: blast.mac.base.Ref)
+    @objc("addSubview:") fn add_view(to: blast.mac.base.Ref, view: blast.mac.base.Ref)
+    @objc("setString:") fn set_text(view: blast.mac.base.Ref, text: blast.mac.base.Ref)
+    @objc("setStringValue:") fn set_field(field: blast.mac.base.Ref, text: blast.mac.base.Ref)
+    @objc("setSelectedRange:") fn select(view: blast.mac.base.Ref, move r: blast.mac.access.CfRange)
+    @objc("setAlphaValue:") fn fade(window: blast.mac.base.Ref, to: f64)
+    @objc("setTitle:") fn title(window: blast.mac.base.Ref, text: blast.mac.base.Ref)
+    @objc("setMinSize:") fn least(window: blast.mac.base.Ref, move size: blast.mac.base.Point)
+    @objc("setRepresentedURL:") fn represent(window: blast.mac.base.Ref, url: blast.mac.base.Ref)
+    @objc_class("NSURL") fn url_class() -> blast.mac.base.Ref
+    @objc("fileURLWithPath:") fn file_url(class: blast.mac.base.Ref, path: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("orderFrontRegardless") fn show(window: blast.mac.base.Ref)
+    @objc("isKeyWindow") fn is_key(window: blast.mac.base.Ref) -> u8
+    @objc("windowNumber") fn number(window: blast.mac.base.Ref) -> i64
+    @objc("frame") fn frame(window: blast.mac.base.Ref) -> blast.mac.base.Rect
+    @objc_class("NSDate") fn date_class() -> blast.mac.base.Ref
+    @objc("dateWithTimeIntervalSinceNow:") fn soon(class: blast.mac.base.Ref, seconds: f64) -> blast.mac.base.Ref
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: blast.mac.base.Ref, mask: u64, until: blast.mac.base.Ref, mode: blast.mac.base.Ref, take: u8) -> Option<blast.mac.base.Ref>
+    @objc("sendEvent:") fn send(app: blast.mac.base.Ref, event: blast.mac.base.Ref)
+    fn own_pid() -> i32 = "getpid"
+    fn clock(which: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+/// The real service, with one of the probe's own programs as the app in front.
+layer blast.mac.access.Access.Staged(move pid: i32): blast.mac.access.Access needs { blast.mac.access.Access } {
+    /// A program may ask itself without the permission. Asking another one still fails without it.
+    fn allowed() -> bool { true }
+    fn front() -> Option<blast.mac.access.App> { .Some(blast.mac.access.App { pid, id: "blast.probe", name: "probe" }) }
+    fn apps() -> Vec<blast.mac.access.App> { [blast.mac.access.App { pid, id: "blast.probe", name: "probe" }] }
+    ..
+}
+
+/// Two displays that exist only in numbers, thousands of points from any real one. They are below and to the
+/// right because AppKit does not shrink a window that is off the left or the top of every screen.
+fn far() -> Vec<blast.windows.Display> {
+    let rect = blast.windows.Rect { x: 20000.0, y: 20000.0, w: 1512.0, h: 982.0 }
+    let large = blast.windows.Rect { x: 24000.0, y: 19000.0, w: 2560.0, h: 1440.0 }
+    [
+        blast.windows.Display { id: "a", name: "a", frame: rect, usable: blast.windows.Rect { y: 20033.0, h: 879.0, ..rect } }
+        blast.windows.Display { id: "b", name: "b", frame: large, usable: blast.windows.Rect { y: 19025.0, h: 1415.0, ..large } }
+    ]
+}
+
+@derive(Copy) struct Report { failed: u64 = 0 }
+
+fn Report.check(mut r: Report, name: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    if !ok { r.failed += 1 }
+    say("${if ok { "PASS" } else { "FAIL" }}  $name${if detail == "" { "" } else { ": $detail" }}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")?; true } catch { std.sys.IoError { .. } => false } }
+
+fn figures(taken: Vec<u64>) -> str {
+    let times = taken.clone()
+    times.sort()
+    let n = times.len()
+    "${n} runs, median ${times[n / 2] / 1000} µs, p99 ${times[n * 99 / 100] / 1000} µs, longest ${times[n - 1] / 1000} µs"
+}
+
+/// One measured call: how long it took, and how much of that this thread worked. The rest is waiting for
+/// macOS, or for a processor while other programs have them all.
+@derive(Copy) struct Taken { wall: u64, work: u64 }
+
+fn now() -> Taken needs { Stage } { Taken { wall: Stage.clock(8), work: Stage.clock(16) } }
+fn since(t: Taken) -> Taken needs { Stage } { Taken { wall: Stage.clock(8) - t.wall, work: Stage.clock(16) - t.work } }
+
+fn walls(all: [Taken]) -> Vec<u64> { [t.wall for t in all] }
+fn works(all: [Taken]) -> Vec<u64> { [t.work for t in all] }
+fn both(all: [Taken]) -> str { "wall: ${figures(walls(all))}; own work: ${figures(works(all))}" }
+
+fn p99(taken: Vec<u64>) -> u64 {
+    let times = taken.clone()
+    times.sort()
+    times[times.len() * 99 / 100]
+}
+
+fn text(s: str) -> blast.mac.base.Ref needs { blast.mac.base.Cf } { blast.mac.base.string(s) ?? blast.mac.base.Cf.push() }
+
+/// Starts AppKit so that this program can have windows and can never be the active one.
+fn start() -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
+    let app = Stage.app(Stage.app_class())
+    // `NSApplicationActivationPolicyProhibited`. With any other policy, launching takes the keyboard.
+    let _ = Stage.policy(app, 2)
+    Stage.launched(app)
+    pump(app, 0.02)
+    app
+}
+
+/// Lets AppKit work for about this long. Questions from other programs are answered here too.
+fn pump(app: blast.mac.base.Ref, seconds: f64) needs { blast.mac.base.Cf, Stage } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let mode = text("kCFRunLoopDefaultMode")
+    let until = Stage.soon(Stage.date_class(), seconds)
+    while Stage.next(app, std.u64.MAX, until, mode, 1) is .Some(event) { Stage.send(app, event) }
+    blast.mac.base.Cf.release(mode)
+}
+
+fn make_window() -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
+    // Resizable, borderless, and never activating: AppKit pushes only titled windows back onto a display.
+    let w = Stage.window(Stage.alloc(Stage.panel_class()), blast.mac.base.Rect { x: -20000.0, y: -20000.0, w: 400.0, h: 300.0 }, 128 | 8, 2, 0)
+    Stage.fade(w, 0.0)
+    Stage.title(w, text("blast probe"))
+    Stage.show(w)
+    w
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    let mode: str = if args.len() > 0 { args[0].clone() } else { "own" }
+    provide { blast.mac.base.Cf, blast.mac.access.Mac, blast.mac.access.Access.Live, Stage } {
+        match mode {
+            "own" => own()
+            "other" => other()
+            "stage" => stage()
+            _ => { say("access-probe [own | other]"); 2 }
+        }
+    }
+}
+
+fn own() -> u8 needs { blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let r = Report {}
+    let before = front_pid()
+    let app = start()
+    let real = blast.mac.access.Access.displays()
+    say("permission: ${if blast.mac.access.Access.allowed() { "given" } else { "not given" }}")
+    r.check("displays", real.len() > 0 && sound(real), "${real.len()} found")
+    if real.len() == 0 { say("no display: is this a sandbox?"); return 1 }
+    for d in real { for f in far() { if blast.windows.home_of(f.frame, [d.clone(), f.clone()]) != .Some(1) { say("a real display is where the test window goes"); return 1 } } }
+    let w = make_window()
+    let me = Stage.own_pid()
+    let id = blast.windows.WindowId { pid: me, number: Stage.number(w).to_u32() }
+    provide { blast.mac.access.Access.Staged(me) } {
+        moves(mut r, w, id, real[0].frame.h)
+        try { layouts(mut r, w, id, real[0].frame.h)? } catch { why => r.check("the window list and layouts", false, why.says()) }
+        context_checks(mut r, w)
+    }
+    shell_checks(mut r)
+    let _ = try { std.sys.Fs.remove_tree(scratch_root())?; true } catch { std.sys.IoError { .. } => false }
+    pump(app, 0.02)
+    r.check("never active, never key", Stage.is_active(app) == 0 && Stage.is_key(w) == 0, "")
+    r.check("the front app stayed the same", front_pid() == before, "")
+    say(if r.failed == 0 { "all passed" } else { "${r.failed} failed" })
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+fn front_pid() -> i32 needs { blast.mac.access.Access } { match blast.mac.access.Access.front() { .Some(a) => a.pid, .None => 0 } }
+
+/// The main display starts at 0, 0 with a menu bar on top, and every usable part lies in its display.
+fn sound(displays: [blast.windows.Display]) -> bool {
+    if displays[0].frame.x != 0.0 || displays[0].frame.y != 0.0 || displays[0].usable.y <= 0.0 { return false }
+    for d in displays { if d.id == "" || d.name == "" || !d.usable.inside(d.frame) { return false } }
+    true
+}
+
+/// What AppKit says the frame is, which Accessibility has no part in.
+fn seen_by_appkit(w: blast.mac.base.Ref, main_height: f64) -> blast.windows.Rect needs { Stage } {
+    let f = Stage.frame(w)
+    blast.windows.flipped(blast.windows.Rect { x: f.x, y: f.y, w: f.w, h: f.h }, main_height)
+}
+
+const ROUNDS: u64 = 40
+
+fn moves(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } {
+    let memory = blast.windows.Memory.new()
+    let displays = far()
+    let times: Vec<Taken> = []
+    let (off, done): (u64, u64) = (0, 0)
+    for round in 0..ROUNDS {
+        let gap: f64 = if round % 2 == 0 { 0.0 } else { 8.0 }
+        for p in blast.windows.positions() {
+            // These two would show on the person's desktop, in the Dock and as a Space.
+            if p.how is .FullScreen | .Minimize { continue }
+            let at = seen_by_appkit(w, main_height)
+            let want = match blast.windows.plan(p.how, id, at, displays, gap, memory) { .Put { to, .. } => to.frame, .Back { to } => to.frame, _ => continue }
+            let t = now()
+            let landed = try blast.mac.access.run(p.id, .Some(id), displays, gap, mut memory)
+            times.push(since(t))
+            done += 1
+            let real = seen_by_appkit(w, main_height)
+            if !real.near(want) || !(landed == .Ok(real)) { off += 1; if off < 5 { say("      ${p.id}: wanted $want, AppKit has $real") } }
+        }
+    }
+    r.check("every position lands within 2 points, as AppKit sees it", off == 0 && done == ROUNDS * 31, "$done moves, $off off")
+    r.check("the work for a move is under 5 ms, with AppKit's own resizing in it", p99(works(times)) < 5_000_000, both(times))
+
+    // A window that will not be narrower than 900 or lower than 700.
+    Stage.least(w, blast.mac.base.Point { x: 900.0, y: 700.0 })
+    let bad: u64 = 0
+    for p in blast.windows.positions() {
+        if p.how is .FullScreen | .Minimize | .Restore { continue }
+        let landed = try blast.mac.access.run(p.id, .Some(id), displays, 0.0, mut memory)
+        let real = seen_by_appkit(w, main_height)
+        if !(landed == .Ok(real)) || !(real.inside(displays[0].usable) || real.inside(displays[1].usable)) || real.w < 900.0 || real.h < 700.0 { bad += 1; say("      ${p.id}: $real") }
+    }
+    r.check("with a smallest size it ends inside the display", bad == 0, "")
+    Stage.least(w, blast.mac.base.Point { x: 1.0, y: 1.0 })
+}
+
+/// Lists this program's one window, saves it as a layout, moves it away, and puts it back.
+fn layouts(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } fails { blast.mac.access.Refused } {
+    let memory = blast.windows.Memory.new()
+    let home = blast.mac.access.run("window.top-right", .Some(id), far(), 8.0, mut memory)?
+    let listed = blast.mac.access.windows()?.windows
+    let front = blast.mac.access.front_window()?
+    r.check("the window is listed, and is the front one", listed == [front.clone()] && front.id == id && front.title == "blast probe" && front.frame == home, "")
+    let layout = blast.mac.access.save_layout("Probe", far(), 8.0)?
+    let _ = blast.mac.access.run("window.next-display", .Some(id), far(), 8.0, mut memory)?
+    let _ = blast.mac.access.run("window.smaller", .Some(id), far(), 8.0, mut memory)?
+    let away = !seen_by_appkit(w, main_height).near(home)
+    let done = blast.mac.access.apply_layout(layout, far(), 8.0, mut memory)?
+    r.check("a saved layout puts it back on its display", away && done.moved == 1 && done.missing.len() == 0 && seen_by_appkit(w, main_height).near(home), "")
+}
+
+/// The first element below `e` with this role.
+fn below(e: blast.mac.access.Element, role: str, depth: u64) -> Option<blast.mac.access.Element> needs { blast.mac.access.Access } {
+    let .Ok(v) = (try blast.mac.access.Access.read(e, ["AXRole", "AXSubrole", "AXChildren"], 100_000_000)) else { return .None }
+    if blast.mac.access.text_in(v, 0) == role || blast.mac.access.text_in(v, 1) == role { return .Some(e) }
+    if depth == 0 { return .None }
+    if v[2] is .Many(inside) { for c in inside { if below(c, role, depth - 1) is .Some(found) { return .Some(found) } } }
+    .None
+}
+
+fn context_checks(mut r: Report, w: blast.mac.base.Ref) needs { blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let folder = scratch("document")
+    let file = text("$folder/a file.txt")
+    let _ = try { std.sys.write_text("$folder/a file.txt", "x")?; true } catch { std.sys.IoError { .. } => false }
+    Stage.represent(w, Stage.file_url(Stage.url_class(), file))
+    let times: Vec<Taken> = []
+    let right: u64 = 0
+    for _ in 0..200u64 {
+        let t = now()
+        let seen = blast.mac.access.context()
+        times.push(since(t))
+        if seen.context.folder == .Some(folder.clone()) && seen.trouble is .None { right += 1 }
+    }
+    r.check("a window's document gives its folder", right == 200, "")
+    r.check("the context is read within 50 ms", figure_max(walls(times)) < 50_000_000, both(times))
+
+    let area = Stage.framed(Stage.alloc(Stage.view_class()), blast.mac.base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 })
+    let half = blast.mac.base.Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }
+    let words = Stage.framed(Stage.alloc(Stage.text_class()), half)
+    Stage.set_text(words, text("one två three"))
+    Stage.select(words, blast.mac.access.CfRange { at: 4, len: 3 })
+    let secret = Stage.framed(Stage.alloc(Stage.secret_class()), blast.mac.base.Rect { y: 150.0, ..half })
+    Stage.set_field(secret, text("hunter2"))
+    Stage.add_view(area, words)
+    Stage.add_view(area, secret)
+    Stage.set_content(w, area)
+    let pool = blast.mac.access.Access.open()
+    defer blast.mac.access.Access.close(pool)
+    let l = blast.mac.access.Limit { until: std.sys.Clock.now() + 1_000_000_000, each: 1_000_000_000 }
+    let .Some(app) = blast.mac.access.Access.app(Stage.own_pid()) else { return }
+    let picked: Option<str> = .None
+    if below(app, "AXTextArea", 6) is .Some(e) { picked = (try blast.mac.access.selected_in(e, l)).ok() ?? .None }
+    r.check("the selected text is read", picked == .Some("två"), "")
+    let hidden = below(app, "AXSecureTextField", 6)
+    r.check("a password field is known as one", hidden is .Some(_), "")
+}
+
+fn figure_max(times: [u64]) -> u64 {
+    let most: u64 = 0
+    for t in times { most = std.num.max(most, t) }
+    most
+}
+
+/// This run's own folder, which `own` removes when it is done.
+fn scratch_root() -> str needs { std.sys.Env, Stage } { std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "blast-access-probe-${Stage.own_pid()}") }
+
+/// A folder in it, spelled as the kernel does.
+fn scratch(name: str) -> str needs { std.sys.Env, std.sys.Fs, Stage } {
+    let path = std.path.join(scratch_root(), name)
+    try { std.sys.Fs.make_dir_all(path)?; std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+fn shell_in(folder: str, command: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-q", "/dev/null"]
+    args.append_cloned(command)
+    std.sys.spawn_io(std.sys.Command { args, cwd: folder.clone(), ..std.sys.command("/usr/bin/script") }, std.sys.SpawnOptions.piped())?
+}
+
+/// Waits up to two seconds for the front shell of this program to be in `folder`.
+fn arrives(me: i32, folder: str) -> bool needs { blast.mac.access.Access, std.sys.Clock } {
+    for _ in 0..40u64 {
+        let pool = blast.mac.access.Access.open()
+        let now = blast.mac.access.shell_folder(me)
+        blast.mac.access.Access.close(pool)
+        if now == .Some(folder.clone()) { return true }
+        rest(50)
+    }
+    false
+}
+
+fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+fn shell_checks(mut r: Report) needs { blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    try { shells(mut r)? } catch { std.sys.IoError { .. } => r.check("shells could be started", false, "") }
+}
+
+/// Two real shells on two terminal devices, as a terminal app with two tabs has them.
+fn shells(mut r: Report) needs { blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let me = Stage.own_pid()
+    let (one, two) = (scratch("one"), scratch("two"))
+    let first = shell_in(one, ["/bin/zsh", "-f"])?
+    defer std.sys.IoChild.abort(move first)
+    let second = shell_in(two, ["/bin/zsh", "-f"])?
+    defer std.sys.IoChild.abort(move second)
+    let _ = arrives(me, two)
+    // Long enough apart to tell the times of typing from each other.
+    rest(300)
+    first.write_all("true\n")?
+    r.check("the shell typed in last gives the folder", arrives(me, one), "")
+    rest(300)
+    second.write_all("true\n")?
+    r.check("typing in the other one changes it", arrives(me, two), "")
+    rest(300)
+    first.write_all("sleep 20\n")?
+    r.check("a shell that runs a program still gives its own folder", arrives(me, one), "")
+    let (times, listing): (Vec<Taken>, Vec<Taken>) = ([], [])
+    for _ in 0..200u64 {
+        let t = now()
+        let _ = blast.mac.access.shell_folder(me)
+        times.push(since(t))
+        let t = now()
+        let _ = blast.mac.access.Access.processes()
+        listing.push(since(t))
+    }
+    r.check("finding the shell leaves room in the 50 ms", p99(works(times)) < 15_000_000, "${both(times)}, among ${blast.mac.access.Access.processes().len()} processes")
+    say("      of that, listing the processes: ${both(listing)}")
+    let shared = blast.mac.access.Access.responsible(me) == blast.mac.access.Access.responsible(first.pid().to_i32())
+    r.check("macOS holds one app responsible for a program and its shells", shared, "")
+}
+
+/// A second copy of this program, which has a window and answers questions for a minute.
+fn stage() -> u8 needs { blast.mac.base.Cf, Stage, std.sys.Stdio, std.sys.Clock } {
+    let app = start()
+    let w = make_window()
+    say("${Stage.number(w)}")
+    let until = std.sys.Clock.now() + 60_000_000_000
+    while std.sys.Clock.now() < until { pump(app, 0.2) }
+    0
+}
+
+fn other() -> u8 needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let r = Report {}
+    try { drive(mut r)? } catch { std.sys.IoError { .. } => r.check("the second program could be started", false, "") }
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+fn drive(mut r: Report) needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.Command { args: ["stage"], ..std.sys.command(std.sys.Process.self_path()?) }, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    let heard = std.bytes.Bytes.new()
+    let _ = child.read_stdout_within(mut heard, 5_000_000_000)?
+    let number = std.num.parse_u64((heard.to_str() ?? "").trim()) ?? 0
+    let id = blast.windows.WindowId { pid: child.pid().to_i32(), number: number.to_u32() }
+    r.check("a second program shows its window", number > 0, "")
+    let allowed = blast.mac.access.Access.allowed()
+    let before = front_pid()
+    provide { blast.mac.access.Access.Staged(id.pid) } {
+        let memory = blast.windows.Memory.new()
+        if !allowed {
+            let got = try blast.mac.access.run("window.left-half", .Some(id), far(), 0.0, mut memory)
+            r.check("without the permission macOS refuses, and blast says so", got == .Err(.NotAllowed), "")
+            say("Not checked: moving another program's window. Give this terminal the permission in System Settings, Privacy & Security, Accessibility, and run this again.")
+        } else { driven(mut r, id, mut memory) }
+    }
+    r.check("the front app stayed the same", front_pid() == before, "")
+}
+
+fn driven(mut r: Report, id: blast.windows.WindowId, mut memory: blast.windows.Memory) needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let times: Vec<u64> = []
+    let off: u64 = 0
+    let now = match (try blast.mac.access.run("window.maximize", .Some(id), far(), 0.0, mut memory)) { .Ok(at) => at, .Err(why) => { r.check("moving another program's window", false, why.says()); return } }
+    for _ in 0..10u64 {
+        for p in blast.windows.positions() {
+            if p.how is .FullScreen | .Minimize { continue }
+            let want = match blast.windows.plan(p.how, id, now, far(), 0.0, memory) { .Put { to, .. } => to.frame, .Back { to } => to.frame, _ => continue }
+            let t = std.sys.Clock.now()
+            let landed = try blast.mac.access.run(p.id, .Some(id), far(), 0.0, mut memory)
+            times.push(std.sys.Clock.now() - t)
+            if landed is .Ok(at) { now = at }
+            if !(landed is .Ok(_)) || !now.near(want) { off += 1 }
+        }
+    }
+    // macOS may not activate that program, so this raises its window and goes no further.
+    let raised = try blast.mac.access.focus(id)
+    r.check("its window is raised, as far as macOS lets it come forward", raised is .Ok(_) || raised is .Err(.Unwilling), "")
+    r.check("every position lands within 2 points in another program", off == 0, "${times.len()} moves, $off off, ${figures(times)}")
+    // `SIGSTOP`, to its own child: it stops answering, as an app that hangs does.
+    r.check("the second program is stopped", (try std.sys.Process.kill(id.pid.to_u64(), 17)).is_ok(), "")
+    rest(100)
+    let waits: Vec<u64> = []
+    for _ in 0..20u64 {
+        let t = std.sys.Clock.now()
+        let seen = blast.mac.access.context()
+        waits.push(std.sys.Clock.now() - t)
+        if seen.trouble != .Some(.Silent) { r.check("a program that hangs is noticed", false, "") }
+    }
+    r.check("a program that hangs costs under 50 ms when blast opens", figure_max(waits) < 50_000_000, figures(waits))
+    let t = std.sys.Clock.now()
+    let got = try blast.mac.access.run("window.left-half", .Some(id), far(), 0.0, mut memory)
+    r.check("a command to it gives up in time", got == .Err(.Silent) && std.sys.Clock.now() - t < 700_000_000, "")
+}

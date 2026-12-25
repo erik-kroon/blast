@@ -1,0 +1,297 @@
+/// Every `window.*` command as one row, and where it puts a window.
+namespace blast.windows
+
+/// From `from` to `to`, counted in parts of which the display has `of`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u32, pub to: u32, pub of: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// This part of the display.
+    Tile { across: Span, down: Span }
+    /// A tile that repeating takes to two thirds, to one third, and back.
+    Half { across: Span, down: Span }
+    FillWidth
+    FillHeight
+    /// Keeps the size.
+    Center
+    /// So many tenths of the display larger each way.
+    Grow { tenths: i32 }
+    /// So many displays further, from left to right.
+    Display { by: i64 }
+    FullScreen
+    Minimize
+    Restore
+}
+
+pub struct Position { pub id: str, pub how: How }
+
+const ALL: Span = Span { from: 0, to: 1, of: 1 }
+
+/// One row for each `window.*` command of `blast.core.commands`.
+pub fn positions() -> Vec<Position> {
+    let (left, right, middle) = (part(0, 1, 2), part(1, 2, 2), part(1, 3, 4))
+    [
+        row("window.left-half", .Half { across: left, down: ALL })
+        row("window.right-half", .Half { across: right, down: ALL })
+        row("window.top-half", .Half { across: ALL, down: left })
+        row("window.bottom-half", .Half { across: ALL, down: right })
+        row("window.center-half", .Half { across: middle, down: ALL })
+        row("window.top-left", .Tile { across: left, down: left })
+        row("window.top-right", .Tile { across: right, down: left })
+        row("window.bottom-left", .Tile { across: left, down: right })
+        row("window.bottom-right", .Tile { across: right, down: right })
+        row("window.left-third", .Tile { across: part(0, 1, 3), down: ALL })
+        row("window.center-third", .Tile { across: part(1, 2, 3), down: ALL })
+        row("window.right-third", .Tile { across: part(2, 3, 3), down: ALL })
+        row("window.left-two-thirds", .Tile { across: part(0, 2, 3), down: ALL })
+        row("window.center-two-thirds", .Tile { across: part(1, 5, 6), down: ALL })
+        row("window.right-two-thirds", .Tile { across: part(1, 3, 3), down: ALL })
+        row("window.first-fourth", .Tile { across: part(0, 1, 4), down: ALL })
+        row("window.second-fourth", .Tile { across: part(1, 2, 4), down: ALL })
+        row("window.third-fourth", .Tile { across: part(2, 3, 4), down: ALL })
+        row("window.last-fourth", .Tile { across: part(3, 4, 4), down: ALL })
+        row("window.left-three-fourths", .Tile { across: part(0, 3, 4), down: ALL })
+        row("window.right-three-fourths", .Tile { across: part(1, 4, 4), down: ALL })
+        row("window.maximize", .Tile { across: ALL, down: ALL })
+        row("window.almost-maximize", .Tile { across: part(1, 19, 20), down: part(1, 19, 20) })
+        row("window.maximize-height", .FillHeight)
+        row("window.maximize-width", .FillWidth)
+        row("window.center", .Center)
+        row("window.larger", .Grow { tenths: 1 })
+        row("window.smaller", .Grow { tenths: -1 })
+        row("window.next-display", .Display { by: 1 })
+        row("window.previous-display", .Display { by: -1 })
+        row("window.full-screen", .FullScreen)
+        row("window.minimize", .Minimize)
+        row("window.restore", .Restore)
+    ]
+}
+
+priv fn row(id: str, how: How) -> Position { Position { id: id.clone(), how } }
+priv fn part(from: u32, to: u32, of: u32) -> Span { Span { from, to, of } }
+
+pub fn position(id: str) -> Option<How> {
+    for p in positions() { if p.id == id { return .Some(p.how) } }
+    .None
+}
+
+/// Where along one axis a window sits when its app keeps another size than it was given.
+@derive(Copy, Eq, Show)
+pub enum Side { Start, Middle, End }
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub frame: Rect
+    pub across: Side = .Start
+    pub down: Side = .Start
+    /// The usable part of the display. A window too big for `frame` still ends inside this.
+    pub within: Rect
+}
+
+/// Where a window of `w` by `h` goes when that is the size its app insists on.
+pub fn Placement.seat(p: Placement, w: f64, h: f64) -> Rect {
+    let r = Rect { x: seated(p.across, p.frame.x, p.frame.w, w), y: seated(p.down, p.frame.y, p.frame.h, h), w, h }
+    let held = r.moved_into(p.within)
+    Rect { x: whole(held.x), y: whole(held.y), w, h }
+}
+
+priv fn seated(side: Side, at: f64, room: f64, size: f64) -> f64 {
+    match side { .Start => at, .Middle => at + (room - size) / 2.0, .End => at + room - size }
+}
+
+/// The largest gap that still leaves a fourth of a small display usable.
+pub const MOST_GAP: f64 = 64.0
+
+/// The gap as it is used: never negative, never over `MOST_GAP`.
+fn gap_of(gap: f64) -> f64 { std.f64.max(std.f64.min(gap, MOST_GAP), 0.0) }
+
+/// A part of the display, with `gap` points to the next window and to the edges.
+fn tile(d: Display, across: Span, down: Span, gap: f64) -> Placement {
+    // Half the gap around the display and half around each tile, so every distance adds up to one.
+    let half = gap_of(gap) / 2.0
+    let area = d.usable.inset(half)
+    let (x, right) = (area.x + across.start() * area.w, area.x + across.end() * area.w)
+    let (y, bottom) = (area.y + down.start() * area.h, area.y + down.end() * area.h)
+    let frame = Rect { x, y, w: right - x, h: bottom - y }.inset(half).rounded()
+    Placement { frame, across: across.side(), down: down.side(), within: d.usable }
+}
+
+priv fn Span.start(s: Span) -> f64 { s.from.to_f64() / s.of.to_f64() }
+priv fn Span.end(s: Span) -> f64 { s.to.to_f64() / s.of.to_f64() }
+
+/// The edge of the display it keeps to. All of the display counts as the start.
+priv fn Span.side(s: Span) -> Side { if s.from == 0 { .Start } else if s.to == s.of { .End } else { .Middle } }
+
+/// What a half becomes after `step` repeats, at the same side: a half, two thirds, one third.
+priv fn Span.stepped(s: Span, step: u32) -> Span {
+    if step == 0 || s == ALL { return s }
+    let size: u32 = if step == 1 { 8 } else { 4 }
+    match s.side() {
+        .Start => part(0, size, 12)
+        .Middle => part((12 - size) / 2, (12 + size) / 2, 12)
+        .End => part(12 - size, 12, 12)
+    }
+}
+
+priv const STEPS: u32 = 3
+
+/// The part of the display a window was given, and how often it was repeated.
+@derive(Copy, Eq, Show)
+pub struct Tiled { pub how: How, pub step: u32 = 0 }
+
+/// The placement on `d`, or `None` for a command that is not a part of the display.
+fn Tiled.on(t: Tiled, d: Display, gap: f64) -> Option<Placement> {
+    match t.how {
+        .Tile { across, down } => .Some(tile(d, across, down, gap))
+        .Half { across, down } => .Some(tile(d, across.stepped(t.step), down.stepped(t.step), gap))
+        _ => .None
+    }
+}
+
+/// One window that blast moved.
+priv struct Moved {
+    window: WindowId
+    /// Where it was before blast first moved it.
+    before: Rect
+    landed: Rect
+    tiled: Option<Tiled>
+}
+
+/// The windows blast moved, oldest first. It lives as long as the program and is not saved.
+pub struct Memory { priv moved: Vec<Moved> }
+
+pub fn Memory.new() -> Memory { Memory { moved: [] } }
+
+/// Windows close without telling blast, so the oldest are dropped past this many.
+pub const MOST_MOVED: u64 = 256
+
+/// Notes that blast moved `window` from `from` to `landed`, which is where it really ended.
+pub fn Memory.keep(mut m: Memory, window: WindowId, from: Rect, landed: Rect, tiled: Option<Tiled>) {
+    // Without a number, two windows of one app would pass for each other.
+    if window.number == 0 { return }
+    for e in mut m.moved { if e.window == window { e.landed = landed; e.tiled = tiled; return } }
+    if m.moved.len() >= MOST_MOVED { let oldest = m.moved[0].window; m.forget(oldest) }
+    m.moved.push(Moved { window, before: from, landed, tiled })
+}
+
+/// After a restore the window is as blast found it, so the next move starts anew.
+pub fn Memory.forget(mut m: Memory, window: WindowId) { m.moved.retain { e => !(e.window == window) } }
+
+priv fn Memory.find(m: Memory, window: WindowId) -> Option<Moved> {
+    for e in m.moved { if e.window == window { return .Some(e.clone()) } }
+    .None
+}
+
+/// Why a window stays where it is.
+@derive(Copy, Eq, Show)
+pub enum Still { OneDisplay, NeverMoved, NoDisplay }
+
+/// What to do with a window.
+@derive(Copy, Eq, Show)
+pub enum Plan {
+    Put { to: Placement, tiled: Option<Tiled> }
+    /// Put it here, then `Memory.forget` it.
+    Back { to: Placement }
+    FullScreen
+    Minimize
+    Stay(Still)
+}
+
+/// What `how` means for `window`, which is at `now`. The caller does it and tells `m` where it landed.
+pub fn plan(how: How, window: WindowId, now: Rect, displays: [Display], gap: f64, m: Memory) -> Plan {
+    let .Some(home) = home_of(now, displays) else { return .Stay(.NoDisplay) }
+    let area = displays[home].usable.inset(gap_of(gap))
+    let within = displays[home].usable
+    let known = m.find(window)
+    // Once the person moves a window by hand, it no longer holds the part blast gave it.
+    let tiled: Option<Tiled> = if known is .Some(e) && e.landed.near(now) { e.tiled } else { .None }
+    match how {
+        .Tile { .. } | .Half { .. } => {
+            let next = Tiled { how, step: step_of(how, tiled, now, displays[home], gap) }
+            match next.on(displays[home], gap) { .Some(to) => .Put { to, tiled: .Some(next) }, .None => .Stay(.NoDisplay) }
+        }
+        .FillWidth => free(Rect { x: area.x, w: area.w, ..now }, within, .Start, .Start)
+        .FillHeight => free(Rect { y: area.y, h: area.h, ..now }, within, .Start, .Start)
+        .Center => {
+            let (w, h) = (std.f64.min(now.w, area.w), std.f64.min(now.h, area.h))
+            free(Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h }, within, .Middle, .Middle)
+        }
+        .Grow { tenths } => {
+            let (x, w, across) = grown(now.x, now.w, tenths, area.x, area.right())
+            let (y, h, down) = grown(now.y, now.h, tenths, area.y, area.bottom())
+            free(Rect { x, y, w, h }, within, across, down)
+        }
+        .Display { by } => {
+            if displays.len() < 2 { return .Stay(.OneDisplay) }
+            let to = beside(displays, home, by)
+            if tiled is .Some(t) { if t.on(displays[to], gap) is .Some(put) { return .Put { to: put, tiled } } }
+            free(carried(now, area, displays[to].usable.inset(gap_of(gap))), displays[to].usable, .Start, .Start)
+        }
+        .FullScreen => .FullScreen
+        .Minimize => .Minimize
+        .Restore => {
+            let .Some(e) = known else { return .Stay(.NeverMoved) }
+            back(e.before, displays)
+        }
+    }
+}
+
+priv fn free(frame: Rect, within: Rect, across: Side, down: Side) -> Plan {
+    .Put { to: Placement { frame: frame.rounded(), across, down, within }, tiled: .None }
+}
+
+/// How far along its cycle a half goes. A window that already fills the half moves on as well, since
+/// staying would look as if the key did nothing.
+priv fn step_of(how: How, last: Option<Tiled>, now: Rect, d: Display, gap: f64) -> u32 {
+    if !(how is .Half { .. }) { return 0 }
+    if last is .Some(t) && t.how == how { return (t.step + 1) % STEPS }
+    let first = Tiled { how }
+    if first.on(d, gap) is .Some(put) && put.frame.near(now) { 1 } else { 0 }
+}
+
+/// One axis, larger by `tenths` of the room between `lo` and `hi`. An edge at the end of the room stays
+/// there, so a window that fills the left side grows to the right. Never under a quarter of the room.
+priv fn grown(at: f64, size: f64, tenths: i32, lo: f64, hi: f64) -> (f64, f64, Side) {
+    let room = hi - lo
+    let by = room * tenths.to_f64() / 10.0
+    let to = if tenths > 0 { std.f64.max(size, std.f64.min(size + by, room)) } else { std.f64.max(size + by, std.f64.min(size, room / 4.0)) }
+    let side: Side = match (close(at, lo), close(at + size, hi)) { (true, false) => .Start, (false, true) => .End, _ => .Middle }
+    (held(seated(side, at, size, to), to, lo, hi), to, side)
+}
+
+/// The display `by` places further from left to right, and from top to bottom where two are level.
+priv fn beside(displays: [Display], home: u64, by: i64) -> u64 {
+    let order: Vec<u64> = [i for i in 0..displays.len()]
+    order.sort_by { a, b =>
+        let (p, q) = (displays[a].frame, displays[b].frame)
+        if p.x < q.x || (p.x == q.x && p.y < q.y) { .Less } else if p == q { .Equal } else { .Greater }
+    }
+    let count = order.len().to_i64()
+    for i in 0..order.len() { if order[i] == home { return order[(((i.to_i64() + by) % count + count) % count).to_u64()] } }
+    home
+}
+
+/// A window that is no part of the display, on another display. It keeps its size where that fits, stays
+/// as far along the free space as it was, and still fills an axis it filled.
+priv fn carried(r: Rect, from: Rect, to: Rect) -> Rect {
+    let (x, w) = carried_axis(r.x, r.w, from.x, from.w, to.x, to.w)
+    let (y, h) = carried_axis(r.y, r.h, from.y, from.h, to.y, to.h)
+    Rect { x, y, w, h }
+}
+
+priv fn carried_axis(at: f64, size: f64, lo: f64, room: f64, new_lo: f64, new_room: f64) -> (f64, f64) {
+    if close(at, lo) && close(at + size, lo + room) { return (new_lo, new_room) }
+    let to = std.f64.min(size, new_room)
+    let along = if room > size { std.f64.max(std.f64.min((at - lo) / (room - size), 1.0), 0.0) } else { 0.0 }
+    (new_lo + along * (new_room - to), to)
+}
+
+/// `before` exactly, even if it hung over an edge. If its display is gone, the main one shows it whole.
+priv fn back(before: Rect, displays: [Display]) -> Plan {
+    let .Some(home) = home_of(before, displays) else { return .Stay(.NoDisplay) }
+    let within = displays[home].usable
+    let shown = overlap(before, displays[home].frame) > 0.0
+    let frame = if shown { before } else { Rect { w: std.f64.min(before.w, within.w), h: std.f64.min(before.h, within.h), ..before }.moved_into(within) }
+    .Back { to: Placement { frame, within } }
+}

@@ -1,0 +1,61 @@
+/// Which shell a terminal app has in front. macOS does not say which tab shows, so this takes the terminal
+/// that was typed in last.
+namespace blast.mac.access
+
+priv const SHELLS: [str; 13] = ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "osh"]
+
+/// Parents to follow before giving up on a chain.
+priv const DEEPEST: u64 = 64
+
+@derive(Copy) struct Shell { pid: i32, tty: u32 }
+
+/// The shell of every terminal device that belongs to `app`. For a program running in a shell it is that
+/// shell, since its folder is the one the person thinks of. An app that runs none is not a terminal.
+fn shells_of(app: i32, all: [Process]) -> Vec<Shell> needs { Access } {
+    let at: Map<i32, u64> = Map.new()
+    for i in 0..all.len() { at.insert(all[i].pid, i) }
+    let out: Vec<Shell> = []
+    let seen: Set<u32> = Set.new()
+    for p in all {
+        if p.tty == NO_TTY || p.group != p.front_group || seen.contains(p.tty) { continue }
+        let .Some(shell) = shell_above(p, all, at) else { continue }
+        if !(belongs(shell, app, all, at) || Access.responsible(shell) == app) { continue }
+        let _ = seen.insert(p.tty)
+        out.push(Shell { pid: shell, tty: p.tty })
+    }
+    out
+}
+
+/// The nearest shell from `p` upward on the same terminal.
+priv fn shell_above(p: Process, all: [Process], at: Map<i32, u64>) -> Option<i32> {
+    let pid = p.pid
+    for _ in 0..DEEPEST {
+        let .Some(i) = at.lookup(pid) else { return .None }
+        if all[i].tty != p.tty { return .None }
+        for s in SHELLS { if all[i].name == s { return .Some(pid) } }
+        pid = all[i].parent
+    }
+    .None
+}
+
+priv fn belongs(shell: i32, app: i32, all: [Process], at: Map<i32, u64>) -> bool {
+    let pid = shell
+    for _ in 0..DEEPEST {
+        if pid == app { return true }
+        let .Some(i) = at.lookup(pid) else { return false }
+        pid = all[i].parent
+    }
+    false
+}
+
+/// The folder of the shell that was typed in last, of those that `app` runs.
+fn shell_folder(app: i32) -> Option<str> needs { Access } {
+    let shells = shells_of(app, Access.processes())
+    let (best, last): (Option<i32>, u64) = (.None, 0)
+    for s in shells {
+        let typed = if shells.len() == 1 { 0 } else { Access.typed(s.tty) }
+        if best is .None || typed > last { best = .Some(s.pid); last = typed }
+    }
+    let .Some(pid) = best else { return .None }
+    Access.folder(pid)
+}

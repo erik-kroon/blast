@@ -1,0 +1,350 @@
+/// The `window.*` commands, the window list and layouts, against apps that misbehave.
+namespace blast.mac.access
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> blast.windows.Rect { blast.windows.Rect { x, y, w, h } }
+fn screen(id: str, frame: blast.windows.Rect, usable: blast.windows.Rect) -> blast.windows.Display { blast.windows.Display { id: id.clone(), name: id.clone(), frame, usable } }
+/// 1200 by 900 with a menu bar and a Dock, and a larger display to its left.
+fn two() -> Vec<blast.windows.Display> {
+    [screen("main", rect(0.0, 0.0, 1200.0, 900.0), rect(0.0, 30.0, 1200.0, 840.0)), screen("left", rect(-2560.0, -200.0, 2560.0, 1440.0), rect(-2560.0, -175.0, 2560.0, 1415.0))]
+}
+
+const START: blast.windows.Rect = blast.windows.Rect { x: 300.0, y: 200.0, w: 500.0, h: 400.0 }
+const EDITOR: blast.windows.WindowId = blast.windows.WindowId { pid: 1, number: 11 }
+
+fn editor() -> FakeApp { FakeApp { app: App { pid: 1, id: "com.example.editor", name: "Editor" }, windows: [FakeWindow { number: 11, title: "main.blood", frame: START }] } }
+fn browser() -> FakeApp {
+    FakeApp { app: App { pid: 2, id: "com.example.browser", name: "Browser" }, windows: [FakeWindow { number: 21, title: "Mail", frame: rect(10.0, 40.0, 700.0, 500.0) }, FakeWindow { number: 22, title: "Docs", frame: rect(90.0, 90.0, 700.0, 500.0) }] }
+}
+fn world(move apps: Vec<FakeApp>) -> Shared<Mutex<World>> { Shared.new_mutex<World>(World { front: apps[0].app.pid, apps, displays: two() }) }
+fn ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+/// The command's result, or why it was refused.
+fn attempt(id: str, mut m: blast.windows.Memory) -> Result<blast.windows.Rect, Refused> needs { Access, std.sys.Clock } { try run("window.$id", .None, Access.displays(), 0.0, mut m) }
+
+fn focus_refusal(pid: i32, number: u32) -> Option<Refused> needs { Access, std.sys.Clock } {
+    try { focus(blast.windows.WindowId { pid, number })?; .None } catch { why => .Some(why) }
+}
+
+/// One command on the front window of `app`, on a fresh desk, and where the window then is.
+fn after(id: str, app: FakeApp) -> (Result<blast.windows.Rect, Refused>, blast.windows.Rect, Vec<str>) needs { Access, Desk, std.sys.Clock } {
+    Desk.change { w => w.apps = [app.clone()]; w.done = [] }
+    let m = blast.windows.Memory.new()
+    let got = attempt(id, mut m)
+    (got, Desk.frame(11), Desk.done())
+}
+
+test "every position moves an ordinary window exactly there, on two displays" {
+    let moved: u64 = 0
+    for start in [START, rect(-2000.0, 100.0, 900.0, 700.0)] {
+        for gap in [0.0f64, 12.0] {
+            for p in blast.windows.positions() {
+                provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { windows: [FakeWindow { number: 11, frame: start }], ..editor() }])) } {
+                    let m = blast.windows.Memory.new()
+                    let .Put { to, .. } = blast.windows.plan(p.how, EDITOR, start, two(), gap, m) else { continue }
+                    let landed = run(p.id, .None, Access.displays(), gap, mut m)?
+                    assert (p.id.clone(), landed) == (p.id.clone(), to.frame)
+                    assert Desk.frame(11) == to.frame
+                    moved += 1
+                }
+            }
+        }
+    }
+    // All but full screen, minimize, and restore, which has nothing to go back to.
+    assert moved == 2 * 2 * 30
+}
+
+test "restore undoes a whole chain of commands" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let m = blast.windows.Memory.new()
+        for id in ["left-half", "left-half", "next-display", "top-right", "larger"] { let _ = run("window.$id", .None, Access.displays(), 0.0, mut m)? }
+        assert Desk.frame(11) != START
+        assert run("window.restore", .None, Access.displays(), 0.0, mut m)? == START
+        assert Desk.frame(11) == START
+        assert attempt("restore", mut m) == .Err(.NeverMoved)
+    }
+}
+
+test "the size is written before and after the position" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        assert after("right-half", editor()).2 == ["size", "position", "size"]
+        // It is there already.
+        assert after("left-half", FakeApp { windows: [FakeWindow { number: 11, frame: rect(0.0, 30.0, 800.0, 840.0) }], ..editor() }).2 == ["size", "position", "size"]
+        assert after("maximize", FakeApp { windows: [FakeWindow { number: 11, frame: rect(0.0, 30.0, 1200.0, 840.0) }], ..editor() }).2 == []
+        assert Desk.pools() == 0
+    }
+}
+
+fn with(move w: FakeWindow) -> FakeApp { FakeApp { windows: [move w], ..editor() } }
+fn plain() -> FakeWindow { FakeWindow { number: 11, frame: START } }
+
+test "a window that refuses its size ends on its side, inside the display" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let big = Extent { w: 700.0, h: 500.0 }
+        assert after("right-third", with(FakeWindow { least: big, ..plain() })).1 == rect(500.0, 30.0, 700.0, 840.0)
+        assert after("bottom-right", with(FakeWindow { least: big, ..plain() })).1 == rect(500.0, 370.0, 700.0, 500.0)
+        assert after("left-third", with(FakeWindow { least: big, ..plain() })).1 == rect(0.0, 30.0, 700.0, 840.0)
+        // A window that never grows stays inside the half.
+        assert after("right-half", with(FakeWindow { most: Extent { w: 450.0, h: 300.0 }, ..plain() })).1 == rect(750.0, 30.0, 450.0, 300.0)
+        // One that has no size to set at all.
+        assert after("right-half", with(FakeWindow { sizable: false, ..plain() })) == (.Ok(rect(700.0, 30.0, 500.0, 400.0)), rect(700.0, 30.0, 500.0, 400.0), ["position"])
+        assert Desk.pools() == 0
+    }
+}
+
+test "every position ends inside the display whatever sizes the app allows" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        for w in [FakeWindow { least: Extent { w: 900.0, h: 700.0 }, ..plain() }, FakeWindow { most: Extent { w: 333.0, h: 222.0 }, ..plain() }, FakeWindow { grid: 37.0, ..plain() }, FakeWindow { from_bottom: true, ..plain() }, FakeWindow { from_bottom: true, least: Extent { w: 700.0, h: 600.0 }, ..plain() }, FakeWindow { sizable: false, ..plain() }] {
+            for p in blast.windows.positions() {
+                if p.how is .Display { .. } | .FullScreen | .Minimize | .Restore { continue }
+                for late in [0u64, 40_000_000] {
+                    let (got, frame, _) = after(p.id[7..], FakeApp { late, ..with(w.clone()) })
+                    assert (p.id.clone(), frame.inside(two()[0].usable), got) == (p.id.clone(), true, .Ok(frame))
+                }
+            }
+        }
+        assert Desk.pools() == 0
+    }
+}
+
+test "a terminal's grid and a window that grows upward still land in place" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let grid = after("right-half", with(FakeWindow { grid: 37.0, ..plain() })).1
+        assert (grid.right(), grid.y) == (1200.0, 30.0)
+        assert after("top-left", with(FakeWindow { from_bottom: true, ..plain() })).1 == rect(0.0, 30.0, 600.0, 420.0)
+        assert Desk.pools() == 0
+    }
+}
+
+test "a window that denies the size it took is still moved" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let (got, frame, _) = after("right-half", with(FakeWindow { denies: true, ..plain() }))
+        assert got == .Ok(rect(600.0, 30.0, 600.0, 840.0))
+        assert frame == rect(600.0, 30.0, 600.0, 840.0)
+    }
+}
+
+test "restore undoes a move that the app made and then hung" {
+    // The front window, its facts, two questions about writing and one about animation; then three writes.
+    provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { answers: 8, ..editor() }])) } {
+        let m = blast.windows.Memory.new()
+        assert attempt("right-half", mut m) == .Err(.Silent)
+        assert Desk.frame(11) == rect(600.0, 30.0, 600.0, 840.0)
+        Desk.change { w => w.apps[0].answers = 1000 }
+        assert attempt("restore", mut m) == .Ok(START)
+        assert Desk.frame(11) == START
+    }
+}
+
+test "a window grows to fill a larger display" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let m = blast.windows.Memory.new()
+        let _ = run("window.maximize", .None, Access.displays(), 0.0, mut m)?
+        assert run("window.next-display", .None, Access.displays(), 0.0, mut m)? == two()[1].usable
+        assert run("window.next-display", .None, Access.displays(), 0.0, mut m)? == two()[0].usable
+    }
+}
+
+test "an app that moves its window after it answered is waited for, and not corrected too soon" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        for late in [5_000_000u64, 40_000_000, 100_000_000] {
+            let (got, frame, done) = after("right-half", FakeApp { late, ..editor() })
+            assert got == .Ok(rect(600.0, 30.0, 600.0, 840.0))
+            assert frame == rect(600.0, 30.0, 600.0, 840.0)
+            assert done == ["size", "position", "size"]
+        }
+        assert Desk.pools() == 0
+    }
+}
+
+test "a slow app is still moved in time" {
+    provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { slow: 100_000_000, ..editor() }])) } {
+        let m = blast.windows.Memory.new()
+        assert attempt("right-half", mut m) == .Ok(rect(600.0, 30.0, 600.0, 840.0))
+        assert ms(0) < 1500
+    }
+}
+
+test "an app that hangs costs half a second, and nothing after that" {
+    provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { hung: true, ..editor() }])) } {
+        let m = blast.windows.Memory.new()
+        assert attempt("right-half", mut m) == .Err(.Silent)
+        assert ms(0) == 500
+        assert Desk.pools() == 0
+    }
+}
+
+test "an app that hangs halfway through costs no more than the whole limit" {
+    let silent: u64 = 0
+    for answers in 0..14u64 {
+        provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { answers, ..editor() }])) } {
+            let m = blast.windows.Memory.new()
+            if attempt("right-half", mut m) == .Err(.Silent) { silent += 1 }
+            assert ms(0) <= 1500
+            assert Desk.pools() == 0
+        }
+    }
+    assert silent > 5
+}
+
+test "a window that vanishes at any moment is reported as gone" {
+    let gone: u64 = 0
+    for lives in 0..14u64 {
+        provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { lives, ..editor() }])) } {
+            let m = blast.windows.Memory.new()
+            let got = attempt("right-half", mut m)
+            assert got == .Err(.Gone) || got == .Err(.NoWindow) || got == .Ok(rect(600.0, 30.0, 600.0, 840.0))
+            if got is .Err(_) { gone += 1 }
+            assert Desk.pools() == 0
+        }
+    }
+    assert gone > 5
+}
+
+test "a window that says it moved and did not is left as it was" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let (got, frame, _) = after("top-left", with(FakeWindow { pinned: true, ..plain() }))
+        assert got == .Err(.Unwilling)
+        assert frame == START
+        let (got, frame, done) = after("top-left", with(FakeWindow { movable: false, ..plain() }))
+        assert got == .Err(.Unwilling)
+        assert (frame, done.len()) == (START, 0)
+        assert Desk.pools() == 0
+    }
+}
+
+test "an app that animates is told to stop for the move, unless VoiceOver needs it" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let (_, frame, done) = after("right-half", FakeApp { enhanced: true, ..editor() })
+        assert frame == rect(600.0, 30.0, 600.0, 840.0)
+        assert done == ["enhanced off", "size", "position", "size", "enhanced on"]
+        assert Desk.pools() == 0
+    }
+    provide { std.sys.Clock.Test, Access.Fake(world([FakeApp { enhanced: true, ..editor() }])) } {
+        Desk.change { w => w.voice_over = true }
+        let m = blast.windows.Memory.new()
+        let _ = attempt("right-half", mut m)
+        assert !Desk.done().contains("enhanced off")
+    }
+}
+
+test "without the permission every call says so, asks nobody, and touches nothing" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        Desk.change { w => w.allowed = false }
+        let m = blast.windows.Memory.new()
+        for p in blast.windows.positions() { assert (try run(p.id, .None, Access.displays(), 0.0, mut m)) == .Err(.NotAllowed) }
+        assert (try windows()) is .Err(.NotAllowed)
+        assert (try front_window()) is .Err(.NotAllowed)
+        assert focus_refusal(1, 11) == .Some(.NotAllowed)
+        assert (try save_layout("Work", two(), 0.0)) is .Err(.NotAllowed)
+        assert (try apply_layout(blast.windows.Layout { name: "Work", spots: [] }, two(), 0.0, mut m)) is .Err(.NotAllowed)
+        assert (Desk.questions(), Desk.asked(), Desk.done().len(), Desk.pools()) == (0, 0, 0, 0)
+        assert Refused.NotAllowed.says().contains("Accessibility")
+    }
+}
+
+test "a permission that is taken away halfway is reported" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        // macOS can answer the first check from memory, and then refuse the question itself.
+        Desk.change { w => w.revoked = true }
+        let m = blast.windows.Memory.new()
+        assert attempt("left-half", mut m) == .Err(.NotAllowed)
+        assert (try windows()) is .Err(.NotAllowed)
+        assert Desk.pools() == 0
+    }
+}
+
+test "full screen is switched on and off, by the green button where that is all there is" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
+        let m = blast.windows.Memory.new()
+        let _ = attempt("full-screen", mut m)
+        assert Desk.window(11).full_screen
+        // Its frame is macOS's to choose now.
+        assert attempt("left-half", mut m) == .Err(.FullScreen)
+        let _ = attempt("full-screen", mut m)
+        assert !Desk.window(11).full_screen
+        let (got, _, done) = after("full-screen", with(FakeWindow { has_full_screen: false, ..plain() }))
+        assert got is .Ok(_)
+        assert done == ["press green"]
+    }
+}
+
+test "a minimized window is not the front one, and comes back when it is placed or focused" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor(), browser()])) } {
+        let m = blast.windows.Memory.new()
+        let _ = attempt("minimize", mut m)
+        assert Desk.window(11).minimized
+        assert attempt("left-half", mut m) == .Err(.NoWindow)
+        assert run("window.left-half", .Some(EDITOR), Access.displays(), 0.0, mut m)? == rect(0.0, 30.0, 600.0, 840.0)
+        assert !Desk.window(11).minimized
+    }
+}
+
+test "bringing a window forward raises it before its app" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor(), browser()])) } {
+        Desk.change { w => w.apps[1].windows[1].minimized = true }
+        focus(blast.windows.WindowId { pid: 2, number: 22 })?
+        assert Desk.done() == ["AXMinimized off", "AXMain on", "raise 22", "front 2"]
+        assert focus_refusal(2, 99) == .Some(.Gone)
+        assert focus_refusal(77, 1) == .Some(.Gone)
+        Desk.change { w => w.apps[0].refuses_front = true }
+        focus(EDITOR)?
+        assert Desk.done().contains("activate 1")
+    }
+}
+
+test "a command goes to the window it names, or to the front app's real window" {
+    provide { std.sys.Clock.Test, Access.Fake(world([browser(), editor()])) } {
+        let m = blast.windows.Memory.new()
+        let _ = run("window.left-half", .Some(blast.windows.WindowId { pid: 2, number: 22 }), Access.displays(), 0.0, mut m)?
+        assert Desk.frame(22) == rect(0.0, 30.0, 600.0, 840.0)
+        assert Desk.frame(21) == browser().windows[0].frame
+        // A sheet has the keyboard: the window under it moves.
+        Desk.change { w => w.apps[0].windows[0].role = "AXSheet" }
+        let _ = run("window.top-half", .None, Access.displays(), 0.0, mut m)?
+        assert Desk.frame(22) == rect(0.0, 30.0, 1200.0, 420.0)
+        assert front_window()?.title == "Docs"
+        assert attempt("sideways", mut m) == .Err(.Unknown)
+        Desk.change { w => w.front = 0 }
+        assert attempt("top-half", mut m) == .Err(.NoWindow)
+    }
+}
+
+test "the window list has every real window, and names the app that hangs" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor(), FakeApp { hung: true, app: App { pid: 3, id: "com.example.stuck", name: "Stuck" }, windows: [], ..editor() }, browser()])) } {
+        Desk.change { w => w.apps[2].windows.push(FakeWindow { number: 23, subrole: "AXUnknown", frame: rect(0.0, 0.0, 1.0, 1.0) }) }
+        let got = windows()?
+        assert [w.title.clone() for w in got.windows] == ["main.blood", "Mail", "Docs"]
+        assert [w.app_name.clone() for w in got.windows] == ["Editor", "Browser", "Browser"]
+        assert got.windows[0].frame == START
+        assert got.windows[2].id == blast.windows.WindowId { pid: 2, number: 22 }
+        assert got.silent == ["Stuck"]
+        assert ms(0) == 200
+    }
+}
+
+test "many hung apps cost a second and no more" {
+    let apps: Vec<FakeApp> = [FakeApp { app: App { pid: i, id: "", name: "Stuck $i" }, hung: true } for i in 1..30i32]
+    provide { std.sys.Clock.Test, Access.Fake(world(move apps)) } {
+        assert windows()?.silent.len() == 29
+        assert ms(0) == 1000
+    }
+}
+
+test "a layout is saved and put back, and one stubborn window does not stop the rest" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor(), browser()])) } {
+        let m = blast.windows.Memory.new()
+        for (id, pid, number) in [("left-half", 1i32, 11u32), ("top-right", 2, 21), ("bottom-right", 2, 22)] { let _ = run("window.$id", .Some(blast.windows.WindowId { pid, number }), Access.displays(), 0.0, mut m)? }
+        let layout = save_layout("Work", Access.displays(), 0.0)?
+        let want = [Desk.frame(11), Desk.frame(21), Desk.frame(22)]
+        for (pid, number) in [(1i32, 11u32), (2, 21), (2, 22)] { let _ = run("window.center", .Some(blast.windows.WindowId { pid, number }), Access.displays(), 0.0, mut m)? }
+        Desk.change { w => w.apps[1].windows[0].movable = false }
+        let done = apply_layout(layout, Access.displays(), 0.0, mut m)?
+        assert done.moved == 2
+        assert done.missing == []
+        assert done.refused == [("Browser", .Unwilling)]
+        assert (Desk.frame(11), Desk.frame(22)) == (want[0], want[2])
+        // A window that a layout moved can be restored too.
+        assert run("window.restore", .Some(EDITOR), Access.displays(), 0.0, mut m)? == START
+        assert Desk.pools() == 0
+    }
+}
