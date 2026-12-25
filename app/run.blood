@@ -105,7 +105,7 @@ priv fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.N
 }
 
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
-pub fn Job.reaches_out(j: Job) -> bool { j is .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch | .Settings(.Login(_)) | .Settings(.AskTabs) | .Settings(.OpenPlace { .. }) | .Settings(.SaveLayout(_)) }
+pub fn Job.reaches_out(j: Job) -> bool { j is .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch | .Settings(.Login(_)) | .Settings(.AskTabs) | .Settings(.OpenPlace { .. }) | .Settings(.SaveLayout(_)) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) }
 
 /// Every channel is unbounded, so handing out a job never waits.
 priv fn Lanes.send(l: Lanes, move job: Job, s: Settings) needs { blast.mac.access.Access } {
@@ -127,7 +127,7 @@ pub fn Lanes.answer(l: Lanes, move done: Done) needs { blast.mac.panel.Native } 
 }
 
 /// Hands `done` to the main thread and wakes it.
-priv fn hand_back(to: std.sync.Sink<Done>, move done: Done) needs { blast.mac.panel.Native } {
+pub fn hand_back(to: std.sync.Sink<Done>, move done: Done) needs { blast.mac.panel.Native } {
     let _ = to.try_send(move done)
     blast.mac.panel.wake()
 }
@@ -308,19 +308,25 @@ pub fn start(home: str, how: Start) -> u8
     0
 }
 
-priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, blast.mac.settings.Run, std.sys.Clock, std.sys.Process } {
-    let door = blast.mac.settings.Door.open()
+/// What reaches blast from outside its window, and its item in the menu bar.
+priv struct Outside { door: blast.mac.settings.Door, bar: Option<blast.mac.settings.MenuBar> = .None, first: bool }
+
+/// One turn of the loop that serves the person.
+priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, blast.mac.settings.Run, std.sys.Clock } {
+    if r.blast.settings.menu_bar != o.bar.is_some() {
+        o.bar = match o.bar { .Some(m) => { m.remove(); .None }, .None => .Some(blast.mac.settings.MenuBar.show(o.door)) }
+    }
+    let _ = turn(mut r, lanes, .None)
+    for k in o.door.knocks() { if k == .Opened && o.first { o.first = false } else { r.answer_knock(k) } }
+    r.redraw()
+    r.hand_out(lanes)
+}
+
+priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     // What macOS says after the start is not the person's knock when blast was started without them.
-    let first = !show
-    let bar: Option<blast.mac.settings.MenuBar> = .None
+    let o = Outside { door: blast.mac.settings.Door.open(), first: !show }
     while !r.blast.quitting {
-        if r.blast.settings.menu_bar != bar.is_some() {
-            bar = match bar { .Some(m) => { m.remove(); .None }, .None => .Some(blast.mac.settings.MenuBar.show(door)) }
-        }
-        let _ = turn(mut r, lanes, .None)
-        for k in door.knocks() { if k == .Opened && first { first = false } else { r.answer_knock(k) } }
-        r.redraw()
-        r.hand_out(lanes)
+        if r.blast.listens() { listen_beside(mut r, lanes) { mut q => serve_turn(mut q, lanes, mut o) } } else { serve_turn(mut r, lanes, mut o) }
     }
     r.panel.unbind()
     // What was learned last is still on its way to the disk.

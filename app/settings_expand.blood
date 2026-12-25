@@ -1,0 +1,138 @@
+/// Text expansion, joined up: the switch in the settings window, the listener of `blast.mac.typing`, and the
+/// snippets of `blast.texts`.
+///
+/// The listener exists only while the person's switch is on and macOS allows it. Without either, blast sees no
+/// key at all. A keyword that was typed goes to a worker, which reads the snippet as it is on disk then, and what
+/// it comes to goes back to the listener. Nothing here keeps, logs or shows what was typed.
+namespace blast
+
+pub struct Expanding {
+    /// For the listener, in order. The loop hands them on.
+    pub orders: Vec<blast.mac.typing.Job> = []
+    /// The keywords it knows.
+    priv keywords: Vec<str> = []
+    /// What was on the clipboard before a snippet was pasted, by the number of that expansion.
+    priv kept: Vec<(u64, Vec<Vec<blast.clips.Part>>)> = []
+    /// macOS took the permission away. It takes a new look at the permissions to begin again.
+    priv lost: bool = false
+}
+
+/// A snippet that is ready to go in, or why it is not.
+pub struct Expanded { pub id: u64, pub with: Option<blast.mac.typing.With>, pub back: u64 = 0, pub kept: Option<Vec<Vec<blast.clips.Part>>> = .None, pub trouble: str = "" }
+
+/// Whether blast should listen now.
+pub fn Blast.listens(b: Blast) -> bool { b.permits.allowed.expand && b.room.facts.accessibility && !b.expanding.lost && !b.room.facts.keywords.is_empty() }
+
+/// The listener has just begun and knows nothing.
+pub fn Blast.begin_listening(mut b: Blast) {
+    b.expanding.orders = []
+    b.expanding.keywords = []
+    b.teach_keywords()
+}
+
+/// Gives the listener the keywords when they have changed.
+pub fn Blast.teach_keywords(mut b: Blast) {
+    if b.expanding.keywords == b.room.facts.keywords { return }
+    b.expanding.keywords = b.room.facts.keywords.clone()
+    b.expanding.orders.push(.Words(b.expanding.keywords.clone()))
+}
+
+/// What the listener noticed.
+pub fn Blast.land_heard(mut b: Blast, heard: blast.mac.typing.Heard) {
+    match heard {
+        .Typed { id, keyword } => b.jobs.push(.Settings(.Expand { id, keyword: keyword.clone() }))
+        .Replaced { id } | .Left { id, .. } => {
+            // The app reads the clipboard a moment after ⌘V.
+            let .Some(at) = b.expanding.kept.find_index({ k => k.0 == id }) else { return }
+            let kept = b.expanding.kept[at].1.clone()
+            b.expanding.kept.retain { k => k.0 != id }
+            b.jobs.push(.Settings(.PutBack(kept)))
+        }
+    }
+}
+
+pub fn Blast.land_expanded(mut b: Blast, e: Expanded) {
+    if !e.trouble.is_empty() { b.report(e.trouble) }
+    let .Some(with) = e.with else { return }
+    if e.kept is .Some(k) { b.expanding.kept.push((e.id, k.clone())) }
+    b.expanding.orders.push(.Replace { id: e.id, with: with.clone(), back: e.back })
+}
+
+/// macOS does not let blast listen any more. The switch stays as the person set it.
+pub fn Blast.stopped_listening(mut b: Blast) {
+    b.expanding.lost = true
+    b.jobs.push(.Settings(.Facts))
+}
+
+// ---- a worker's part
+
+/// Whether a snippet can expand by its keyword alone: one that needs an answer, or the selection, cannot.
+pub fn expands_alone(keyword: str, text: str) -> bool {
+    if !blast.mac.typing.usable(keyword) { return false }
+    let w = blast.texts.wants(text)
+    !w.selection && !w.arguments.any({ a => a.fallback is .None })
+}
+
+/// The most to keep of what was copied while a snippet uses the clipboard.
+priv const MOST_KEPT_COPY: u64 = 64_000_000
+
+/// Makes the text for `keyword`. A short one is typed. A longer one, or one with several lines, goes over `board`,
+/// and what was there comes back with it.
+pub fn expand_keyword(id: u64, keyword: str, folder: str, board: blast.mac.clipboard.Board) -> Expanded
+    needs { blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock } {
+    let all = blast.texts.Snippets.open(snippet_files(folder))
+    let .Some(i) = all.all.find_index({ s => s.keyword == keyword }) else { return Expanded { id, with: .None } }
+    let text = all.all[i].text.clone()
+    let clipboard = if blast.texts.wants(text).clipboard { board.text() ?? "" } else { "" }
+    let now = std.time.local(std.sys.Clock.wall()) ?? std.time.utc(std.sys.Clock.wall())
+    let made = blast.texts.expand(text, blast.texts.Values { now, clipboard })
+    let back = made.back ?? 0
+    if blast.mac.typing.can_type(made.text) { return Expanded { id, with: .Some(.Text(made.text)), back } }
+    let kept: Vec<Vec<blast.clips.Part>> = match board.read_to_return(MOST_KEPT_COPY) {
+        .Ok(c) => c.pieces.clone()
+        .Err(.Empty) => []
+        // A password, say, cannot be put back as it was, so it is not touched.
+        .Err(_) => return Expanded { id, with: .None, trouble: "“${all.all[i].name}” needs the clipboard, and blast leaves what is on it now alone." }
+    }
+    if (try board.write_text(made.text)) is .Err(why) { return Expanded { id, with: .None, trouble: sentence(why.why()) } }
+    Expanded { id, with: .Some(.Paste), back, kept: .Some(kept) }
+}
+
+/// Puts back what was on the clipboard, unless something was copied since.
+pub fn put_back(kept: Vec<Vec<blast.clips.Part>>, board: blast.mac.clipboard.Board) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock } {
+    let count = board.count()
+    std.sys.Clock.sleep(std.time.millis(400))
+    if board.count() != count || kept.is_empty() { return }
+    if (try board.write(kept)) is .Err(_) { return }
+}
+
+// ---- the loop's part
+
+/// Runs the listener beside the main loop until blast should not listen any more. `once` is one turn of the loop.
+pub fn listen_beside(mut r: Running, lanes: Lanes, once: (mut Running) -> ()) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+    let ear = blast.mac.typing.Ear.open() catch { blast.mac.typing.Trouble { why } => { r.blast.report(sentence(why)); r.blast.stopped_listening(); return } }
+    let jobs: std.sync.Channel<blast.mac.typing.Job> = std.sync.Channel.unbounded()
+    let done = lanes.done.sink()
+    provide { blast.mac.typing.Keyboard.Live(ear) } {
+        scope {
+            let listener = fork { listen_on(jobs, done) }
+            r.blast.begin_listening()
+            while r.blast.listens() && !r.blast.quitting {
+                r.blast.teach_keywords()
+                for o in move std.mem.take(mut r.blast.expanding.orders) { blast.mac.typing.send(jobs, move o) }
+                once(mut r)
+            }
+            std.sync.Channel.close(jobs)
+            blast.mac.typing.Keyboard.wake()
+            listener.join_ok()
+        }
+    }
+    ear.close()
+    std.sync.Sink.release(move done)
+    std.sync.Channel.release(move jobs)
+}
+
+priv fn listen_on(jobs: std.sync.Channel<blast.mac.typing.Job>, done: std.sync.Sink<Done>) needs { blast.mac.typing.Permit, blast.mac.typing.Keyboard, blast.mac.panel.Native, std.sys.Clock } {
+    let ended = try blast.mac.typing.listen(jobs, { move h => hand_back(done, .Settings(.Heard(move h))) })
+    if ended is .Err(_) { hand_back(done, .Settings(.Deaf)) }
+}

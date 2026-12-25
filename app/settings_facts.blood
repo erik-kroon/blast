@@ -13,6 +13,8 @@ pub struct Facts {
     pub links: Vec<blast.extend.Link> = []
     /// File, name and keyword.
     pub snippets: Vec<(str, str, str)> = []
+    /// The keywords that expand by themselves.
+    pub keywords: Vec<str> = []
     pub plugins: Vec<PluginFacts> = []
     /// Plugins with a mistake in them, by name, with the first one.
     pub broken: Vec<(str, str)> = []
@@ -44,6 +46,10 @@ pub enum SettingsJob {
     /// Opens the settings file, a snippet or the layouts in a text editor, a folder in Finder, or a page of
     /// System Settings.
     OpenPlace { what: str, name: str }
+    /// Makes the text of the snippet with this keyword, which was just typed.
+    Expand { id: u64, keyword: str }
+    /// Gives the clipboard what was on it before a snippet used it.
+    PutBack(Vec<Vec<blast.clips.Part>>)
     /// For the window's own worker.
     Show(blast.mac.settings.Order)
 }
@@ -57,6 +63,10 @@ pub enum SettingsDone {
     Input(blast.mac.settings.Input)
     /// The window is open, and nothing has happened for a second.
     Quiet
+    Heard(blast.mac.typing.Heard)
+    Expanded(Expanded)
+    /// macOS does not let blast listen.
+    Deaf
 }
 
 /// Where the snippets are: with what blast itself keeps, as the snippet screen has them.
@@ -79,6 +89,7 @@ pub fn read_facts(desk: Desk) -> Facts needs { Hands, blast.mac.base.Cf, std.sys
     f.links = blast.extend.read_links("links.json", blast.extend.read_text(folders.links(), 1_048_576) ?? "[]").0
     let s = blast.texts.Snippets.open(snippet_files(desk.folder))
     for i in 0..s.all.len() { f.snippets.push((s.row(i.to_u32()).key["snippet:".len()..].clone(), s.all[i].name.clone(), s.all[i].keyword.clone())) }
+    for one in s.all { if expands_alone(one.keyword, one.text) { f.keywords.push(one.keyword.clone()) } }
     for place in [folders.plugins(), desk.plugins.clone()] {
         let (good, faults) = blast.extend.list_plugins(place)
         for p in good {
@@ -121,6 +132,8 @@ pub fn work_settings(move job: SettingsJob, desk: Desk, displays: [blast.windows
         .SaveLayout(name) => .Wrote(try save_layout(desk, name, displays))
         .DropLayout(name) => .Wrote(try drop_layout(desk, name))
         .OpenPlace { what, name } => .Wrote(try open_place(desk, what, name))
+        .Expand { id, keyword } => .Expanded(expand_keyword(id, keyword, desk.folder, blast.mac.clipboard.Board.general()))
+        .PutBack(kept) => { put_back(kept, blast.mac.clipboard.Board.general()); .Quiet }
         .ClearClips => .Wrote(try clear_clips(desk))
         .DropIndex => .Wrote(try { if std.sys.Fs.exists(index_file(desk.folder))? { std.sys.Fs.remove(index_file(desk.folder))? }; Result.Ok("") } catch { std.sys.IoError { .. } => .Err(Trouble { text: "blast can’t remove its old file index." }) })
     }
