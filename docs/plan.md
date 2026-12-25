@@ -100,7 +100,7 @@ Each folder is one Blood package with one owner per wave.
 
 ### Rules for every unit
 
-- Blood 0.0.19 only. No C, Objective-C, or Swift files.
+- Blood 0.0.23 only, as `workspace.blood` pins it. No C, Objective-C, or Swift files.
 - Code may be adapted from Blood Type and Psychoscript, which are MIT. Name them in a comment beside the code.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
 - Files that blast removes go to the Trash. blast never deletes a user's file.
