@@ -36,7 +36,7 @@ Every unit keeps these limits with every feature switched on.
 | --- | --- | --- |
 | Work per keystroke, p99 | over 4 ms | 3.4 to 3.7 ms, three runs of 783 keys in a throwaway panel |
 | Hotkey to window listed by macOS, median | over 10 ms | 6 to 7 ms, 240 shows of an empty panel |
-| Memory while hidden | over 40 MB | not measured. Tinycast showed 67 MB on the same Mac |
+| Memory while hidden | over 40 MB | 31 MB. Tinycast showed 67 MB on the same Mac |
 | CPU while hidden, over 10 minutes | over 0.1% of one core | not measured. One clipboard check costs about 13 µs |
 
 ## What the measurements decided
@@ -289,7 +289,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
 - [x] Live: finish one whole task on each screen using only the keyboard, with test data. Not yet by a person: the real Paste, Quick Look, and the permission questions
 - [x] Perf: open each screen. Fails if the first rows take over 8 ms
-- [ ] Memory: 36 MB hidden with everything loaded, and 49 MB after all four tools were used. The limit is 40. Fewer idle workers is the next thing to try, once U16 and U24 are in
+- [x] Memory: 31 MB hidden with everything loaded, at most 40 MB right after all four tools were used, and 34 MB half a minute later. The limit is 40. The hidden window lets macOS have its last picture too, and draws it anew in the rare case that it was taken. What is left after heavy use is the scratch memory of extra workers, 1 MB each, which leave by themselves
 
 ### U15 Text and menu screens
 
