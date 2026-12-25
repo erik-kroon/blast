@@ -1,0 +1,191 @@
+/// Reads JSON that a person, an agent or a plugin wrote, and collects every mistake instead of stopping
+/// at the first.
+namespace blast.extend
+
+/// One value, with the bytes of the text it runs from and to. Only the field for its `kind` is filled in.
+pub struct Node {
+    from: u64
+    to: u64
+    pub kind: std.json.Kind
+    pub yes: bool = false
+    pub number: f64 = 0.0
+    pub text: str = ""
+    /// A list's elements, or an object's values.
+    pub items: Vec<Node> = []
+    /// The names of an object's values.
+    pub keys: Vec<str> = []
+}
+
+pub struct Reader {
+    file: str
+    text: str
+    /// The line to report when the JSON itself has none worth showing, as for what a plugin returned.
+    line: Option<u64>
+    pub faults: Vec<Fault>
+}
+
+/// For the JSON file `file`, whose text is `text`.
+pub fn Reader.of_file(file: str, text: str) -> Reader { Reader { file: file.clone(), text: text.clone(), line: .None, faults: [] } }
+
+/// For data that the function on `line` of `file` returned.
+pub fn Reader.of_data(file: str, line: u64, text: str) -> Reader { Reader { file: file.clone(), text: text.clone(), line: .Some(line), faults: [] } }
+
+/// The whole text, once all of it is known to be JSON.
+pub fn Reader.root(mut r: Reader) -> Option<Node> {
+    let c = std.json.Cursor.new(r.text)
+    let bad: Option<u64> = try { c.skip_value()?; if c.at_end() { Option.None } else { Option.Some(c.offset()) } } catch { std.json.Bad { at, .. } => Option.Some(at) }
+    if bad is .Some(at) {
+        r.faults.push(fault(.NotJson, r.file, r.line ?? line_at(r.text, at), "this is not JSON", "Check for a missing or extra comma, quote or bracket on this line or the one before"))
+        return .None
+    }
+    let at: u64 = 0
+    .Some(node(r.text, mut at))
+}
+
+priv fn skip_space(t: str, mut at: u64) { while at < t.len() && (t.byte(at) == ' ' || t.byte(at) == '\n' || t.byte(at) == '\t' || t.byte(at) == '\r') { at += 1 } }
+
+/// The value at `at`, which moves past it. `t` is known to be JSON, so nothing here can go wrong.
+priv fn node(t: str, mut at: u64) -> Node {
+    skip_space(t, mut at)
+    let n = Node { from: at, to: at, kind: .Null }
+    let first = t.byte(at)
+    if first == '{' || first == '[' {
+        n.kind = if first == '{' { .Object } else { .Array }
+        at += 1
+        loop {
+            skip_space(t, mut at)
+            if t.byte(at) == ',' { at += 1; skip_space(t, mut at) }
+            if t.byte(at) == '}' || t.byte(at) == ']' { at += 1; break }
+            if first == '{' {
+                n.keys.push(text_at(t, mut at))
+                skip_space(t, mut at)
+                at += 1
+            }
+            n.items.push(node(t, mut at))
+        }
+    } else if first == '"' {
+        n.kind = .Str
+        n.text = text_at(t, mut at)
+    } else if first == 't' || first == 'f' {
+        n.kind = .Bool
+        n.yes = first == 't'
+        at += if n.yes { 4 } else { 5 }
+    } else if first == 'n' { at += 4 } else {
+        n.kind = .Number
+        while at < t.len() && (t.byte(at) == '-' || t.byte(at) == '+' || t.byte(at) == '.' || t.byte(at) == 'e' || t.byte(at) == 'E' || (t.byte(at) >= '0' && t.byte(at) <= '9')) { at += 1 }
+        n.number = std.num.parse_f64(t[n.from..at]) ?? 0.0
+    }
+    n.to = at
+    n
+}
+
+priv fn text_at(t: str, mut at: u64) -> str {
+    let from = at
+    at += 1
+    let plain = true
+    while t.byte(at) != '"' {
+        if t.byte(at) == '\\' { plain = false; at += 1 }
+        at += 1
+    }
+    at += 1
+    if plain { t[from + 1..at - 1].clone() } else { std.json.decode<str>(t[from..at]) ?? "" }
+}
+
+/// The member `key` of an object, unless it is missing or null.
+pub fn Node.member(n: Node, key: str) -> Option<view Node> {
+    let .Some(i) = n.keys.find_index({ k => k == key }) else { return .None }
+    if n.items[i].kind is .Null { .None } else { .Some(n.items[i]) }
+}
+
+/// A value as the JSON it was written in.
+pub fn Reader.json(r: Reader, n: Node) -> str { r.text[n.from..n.to].clone() }
+
+pub fn Reader.line_of(r: Reader, n: Node) -> u64 { r.line ?? line_at(r.text, n.from) }
+
+pub fn Reader.note(mut r: Reader, code: Code, n: Node, what: str, fix: str) { r.faults.push(fault(code, r.file, r.line_of(n), what, fix)) }
+
+/// Like `note`, at the member `key` if there is one.
+pub fn Reader.note_at(mut r: Reader, code: Code, n: Node, key: str, what: str, fix: str) {
+    match n.member(key) { .Some(m) => r.note(code, m, what, fix), .None => r.note(code, n, what, fix) }
+}
+
+/// Whether `n` is an object. Reports each of its fields that is not in `known`, or that comes twice.
+pub fn Reader.object(mut r: Reader, n: Node, place: str, known: [str]) -> bool {
+    if !(n.kind is .Object) {
+        r.note(.WrongType, n, "$place must be an object", "Write { ... }")
+        return false
+    }
+    for i in 0..n.keys.len() {
+        let key = n.keys[i].clone()
+        if !known.any({ k => k == key }) { r.faults.push(unknown(.UnknownField, r.file, r.line_of(n.items[i]), "$place has no field `$key`", key, known)) }
+        if n.keys.view_of()[..i].any({ k => k == key }) { r.note(.Duplicate, n.items[i], "$place has `$key` twice", "Keep one of them") }
+    }
+    true
+}
+
+pub fn Reader.missing(mut r: Reader, n: Node, place: str, key: str) { r.note(.MissingField, n, "$place needs `$key`", "Add \"$key\"") }
+
+/// The text in `key`, or `""` with a fault when it is something else. More than `most` bytes is a fault too.
+pub fn Reader.text(mut r: Reader, n: Node, place: str, key: str, needed: bool, most: u64 = 200) -> str {
+    let .Some(m) = n.member(key) else {
+        if needed { r.missing(n, place, key) }
+        return ""
+    }
+    if !(m.kind is .Str) {
+        r.note(.WrongType, m, "`$key` of $place must be text", "Put it in quotes")
+        return ""
+    }
+    if needed && m.text.trim().is_empty() { r.note(.BadValue, m, "`$key` of $place is empty", "Write some text") }
+    if m.text.len() > most {
+        r.note(.TooLarge, m, "`$key` of $place is longer than $most bytes", "Shorten it")
+        return ""
+    }
+    m.text.clone()
+}
+
+pub fn Reader.flag(mut r: Reader, n: Node, place: str, key: str) -> bool {
+    let .Some(m) = n.member(key) else { return false }
+    if m.kind is .Bool { return m.yes }
+    r.note(.WrongType, m, "`$key` of $place must be true or false", "Write true or false, without quotes")
+    false
+}
+
+/// The list in `key`. `None` when there is none.
+pub fn Reader.list(mut r: Reader, n: Node, place: str, key: str, needed: bool) -> Option<view Node> {
+    let .Some(m) = n.member(key) else {
+        if needed { r.missing(n, place, key) }
+        return .None
+    }
+    if m.kind is .Array { return .Some(m) }
+    r.note(.WrongType, m, "`$key` of $place must be a list", "Write [ ... ]")
+    .None
+}
+
+/// One of `known`, or the first of them when nothing is written or, with a fault, something else is.
+pub fn Reader.choice(mut r: Reader, n: Node, place: str, key: str, known: [str]) -> str {
+    let text = r.text(n, place, key, false)
+    if known.any({ k => k == text }) { return text }
+    if n.member(key) is .Some(m) { if m.kind is .Str { r.faults.push(unknown(.BadValue, r.file, r.line_of(m), "`$key` of $place cannot be `$text`", text, known)) } }
+    known[0].clone()
+}
+
+/// The entries of a file that holds a list of them.
+pub fn Reader.entries(mut r: Reader) -> Vec<Node> {
+    let .Some(root) = r.root() else { return [] }
+    if !(root.kind is .Array) { r.note(.WrongType, root, "the file must hold a list", "Write [ ... ]"); return [] }
+    let Node { items, .. } = move root
+    items
+}
+
+/// A word that starts a query.
+pub fn Reader.keyword(mut r: Reader, n: Node, place: str) -> str {
+    let k = r.text(n, place, "keyword", false, 40)
+    if k.contains(" ") || k.starts_with(">") { r.note_at(.BadValue, n, "keyword", "`keyword` of $place holds a space or starts with >", "Write one word") }
+    k
+}
+
+/// Reports an entry whose name or keyword `other` has already.
+pub fn Reader.twice(mut r: Reader, n: Node, own: (str, str), other: (str, str)) {
+    if own.0 == other.0 { r.note_at(.Duplicate, n, "name", "two entries are called `${own.0}`", "Give one of them another name") }
+    if own.1 == other.1 && own.1.len() > 0 { r.note_at(.Duplicate, n, "keyword", "two entries have the keyword `${own.1}`", "Give one of them another keyword") }
+}

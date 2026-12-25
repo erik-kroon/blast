@@ -1,0 +1,132 @@
+/// The JavaScript that runs in front of a plugin's own files. The engine gives a plugin no way out, so
+/// whatever it asks for is written down here, and `take` hands that over after each call.
+///
+/// The module loader and the idea of `take` are adapted from Blood Type's `resources/runtime.js` (MIT).
+namespace blast.plugins
+
+priv const RUNTIME: str = r#"
+const $blast = (function () {
+  const modules = Object.create(null); // file name -> function (module, exports, require)
+  const loaded = Object.create(null);
+  const waiting = new Map(); // call -> { run, from, promise, resolve, reject }
+  const live = new Set(); // runs that are not finished
+  let nextCall = 1;
+  let calls = [];
+  let done = [];
+  let logs = [];
+
+  function plain(value) {
+    if (value === undefined) return null;
+    const text = JSON.stringify(value);
+    return text === undefined ? null : JSON.parse(text);
+  }
+  function reason(e) {
+    return String(e instanceof Error && e.stack ? e.stack : e);
+  }
+  function log(...args) {
+    if (logs.length >= 100) return;
+    logs.push(args.map(function (a) { return typeof a === "string" ? a : a instanceof Error ? reason(a) : JSON.stringify(a); }).join(" ").slice(0, 2000));
+  }
+
+  function ask(run, service, args) {
+    if (!live.has(run)) return Promise.reject(new Error("blast." + service + " was called after its command had finished"));
+    const call = { run: run, from: new Error("") }; // where the plugin asked, for the error it may get
+    // The engine's collector does not follow `resolve` to its promise, so the promise is held here too.
+    call.promise = new Promise(function (resolve, reject) { call.resolve = resolve; call.reject = reject; });
+    const id = nextCall++;
+    calls.push({ id: id, run: run, service: service, args: args.map(plain) });
+    waiting.set(id, call);
+    return call.promise;
+  }
+  function blastFor(run, preferences) {
+    function service(name) { return function (...args) { return ask(run, name, args); }; }
+    return Object.freeze({
+      preferences: Object.freeze(preferences),
+      open: service("open"),
+      copy: service("copy"),
+      paste: service("paste"),
+      run: service("run"),
+      folder: service("folder"),
+      selection: service("selection"),
+      turnOn: service("turnOn"),
+      turnOff: service("turnOff"),
+      web: function (address, options) {
+        return ask(run, "web", [address, options === undefined ? {} : options]).then(function (answer) {
+          return Object.assign({}, answer, { json: function () { return JSON.parse(answer.text); } });
+        });
+      },
+      storage: Object.freeze({
+        get: service("storage.get"), set: service("storage.set"), remove: service("storage.remove"), keys: service("storage.keys"),
+      }),
+    });
+  }
+
+  function load(path) {
+    if (path in loaded) return loaded[path].exports;
+    if (!(path in modules)) throw new Error("there is no file " + path);
+    const module = { exports: {} };
+    loaded[path] = module;
+    modules[path].call(undefined, module, module.exports, function (name) {
+      const m = /^\.\/([^\/]+?)(\.js)?$/.exec(name);
+      if (!m) throw new Error("require(\"" + name + "\"): only files beside main.js can be required, as \"./name.js\"");
+      return load(m[1] + ".js");
+    });
+    return module.exports;
+  }
+
+  function finish(run, value) {
+    if (!live.has(run)) return;
+    let kept;
+    try { kept = plain(value); } catch (e) { return stop(run, e); }
+    live.delete(run);
+    done.push({ run: run, value: kept, error: null });
+  }
+  function stop(run, e) {
+    if (live.delete(run)) done.push({ run: run, value: null, error: reason(e) });
+  }
+
+  // Each returns a promise, so that the engine runs every job it queued before `take`.
+  const host = {
+    start() {
+      const main = load("main.js");
+      return Promise.resolve(Object.keys(main).filter(function (name) { return typeof main[name] === "function"; }));
+    },
+    run(run, name, input, preferences) {
+      live.add(run);
+      const main = load("main.js");
+      if (!Object.prototype.hasOwnProperty.call(main, name) || typeof main[name] !== "function") {
+        stop(run, "main.js exports no function called " + name);
+        return Promise.resolve();
+      }
+      let value;
+      try { value = main[name](input, blastFor(run, preferences)); } catch (e) { stop(run, e); return Promise.resolve(); }
+      Promise.resolve(value).then(function (v) { finish(run, v); }, function (e) { stop(run, e); });
+      return Promise.resolve();
+    },
+    settle(id, ok, value) {
+      const call = waiting.get(id);
+      waiting.delete(id);
+      if (call && ok) call.resolve(value);
+      if (call && !ok) {
+        const e = new Error(value);
+        e.stack = "Error: " + value + "\n" + String(call.from.stack).split("\n").slice(1).join("\n");
+        call.reject(e);
+      }
+      return Promise.resolve();
+    },
+    drop(run) {
+      live.delete(run);
+      for (const [id, call] of Array.from(waiting)) if (call.run === run) waiting.delete(id);
+      return Promise.resolve();
+    },
+    idle() { return live.size === 0 && waiting.size === 0; },
+    take() {
+      const out = { calls: calls, done: done, logs: logs };
+      calls = []; done = []; logs = [];
+      return out;
+    },
+  };
+  return { modules: modules, host: host, console: { log: log, info: log, debug: log, warn: log, error: log } };
+})();
+const console = $blast.console;
+"#

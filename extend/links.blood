@@ -1,0 +1,90 @@
+/// Quicklinks: a name for a folder, a file or an address, which may hold the text typed after its keyword.
+///
+///     [{ "name": "Search Google", "keyword": "g", "target": "https://www.google.com/search?q={query}" }]
+namespace blast.extend
+
+@derive(Eq, Show)
+pub struct Link {
+    pub name: str
+    /// `g` in `g blood language`. `""` when there is none.
+    pub keyword: str
+    /// An address, or a path that may start with `~`. `{query}` stands for the typed text.
+    pub target: str
+}
+
+/// What a link opens.
+@derive(Eq, Show)
+pub enum Target { Address(str), Path(str) }
+
+priv const QUERY: str = "{query}"
+
+/// Reads `links.json`. An entry with a mistake is reported and left out, and the rest work.
+pub fn read_links(file: str, text: str) -> (Vec<Link>, Vec<Fault>) {
+    let r = Reader.of_file(file, text)
+    let out: Vec<Link> = []
+    let entries = r.entries()
+    for i in 0..entries.len() {
+        let n: view Node = entries[i]
+        let place = "link $i"
+        let before = r.faults.len()
+        if !r.object(n, place, ["name", "keyword", "target"]) { continue }
+        let link = Link { name: r.text(n, place, "name", true), keyword: r.keyword(n, place), target: r.text(n, place, "target", true, 4000) }
+        if link.target.len() > 0 && !(link.target.starts_with("/") || link.target.starts_with("~") || scheme(link.target) is .Some(_)) {
+            r.note_at(.BadValue, n, "target", "`target` of $place is neither an address nor a full path", "Start it with https://, / or ~/")
+        }
+        for o in out { r.twice(n, (link.name.clone(), link.keyword.clone()), (o.name.clone(), o.keyword.clone())) }
+        if r.faults.len() == before { out.push(move link) }
+    }
+    (move out, move r.faults)
+}
+
+pub fn Link.takes_text(l: Link) -> bool { l.target.contains(QUERY) }
+
+/// What the link opens for `text`. In an address the text is percent-encoded, so it cannot change where the
+/// address leads. In a path it is used as it is.
+pub fn Link.open(l: Link, text: str, home: str) -> Target {
+    if scheme(l.target) is .Some(_) { .Address(l.target.replace(QUERY, percent_encoded(text))) } else { .Path(at_home(l.target.replace(QUERY, text), home)) }
+}
+
+/// The link whose keyword begins `query`, by place, and the text after it.
+pub fn link_for(links: [Link], query: str) -> Option<(u64, str)> {
+    let (word, rest) = after_keyword(query)
+    let .Some(i) = links.find_index({ l => l.keyword.len() > 0 && std.text.ascii_lower_str(l.keyword) == word }) else { return .None }
+    .Some((i, rest))
+}
+
+/// The first word of `query` in lowercase, and what follows it.
+pub fn after_keyword(query: str) -> (str, str) {
+    let q = query.trim_start()
+    let .Ok(cut) = try q.split_once(" ") else { return (std.text.ascii_lower_str(q), "") }
+    (std.text.ascii_lower_str(cut.before), cut.after.trim())
+}
+
+/// Every byte but letters, digits and `-._~` as `%XX`.
+pub fn percent_encoded(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `https` in `https://x`, in lowercase. A single letter is not one.
+pub fn scheme(address: str) -> Option<str> {
+    for i in 0..address.len() {
+        let b = std.text.ascii_lower(address.byte(i))
+        if b == ':' {
+            if i < 2 { return .None }
+            let name: str = address[..i].clone()
+            return .Some(std.text.ascii_lower_str(name))
+        }
+        let ok = (b >= 'a' && b <= 'z') || (i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'))
+        if !ok { return .None }
+    }
+    .None
+}

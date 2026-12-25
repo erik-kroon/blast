@@ -1,0 +1,145 @@
+namespace blast.extend
+
+priv fn save(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv const EXE: u32 = 493
+priv const PLAIN: u32 = 420
+
+priv fn run(p: Program) -> (Transcript, str, Ended) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let j = start(p, Environment.read())?
+    let out = Transcript {}
+    let how: Ended = .Killed
+    loop {
+        match j.next(5000) { .Output(t) => out.add(t), .Quiet => break, .Over(h) => { how = h; break } }
+    }
+    let errors = j.errors()
+    j.close()
+    (move out, errors, how)
+}
+
+priv const FLIGHTS: str = r#"#!/bin/bash
+
+# Required parameters:
+# @raycast.schemaVersion 1
+# @raycast.title Search Flights
+# @raycast.mode silent
+
+# Optional parameters:
+# @raycast.icon 🛩
+# @raycast.packageName Web Searches
+# @raycast.argument1 { "type": "text", "placeholder": "from city", "percentEncoded": true }
+# @raycast.argument2 { "type": "text", "placeholder": "to city", "optional": true }
+# @raycast.argument3 { "type": "dropdown", "placeholder": "class", "data": [{"title": "Economy", "value": "e"}] }
+
+echo first
+printf '[%s]' "$1" "$2" "$3"
+"#
+
+test "a header gives a script its title, mode and arguments" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("flights.sh")?
+        save(path, FLIGHTS, EXE)?
+        let (read, faults) = read_script(path, "/Users/me")
+        assert faults == []
+        let .Some(s) = read else { assert false; return }
+        assert s.title == "Search Flights" && s.detail == "Web Searches" && s.mode == .Silent && s.file == "flights.sh"
+        assert s.arguments.len() == 3 && s.arguments[0].encoded && s.arguments[1].optional
+        assert s.arguments[2].ask == .Choice && s.arguments[2].choices == [("Economy", "e")]
+        assert (try s.program(["", "b", "e"])).is_err()
+        let (out, errors, how) = run(s.program(["São Paulo", "$(id); `id`", "e"])?)?
+        assert s.says(out, errors, how) == "[S%C3%A3o%20Paulo][$(id); `id`][e]"
+    }
+}
+
+test "any executable is a command, and other files are not" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        save(t.join("resize-my_images.sh")?, "echo here $$PWD; exit 0", EXE)?
+        save(t.join("notes.md")?, "# hello", PLAIN)?
+        save(t.join(".hidden")?, "#!/bin/sh", EXE)?
+        save(t.join("asleep.sh")?, "#!/bin/sh\n# @raycast.title Asleep", PLAIN)?
+        save(t.join("key.template.sh")?, "#!/bin/sh\n# @raycast.title Key", EXE)?
+        let (all, faults) = list_scripts(t.path(), "/")
+        assert all.len() == 1 && all[0].title == "Resize My Images" && all[0].mode == .Full
+        assert faults.len() == 2 && faults[0].code == "not-executable" && faults[1].code == "template"
+        // It has no `#!`, and it runs in its own folder.
+        let (out, errors, how) = run(all[0].program([])?)?
+        assert how == .Well
+        assert all[0].says(out, errors, how).contains(file_name(t.path()))
+    }
+}
+
+test "every mistake in a header is reported, with its line and the right name" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("bad.sh")?
+        save(path, r#"#!/bin/sh
+# @raycast.titel Oops
+# @raycast.mode compcat
+# @raycast.refreshTime soon
+# @raycast.needsConfirmation yes
+# @raycast.argument2 { "type": "txt", "placeholdr": "x" }
+# @raycast.argument3 { "type": "text"
+"#, EXE)?
+        let (s, faults) = read_script(path, "/")
+        assert s is .None
+        let codes: Vec<str> = []
+        for f in faults { codes.push("${f.line} ${f.code} ${f.closest ?? "-"}") }
+        assert codes == ["2 unknown-field title", "3 bad-value compact", "4 bad-value -", "5 bad-value -", "6 bad-value -", "6 unknown-field placeholder", "6 bad-value text", "7 not-json -"]
+    }
+}
+
+test "inline shows the first line and compact the last, and a failure explains itself" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        for c in [("inline", "echo one; echo two", "one"), ("compact", "echo one; echo two", "two"), ("compact", "echo no >&2; exit 1", "no"), ("silent", "exit 4", "It failed with code 4"), ("fullOutput", "echo a; echo b >&2", "a\nb\n")] {
+            let path = t.join("it.sh")?
+            save(path, "#!/bin/sh\n# @raycast.title It\n# @raycast.mode ${c.0}\n# @raycast.refreshTime 1s\n${c.1}\n", EXE)?
+            let (read, _) = read_script(path, "/")
+            let .Some(s) = read else { assert false; return }
+            assert s.refresh_s == 10
+            let (out, errors, how) = run(s.program([])?)?
+            assert s.says(out, errors, how) == c.2
+        }
+    }
+}
+
+test "inline without a refresh time runs as compact" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("it.js")?
+        save(path, "#!/usr/bin/env node\n// @raycast.title It\n// @raycast.mode inline\n// @raycast.packagename Mine\n// @raycast.currentDirectoryPath ../x\n", EXE)?
+        let (read, faults) = read_script(path, "/")
+        let .Some(s) = read else { assert false; return }
+        assert s.mode == .Compact && s.detail == "Mine" && faults.len() == 1 && faults[0].line == 3
+        assert s.folder == std.path.normalize("${t.path()}/../x")
+    }
+}
+
+test "an extra field in an argument is reported and the script still runs, but not one for Windows" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("a.sh")?
+        save(path, "#!/bin/sh\n# @raycast.argument1 { \"type\": \"text\", \"placeholder\": \"x\", \"urlencoded\": true }\n", EXE)?
+        let (runs, one) = read_script(path, "/")
+        assert runs is .Some(_) && told(one) == ["2 unknown-field -"]
+        for bad in ["platform windows", "argument1 { \"type\": \"dropdown\", \"data\": [] }", "argument1 [1]", "argument2 { \"type\": \"text\" }"] {
+            save(path, "#!/bin/sh\n# @raycast.$bad\n", EXE)?
+            let (none, faults) = read_script(path, "/")
+            assert none is .None
+            assert faults.len() == 1 || bad.contains("dropdown")
+        }
+    }
+}

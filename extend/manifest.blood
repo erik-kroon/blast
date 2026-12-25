@@ -1,0 +1,246 @@
+/// A plugin's `plugin.json`: its commands, what it may ask for, and its preferences. PLUGINS.md describes it.
+namespace blast.extend
+
+@derive(Eq, Show)
+pub struct Plugin {
+    /// Its folder's name.
+    pub id: str
+    pub name: str
+    pub detail: str
+    pub commands: Vec<PluginCommand>
+    /// What it adds to the actions of things that blast finds.
+    pub actions: Vec<PluginOffer>
+    pub rows: Option<PluginRows>
+    pub permissions: Vec<str>
+    pub preferences: Vec<Preference>
+}
+
+@derive(Eq, Show)
+pub struct PluginCommand {
+    /// The function in `main.js`.
+    pub run: str
+    pub title: str
+    pub words: str
+    /// What to type after it, such as `What should the agent do?`. `""` when it takes no text.
+    pub text: str
+}
+
+/// An action on something else. The function gets that one thing, and only when the person picks the action.
+@derive(Eq, Show) pub struct PluginOffer { pub run: str, pub title: str, pub on: Thing }
+
+@derive(Copy, Eq, Show) pub enum Thing { File, Process, Clip, Selection }
+
+/// Also the permission that lets a plugin receive one.
+pub fn Thing.name(t: Thing) -> str { match t { .File => "file", .Process => "process", .Clip => "clip", .Selection => "selection" } }
+
+/// Rows in the main search. blast keeps them, and calls `run` for new ones when it opens and they are older
+/// than `every_s`.
+@derive(Eq, Show) pub struct PluginRows { pub run: str, pub every_s: u64 }
+
+@derive(Copy, Eq, Show) pub enum Asks { Text, Secret, Check, Choice }
+
+@derive(Eq, Show)
+pub struct Preference {
+    pub id: str
+    pub title: str
+    pub kind: Asks
+    pub options: Vec<str>
+    /// The value before the person sets one: `true` or `""` for a check.
+    pub initial: str
+    pub needed: bool
+}
+
+/// The version of the contract in PLUGINS.md.
+pub const CONTRACT: f64 = 1.0
+priv const MANIFEST_BYTES: u64 = 262_144
+priv const CODE_BYTES: u64 = 4_194_304
+
+/// A plugin's folder as it is on disk.
+pub struct Source { pub plugin: Option<Plugin>, pub modules: Vec<blast.plugins.Module>, pub faults: Vec<Fault> }
+
+/// Reads the plugin in `folder`. Any fault here keeps it from starting.
+pub fn read_plugin(folder: str) -> Source needs { std.sys.Fs } {
+    let id = file_name(folder)
+    let file = "$folder/plugin.json"
+    let modules: Vec<blast.plugins.Module> = []
+    let .Some(text) = read_text(file, MANIFEST_BYTES) else {
+        return Source { plugin: .None, modules: move modules, faults: [fault(.Missing, file, 0, "there is no readable plugin.json", "Add one, as PLUGINS.md shows")] }
+    }
+    let (plugin, faults) = read_manifest(id, file, text)
+    let total: u64 = 0
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".js") || e.name.starts_with(".") { continue }
+        match read_text("$folder/${e.name}", CODE_BYTES) {
+            .Some(code) => { total += code.len(); modules.push(blast.plugins.Module { path: e.name.clone(), text: code }) }
+            .None => faults.push(fault(.TooLarge, "$folder/${e.name}", 0, "the file is not text or is over 4 MB", "Split it, or leave out what the plugin does not need"))
+        }
+    }
+    if total > CODE_BYTES { faults.push(fault(.TooLarge, folder, 0, "the plugin's JavaScript is over 4 MB", "Leave out what the plugin does not need")) }
+    if !modules.any({ m => m.path == "main.js" }) { faults.push(fault(.Missing, "$folder/main.js", 0, "there is no main.js", "Add main.js, and export a function for each command")) }
+    Source { plugin, modules: move modules, faults: move faults }
+}
+
+/// The plugins in a folder, by name, from their manifests alone: nothing of them runs.
+pub fn list_plugins(folder: str) -> (Vec<Plugin>, Vec<Fault>) needs { std.sys.Fs } {
+    let out: Vec<Plugin> = []
+    let faults: Vec<Fault> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") || !(e.kind is .Dir) { continue }
+        let Source { plugin, faults: wrong, .. } = read_plugin("$folder/${e.name}")
+        if plugin is .Some(p) { out.push(p.clone()) }
+        faults.append_move(move wrong)
+    }
+    (move out, move faults)
+}
+
+/// The manifest, unless it has a mistake.
+pub fn read_manifest(id: str, file: str, text: str) -> (Option<Plugin>, Vec<Fault>) {
+    let r = Reader.of_file(file, text)
+    let p = Plugin { id: id.clone(), name: "", detail: "", commands: [], actions: [], rows: .None, permissions: [], preferences: [] }
+    if !plain_name(id) { r.faults.push(fault(.BadValue, file, 0, "the folder's name `$id` cannot name a plugin", "Use only letters, digits, - and _")) }
+    let .Some(n) = r.root() else { return (.None, move r.faults) }
+    if !r.object(n, "plugin.json", ["blast", "name", "description", "commands", "actions", "rows", "permissions", "preferences"]) { return (.None, move r.faults) }
+    match n.member("blast") {
+        .Some(v) => if !(v.kind is .Number) || v.number != CONTRACT { r.note(.BadValue, v, "this blast knows only version 1 of the plugin contract", "Write \"blast\": 1") }
+        .None => r.missing(n, "plugin.json", "blast")
+    }
+    p.name = r.text(n, "plugin.json", "name", true)
+    p.detail = r.text(n, "plugin.json", "description", false, 1000)
+    if r.list(n, "plugin.json", "commands", true) is .Some(all) {
+        if all.items.is_empty() { r.note(.BadValue, all, "`commands` is empty", "Add at least one command") }
+        for i in 0..all.items.len() {
+            let c: view Node = all.items[i]
+            let place = "commands[$i]"
+            if !r.object(c, place, ["run", "title", "words", "text"]) { continue }
+            let command = PluginCommand { run: r.function_of(c, place), title: r.text(c, place, "title", true), words: r.text(c, place, "words", false, 500), text: r.text(c, place, "text", false) }
+            if p.commands.any({ o => o.run == command.run }) { r.note_at(.Duplicate, c, "run", "two commands run `${command.run}`", "Give each command its own function") }
+            p.commands.push(move command)
+        }
+    }
+    if r.list(n, "plugin.json", "permissions", false) is .Some(all) {
+        for v in all.items {
+            if !(v.kind is .Str) { r.note(.WrongType, v, "a permission must be text", "Put it in quotes"); continue }
+            if permission_fault(v.text) is .Some(f) { r.faults.push(Fault { file: file.clone(), line: r.line_of(v), ..f.clone() }); continue }
+            if p.permissions.contains(v.text) { r.note(.Duplicate, v, "`${v.text}` is listed twice", "Keep one of them"); continue }
+            p.permissions.push(v.text.clone())
+        }
+    }
+    if r.list(n, "plugin.json", "actions", false) is .Some(all) {
+        for i in 0..all.items.len() {
+            let c: view Node = all.items[i]
+            let place = "actions[$i]"
+            if !r.object(c, place, ["run", "title", "on"]) { continue }
+            if c.member("on") is .None { r.missing(c, place, "on") }
+            let on: Thing = match r.choice(c, place, "on", ["file", "process", "clip", "selection"]) { "process" => .Process, "clip" => .Clip, "selection" => .Selection, _ => .File }
+            if !p.permissions.contains(on.name()) { r.note_at(.PermissionNotListed, c, "on", "$place gets a ${on.name()}, and `permissions` does not list that", "Add \"${on.name()}\" to `permissions`") }
+            p.actions.push(PluginOffer { run: r.function_of(c, place), title: r.text(c, place, "title", true), on })
+        }
+    }
+    if n.member("rows") is .Some(c) {
+        if r.object(c, "rows", ["run", "every"]) { p.rows = .Some(PluginRows { run: r.function_of(c, "rows"), every_s: r.seconds(c, "rows", 60) }) }
+    }
+    if r.list(n, "plugin.json", "preferences", false) is .Some(all) {
+        for i in 0..all.items.len() { r.preference(all.items[i], "preferences[$i]", mut p.preferences) }
+    }
+    if r.faults.is_empty() { (.Some(move p), []) } else { (.None, move r.faults) }
+}
+
+priv fn Reader.function_of(mut r: Reader, n: Node, place: str) -> str {
+    let name = r.text(n, place, "run", true)
+    if name.len() > 0 && !function_name(name) { r.note_at(.BadValue, n, "run", "`run` of $place cannot name a function", "Use letters, digits and _, and start with a letter") }
+    name
+}
+
+/// The number of seconds in `every`: 10 at least, and a day at most.
+pub fn Reader.seconds(mut r: Reader, n: Node, place: str, usual: u64) -> u64 {
+    let .Some(m) = n.member("every") else { return usual }
+    if !(m.kind is .Number) || m.number < 10.0 || m.number > 86_400.0 { r.note(.BadValue, m, "`every` of $place must be a number of seconds from 10 to 86400", "Write a number such as 60"); return usual }
+    m.number.to_u64()
+}
+
+priv fn Reader.preference(mut r: Reader, n: Node, place: str, mut out: Vec<Preference>) {
+    if !r.object(n, place, ["id", "title", "type", "options", "default", "needed"]) { return }
+    let kind = r.choice(n, place, "type", ["text", "secret", "check", "choice"])
+    let p = Preference {
+        id: r.text(n, place, "id", true), title: r.text(n, place, "title", true), options: [], initial: "", needed: r.flag(n, place, "needed")
+        kind: match kind { "secret" => .Secret, "check" => .Check, "choice" => .Choice, _ => .Text }
+    }
+    if p.id.len() > 0 && !function_name(p.id) { r.note_at(.BadValue, n, "id", "`id` of $place cannot name a preference", "Use letters, digits and _, and start with a letter") }
+    if out.any({ o => o.id == p.id }) { r.note_at(.Duplicate, n, "id", "two preferences are called `${p.id}`", "Give one of them another id") }
+    if r.list(n, place, "options", p.kind == .Choice) is .Some(all) { for v in all.items { if v.kind is .Str { p.options.push(v.text.clone()) } else { r.note(.WrongType, v, "an option of $place must be text", "Put it in quotes") } } }
+    if p.kind == .Check { p.initial = if r.flag(n, place, "default") { "true" } else { "" } } else { p.initial = r.text(n, place, "default", false, 2000) }
+    if p.kind == .Choice && p.initial.len() > 0 && !p.options.contains(p.initial) { r.faults.push(unknown(.BadValue, r.file, r.line_of(n), "`default` of $place is not one of its options", p.initial, p.options)) }
+    if p.kind == .Secret && p.initial.len() > 0 { r.note_at(.BadValue, n, "default", "a secret cannot have a default, because anyone can read plugin.json", "Take `default` out") }
+    out.push(move p)
+}
+
+pub fn function_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        if !((b >= 'a' && b <= 'z') || (i > 0 && (b == '_' || (b >= '0' && b <= '9')))) { return false }
+    }
+    name.len() > 0 && name.len() <= 64
+}
+
+// ---- permissions
+
+/// Permissions that are one word.
+pub const PERMISSIONS: [str; 10] = ["open", "copy", "paste", "file", "process", "clip", "selection", "folder", "background", "awake"]
+/// Programs that would turn an argument back into a command.
+priv const SHELLS: [str; 11] = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "xargs", "osascript"]
+
+/// What is wrong with a permission. Besides the ones in `PERMISSIONS` there are `open:SCHEME` for another app's
+/// links, `web:HOST` for one host exactly, with `:PORT` when it is not the usual one, and `run:PROGRAM`.
+pub fn permission_fault(p: str) -> Option<Fault> {
+    if PERMISSIONS.any({ k => k == p }) { return .None }
+    let (head, rest) = match (try p.split_once(":")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (p.clone(), "") }
+    if (head == "web" || head == "run") && rest.is_empty() { return .Some(fault(.UnknownPermission, "", 0, "`$p` does not say which", if head == "web" { "Write one host, such as web:api.github.com" } else { "Write one program, such as run:t3" })) }
+    if head == "web" {
+        if !is_host(rest) { return .Some(fault(.UnknownPermission, "", 0, "`$rest` is not a host", "Write only the host, in lowercase, without https://, / or *")) }
+        return .None
+    }
+    if head == "run" {
+        if !plain_name(rest) { return .Some(fault(.UnknownPermission, "", 0, "`$rest` is not the name of a program", "Write its name alone, without a folder")) }
+        if SHELLS.any({ k => k == rest }) { return .Some(fault(.UnknownPermission, "", 0, "a plugin cannot run `$rest`, which runs any other program", "Name the program itself")) }
+        return .None
+    }
+    if head == "open" && rest.len() > 0 {
+        if scheme("$rest:") is .Some(s) { if s == rest && s != "javascript" && s != "data" { return .None } }
+        return .Some(fault(.UnknownPermission, "", 0, "`$rest` is not a kind of link that can be opened", "Write what comes before the colon, in lowercase, such as open:obsidian"))
+    }
+    let known: Vec<str> = ["web:HOST", "run:PROGRAM", "open:SCHEME"]
+    for k in PERMISSIONS { known.push(k.clone()) }
+    .Some(unknown(.UnknownPermission, "", 0, "there is no permission `$p`", p, known))
+}
+
+/// `api.github.com`, `localhost:3000`: lowercase, with an optional port, and never an address inside another.
+pub fn is_host(host: str) -> bool {
+    let (name, port) = match (try host.split_once(":")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (host.clone(), "80") }
+    let number = std.num.parse_u64(port) ?? 0
+    if number == 0 || number > 65_535 || name.is_empty() || name.len() > 253 || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || ((b == '-' || b == '.') && i > 0 && i + 1 < name.len())) { return false }
+    }
+    true
+}
+
+/// What a permission lets a plugin do, for the settings window.
+pub fn permission_text(p: str) -> str {
+    match p {
+        "open" => "Open web pages in the browser"
+        "copy" => "Put text on the clipboard"
+        "paste" => "Paste text into the app in front"
+        "file" => "Get the path of a file when you pick one of its actions for it"
+        "process" => "Get the name and number of a process when you pick one of its actions for it"
+        "clip" => "Get the text of a clipboard item when you pick one of its actions for it"
+        "selection" => "Read the text you have selected when you run one of its commands or actions"
+        "folder" => "Read the front window's folder when you run one of its commands"
+        "background" => "Go on working after blast hides, until you turn it off"
+        "awake" => "Keep this Mac awake while it does"
+        _ => {
+            let what = match (try p.split_once(":")) { .Ok(c) => c.after.clone(), .Err(_) => p.clone() }
+            if p.starts_with("web:") { "Exchange data with $what" } else if p.starts_with("run:") { "Run the program $what, which can do whatever you can do with it" } else { "Open $what: links in the app that handles them" }
+        }
+    }
+}

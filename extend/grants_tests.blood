@@ -1,0 +1,39 @@
+namespace blast.extend
+
+priv fn agents(permissions: Vec<str>) -> Plugin { Plugin { id: "agents", name: "Agents", detail: "", commands: [], actions: [], rows: .None, permissions: permissions.clone(), preferences: [] } }
+
+test "a permission holds for exactly what the person allowed" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: "/" }
+        let g = Grants.load(f, "key")
+        let p = agents(["copy", "run:t3"])
+        assert g.missing(p) == ["copy", "run:t3"]
+        g.allow(p, ["copy", "paste"], f, "key")?
+        let again = Grants.load(f, "key")
+        assert again.covers("agents", "copy") && !again.covers("agents", "paste") && !again.covers("agents", "run:t3") && !again.covers("other", "copy")
+        // The plugin asks for more: what it had goes on, and the rest is open again.
+        assert again.missing(agents(["copy", "web:x.com"])) == ["web:x.com"]
+        again.allow(p, [], f, "key")?
+        assert !Grants.load(f, "key").covers("agents", "copy")
+    }
+}
+
+test "nothing that is written into the file grants anything" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: "/" }
+        let g = Grants.none()
+        g.allow(agents(["copy", "run:t3"]), ["copy"], f, "key")?
+        let text = std.sys.Fs.read_text(Grants.path(f))?
+        save_private(Grants.path(f), text.replace("copy", "run:t3"))?
+        assert !Grants.load(f, "key").covers("agents", "run:t3")
+        save_private(Grants.path(f), "[{\"plugin\":\"agents\",\"permissions\":[\"copy\"]}]")?
+        assert !Grants.load(f, "key").covers("agents", "copy")
+        save_private(Grants.path(f), text)?
+        assert !Grants.load(f, "other key").covers("agents", "copy")
+        assert Grants.load(f, "key").covers("agents", "copy")
+    }
+}

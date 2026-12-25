@@ -1,0 +1,68 @@
+namespace blast.extend
+
+priv fn view(json: str) -> (Shown, Vec<str>) {
+    let (shown, faults) = read_view("main.js", 7, json, ["top", "find", "save"])
+    (shown, told(faults))
+}
+
+test "a list has rows whose first action is what Return does" {
+    let (s, faults) = view(r#"{ "title": "Top", "search": "find", "empty": "Nothing", "list": [
+      { "title": "One", "detail": "d", "side": "3", "words": "x", "actions": [{ "title": "Open", "open": "https://x.com" }, { "title": "More", "run": "top", "with": { "id": 7 } }] },
+      { "title": "Two" }
+    ] }"#)
+    assert faults == []
+    let .List(l) = s.view else { assert false; return }
+    assert s.title == "Top" && l.search == "find" && l.empty == "Nothing" && l.items.len() == 2
+    assert l.items[0].actions[0].does == .Act(.Open("https://x.com"))
+    assert l.items[0].actions[1].does == .Run { name: "top", with: "{ \"id\": 7 }" }
+}
+
+test "a row with a mistake is left out, and the others show" {
+    let (s, faults) = view(r#"{ "list": [{ "title": 3 }, { "title": "B", "detial": "x" }, { "title": "C", "actions": [{ "title": "Go", "run": "tpo" }] }, { "title": "D", "actions": [{ "title": "Go", "open": "a", "copy": "b" }] }, { "title": "E" }] }"#)
+    let .List(l) = s.view else { assert false; return }
+    assert l.items.len() == 1 && l.items[0].title == "E"
+    assert faults == ["7 wrong-type -", "7 unknown-field detail", "7 no-function top", "7 bad-value -"]
+}
+
+test "a detail, a form, a last word and nothing at all" {
+    let (d, no) = view(r##"{ "detail": "# Hi", "facts": [{ "title": "By", "value": "pg" }], "replace": true }"##)
+    assert no == [] && d.replace && d.view == .Detail(PluginDetail { markdown: "# Hi", facts: [("By", "pg")], actions: [] })
+    let (f, wrong) = view(r#"{ "form": [{ "id": "p", "title": "Prompt", "type": "area", "needed": true }, { "id": "m", "title": "Model", "type": "choice", "options": ["a"], "value": "a" }, { "id": "w", "title": "Wait", "type": "check", "value": true }], "submit": "save", "with": [1] }"#)
+    assert wrong == []
+    let .Form(form) = f.view else { assert false; return }
+    assert form.fields[0].kind == .Area && form.fields[1].options == ["a"] && form.fields[2].value == "true"
+    assert form.submit.does == .Run { name: "save", with: "[1]" }
+    let (done, _) = view("{ \"done\": \"Saved\" }")
+    assert done.view == .Said("Saved")
+    let (nothing, none) = view("null")
+    assert nothing.view == .Nothing && none == []
+    let (_, both) = view("{ \"list\": [], \"detail\": \"x\" }")
+    assert both == ["7 bad-value -"]
+    let (_, odd) = view("[1]")
+    assert odd == ["7 wrong-type -"]
+}
+
+test "kept rows need a name that stays, and something to do" {
+    let (rows, faults) = read_rows("main.js", 3, r#"{ "rows": [
+      { "id": "a", "title": "Fix the build", "waiting": true, "actions": [{ "title": "Answer", "run": "top" }] },
+      { "id": "a", "title": "Again", "actions": [{ "title": "Answer", "run": "top" }] },
+      { "title": "No id", "actions": [{ "title": "Answer", "run": "top" }] },
+      { "id": "b", "title": "No action" }
+    ] }"#, ["top"])
+    assert rows.len() == 1 && rows[0].waiting && rows[0].id == "a"
+    assert told(faults) == ["3 duplicate -", "3 missing-field -", "3 missing-field -"]
+}
+
+test "a function gets the typed text, the form's values and the thing it was picked for" {
+    let field = PluginField { id: "wait", title: "", kind: .Check, value: "", hint: "", options: [], needed: false }
+    let i = Input { query: "a \"b\"", values: [(field, "true")], with: "{\"id\":1}", item: .Some(.Process { pid: 42, name: "node" }) }
+    assert std.json.encode(i.json(true)) == "{\"query\":\"a \\\"b\\\"\",\"values\":{\"wait\":true},\"with\":{\"id\":1},\"item\":{\"kind\":\"process\",\"pid\":42,\"name\":\"node\"},\"trial\":true}"
+}
+
+test "an address decides which permission opening it needs" {
+    assert Act.Open("https://x.com").needs() == .Ok("open")
+    assert Act.Open("obsidian://open?x").needs() == .Ok("open:obsidian")
+    assert Act.Open("JavaScript:alert(1)").needs().is_err()
+    assert Act.Open("/etc/passwd").needs().is_err()
+    assert Act.Copy("x").needs() == .Ok("copy")
+}

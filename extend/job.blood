@@ -1,0 +1,229 @@
+/// A program that is running for the person: its output as it arrives, and a stop that reaches everything it started.
+namespace blast.extend
+
+pub struct Job {
+    priv child: std.sys.IoChild
+    /// Bytes that end in the middle of a character.
+    priv held: std.bytes.Bytes
+    priv ended: Option<Ended>
+    pub pid: u32
+}
+
+/// What to run. `args` reach the program one by one, exactly as they are: no shell reads them.
+@derive(Eq)
+pub struct Program {
+    pub path: str
+    pub args: Vec<str> = []
+    /// The folder it runs in.
+    pub folder: str
+    /// Added to blast's own environment.
+    pub env: Vec<(str, str)> = []
+    /// Errors in the output, in the order they come. Else they are kept for `Job.errors`.
+    pub merged: bool = true
+}
+
+@derive(Copy, Eq, Show) pub enum Ended { Well, Code(u8), Killed }
+
+@derive(Eq, Show)
+pub enum Progress {
+    Output(str)
+    /// Nothing came in the time given.
+    Quiet
+    Over(Ended)
+}
+
+priv const MS: u64 = 1_000_000
+
+pub fn start(p: Program, e: Environment) -> Job needs { std.sys.Process } fails { std.sys.IoError } {
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    if p.merged { how.stderr = .MergeStdout }
+    let cmd = std.sys.command(p.path)
+    cmd.args = p.args.clone()
+    cmd.cwd = p.folder.clone()
+    cmd.env = .Some(e.with(p.env))
+    let child = std.sys.spawn_io(cmd, how)?
+    let pid = child.pid()
+    Job { child: move child, held: std.bytes.Bytes.new(), ended: .None, pid }
+}
+
+/// The variables that programs get. A worker cannot read them, so the app reads them once when it starts and
+/// passes them on.
+@derive(Eq) pub struct Environment { priv vars: Vec<(str, str)> }
+
+/// blast's own variables. An app that starts at login gets a short `PATH`, so the places Homebrew uses are added.
+pub fn Environment.read() -> Environment needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = []
+    let path = "/usr/bin:/bin:/usr/sbin:/sbin"
+    for v in std.sys.Env.vars_bytes() {
+        let (.Ok(key), .Ok(value)) = (try v.key.to_str(), try v.value.to_str()) else { continue }
+        if key == "PATH" { path = value } else { vars.push((key, value)) }
+    }
+    for more in ["/opt/homebrew/bin", "/usr/local/bin"] { if !":$path:".contains(":$more:") { path = "$path:$more" } }
+    vars.push(("PATH", path))
+    Environment { vars: move vars }
+}
+
+pub fn Environment.get(e: Environment, name: str) -> str {
+    for v in e.vars { if v.0 == name { return v.1.clone() } }
+    ""
+}
+
+/// Every variable as `NAME=value`, with `extra` in place of any of the same name.
+pub fn Environment.with(e: Environment, extra: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in e.vars { if !extra.any({ x => x.0 == v.0 }) { out.push("${v.0}=${v.1}") } }
+    for x in extra { out.push("${x.0}=${x.1}") }
+    out
+}
+
+/// How soon the end of a job is noticed when something it left running still holds its output open.
+priv const LOOK_MS: u64 = 100
+
+/// Waits up to `within_ms` for the next output, or for the end.
+///
+/// The job is over when its own process ends, even if something it left running goes on.
+pub fn Job.next(mut j: Job, within_ms: u64) -> Progress {
+    if j.ended is .Some(how) { return .Over(how) }
+    let left = within_ms
+    loop {
+        let slice = std.num.min(left, LOOK_MS)
+        let got = try j.child.read_stdout_within(mut j.held, slice * MS)
+        if got is .Ok(n) && n > 0 { return .Output(j.take_text(false)) }
+        // Nothing more can come once the output is closed, so only the end is left to wait for.
+        let how = if got is .Ok(_) { ended((try j.child.wait_within(left * MS)).ok() ?? .None) } else { ended((try j.child.try_wait()).ok() ?? .None) }
+        if how is .Some(end) {
+            // What it wrote just before it ended may still be in the pipe.
+            if got is .Err(_) { if ((try j.child.read_stdout_within(mut j.held, 0)).ok() ?? 0) > 0 { return .Output(j.take_text(false)) } }
+            return j.over(end)
+        }
+        if got is .Ok(_) || left <= slice { return .Quiet }
+        left -= slice
+    }
+}
+
+priv fn ended(e: Option<std.sys.Exit>) -> Option<Ended> {
+    match e {
+        .Some(.Code(0)) => .Some(.Well)
+        .Some(.Code(code)) => .Some(.Code(code))
+        .Some(_) => .Some(.Killed)
+        .None => .None
+    }
+}
+
+priv fn Job.over(mut j: Job, how: Ended) -> Progress {
+    j.ended = .Some(how)
+    if j.held.len() > 0 { .Output(j.take_text(true)) } else { .Over(how) }
+}
+
+/// The text that has come, up to the last whole character unless this is `all` there will be.
+priv fn Job.take_text(mut j: Job, all: bool) -> str {
+    let bytes = j.held.view_of()
+    let whole = bytes.len()
+    if !all {
+        let back: u64 = 1
+        while back <= 3 && back <= bytes.len() {
+            let b = bytes[bytes.len() - back]
+            if b < 128 { break }
+            if b >= 192 {
+                let needs: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+                if needs > back { whole = bytes.len() - back }
+                break
+            }
+            back += 1
+        }
+    }
+    let text = std.text.from_utf8_lossy(bytes[..whole])
+    let rest = bytes[whole..].to_vec()
+    j.held.clear()
+    j.held.push_bytes(rest)
+    text
+}
+
+/// What a job that is over wrote as errors, when they were not merged.
+pub fn Job.errors(mut j: Job) -> str {
+    let out = std.bytes.Bytes.new()
+    while out.len() < TRANSCRIPT_BYTES {
+        let .Ok(n) = try j.child.read_stderr_within(mut out, 0) else { break }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Ends the whole process group: first asked, then forced for whatever is left after `grace_ms`.
+pub fn Job.stop(move j: Job, grace_ms: u64 = 500) needs { std.sys.Process } {
+    if j.ended is .None {
+        let ask = std.sys.command("/bin/kill")
+        ask.args = ["-TERM", "--", "-${j.pid}"]
+        ask.timeout_ns = 1000 * MS
+        let _: Option<std.sys.Output> = try std.sys.Process.run(ask)
+        let _ = try j.child.wait_within(grace_ms * MS)
+    }
+    j.child.abort()
+}
+
+/// Lets go of a job. One that is over leaves alone whatever it started and left running.
+pub fn Job.close(move j: Job) needs { std.sys.Process } {
+    if j.ended is .None { return j.stop() }
+    match move j.child.detach() { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort() } }
+}
+
+pub const TRANSCRIPT_BYTES: u64 = 1_048_576
+
+/// What a job has written, as plain text, up to the newest `TRANSCRIPT_BYTES`.
+pub struct Transcript {
+    pub text: str = ""
+    /// Whether the oldest lines were let go.
+    pub cut: bool = false
+}
+
+pub fn Transcript.add(mut t: Transcript, output: str) {
+    t.text.push(output)
+    if t.text.len() <= TRANSCRIPT_BYTES { return }
+    // Half at once, so that a flood is not copied again for each piece.
+    let from = t.text.find_from("\n", t.text.len() - TRANSCRIPT_BYTES / 2) ?? t.text.len() - 1
+    t.text = t.text[from + 1..].clone()
+    t.cut = true
+}
+
+pub fn Transcript.plain(t: Transcript) -> str { without_codes(t.text) }
+pub fn Transcript.first_line(t: Transcript) -> str {
+    for l in t.plain().lines() { if l.trim().len() > 0 { return l.trim() } }
+    ""
+}
+pub fn Transcript.last_line(t: Transcript) -> str { last_line_of(t.text) }
+
+pub fn last_line_of(text: str) -> str {
+    let last = ""
+    for l in without_codes(text).lines() { if l.trim().len() > 0 { last = l.trim() } }
+    last
+}
+
+/// `text` without terminal codes: colors, cursor moves, titles and links.
+pub fn without_codes(text: str) -> str {
+    if !text.contains("\x1b") && !text.contains("\r") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '\r' {
+            // A line written over itself, as progress bars do, keeps what it said last.
+            if i < text.len() && text.byte(i) != '\n' { while out.len() > 0 && out.view_of()[out.len() - 1] != '\n' { out.truncate(out.len() - 1) } }
+            continue
+        }
+        if b != 27 { out.push_byte(b); continue }
+        if i >= text.len() { break }
+        let kind = text.byte(i)
+        i += 1
+        if kind == '[' {
+            while i < text.len() && (text.byte(i) < 64 || text.byte(i) > 126) { i += 1 }
+            i += 1
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' {
+            while i < text.len() && text.byte(i) != 7 && text.byte(i) != 27 { i += 1 }
+            if i < text.len() && text.byte(i) == 27 { i += 1 }
+            i += 1
+        } else if kind == '(' || kind == ')' { i += 1 }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,163 @@
+/// Web requests for plugins, made by macOS's own `curl`, one process for each. Addresses, headers and bodies
+/// reach it over its input, so no other program can read them from the list of processes.
+namespace blast.extend
+
+@derive(Eq, Show)
+pub struct WebRequest {
+    pub method: str
+    pub address: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+    /// The hosts this plugin may reach, for the places an answer sends it on to.
+    pub hosts: Vec<str>
+    /// How many times it has been sent on.
+    pub hops: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WebAnswer { pub status: u64, pub headers: Vec<(str, str)>, pub text: str }
+
+pub struct WebFault { pub why: str }
+
+/// The parts of an address that decide where a request goes.
+@derive(Eq, Show)
+pub struct Address {
+    pub secure: bool
+    /// With its port, when the address names one.
+    pub host: str
+}
+
+priv const ANSWER_BYTES: u64 = 4_194_304
+priv const WEB_SECONDS: u64 = 30
+priv const HOPS: u64 = 5
+priv const METHODS: [str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+
+/// Takes only what every reader understands the same way: `https://host[:port]/...`, with no name or password.
+/// Plain `http` is for this Mac alone.
+pub fn Address.read(address: str) -> Address fails { WebFault } {
+    let secure = address.starts_with("https://")
+    if !secure && !address.starts_with("http://") { fail WebFault { why: "an address starts with https://" } }
+    for i in 0..address.len() { let b = address.byte(i); if b <= 32 || b >= 127 || b == '\\' { fail WebFault { why: "an address cannot hold spaces or letters outside ASCII: use encodeURIComponent" } } }
+    let from: u64 = if secure { 8 } else { 7 }
+    let end = from
+    while end < address.len() && address.byte(end) != '/' && address.byte(end) != '?' && address.byte(end) != '#' { end += 1 }
+    let named: str = address[from..end].clone()
+    let host = std.text.ascii_lower_str(named)
+    if !is_host(host) { fail WebFault { why: "`$host` is not a host" } }
+    if !secure && !(host == "localhost" || host == "127.0.0.1" || host.starts_with("localhost:") || host.starts_with("127.0.0.1:")) { fail WebFault { why: "only this Mac can be reached without https" } }
+    Address { secure, host }
+}
+
+/// Reads what a plugin gave to `blast.web`.
+pub fn read_request(address: str, options: str, hosts: Vec<str>) -> WebRequest fails { WebFault } {
+    let r = Reader.of_data("", 0, options)
+    let out = WebRequest { method: "GET", address: address.clone(), headers: [], body: "", hosts: hosts.clone() }
+    let .Some(n) = r.root() else { fail WebFault { why: "the options are not an object" } }
+    if r.object(n, "the second argument of blast.web", ["method", "headers", "body"]) {
+        let method = std.text.ascii_upper_str(r.text(n, "the second argument of blast.web", "method", false))
+        if method.len() > 0 {
+            if !METHODS.any({ m => m == method }) { fail WebFault { why: "`method` cannot be `$method`" } }
+            out.method = method
+        }
+        if n.member("headers") is .Some(all) {
+            if !(all.kind is .Object) { fail WebFault { why: "`headers` must be an object" } }
+            for i in 0..all.keys.len() {
+                let (name, v) = (all.keys[i].clone(), all.items[i].text.clone())
+                if !(all.items[i].kind is .Str) || v.len() > 8000 || v.contains("\n") || v.contains("\r") || v.contains("\0") { fail WebFault { why: "the header `$name` must be one line of text" } }
+                if !header_name(name) { fail WebFault { why: "`$name` cannot name a header" } }
+                out.headers.push((name, v))
+            }
+        }
+        if n.member("body") is .Some(b) { out.body = if b.kind is .Str { b.text.clone() } else { r.json(b) } }
+    }
+    if r.faults.len() > 0 { fail WebFault { why: "${r.faults[0].what}. ${r.faults[0].fix}" } }
+    out
+}
+
+priv fn header_name(name: str) -> bool {
+    for i in 0..name.len() { let b = std.text.ascii_lower(name.byte(i)); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    name.len() > 0 && name.len() < 100
+}
+
+/// Makes one request and waits for its answer, or for the request that it leads on to. Stops once `wanted` says no.
+pub fn fetch(q: WebRequest, e: Environment, wanted: () -> bool) -> Fetched needs { std.sys.Process } fails { WebFault } {
+    let host = Address.read(q.address)?.host.clone()
+    let (answer, onward) = fetch_one(q, e, wanted)?
+    if onward.is_empty() { return .Answer(answer) }
+    if q.hops >= HOPS { fail WebFault { why: "the request was sent on more than $HOPS times, last by $host" } }
+    let to = Address.read(onward)?.host.clone()
+    if !q.hosts.contains(to) { fail WebFault { why: "$host sent the request on to $to, which needs the permission web:$to" } }
+    let next = WebRequest { address: onward, hops: q.hops + 1, ..q.clone() }
+    if answer.status != 307 && answer.status != 308 && next.method != "HEAD" { next.method = "GET"; next.body = "" }
+    // What was meant for one host is not for the next.
+    if to != host { next.headers.retain { h => !["authorization", "cookie", "proxy-authorization"].any({ s => s == std.text.ascii_lower_str(h.0) }) } }
+    .Onward(next)
+}
+
+@derive(Eq, Show) pub enum Fetched { Answer(WebAnswer), Onward(WebRequest) }
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"" }
+
+priv fn fetch_one(q: WebRequest, e: Environment, wanted: () -> bool) -> (WebAnswer, str) needs { std.sys.Process } fails { WebFault } {
+    let ask = "url = ${quoted(q.address)}\ngloboff\nsilent\nshow-error\ncompressed\nproto = \"=http,https\"\nnoproxy = \"localhost,127.0.0.1\"\nmax-time = $WEB_SECONDS\n"
+    if q.method == "HEAD" { ask.push("head\noutput = \"/dev/null\"\n") } else { ask.push("request = \"${q.method}\"\n") }
+    for h in q.headers { ask.push("header = ${quoted("${h.0}: ${h.1}")}\n") }
+    if q.body.len() > 0 { ask.push("data-raw = ${quoted(q.body)}\n") }
+    ask.push("write-out = \"%{stderr}{\\\"status\\\":%{http_code},\\\"onward\\\":\\\"%{redirect_url}\\\",\\\"headers\\\":%{header_json}}\"\n")
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["--disable", "--config", "-"]
+    cmd.cwd = "/"
+    cmd.env = .Some(e.with([]))
+    cmd.timeout_ns = (WEB_SECONDS + 2) * 1000 * MS
+    let c = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => fail WebFault { why: "curl did not start" } }
+    let _ = try c.write_all(ask)
+    c.close_stdin()
+    let body = std.bytes.Bytes.new()
+    let stopped = ""
+    loop {
+        match (try c.read_stdout_within(mut body, 100 * MS)) {
+            .Ok(0) => break
+            .Ok(_) => if body.len() > ANSWER_BYTES { stopped = "the answer is over 4 MB"; break }
+            .Err(x) => if !(x.kind is .TimedOut) || (try c.try_wait()).is_err() { stopped = "no answer came within $WEB_SECONDS seconds"; break }
+        }
+        if !wanted() { stopped = "nobody waits for it any more"; break }
+    }
+    if stopped.len() > 0 { c.abort(); fail WebFault { why: stopped } }
+    let told = std.bytes.Bytes.new()
+    loop { match (try c.read_stderr_within(mut told, 1000 * MS)) { .Ok(0) | .Err(_) => break, .Ok(_) => {} } }
+    let status = (try c.close_exit()).ok() ?? .Unknown
+    let said = std.text.from_utf8_lossy(told)
+    if !(status is .Code(0)) { fail WebFault { why: curl_said(said) } }
+    read_answer(said, std.text.from_utf8_lossy(body))?
+}
+
+/// `curl: (6) Could not resolve host: x` without its first part.
+priv fn curl_said(said: str) -> str {
+    for l in said.lines() { if l.starts_with("curl: (") { return (match (try l.split_once(") ")) { .Ok(p) => p.after.clone(), .Err(_) => l.clone() }) } }
+    "the request failed"
+}
+
+priv fn read_answer(told: str, text: str) -> (WebAnswer, str) fails { WebFault } {
+    let r = Reader.of_data("", 0, told)
+    let .Some(n) = r.root() else { fail WebFault { why: "curl's report did not read" } }
+    let out = WebAnswer { status: match n.member("status") { .Some(s) => s.number.to_u64(), .None => 0 }, headers: [], text: text.clone() }
+    if n.member("headers") is .Some(all) {
+        for i in 0..all.keys.len() {
+            let values: Vec<str> = []
+            for v in all.items[i].items { values.push(v.text.clone()) }
+            out.headers.push((std.text.ascii_lower_str(all.keys[i]), std.text.join(values, ", ")))
+        }
+    }
+    (move out, match n.member("onward") { .Some(o) => o.text.clone(), .None => "" })
+}
+
+/// The answer as `blast.web` gives it to the plugin.
+pub fn WebAnswer.json(a: WebAnswer) -> std.json.Value {
+    let headers = std.json.object()
+    for h in a.headers { headers.push(h.0, .Str(h.1.clone())) }
+    let o = std.json.object()
+    o.push("status", std.json.Value.from_u64(a.status))
+    o.push("headers", std.json.ObjectBuilder.finish(move headers))
+    o.push("text", .Str(a.text.clone()))
+    std.json.ObjectBuilder.finish(move o)
+}

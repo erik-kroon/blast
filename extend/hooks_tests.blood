@@ -1,0 +1,86 @@
+namespace blast.extend
+
+priv fn after(f: Folders, event: str, args: Vec<str>, limit_ms: u64) -> Vec<HookNews> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let out: Vec<HookNews> = []
+    run_hooks(f, Happened { event: event.clone(), args: args.clone() }, limit_ms, Environment.read(), { move n => out.push(move n) })
+    out
+}
+
+test "an event runs its scripts in order, with its arguments, and reports each" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: "/" }
+        std.sys.Fs.make_dir_all("${f.hooks()}/theme.changed")?
+        let log = t.join("log")?
+        save("${f.hooks()}/theme.changed/1-write.sh", "#!/bin/sh\necho \"$$BLAST_EVENT|$$1|$$2\" >> '$log'\n", EXE)?
+        save("${f.hooks()}/theme.changed/2-fail.sh", "#!/bin/sh\necho broken >&2\nexit 2\n", EXE)?
+        save("${f.hooks()}/theme.changed/3-hang.sh", "#!/bin/sh\nsleep 60 & sleep 60\n", EXE)?
+        save("${f.hooks()}/theme.changed/4-after.sh", "echo after >> '$log'\n", EXE)?
+        save("${f.hooks()}/theme.changed/notes.txt", "no", PLAIN)?
+        let began = std.sys.Clock.now()
+        let news = after(f, "theme.changed", ["Night; rm -rf x", "$(id)"], 400)
+        assert std.sys.Clock.now() - began < 3_000_000_000
+        assert news == [
+            HookNews.Ran { event: "theme.changed", script: "1-write.sh" }
+            HookNews.Failed { event: "theme.changed", script: "2-fail.sh", why: "broken" }
+            HookNews.TimedOut { event: "theme.changed", script: "3-hang.sh", after_ms: 400 }
+            HookNews.Ran { event: "theme.changed", script: "4-after.sh" }
+        ]
+        assert std.sys.Fs.read_text(log)? == "theme.changed|Night; rm -rf x|$(id)\nafter\n"
+    }
+}
+
+test "an event's name cannot leave the folder" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: "/" }
+        std.sys.Fs.make_dir_all(t.join("out")?)?
+        std.sys.Fs.make_dir_all(f.hooks())?
+        save(t.join("out/x.sh")?, "#!/bin/sh\n", EXE)?
+        for bad in ["../out", "..", ".", "", "a/b", "/etc", ".hidden", "a\nb"] { assert after(f, bad, [], 400) == [HookNews.Refused { event: bad.clone() }] }
+        assert after(f, "nothing-here", [], 400) == []
+    }
+}
+
+test "reporting an event never waits, even when the hooks are stuck" {
+    let events = std.sync.Channel.new<Happened>(HOOKS_WAITING)
+    let sink = events.sink()
+    let taken: u64 = 0
+    for _ in 0..HOOKS_WAITING + 5 { if happened(sink, Happened { event: "x", args: [] }) { taken += 1 } }
+    assert taken == HOOKS_WAITING
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move events)
+}
+
+test "a worker runs hooks while the caller goes on" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: "/" }
+        std.sys.Fs.make_dir_all("${f.hooks()}/slow")?
+        save("${f.hooks()}/slow/a.sh", "#!/bin/sh\nsleep 0.4\n", EXE)?
+        let events = std.sync.Channel.new<Happened>(HOOKS_WAITING)
+        let news = std.sync.Channel.unbounded<HookNews>()
+        let (tell, told_to) = (events.sink(), news.sink())
+        let e = Environment.read()
+        let waited: u64 = 0
+        let got: Vec<HookNews> = []
+        scope {
+            let worker = fork { serve_hooks(events, told_to, f, e) }
+            let began = std.sys.Clock.now()
+            for _ in 0..3 { let _ = happened(tell, Happened { event: "slow", args: [] }) }
+            waited = std.sys.Clock.now() - began
+            for _ in 0..3 { match move news.recv_timeout(5000 * MS) { .Ok(n) => got.push(move n), .Err(_) => {} } }
+            std.sync.Channel.close(events)
+            worker.join_ok()
+        }
+        assert waited < 50 * MS
+        assert got == [HookNews.Ran { event: "slow", script: "a.sh" }, HookNews.Ran { event: "slow", script: "a.sh" }, HookNews.Ran { event: "slow", script: "a.sh" }]
+        std.sync.Sink.release(move tell)
+        std.sync.Sink.release(move told_to)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move news)
+    }
+}

@@ -1,0 +1,185 @@
+namespace blast.plugins
+
+/// Shorter than the real limit, so that the loop test need not wait for it.
+priv const TEST_MS: u64 = 400
+
+priv fn loaded(files: [(str, str)]) -> (Host, str) needs { std.sys.Clock } {
+    let host = Host.new(TEST_MS)
+    let modules: Vec<Module> = []
+    for f in files { modules.push(Module { path: f.0.clone(), text: f.1.clone() }) }
+    let said = host.answer(.Load { plugin: "demo", modules: move modules })
+    (move host, said)
+}
+
+priv fn run(mut h: Host, id: u64, name: str, input: str) -> str needs { std.sys.Clock } {
+    h.answer(.Run { plugin: "demo", run: id, name: name.clone(), input: std.json.Value.parse(input) ?? .Null, preferences: std.json.Value.parse("{\"unit\":\"km\"}") ?? .Null })
+}
+
+priv const DEMO: str = r#"
+const { twice } = require("./math");
+exports.now = (input, blast) => ({ list: [{ title: input.query + twice(2) + blast.preferences.unit }] });
+exports.fetch = async (input, blast) => {
+  const page = await blast.web("https://example.com/x");
+  await blast.storage.set("n", page.json().n);
+  return { done: "status " + page.status };
+};
+exports.both = async (input, blast) => (await Promise.all([blast.copy("a"), blast.copy("b")])).length;
+exports.broken = () => {
+  return null.missing;
+};
+exports.stuck = () => { while (true) {} };
+exports.greedy = () => { const all = []; while (true) all.push("x".repeat(1000) + all.length); };
+exports.deep = () => { const f = () => f(); return f(); };
+exports.escape = () => [typeof fetch, typeof process, typeof Deno, typeof XMLHttpRequest, typeof setTimeout];
+exports.circle = () => { const a = {}; a.a = a; return a; };
+exports.talk = (input, blast) => { console.log("hello", { a: 1 }); };
+let kept;
+exports.keep = (input, blast) => { kept = blast; };
+exports.late = () => kept.copy("x");
+"#
+priv const MATH: str = "exports.twice = (n) => n * 2;"
+
+test "a plugin's function gets its input and gives data back" {
+    provide { std.sys.Clock.Live } {
+        let (host, said) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert said.starts_with("{\"Loaded\":{\"names\":[\"now\",\"fetch\"")
+        assert run(mut host, 1, "now", "{\"query\":\"q\"}") == "{\"Stepped\":{\"calls\":[],\"done\":[{\"run\":1,\"value\":{\"list\":[{\"title\":\"q4km\"}]},\"error\":null}],\"logs\":[]}}"
+    }
+}
+
+test "a call waits for blast's answer" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "fetch", "{}") == "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":1,\"service\":\"web\",\"args\":[\"https://example.com/x\",{}]}],\"done\":[],\"logs\":[]}}"
+        let stored = host.answer(.Settle { plugin: "demo", call: 1, ok: true, value: std.json.Value.parse("{\"status\":200,\"text\":\"{\\\"n\\\":7}\"}")? })
+        assert stored.contains("\"service\":\"storage.set\",\"args\":[\"n\",7]")
+        let done = host.answer(.Settle { plugin: "demo", call: 2, ok: true, value: .Null })
+        assert done.contains("\"value\":{\"done\":\"status 200\"}")
+    }
+}
+
+test "two calls can wait at once, and a refused one is an error the plugin sees" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "both", "{}").contains("\"id\":2,\"run\":1,\"service\":\"copy\",\"args\":[\"b\"]")
+        let told = host.answer(.Settle { plugin: "demo", call: 1, ok: false, value: .Str("not allowed") })
+        assert told.contains("\"error\":\"Error: not allowed")
+        // It names the line that asked, not the runtime.
+        assert told.contains("main.js:9:")
+    }
+}
+
+test "an error names the plugin's own file and line" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        let told = run(mut host, 1, "broken", "{}")
+        assert told.contains("main.js:11:")
+        assert !told.contains("<program>")
+        let (_, bad) = loaded([("main.js", "exports.a = 1;\nlet = ;")])
+        assert bad.starts_with("{\"Broken\":{\"why\":\"main.js:2:")
+        let (_, none) = loaded([("other.js", "")])
+        assert none.contains("there is no file main.js")
+    }
+}
+
+test "an endless loop is stopped, and the plugin can be loaded again" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        let began = std.sys.Clock.now()
+        assert run(mut host, 1, "stuck", "{}").starts_with("{\"Broken\"")
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        assert took >= TEST_MS - 50 && took < TEST_MS + 1000
+        assert run(mut host, 2, "now", "{}") == "{\"Broken\":{\"why\":\"the plugin is not running\"}}"
+        assert host.answer(.Load { plugin: "demo", modules: [Module { path: "main.js", text: "exports.a = () => 1;" }] }).starts_with("{\"Loaded\"")
+        assert run(mut host, 3, "a", "{}").contains("\"value\":1")
+    }
+}
+
+test "a plugin that eats memory is stopped" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "greedy", "{}").starts_with("{\"Broken\"")
+    }
+}
+
+test "endless recursion and data that has no JSON are errors, and the plugin goes on" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "deep", "{}").contains("\"error\":\"RangeError")
+        assert run(mut host, 2, "circle", "{}").contains("\"error\":\"TypeError")
+        assert run(mut host, 3, "missing", "{}").contains("main.js exports no function called missing")
+        assert run(mut host, 4, "now", "{\"query\":\"q\"}").contains("q4km")
+    }
+}
+
+test "a plugin finds no way out" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "escape", "{}").contains("\"value\":[\"undefined\",\"undefined\",\"undefined\",\"undefined\",\"undefined\"]")
+        let (_, up) = loaded([("main.js", "require(\"../other/main\");")])
+        assert up.contains("only files beside main.js can be required")
+    }
+}
+
+test "a finished or dropped run asks for nothing more" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        let _ = run(mut host, 1, "keep", "{}")
+        let late = run(mut host, 2, "late", "{}")
+        assert late.contains("\"calls\":[]")
+        assert late.contains("blast.copy was called after its command had finished")
+        let _ = run(mut host, 3, "fetch", "{}")
+        let _ = host.answer(.Drop { plugin: "demo", run: 3 })
+        assert host.answer(.Settle { plugin: "demo", call: 1, ok: true, value: .Null }) == "{\"Stepped\":{\"calls\":[],\"done\":[],\"logs\":[]}}"
+    }
+}
+
+test "console lines come with the answer" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", DEMO), ("math.js", MATH)])
+        assert run(mut host, 1, "talk", "{}").contains("\"logs\":[\"hello {\\\"a\\\":1}\"]")
+    }
+}
+
+test "text outside ASCII survives many calls" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", r#"exports.a = () => { const junk = []; for (let i = 0; i < 2000; i++) junk.push({ t: 'x' + i }); return `日本 ${junk.length} é`; };"#)])
+        for i in 1u64..40 { assert run(mut host, i, "a", "{}").contains("日本 2000 é") }
+    }
+}
+
+test "a plugin that waits is not lost when the engine collects its garbage" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", "exports.wait = async (input, blast) => { const a = await blast.copy('x'); return { a }; };\nexports.junk = () => { const all = []; for (let i = 0; i < 200; i++) all.push('x'.repeat(20000) + i); return all.length; };")])
+        let _ = run(mut host, 1, "wait", "{}")
+        // 4 MB each time, which is several times what one plugin may hold.
+        for i in 2u64..20 { let _ = run(mut host, i, "junk", "{}") }
+        assert host.answer(.Settle { plugin: "demo", call: 1, ok: true, value: .Str("done") }).contains("\"run\":1,\"value\":{\"a\":\"done\"}")
+    }
+}
+
+test "a sandbox is renewed only when nothing in it waits" {
+    provide { std.sys.Clock.Live } {
+        let (host, _) = loaded([("main.js", "let n = 0;\nexports.count = () => ++n;\nexports.wait = async (input, blast) => { await blast.copy('x'); return n; };")])
+        for i in 1u64..STEPS + 10 {
+            assert run(mut host, i, "count", "{}").contains("\"value\":$i,")
+        }
+        let _ = run(mut host, 1000, "wait", "{}")
+        host.renew()
+        assert host.answer(.Settle { plugin: "demo", call: 1, ok: true, value: .Null }).contains("\"run\":1000,\"value\":${STEPS + 9},")
+        host.renew()
+        assert run(mut host, 1001, "count", "{}").contains("\"value\":1,")
+    }
+}
+
+test "a message is read only when it is whole, one at a time and not too long" {
+    let whole = framed("{\"a\":1}")
+    assert unframed(whole)? == .Some("{\"a\":1}")
+    assert unframed(whole.view_of()[..3])? is .None
+    assert unframed(whole.view_of()[..9])? is .None
+    let two = framed("{}")
+    two.push_bytes(framed("{}"))
+    assert (try unframed(two)).is_err()
+    assert (try unframed(b"\xff\xff\xff\xff")).is_err()
+    assert (try unframed(b"\x01\x00\x00\x00\xff")).is_err()
+}
