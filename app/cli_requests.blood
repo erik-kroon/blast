@@ -48,12 +48,19 @@ priv fn Blast.answer_now(mut b: Blast, to: i32, r: Request) -> Option<Reply> {
     }
 }
 
-/// What search finds, as the window would list it. Open pages and the menus of the app in front are left out: their
-/// titles are nobody else's.
+/// What search finds, as the window would list it. Open pages, the menus of the app in front, what a plugin shows and
+/// what was typed after `>` are left out: they are nobody else's.
 pub fn Blast.rows_for(mut b: Blast, query: str) -> Vec<blast.core.Row> {
     let out: Vec<blast.core.Row> = []
-    for s in b.fill(.Search, query).sections { for l in s.lines { if !(l.row.kind is .Tab | .MenuItem) && l.row.key != "cmd:$ON_IN_FILES" && !l.row.key.starts_with("answer:selected") && l.row.key != SELECTED_LINK { out.push(l.row.clone()) } } }
+    for s in b.fill(.Search, query).sections { for l in s.lines { if !(l.row.kind is .Tab | .MenuItem) && l.row.key != "cmd:$ON_IN_FILES" && !l.row.key.starts_with("answer:selected") && l.row.key != SELECTED_LINK { if b.told_row(l.row) is .Some(r) { out.push(r) } } } }
     out
+}
+
+/// Of what the person added, a command line hears the names, and no output.
+priv fn Blast.told_row(b: Blast, r: blast.core.Row) -> Option<blast.core.Row> {
+    if b.script_of(r.key) is .Some(s) { return .Some(blast.core.Row { detail: on_one_line(s.detail), ..r.clone() }) }
+    if r.kind is .Plugin && !b.added_names().any({ n => n.0 == r.key }) { return .None }
+    .Some(r.clone())
 }
 
 priv fn Blast.sum_reply(mut b: Blast, to: i32, text: str) -> Option<Reply> {
@@ -75,7 +82,8 @@ priv fn Blast.run_key(mut b: Blast, to: i32, given: str, yes: bool) -> Option<Re
         return .Some(mistyped("not-found", "Nothing has the key $given.", key, known, "blast search NAME lists keys"))
     }
     let verb = blast.core.verbs(line.row.kind)[0]
-    if blast.core.asks_first(line.row.kind, verb, key) && !yes { return .Some(failure("needs-yes", "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
+    if b.asks_too(key) { line.sure = true }
+    if (line.sure || blast.core.asks_first(line.row.kind, verb, key)) && !yes { return .Some(failure("needs-yes", "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
     let (before, news) = (b.jobs.len(), b.news_now())
     b.carry_out(verb, line)
     if b.jobs.slice(before, b.jobs.len()).any({ j => j is .Do { key: k, .. } && k == key }) {

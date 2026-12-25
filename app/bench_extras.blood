@@ -1,0 +1,86 @@
+/// `blast bench extras`: whether typing stays quick while something that the person added does not. The command and
+/// the plugin are real, and made for this.
+namespace blast
+
+/// 100,000 lines, again and again, until it is stopped.
+priv const PRINTS: str = "while :; do seq 1 100000; done"
+
+priv const HANGS: str = "{ \"blast\": 1, \"name\": \"Hangs\", \"commands\": [{ \"run\": \"hang\", \"title\": \"Hang\" }, { \"run\": \"many\", \"title\": \"Many\" }] }"
+/// Enough for the time that the keys take. Each works for 2 seconds before the plugin host ends it.
+priv const HANGS_ASKED: u64 = 30
+
+/// Fills the test's folder with what a person with many additions has, and the plugin that hangs.
+pub fn write_extras(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$folder/config"
+    for dir in ["scripts", "plugins/hangs"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    let (links, saved): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..60u64 { links.push("{ \"name\": \"Link number $i\", \"keyword\": \"l$i\", \"target\": \"https://example.com/$i?q={query}\" }") }
+    for i in 0..60u64 { saved.push("{ \"name\": \"Command number $i\", \"keyword\": \"c$i\", \"command\": \"echo $i\" }") }
+    std.sys.write_text("$root/links.json", "[${std.text.join(links, ",")}]")?
+    std.sys.write_text("$root/commands.json", "[${std.text.join(saved, ",")}]")?
+    std.sys.write_text("$root/plugins/hangs/plugin.json", HANGS)?
+    std.sys.write_text("$root/plugins/hangs/main.js", "exports.hang = () => { while (true) {} };\nexports.many = () => ({ list: Array.from({ length: 1000 }, (_, i) => ({ title: \"Row number \" + i, detail: \"of a long list with a readme\", side: String(i), actions: [{ title: \"Open\", open: \"https://example.com\" }] })) });")?
+}
+
+priv fn bench_extras(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    load_all(mut r, lanes)
+    let _ = r.panel.replay(.Hotkey(1))
+    idle(mut r, lanes, 0.5)
+    say("${r.blast.extras.links.len()} links, ${r.blast.extras.saved.len()} saved commands, ${r.blast.extras.plugins.all.len()} plugins")
+    let good = r.blast.extras.links.len() == 60 && r.blast.extras.plugins.all.any({ p => p.id == "hangs" })
+    good = good && timed_keys(mut r, lanes, "nothing else at work")
+
+    r.blast.start_run(.Typed(PRINTS))
+    let id = r.blast.extras.next_run - 1
+    // The person's shell takes a while to start on a busy Mac.
+    let late = std.perf.now_ns() + 3_000_000_000
+    while r.blast.extras.heard == 0 && std.perf.now_ns() < late { idle(mut r, lanes, 0.05) }
+    let shown = r.blast.run_at(id) is .Some(i) && r.blast.extras.runs[i].text.len() > 0
+    r.blast.step_back_over()
+    // The text box is back once this is drawn.
+    r.redraw()
+    let heard = r.blast.extras.heard
+    good = timed_keys(mut r, lanes, "while a command prints 100,000 lines again and again") && good
+    let more = r.blast.extras.heard - heard
+    say("  its output came $more times meanwhile, and its last lines were ${if shown { "on the screen before" } else { "never seen" }}")
+    r.blast.stop_run(id)
+    let end = std.perf.now_ns() + 3_000_000_000
+    while r.blast.any_run() && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
+    good = good && shown && more > 20 && !r.blast.any_run()
+
+    r.blast.run_plugin("hangs", "Many", "many", blast.extend.Input {}, [])
+    let slow = std.perf.now_ns() + 3_000_000_000
+    while !(r.blast.layer() is .Some(l) && l.over is .List(_)) && std.perf.now_ns() < slow { idle(mut r, lanes, 0.05) }
+    let rows = r.blast.state.rows.len()
+    good = timed_keys(mut r, lanes, "in a plugin's list of $rows rows") && good && rows == 1000
+    let (took, i): (Vec<u64>, u64) = ([], 0)
+    while i < 300 {
+        let _ = r.press_key("down")
+        let (from, at) = (std.perf.now_ns(), r.blast.state.phase.clone())
+        while r.blast.state.phase == at && std.perf.now_ns() < from + 200_000_000 { let _ = turn(mut r, lanes, .Some(0.1)) }
+        took.push(std.perf.now_ns() - from)
+        idle(mut r, lanes, 0.016)
+        i += 1
+    }
+    say("walking down it, arrows 16 ms apart: ${figures(mut took)}")
+    r.blast.step_back_over()
+    r.redraw()
+
+    let before = r.blast.extras.plugins.failed
+    for i in 0..HANGS_ASKED { r.blast.jobs.push(.Extra(.Ask(.Run { run: 1_000_000 + i, plugin: "hangs", name: "hang", input: blast.extend.Input {}, context: blast.core.Context {} }))) }
+    idle(mut r, lanes, 0.3)
+    good = timed_keys(mut r, lanes, "while a plugin hangs") && good
+    let ended = r.blast.extras.plugins.failed - before
+    say("  $ended times it was given up after 2 seconds, and hung again at once")
+    good && ended >= 3
+}
+
+priv fn timed_keys(mut r: Running, lanes: Lanes, what: str) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    let good = true
+    for (gap, rounds) in [(0.016f64, 14u64), (0.0, 14)] {
+        let t = time_words(mut r, lanes, WORDS, rounds, gap)
+        say(t.says("$what, keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}"))
+        if t.wrong > 0 { good = false }
+    }
+    good
+}

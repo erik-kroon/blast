@@ -5,7 +5,7 @@ A launcher for macOS, written in Blood. [`docs/plan.md`](docs/plan.md) has the g
 ## Work here
 
 - Read the Blood skill first: `~/.claude/skills/blood/SKILL.md`, then `references/language.md` and `references/traps.md` beside it. `blood guide ffi` covers calls into macOS.
-- The compiler is 0.0.19: `export PATH="$HOME/.blood/bin:$PATH"`.
+- The compiler is 0.0.19, and `package.lock` takes no other. A newer one may be installed beside it, so ask for it by name: `export PATH="$HOME/.blood/toolchains/v0.0.19:$PATH"`.
 - While you work, run `blood test PACKAGE_FOLDER`. At the end, run `blood check`, `blood lint`, `blood test`, and `blood build blast.main -o build/blast`.
 - Several agents share one temporary folder. Before anything else, run `export TMPDIR="$(mktemp -d)"` and work only in there. Never write to or remove a folder you did not make: one agent has already deleted another's.
 - Try the app only with `build/blast start --test FOLDER`. `blast start` alone takes the person's hotkeys.

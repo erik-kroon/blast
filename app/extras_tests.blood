@@ -1,0 +1,290 @@
+/// Quicklinks, saved commands and scripts as rows: what finds them, what they do, and what they ask for.
+namespace blast
+
+priv const LINKS: str = r#"[{ "name": "Search the Web", "keyword": "g", "target": "https://example.com/?q={query}" }, { "name": "Work", "target": "~/work" }, { "name": "Broken", "target": "nowhere" }]"#
+priv const SAVED: str = r#"[{ "name": "Say It", "keyword": "say", "command": "echo \"$1\"" }, { "name": "Wipe Work", "command": "rm -r ~/work", "confirm": true }]"#
+
+priv fn script(file: str, title: str, mode: blast.extend.Mode, confirm: bool, arguments: Vec<blast.extend.Argument>) -> blast.extend.Script {
+    blast.extend.Script { path: "/s/$file", file: file.clone(), title: title.clone(), detail: "Mine", mode, refresh_s: if mode == .Inline { 60 } else { 0 }, folder: "/s", confirm, arguments: arguments.clone(), direct: true, works: true }
+}
+
+priv fn argument(ask: blast.extend.Ask, hint: str, optional: bool) -> blast.extend.Argument { blast.extend.Argument { ask, hint: hint.clone(), optional, encoded: false, choices: if ask == .Choice { [("Kindly", "Dear"), ("Shortly", "Hi")] } else { [] } } }
+
+/// blast open, with what a person might have added.
+priv fn with_added(scripts: Vec<blast.extend.Script>) -> Blast {
+    let b = ready()
+    b.extras.folders = blast.extend.Folders { root: "/home/config", home: "/home" }
+    let (links, faults) = blast.extend.read_links("/home/config/links.json", LINKS)
+    let (saved, _) = blast.extend.read_commands("/home/config/commands.json", SAVED)
+    b.land(.Extra(.Found(Added { links, saved, scripts: scripts.clone(), faults, history: ["git status", "ls ~/work"] })))
+    open_it(mut b)
+    b.land(.Seen { opening: b.opening, seen: seen_with(.None, .None), offers: [] })
+    b.jobs = []
+    b
+}
+
+/// The orders that wait for a worker, and taken from it.
+priv fn orders(mut b: Blast) -> Vec<Order> {
+    let (out, left): (Vec<Order>, Vec<Job>) = ([], [])
+    for j in move std.mem.take(mut b.jobs) { if j is .Extra(.Start(o)) { out.push(o.clone()) } else { left.push(j) } }
+    b.jobs = move left
+    out
+}
+
+priv fn hit(mut b: Blast, key: blast.mac.panel.Key) { let _ = b.hear(.Key(key)) }
+
+test "a keyword and some text is the first row, opens the right address, and is never learned" {
+    let b = with_added([])
+    type_text(mut b, "g blood language & more")
+    assert keys_shown(b)[0] == "link:Search the Web" && b.page.rows()[0].detail == "blood language & more"
+    hit(mut b, .Return)
+    assert acts(b) == ["open https://example.com/?q=blood%20language%20%26%20more"] && saves(b).is_empty() && !b.is_open()
+}
+
+test "a keyword alone finds its thing first" {
+    for (word, key) in [("g", "link:Search the Web"), ("say", "script:saved/Say It")] {
+        let b = with_added([])
+        type_text(mut b, word)
+        assert keys_shown(b)[0] == key
+    }
+}
+
+test "a link found by its name asks for the text it takes, and Escape goes back to what was typed" {
+    let b = with_added([])
+    type_text(mut b, "search the")
+    hit(mut b, .Return)
+    assert b.is_open() && b.view().crumb == "Search the Web" && b.view().query == "" && acts(b).is_empty()
+    type_text(mut b, "pears")
+    hit(mut b, .Escape)
+    assert b.view().crumb == "Search the Web" && b.view().query == ""
+    hit(mut b, .Escape)
+    assert b.view().crumb == "" && b.view().query == "search the"
+    hit(mut b, .Return)
+    type_text(mut b, "pears")
+    hit(mut b, .Return)
+    assert acts(b) == ["open https://example.com/?q=pears"]
+}
+
+test "a link to a folder opens it, in the home folder of whoever has it" {
+    let b = with_added([])
+    type_text(mut b, "work")
+    assert keys_shown(b)[0] == "link:Work" && b.page.sections[0].lines[0].art == .Of("/home/work")
+    hit(mut b, .Return)
+    assert acts(b) == ["open /home/work"]
+}
+
+test "a saved command gets the text as an argument, and never as a part of the command" {
+    let b = with_added([])
+    type_text(mut b, "say \"; rm -r ~ #")
+    hit(mut b, .Return)
+    let all = orders(mut b)
+    assert all.len() == 1 && all[0].program.args[2] == "echo \"$$1\"" && all[0].program.args[4] == "\"; rm -r ~ #"
+    assert b.view().reading is .Some(r) && r.title == "Say It" && b.view().count == "Running…"
+}
+
+test "what the person marked asks before it runs, every time" {
+    let b = with_added([])
+    type_text(mut b, "wipe")
+    for _ in 0..2u64 {
+        hit(mut b, .Return)
+        assert b.view().ask is .Some(q) && q.text == "Run “Wipe Work”?" && q.agree == "Run" && orders(mut b).is_empty()
+        hit(mut b, .Escape)
+        assert b.view().ask is .None && orders(mut b).is_empty()
+    }
+    hit(mut b, .Return)
+    hit(mut b, .Return)
+    assert orders(mut b).len() == 1
+}
+
+test "a script asks for its arguments, and gets them in order" {
+    let b = with_added([script("greet.sh", "Greet", .Full, false, [argument(.Text, "Who", false), argument(.Choice, "How", false), argument(.Password, "Word", true)])])
+    type_text(mut b, "greet")
+    hit(mut b, .Return)
+    let .Some(f) = b.view().form else { assert false; return }
+    assert [x.kind for x in f.fields] == [blast.mac.panel.FieldKind.Text, .Choice, .Secret] && f.fields[1].says() == "Kindly"
+    let _ = b.hear(.Chord("⌘↵"))
+    assert orders(mut b).is_empty() && b.view().form is .Some(g) && g.trouble == "Fill in “Who” first."
+    let _ = b.hear(.Filled { at: 0, text: "Ann" })
+    let _ = b.hear(.Click { on: .Option { field: 1, at: 1 }, twice: false })
+    let _ = b.hear(.Chord("⌘↵"))
+    let all = orders(mut b)
+    assert all.len() == 1 && all[0].program.args == ["Ann", "Hi", ""] && all[0].program.path == "/s/greet.sh"
+    assert b.view().form is .None && b.drafts.is_empty()
+}
+
+test "what was typed for a script is there again after Escape and after closing, but for the password" {
+    let b = with_added([script("greet.sh", "Greet", .Full, false, [argument(.Text, "Who", false), argument(.Password, "Word", true)])])
+    type_text(mut b, "greet")
+    hit(mut b, .Return)
+    let _ = b.hear(.Filled { at: 0, text: "Ann" })
+    let _ = b.hear(.Filled { at: 1, text: "secret" })
+    hit(mut b, .Escape)
+    hit(mut b, .Return)
+    assert b.form is .Some(f) && f.value(0) == "Ann" && f.value(1) == "secret"
+    let _ = b.hear(.Hotkey(1))
+    open_it(mut b)
+    type_text(mut b, "greet")
+    hit(mut b, .Return)
+    assert b.form is .Some(f) && f.value(0) == "Ann" && f.value(1) == ""
+}
+
+test "a script that asks first takes a second press once its arguments are there" {
+    let b = with_added([script("w.sh", "Wipe", .Full, true, [argument(.Text, "What", false)])])
+    type_text(mut b, "wipe")
+    hit(mut b, .Down)
+    hit(mut b, .Up)
+    b.pick("script:w.sh")
+    hit(mut b, .Return)
+    let _ = b.hear(.Filled { at: 0, text: "all" })
+    let _ = b.hear(.Chord("⌘↵"))
+    assert orders(mut b).is_empty() && b.view().form is .Some(f) && f.buttons[0].title == "Yes, Run It"
+    let _ = b.hear(.Chord("⌘↵"))
+    assert orders(mut b).len() == 1
+}
+
+test "a script that shows one line says it at the bottom, and one that is silent says it the next time" {
+    for mode in [blast.extend.Mode.Compact, .Silent] {
+        let b = with_added([script("c.sh", "Count", mode, false, [])])
+        type_text(mut b, "count")
+        hit(mut b, .Return)
+        let all = orders(mut b)
+        assert all.len() == 1 && all[0].script is .Some(_) && b.is_open() == (mode == .Compact)
+        b.land(.Extra(.Order(.Over { id: all[0].id, how: .Well, ms: 5, said: "three" })))
+        if mode == .Silent { open_it(mut b) }
+        assert b.view().count == "three" && b.extras.runs.is_empty()
+    }
+}
+
+test "an inline script shows its line in its own row, and runs again only when that is old" {
+    let b = with_added([script("i.sh", "Clock", .Inline, false, []), script("j.sh", "Load", .Inline, false, []), script("k.sh", "Third", .Inline, false, [])])
+    // Opening began with them already. This is the same again, to look at the orders.
+    b.extras.inline = []
+    b.start_inline()
+    let first = orders(mut b)
+    assert first.len() == 2 && first[0].most_ms is .Some(_)
+    b.land(.Extra(.Order(.Over { id: first[0].id, how: .Well, ms: 5, said: "it is noon" })))
+    assert orders(mut b).len() == 1
+    type_text(mut b, "clock")
+    assert b.page.rows()[0].detail == "it is noon"
+    b.start_inline()
+    assert orders(mut b).is_empty()
+    // Two still run, and more than that never do at once. A minute later the first line is old.
+    b.now += 61_000_000_000
+    b.start_inline()
+    assert orders(mut b).is_empty()
+    b.land(.Extra(.Order(.Over { id: first[1].id, how: .Code(1), ms: 5, said: "Load failed with code 1" })))
+    let again = orders(mut b)
+    assert again.len() == 1 && again[0].script is .Some(s) && s.file == "i.sh"
+}
+
+test "a mistake is told with its place and offers the file, and everything else works" {
+    let b = with_added([])
+    let rows = b.page.rows()
+    let .Some(at) = rows.find_index({ r => r.key.starts_with(FAULT) }) else { assert false; return }
+    assert rows[at].title.starts_with("links.json, line 1: `target` of link 2 is neither")
+    b.pick(rows[at].key)
+    hit(mut b, .Return)
+    assert acts(b) == ["edit /home/config/links.json"]
+}
+
+test "each row has the actions that fit it, with their keys" {
+    let b = with_added([script("a.sh", "Alpha", .Full, false, [])])
+    for (query, want) in [("search the", "Open ↵, Copy Link ⌘C, Edit Your Links ⌘E"), ("alpha", "Run ↵, Edit ⌘E"), ("say it", "Run ↵, Edit Your Commands ⌘E, Copy Command ⌘C")] {
+        type_text(mut b, query)
+        assert std.text.join(["${a.title} ${a.keys}" for a in b.view().actions], ", ") == want
+    }
+    type_text(mut b, "alpha")
+    let _ = b.hear(.Chord("⌘E"))
+    assert acts(b) == ["edit /s/a.sh"] && !b.is_open()
+}
+
+test "the menu of such a row opens, moves and closes with the keys" {
+    let b = with_added([])
+    type_text(mut b, "say it")
+    let _ = b.hear(.Chord("⌘K"))
+    assert b.view().menu == .Some(0)
+    for _ in 0..5u64 { hit(mut b, .Down) }
+    assert b.view().menu == .Some(2)
+    hit(mut b, .Escape)
+    assert b.view().menu is .None && b.view().query == "say it"
+    let _ = b.hear(.Chord("⌘K"))
+    hit(mut b, .Down)
+    hit(mut b, .Down)
+    hit(mut b, .Return)
+    assert acts(b) == ["copy “echo \"$$1\"”"] && b.is_open() && b.view().menu is .None
+    let _ = b.hear(.Chord("⌘K"))
+    type_text(mut b, "x")
+    assert b.view().menu is .None
+}
+
+test "`>` offers the command first, and then those from before that are like it" {
+    let b = with_added([])
+    type_text(mut b, "> ls")
+    assert titles(b) == ["ls", "ls ~/work"]
+    type_text(mut b, ">")
+    assert titles(b) == ["git status", "ls ~/work"] && acts(b).is_empty() && orders(mut b).is_empty()
+    hit(mut b, .Down)
+    let _ = b.hear(.Chord("⌘E"))
+    assert b.view().query == "> ls ~/work"
+    hit(mut b, .Return)
+    let all = orders(mut b)
+    assert all.len() == 1 && all[0].program.args[2] == "ls ~/work" && b.extras.history == ["ls ~/work", "git status"]
+    assert b.jobs.any({ j => j is .Extra(.Remember(c)) && c == "ls ~/work" }) && saves(b).is_empty()
+}
+
+test "a command can be taken out of the history" {
+    let b = with_added([])
+    type_text(mut b, ">")
+    let _ = b.hear(.Chord(FORGET))
+    assert titles(b) == ["ls ~/work"] && b.view().count == "Forgotten" && b.jobs.any({ j => j is .Extra(.Unlearn(c)) && c == "git status" })
+}
+
+test "nothing runs because of a query that does not begin with >" {
+    let b = with_added([])
+    for text in [" > ls", "ls", "say", "say hi", "wipe work", "$$(ls)"] { type_text(mut b, text); assert orders(mut b).is_empty() && acts(b).is_empty() }
+}
+
+test "a hotkey runs a saved command and opens blast to show it" {
+    let b = with_added([])
+    b.settings.hotkeys.push(Hotkey { key: "script:saved/Say It", keys: "⌘F19" })
+    let _ = b.hear(.Hotkey(1))
+    let _ = b.hear(.Hotkey(b.settings.hotkeys.len().to_u32()))
+    // It takes text, so that is asked for first.
+    assert b.is_open() && b.view().crumb == "Say It"
+    type_text(mut b, "hi")
+    hit(mut b, .Return)
+    assert orders(mut b).len() == 1
+}
+
+test "the person's folder is read as it is, a missing one is empty, and the history is kept" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = blast.extend.Folders { root: temp.join("config")?, home: temp.path() }
+        let none = read_added(f)
+        assert none.links.is_empty() && none.faults.is_empty() && none.history.is_empty()
+        f.make()?
+        std.sys.write_text(f.links(), LINKS)?
+        std.sys.write_text(f.commands(), "{ not json")?
+        std.sys.write_text("${f.scripts()}/a.sh", "#!/bin/sh\n# @raycast.title Alpha\n")?
+        assert read_added(f).scripts.is_empty()
+        for c in ["one", "two", "one"] { assert work_extra(.Remember(c.clone()), f) is .Remembered(.Ok(_)) }
+        assert work_extra(.Unlearn("two"), f) is .Remembered(.Ok(h)) && h == ["one"]
+        let all = read_added(f)
+        assert all.links.len() == 2 && all.saved.is_empty() && all.history == ["one"]
+        assert [x.code.clone() for x in all.faults].contains("not-json") && all.faults.any({ x => x.code == "not-executable" })
+    }
+}
+
+test "every new row and page draws in both themes and at both row heights" {
+    provide { blast.mac.panel.Native } {
+        for rows in [blast.mac.panel.Density.Roomy, .Compact] {
+            let b = with_added([])
+            b.settings.rows = rows
+            for query in ["", "> ls", "g x", "say it"] {
+                type_text(mut b, query)
+                for theme in [blast.mac.panel.DARK, blast.mac.panel.LIGHT] { assert blast.mac.panel.snap(b.view(), theme, 1.0) is .Some(_) }
+            }
+        }
+    }
+}
