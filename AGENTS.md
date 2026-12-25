@@ -26,6 +26,10 @@ They are using it while you work.
 - Never change a system setting. Check Restart, Shut Down, Log Out, Sleep, Lock, and Empty Trash up to the call, and do not make it.
 - If a check needs a permission or a real press, leave its box unchecked and say what the person must do.
 
+## Ask Erik first
+
+Ask before you change what a key does, hide something that was visible, or change the agreed look in `docs/plan.md`. If you cannot ask, keep it as it is and report the idea.
+
 ## Rules for the code
 
 - Blood only. No C, Objective-C, or Swift in the repository.

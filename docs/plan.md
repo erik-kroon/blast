@@ -8,7 +8,7 @@ A unit is one change with its own evidence. An owner works through its boxes in 
 
 | Part | Contents |
 | --- | --- |
-| Things you find | Apps, files, settings pages, clipboard items, processes, ports, windows, menu items, snippets, emoji, notes |
+| Things you find | Apps, files, settings pages, clipboard items, processes, ports, windows, menu items, snippets, emoji, notes, open Ardia tabs |
 | Answers as you type | Math, units, currency, dates |
 | Things you do | Window positions and saved layouts, system commands, keep awake, color picker, format tools, quicklinks, shell commands |
 | Always on, if allowed | Clipboard history, text expansion |
@@ -20,6 +20,7 @@ Erik settled these on 2026-12-25:
 - blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
 - blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
 - The settings window follows the agreed mockup, and rows start as Roomy.
+- Search includes the tabs open in Ardia.
 - An agent can set up and extend blast through text files and the command line.
 
 blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
@@ -84,7 +85,7 @@ Each folder is one Blood package with one owner per wave.
 | `core/` | Types, `update`, the command table | nothing |
 | `find/` | Matching, ranking, learned history | nothing |
 | `calc/` | Calculator, units, dates, currency | nothing. Rates arrive as data |
-| `mac/*` | Every AppKit, CoreText, Accessibility, and Carbon call, in one package per area: `base`, `panel`, `apps`, `clipboard`, `access`, `trash`, and later `menus`, `login`, `typing` | macOS |
+| `mac/*` | Every AppKit, CoreText, Accessibility, and Carbon call, in one package per area: `base`, `panel`, `apps`, `clipboard`, `access`, `trash`, `browser`, and later `menus`, `login`, `typing` | macOS |
 | `files/` | Index format, search, live updates, `blast-index` | files |
 | `procs/` | Processes, ports, totals | macOS process calls |
 | `clips/` | Clipboard store and format tools | files |
@@ -110,8 +111,8 @@ Each folder is one Blood package with one owner per wave.
 
 ```
 Wave 0   U1 -> U2
-Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12     (all need U1)
-Wave 2   U13 (U2 U3 U6) -> U14  U15  U16  U17  U18
+Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12  U20     (all need U1)
+Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18
 Wave 3   U19
 ```
 
@@ -243,15 +244,25 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 - [ ] Live: edit one note from blast and from a second program. Both changes survive
 - [ ] Perf: search every emoji. Fails over 0.5 ms p99
 
+### U20 Ardia tabs
+
+- [ ] Needs: U1
+- [ ] Edits: `mac/browser/`
+- [ ] Builds: the list of tabs open in Ardia, and switching to one, copying its link, and closing it
+- [ ] Result: typing part of a page's title or address finds the open tab, and Return brings it forward
+- [ ] Unit: private windows are never listed. Titles and addresses never reach the disk, a log, or learned history. A tab that has closed since it was listed is reported, and nothing else is closed
+- [ ] Live: with a stand-in for Ardia, list, switch, and close. The real one needs Erik to allow it once in macOS
+- [ ] Perf: list 200 tabs. Fails over 50 ms, if the wait ever holds up the window or a key press, or if blast starts Ardia
+
 ## Wave 2: screens and behavior
 
 ### U13 Main search
 
-- [ ] Needs: U2, U3, U6
+- [ ] Needs: U2, U3, U6, U20
 - [ ] Edits: `app/search.blood`, `app/menu.blood`, `app/context.blood`
 - [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
 - [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
-- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result
+- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result. While a modifier is held, the picked row names the action that Return would do
 - [ ] Live: run the U3 cases by typing them in the real window
 - [ ] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
 
@@ -292,6 +303,7 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 - [ ] Needs: U13
 - [ ] Edits: `app/cli.blood`, `app/socket.blood`
 - [ ] Builds: every command from the table over a socket that only the user can open, with `--json`. Both ends check that the other runs as the same user
+- [ ] Hooks: a script in `hooks/EVENT/` runs after that event, such as a theme change, a saved layout, or keep awake. It gets names, never contents. A hook that fails or hangs is reported and does not hold up blast
 - [ ] For agents: `blast look SCREEN|PLUGIN|THEME out.png` draws what the user would see without showing it. `blast config check` reports mistakes. `blast skill` prints a guide that says what to edit, what not to touch, and how to check the result
 - [ ] Errors: each has a fixed code, names the closest match for a typing mistake, and gives the command that fixes it when there is one
 - [ ] Result: scripts and agents can drive blast
