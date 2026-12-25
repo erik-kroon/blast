@@ -1,0 +1,337 @@
+/// Checks this package against the real macOS:
+///
+///     blood build blast.mac.menus.probe.main -o build/menus-probe
+///     build/menus-probe          menus of its own, read and pressed inside this one program. Needs no
+///                                permission.
+///     build/menus-probe other    the same in a second copy of itself, as with any other app. Needs the
+///                                Accessibility permission for the terminal it runs in.
+///     build/menus-probe icons    the icons of every app: how many, and how long it took, but no names.
+///     build/menus-probe open X   opens the icon whose app or name has X in it. Both need the permission too.
+///
+/// Run it outside a sandbox. Its menus never show: the programs have no window and no menu bar, and macOS may
+/// not activate them. It never asks for the permission. Only `icons` and `open` look at other apps, so only
+/// the person at the Mac runs those.
+namespace blast.mac.menus.probe
+
+@target(os: "macos")
+extern service Stage {
+    @objc_class("NSApplication") fn app_class() -> blast.mac.base.Ref
+    @objc("sharedApplication") fn app(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("setActivationPolicy:") fn policy(app: blast.mac.base.Ref, to: i64) -> u8
+    @objc("finishLaunching") fn launched(app: blast.mac.base.Ref)
+    @objc("isActive") fn is_active(app: blast.mac.base.Ref) -> u8
+    @objc("setMainMenu:") fn set_menu(app: blast.mac.base.Ref, menu: blast.mac.base.Ref)
+    @objc_class("NSMenu") fn menu_class() -> blast.mac.base.Ref
+    @objc_class("NSMenuItem") fn item_class() -> blast.mac.base.Ref
+    @objc("alloc") fn alloc(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("initWithTitle:") fn titled(o: blast.mac.base.Ref, title: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("initWithTitle:action:keyEquivalent:") fn item(o: blast.mac.base.Ref, title: blast.mac.base.Ref, action: Option<blast.mac.base.Ref>, key: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("separatorItem") fn separator(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("addItem:") fn add(menu: blast.mac.base.Ref, item: blast.mac.base.Ref)
+    @objc("setSubmenu:") fn set_submenu(item: blast.mac.base.Ref, menu: blast.mac.base.Ref)
+    @objc("setTarget:") fn set_target(item: blast.mac.base.Ref, target: blast.mac.base.Ref)
+    @objc("setKeyEquivalentModifierMask:") fn set_held(item: blast.mac.base.Ref, mask: u64)
+    @objc("setEnabled:") fn set_enabled(item: blast.mac.base.Ref, on: u8)
+    @objc("setHidden:") fn set_hidden(item: blast.mac.base.Ref, on: u8)
+    @objc("setAutoenablesItems:") fn set_auto(menu: blast.mac.base.Ref, on: u8)
+    @objc("setTitle:") fn set_title(item: blast.mac.base.Ref, title: blast.mac.base.Ref)
+    fn selector(name: std.ffi.CStr) -> blast.mac.base.Ref = "sel_registerName"
+    @objc_class("NSMutableArray") fn array_class() -> blast.mac.base.Ref
+    @objc("array") fn array(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("count") fn count(list: blast.mac.base.Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
+    @objc("removeAllObjects") fn empty(list: blast.mac.base.Ref)
+    @objc_class("NSDate") fn date_class() -> blast.mac.base.Ref
+    @objc("dateWithTimeIntervalSinceNow:") fn soon(class: blast.mac.base.Ref, seconds: f64) -> blast.mac.base.Ref
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: blast.mac.base.Ref, mask: u64, until: blast.mac.base.Ref, mode: blast.mac.base.Ref, take: u8) -> Option<blast.mac.base.Ref>
+    @objc("sendEvent:") fn send(app: blast.mac.base.Ref, event: blast.mac.base.Ref)
+    fn own_pid() -> i32 = "getpid"
+    fn clock(which: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+/// The real service, and macOS is never told to bring a program to the front.
+layer blast.mac.menus.Bars.Staged: blast.mac.menus.Bars needs { blast.mac.menus.Bars } {
+    /// A program may ask itself without the permission. Asking another one still fails without it.
+    fn allowed() -> bool { true }
+    fn come_forward(_pid: i32, _wait: u64) fails { blast.mac.menus.Trouble } {}
+    ..
+}
+
+@derive(Copy) struct Report { failed: u64 = 0 }
+
+fn Report.check(mut r: Report, name: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    if !ok { r.failed += 1 }
+    say("${if ok { "PASS" } else { "FAIL" }}  $name${if detail == "" { "" } else { ": $detail" }}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")?; true } catch { std.sys.IoError { .. } => false } }
+
+fn figures(taken: Vec<u64>) -> str {
+    let times = taken.clone()
+    times.sort()
+    let n = times.len()
+    "$n runs, median ${times[n / 2] / 1000} µs, p99 ${times[n * 99 / 100] / 1000} µs, longest ${times[n - 1] / 1000} µs"
+}
+
+/// How long this has taken, and how much of that this thread worked.
+@derive(Copy) struct Taken { wall: u64, work: u64 }
+fn now() -> Taken needs { Stage } { Taken { wall: Stage.clock(8), work: Stage.clock(16) } }
+
+fn text(s: str) -> blast.mac.base.Ref needs { blast.mac.base.Cf } { blast.mac.base.string(s) ?? blast.mac.base.Cf.push() }
+
+const COMMAND: u64 = 1 << 20
+const SHIFT: u64 = 1 << 17
+const OPTION: u64 = 1 << 19
+const CONTROL: u64 = 1 << 18
+
+fn menu(title: str) -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
+    let m = Stage.titled(Stage.alloc(Stage.menu_class()), text(title))
+    Stage.set_auto(m, 0)
+    m
+}
+
+/// An item that puts itself in `pressed` when it is chosen.
+fn item(to: blast.mac.base.Ref, title: str, key: str, held: u64, pressed: blast.mac.base.Ref) -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
+    let i = Stage.item(Stage.alloc(Stage.item_class()), text(title), .Some(Stage.selector(c"addObject:")), text(key))
+    Stage.set_target(i, pressed)
+    Stage.set_held(i, held)
+    Stage.add(to, i)
+    i
+}
+
+fn under(to: blast.mac.base.Ref, title: str, pressed: blast.mac.base.Ref) -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
+    let m = menu(title)
+    Stage.set_submenu(item(to, title, "", 0, pressed), m)
+    m
+}
+
+/// This program's menus: one with every kind of item, and 40 with 100 items each.
+@derive(Copy) struct Set { app: blast.mac.base.Ref, pressed: blast.mac.base.Ref, toggled: blast.mac.base.Ref }
+
+/// What `Keys` holds: a title, the character AppKit wants for the key, what is held, and how macOS draws it.
+const KEYS: [(str, str, u64, str); 15] = [
+    ("Save As…", "S", COMMAND, "⇧⌘S"), ("Save All", "s", COMMAND | OPTION, "⌥⌘S"), ("Up", "\u{f700}", COMMAND, "⌘↑"), ("Five", "\u{f708}", 0, "F5")
+    ("Seventeen", "\u{f714}", 0, "F17"), ("Return", "\r", COMMAND, "⌘↩"), ("Tab", "\t", CONTROL, "⌃⇥"), ("Back Tab", "\u{19}", CONTROL | SHIFT, "⌃⇧⇤")
+    ("Space", " ", CONTROL, "⌃␣"), ("Escape", "\u{1b}", COMMAND, "⌘⎋"), ("Backspace", "\u{8}", COMMAND, "⌘⌫"), ("Delete", "\u{7f}", COMMAND, "⌘⌦")
+    ("Home", "\u{f729}", 0, "↖"), ("Å", "å", COMMAND, "⌘Å"), ("None", "", COMMAND, "")
+]
+
+fn start() -> Set needs { blast.mac.base.Cf, Stage } {
+    let app = Stage.app(Stage.app_class())
+    // `NSApplicationActivationPolicyProhibited`: no menu bar, no Dock icon, and it can never be in front.
+    let _ = Stage.policy(app, 2)
+    let pressed = blast.mac.base.Cf.retain(Stage.array(Stage.array_class()))
+    let bar = menu("")
+    // AppKit takes this one for the menu with the app's name, and puts the Apple menu before it.
+    let _ = under(bar, "Probe", pressed)
+    let keys = under(bar, "Keys", pressed)
+    for k in KEYS { let _ = item(keys, k.0, k.1, k.2, pressed) }
+    let file = under(bar, "File", pressed)
+    let export = under(file, "Export", pressed)
+    let _ = item(export, "PDF…", "e", COMMAND | SHIFT, pressed)
+    Stage.add(file, Stage.separator(Stage.item_class()))
+    Stage.set_enabled(item(file, "Off", "o", COMMAND, pressed), 0)
+    Stage.set_hidden(item(file, "Hidden", "h", COMMAND, pressed), 1)
+    let toggled = item(file, "Show Sidebar", "", 0, pressed)
+    for m in 0..40u64 {
+        let many = under(bar, "Many $m", pressed)
+        for i in 0..100u64 { let _ = item(many, "Item $m.$i", "", 0, pressed) }
+    }
+    Stage.set_menu(app, bar)
+    Stage.launched(app)
+    Set { app, pressed, toggled }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    let mode: str = if args.len() > 0 { args[0].clone() } else { "own" }
+    provide { blast.mac.base.Cf, blast.mac.menus.Mac, blast.mac.menus.Bars.Live, Stage } {
+        match mode {
+            "own" => own()
+            "other" => other()
+            "icons" => icons()
+            "open" => open(if args.len() > 1 { args[1].clone() } else { "" })
+            "stage" => stage()
+            _ => { say("menus-probe [own | other | icons | open NAME]"); 2 }
+        }
+    }
+}
+
+fn named(m: blast.mac.menus.Menus, title: str) -> Option<blast.mac.menus.Item> {
+    for list in [m.items.clone(), m.disabled.clone()] { for i in list { if i.path[i.path.len() - 1] == title { return .Some(i.clone()) } } }
+    .None
+}
+
+/// What does not depend on whose menus they are: every item with its path and hotkey, and how long it takes.
+fn read_checks(mut r: Report, pid: i32, rounds: u64) -> Option<blast.mac.menus.Menus> needs { blast.mac.menus.Bars, Stage, std.sys.Stdio, std.sys.Clock } {
+    let (walls, works): (Vec<u64>, Vec<u64>) = ([], [])
+    let last: Option<blast.mac.menus.Menus> = .None
+    for _ in 0..rounds {
+        let t = now()
+        match move (try blast.mac.menus.menus(pid)) {
+            .Ok(m) => last = .Some(move m)
+            .Err(why) => { r.check("the menus are read", false, why.says()); return .None }
+        }
+        let end = now()
+        walls.push(end.wall - t.wall)
+        works.push(end.work - t.work)
+    }
+    let .Some(m) = last else { return .None }
+    let wrong = ""
+    for k in KEYS { if named(m, k.0) is .Some(i) { if i.hotkey != k.3 { wrong.push("${k.0} has ${i.hotkey}, not ${k.3}. ") } } else { wrong.push("${k.0} is missing. ") } }
+    r.check("every hotkey is as macOS draws it", wrong == "", wrong)
+    r.check("all 4,000 items and the few others are there", m.whole && m.items.len() == 4_000 + KEYS.len() + 2, "${m.items.len()} items")
+    r.check("a path goes through every menu above", named(m, "PDF…") is .Some(i) && i.path == ["File", "Export", "PDF…"] && i.hotkey == "⇧⌘E", "")
+    r.check("the disabled item is apart, and separators and hidden items are not there", m.disabled.len() == 1 && named(m, "Off") is .Some(_) && named(m, "Hidden") is .None, "")
+    r.check("the Apple menu is left out", !m.items.any({ i => i.path[0] == "Apple" }), "")
+    say("      reading them: wall ${figures(walls)}; own work ${figures(works)}")
+    .Some(move m)
+}
+
+fn own() -> u8 needs { blast.mac.base.Cf, blast.mac.menus.Bars, Stage, std.sys.Stdio, std.sys.Clock } {
+    let r = Report {}
+    let set = start()
+    let me = Stage.own_pid()
+    provide { blast.mac.menus.Bars.Staged } {
+        let .Some(m) = read_checks(mut r, me, 20) else { return 1 }
+        let times: Vec<u64> = []
+        let wrong: u64 = 0
+        for n in 0..100u64 {
+            Stage.empty(set.pressed)
+            let .Some(i) = named(m, "Item ${n % 40}.${n * 37 % 100}") else { continue }
+            let t = now()
+            let got = try blast.mac.menus.press(me, i)
+            times.push(now().wall - t.wall)
+            pump(set, 0.2)
+            if got != .Ok(.Done) || Stage.count(set.pressed) != 1 { wrong += 1 }
+        }
+        r.check("a press reaches the app once", wrong == 0 && times.len() == 100, figures(times))
+        Stage.empty(set.pressed)
+        let .Some(toggle) = named(m, "Show Sidebar") else { return 1 }
+        let got = try blast.mac.menus.press(me, toggle)
+        pump(set, 0.2)
+        r.check("and it is the right item", got == .Ok(.Done) && Stage.count(set.pressed) == 1 && Stage.at(set.pressed, 0) == set.toggled, "")
+        Stage.empty(set.pressed)
+        Stage.set_title(set.toggled, text("Hide Sidebar"))
+        let got = try blast.mac.menus.press(me, toggle)
+        pump(set, 0.05)
+        r.check("an item that changed is not pressed", got == .Err(.Gone) && Stage.count(set.pressed) == 0, "")
+        if named(m, "Off") is .Some(off) {
+            let got = try blast.mac.menus.press(me, off)
+            pump(set, 0.05)
+            r.check("nor is a disabled one", got == .Err(.Disabled) && Stage.count(set.pressed) == 0, "")
+        }
+        let screens = blast.mac.menus.Bars.screens()
+        if screens.is_empty() { say("Not checked: displays, which a sandbox hides.") } else {
+            r.check("the main display starts at 0, 0", screens[0].frame.x == 0.0 && screens[0].frame.y == 0.0 && screens[0].frame.w > 0.0, "${screens.len()} displays, camera: ${screens.any({ s => s.notch is .Some(_) })}")
+        }
+    }
+    r.check("never active", Stage.is_active(set.app) == 0, "")
+    done(r)
+}
+
+fn done(r: Report) -> u8 needs { std.sys.Stdio } {
+    say(if r.failed == 0 { "all passed" } else { "${r.failed} failed" })
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+/// Lets AppKit work until something is pressed, for up to `seconds`. It does what an item says a moment after
+/// it answered the press.
+fn pump(set: Set, seconds: f64) needs { blast.mac.base.Cf, Stage } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let mode = text("kCFRunLoopDefaultMode")
+    let until = Stage.clock(8) + (seconds * 1e9).to_u64()
+    while Stage.clock(8) < until && Stage.count(set.pressed) == 0 {
+        if Stage.next(set.app, std.u64.MAX, Stage.soon(Stage.date_class(), 0.002), mode, 1) is .Some(event) { Stage.send(set.app, event) }
+    }
+    blast.mac.base.Cf.release(mode)
+}
+
+/// A second copy of this program, which has menus and answers questions for a minute.
+fn stage() -> u8 needs { blast.mac.base.Cf, Stage, std.sys.Stdio, std.sys.Clock } {
+    let set = start()
+    let mode = text("kCFRunLoopDefaultMode")
+    say("ready")
+    let until = std.sys.Clock.now() + 60_000_000_000
+    let told: u64 = 0
+    while std.sys.Clock.now() < until {
+        let pool = blast.mac.base.Cf.push()
+        while Stage.next(set.app, std.u64.MAX, Stage.soon(Stage.date_class(), 0.05), mode, 1) is .Some(event) { Stage.send(set.app, event) }
+        blast.mac.base.Cf.pop(pool)
+        if Stage.count(set.pressed) > told { told = Stage.count(set.pressed); say("pressed $told") }
+    }
+    0
+}
+
+fn other() -> u8 needs { blast.mac.base.Cf, blast.mac.menus.Bars, Stage, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let r = Report {}
+    if !blast.mac.menus.Bars.allowed() {
+        say("Not checked. Give this terminal the permission in System Settings, Privacy & Security, Accessibility, and run this again.")
+        return 1
+    }
+    try { drive(mut r)? } catch { std.sys.IoError { .. } => r.check("the second program could be started", false, "") }
+    done(r)
+}
+
+fn drive(mut r: Report) needs { blast.mac.base.Cf, blast.mac.menus.Bars, Stage, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.Command { args: ["stage"], ..std.sys.command(std.sys.Process.self_path()?) }, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    let pid = child.pid().to_i32()
+    let heard = std.bytes.Bytes.new()
+    let _ = child.read_stdout_within(mut heard, 5_000_000_000)?
+    provide { blast.mac.menus.Bars.Staged } {
+        let .Some(m) = read_checks(mut r, pid, 20) else { return }
+        let .Some(i) = named(m, "Item 39.99") else { return }
+        let t = now()
+        let got = try blast.mac.menus.press(pid, i)
+        let took = now().wall - t.wall
+        heard.clear()
+        let _ = child.read_stdout_within(mut heard, 2_000_000_000)?
+        r.check("a press reaches the other program", got == .Ok(.Done) && (heard.to_str() ?? "").trim() == "pressed 1", "${took / 1000} µs")
+        // `SIGSTOP`, to its own child: it stops answering, as an app that hangs does.
+        r.check("the second program is stopped", (try std.sys.Process.kill(pid.to_u64(), 17)).is_ok(), "")
+        let t = now()
+        let got = try blast.mac.menus.menus(pid)
+        r.check("a program that hangs is noticed in time", got.err() == .Some(.Silent) && now().wall - t.wall < 400_000_000, "${(now().wall - t.wall) / 1000} µs")
+    }
+}
+
+fn icons() -> u8 needs { blast.mac.base.Cf, blast.mac.menus.Bars, Stage, std.sys.Stdio, std.sys.Clock } {
+    if !blast.mac.menus.Bars.allowed() {
+        say("Not checked. Give this terminal the permission in System Settings, Privacy & Security, Accessibility, and run this again.")
+        return 1
+    }
+    let screens = blast.mac.menus.Bars.screens()
+    let times: Vec<u64> = []
+    for round in 0..20u64 {
+        let t = now()
+        let .Ok(all) = move (try blast.mac.menus.icons(screens)) else { say("FAIL  the icons could not be read"); return 1 }
+        times.push(now().wall - t.wall)
+        if round > 0 { continue }
+        let (hidden, unnamed): (u64, u64) = (0, 0)
+        for i in all.all {
+            if !i.shown { hidden += 1 }
+            if i.name.is_empty() { unnamed += 1 }
+        }
+        say("${all.all.len()} icons, of which $hidden off screen and $unnamed without a name. ${all.silent.len()} apps did not answer")
+    }
+    say(figures(times))
+    say("${if blast.mac.menus.Bars.windows().is_empty() { "FAIL" } else { "PASS" }}  macOS says where windows are")
+    0
+}
+
+fn open(name: str) -> u8 needs { blast.mac.menus.Bars, std.sys.Stdio, std.sys.Clock } {
+    let screens = blast.mac.menus.Bars.screens()
+    try {
+        for i in blast.mac.menus.icons(screens)?.all {
+            if name.is_empty() || !std.text.lower("${i.app.name} ${i.name}").contains(std.text.lower(name)) { continue }
+            say(if i.shown { "It is in the menu bar." } else { "macOS has it off screen." })
+            blast.mac.menus.open_icon(i, screens)?
+            say("PASS  opened")
+            return 0
+        }
+        say("No icon has that name.")
+    } catch { why => say(why.says()) }
+    1
+}

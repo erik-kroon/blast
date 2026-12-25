@@ -1,0 +1,124 @@
+/// The icons at the right of the menu bar, shown and out of sight, in apps that misbehave.
+namespace blast.mac.menus
+
+fn at(x: f64) -> Option<Rect> { .Some(Rect { x, y: 0.0, w: 30.0, h: 32.0 }) }
+/// Behind the camera of `LAPTOP`.
+const HIDDEN: f64 = 700.0
+const MENU: Option<Rect> = .Some(Rect { x: 600.0, y: 32.0, w: 240.0, h: 300.0 })
+/// Above every display, where a menu that nobody sees opens.
+const NOWHERE: Option<Rect> = .Some(Rect { x: 700.0, y: -900.0, w: 240.0, h: 300.0 })
+
+fn app(pid: i32, name: str, icons: Vec<FakeIcon>) -> FakeApp { FakeApp { app: App { pid, id: "com.example.$name", name: name.clone() }, icons: icons.clone() } }
+fn drive() -> FakeApp { app(1, "Drive", [FakeIcon { badge: Badge { title: "", about: "Drive, up to date", frame: at(1200.0) }, busy: true, opens: MENU }]) }
+/// The clock's name changes every minute, but not what its app calls it.
+fn system() -> FakeApp {
+    app(2, "Center", [
+        FakeIcon { badge: Badge { title: "Fri 25 Dec 10:41", ident: "clock", frame: at(1440.0) }, opens: MENU }
+        FakeIcon { badge: Badge { title: " Wi-Fi,\nconnected", ident: "wifi", frame: at(1400.0) }, opens: MENU }
+    ])
+}
+fn named_icon(all: Icons, name: str) -> Icon {
+    for i in all.all { if i.name == name { return i.clone() } }
+    Icon { app: App { pid: 0, id: "", name: "" }, name: "no such icon", shown: false, ident: "", twin: 0, twins: 0 }
+}
+
+test "icons of every app are listed with the name each gives itself" {
+    let plain = app(3, "Plain", [FakeIcon { badge: Badge { help: "Click for more", frame: at(1100.0) } }, FakeIcon { badge: Badge { frame: at(1070.0) } }])
+    provide { std.sys.Clock.Test, Bars.Fake(world([drive(), system(), app(9, "Editor", []), plain])) } {
+        let all = icons([LAPTOP])?
+        assert ["${i.app.name}: ${i.name}" for i in all.all] == ["Drive: Drive, up to date", "Center: Fri 25 Dec 10:41", "Center: Wi-Fi, connected", "Plain: Click for more", "Plain: "]
+        assert !all.all.any({ i => !i.shown }) && all.silent.is_empty()
+        assert Desk.pools() == 0 && Desk.done().is_empty()
+    }
+}
+
+test "opening an icon does not wait until its menu closes" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([drive(), system()])) } {
+        let all = icons([LAPTOP])?
+        let from = std.sys.Clock.now()
+        open_icon(named_icon(all, "Drive, up to date"), [LAPTOP])?
+        assert Desk.done() == ["open "] && ms(from) <= 500
+    }
+}
+
+test "an icon is found again by what its app calls it, not by a name that changes" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([system()])) } {
+        let all = icons([LAPTOP])?
+        let clock = named_icon(all, "Fri 25 Dec 10:41")
+        // A minute later, and the other way round.
+        Desk.change { w => w.apps[0].icons[0].badge.title = "10:42"; w.apps[0].icons.reverse(); w.nodes[0] = nodes_of(w.apps[0]) }
+        open_icon(clock, [LAPTOP])?
+        assert Desk.done() == ["open 10:42"]
+        // Its app took it away, then the app quit, and then another app has its number.
+        Desk.change { w => w.done = []; let _ = try w.apps[0].icons.pop(); w.nodes[0] = nodes_of(w.apps[0]) }
+        assert (try open_icon(clock, [LAPTOP])).err() == .Some(.Gone)
+        Desk.change { w => w.apps[0].app.id = "com.example.other" }
+        assert (try open_icon(clock, [LAPTOP])).err() == .Some(.Gone)
+        Desk.change { w => w.apps = []; w.nodes = [] }
+        assert (try open_icon(clock, [LAPTOP])).err() == .Some(.Gone)
+        assert Desk.done().is_empty() && Desk.pools() == 0
+    }
+}
+
+test "an icon behind the camera opens when macOS lets it, and otherwise says why" {
+    for (opens, has_menu, want, done) in [
+        // Its menu shows on the display after all.
+        (MENU, true, Option<Trouble>.None, "open Late")
+        // It opens where nobody sees it, so it is closed again.
+        (NOWHERE, true, .Some(.OffScreen), "open Late, cancel")
+        // Nothing opens, and there is nothing to close.
+        (.None, false, .Some(.OffScreen), "open Late")
+    ] {
+        let late = app(1, "Late", [FakeIcon { badge: Badge { title: "Late", frame: at(HIDDEN) }, opens, has_menu, busy: true }])
+        provide { std.sys.Clock.Test, Bars.Fake(world([late])) } {
+            // A window that was open before is not the icon's.
+            Desk.change { w => w.windows = [(5, Rect { x: 0.0, y: 40.0, w: 900.0, h: 700.0 })] }
+            let all = icons([LAPTOP])?
+            assert !all.all[0].shown
+            let from = std.sys.Clock.now()
+            assert (try open_icon(all.all[0], [LAPTOP])).err() == want
+            assert std.text.join(Desk.done(), ", ") == done && ms(from) <= 1_050
+        }
+    }
+    assert Trouble.OffScreen.says().starts_with("macOS has no room for this icon")
+}
+
+test "off every display, without a size, and behind the camera are all out of sight" {
+    for (frame, shown) in [
+        (at(1200.0), true), (at(HIDDEN), false), (at(-40.0), false), (at(1_500.0), false), (.Some(Rect { x: 1200.0, y: -32.0, w: 30.0, h: 32.0 }), false)
+        (.Some(Rect { x: 1200.0, y: 0.0, w: 0.0, h: 0.0 }), false)
+        // No place given: there is no reason to doubt it.
+        (.None, true)
+        // On a second display without a camera.
+        (at(2_300.0), true)
+    ] {
+        let second = Screen { frame: Rect { x: 1_600.0, y: 0.0, w: 1920.0, h: 1080.0 } }
+        assert in_sight(frame, [LAPTOP, second]) == shown
+    }
+}
+
+test "an app that hangs is named and costs little, and the other icons are there" {
+    let hung = FakeApp { answers: 0, ..app(3, "Hung", [FakeIcon { badge: Badge { title: "x" } }]) }
+    provide { std.sys.Clock.Test, Bars.Fake(world([drive(), hung.clone(), system()])) } {
+        let from = std.sys.Clock.now()
+        let all = icons([LAPTOP])?
+        assert all.all.len() == 3 && all.silent == ["Hung"]
+        assert ms(from) == 100
+        assert (try open_icon(Icon { app: hung.app.clone(), ..all.all[0].clone() }, [LAPTOP])).err() == .Some(.Silent)
+    }
+    // Forty of them, and the whole list still ends in time.
+    let many: Vec<FakeApp> = [FakeApp { answers: 0, app: App { pid: n, id: "h$n", name: "h$n" }, icons: [FakeIcon { badge: Badge {} }] } for n in 1i32..41]
+    provide { std.sys.Clock.Test, Bars.Fake(world(many)) } {
+        let from = std.sys.Clock.now()
+        assert icons([LAPTOP])?.silent.len() == 40
+        assert ms(from) == 1_500
+    }
+}
+
+test "a disabled icon is not pressed" {
+    provide { std.sys.Clock.Test, Bars.Fake(world([app(1, "Off", [FakeIcon { badge: Badge { title: "Off", enabled: false, frame: at(1200.0) } }])])) } {
+        let all = icons([LAPTOP])?
+        assert (try open_icon(all.all[0], [LAPTOP])).err() == .Some(.Disabled)
+        assert Desk.done().is_empty()
+    }
+}

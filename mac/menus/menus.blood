@@ -1,4 +1,235 @@
+/// An app's menus: every item it has, and pressing one. No menu opens on screen for either.
+///
+/// Call everything here on a worker, since it waits for the app. `blast.mac.access.Access.front()` gives the
+/// app in front, and any other app's number works too. A title can hold the name of a page, a file or a
+/// person, so it must not reach a log.
+///
+/// The limits, and how an item is found again, are adapted from Blood Type (MIT, see `THIRD-PARTY.md`).
 namespace blast.mac.menus
 
-/// The unit of docs/plan.md that uses this package.
-pub const UNIT: str = "U15"
+/// For the whole list, for one press, and for one answer in either.
+priv const READ_NS: u64 = 2_000_000_000
+priv const PRESS_NS: u64 = 2_000_000_000
+priv const ANSWER_NS: u64 = 250_000_000
+/// How long an app may take to say that it did what was pressed. One that shows a dialog says it only when
+/// the dialog closes.
+priv const DONE_NS: u64 = 500_000_000
+/// Safari has about 2,800 items, and most apps a few hundred.
+pub const ITEMS_MOST: u64 = 5_000
+/// Menus inside menus.
+pub const DEEPEST: u64 = 8
+/// Characters of one title.
+priv const TITLE_MOST: u64 = 200
+
+@derive(Eq)
+pub struct Item {
+    /// From the menu bar down: `File`, `Export`, `PDF…`.
+    pub path: Vec<str>
+    /// As macOS draws it, `⇧⌘S`. Empty for none.
+    pub hotkey: str = ""
+    /// Two windows or pages can have one name, and so two items one path. Which of them this is, and how
+    /// many there were.
+    priv twin: u64 = 0
+    priv twins: u64 = 1
+}
+
+/// The items in the order of the menu bar, without the Apple menu and separators.
+pub struct Menus {
+    pub items: Vec<Item>
+    /// Those that the app does not allow right now, so a screen can say so. A menu that is disabled as a
+    /// whole is one of them.
+    pub disabled: Vec<Item>
+    /// False when a limit or an app that stopped answering cut the list short. What is nearest to the menu
+    /// bar is read first, so what is missing lies deepest.
+    pub whole: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pressed {
+    Done
+    /// The app took it and has not said that it is done. It may be showing a dialog. Do not press again.
+    Busy
+}
+
+/// Until when a call may go on, and how long one answer may take.
+@derive(Copy) struct Limit { until: u64, each: u64 }
+
+fn limit(whole: u64, each: u64) -> Limit needs { std.sys.Clock } { Limit { until: std.sys.Clock.now() + whole, each } }
+
+/// How long the next answer may take. Fails once the time is up.
+fn Limit.wait(l: Limit) -> u64 needs { std.sys.Clock } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    if now >= l.until { fail .Silent }
+    std.num.min(l.each, l.until - now)
+}
+
+fn need_permission() needs { Bars } fails { Trouble } { if !Bars.allowed() { fail .NotAllowed } }
+
+/// Every item in the menus of the app with this process number.
+pub fn menus(pid: i32) -> Menus needs { Bars, std.sys.Clock } fails { Trouble } {
+    need_permission()?
+    let pool = Bars.open()
+    defer Bars.close(pool)
+    let w = walk(pid, [], limit(READ_NS, ANSWER_NS))?
+    let out = Menus { items: [], disabled: [], whole: w.whole }
+    let twins: Map<str, u64> = Map.new()
+    for f in w.found { let key = joined(f.path); twins.insert(key.clone(), (twins.lookup(key) ?? 0) + 1) }
+    let seen: Map<str, u64> = Map.new()
+    for f in w.found {
+        let key = joined(f.path)
+        let twin = seen.lookup(key) ?? 0
+        let item = Item { path: f.path.clone(), hotkey: hotkey(f.entry.key), twin, twins: twins.lookup(key) ?? 1 }
+        seen.insert(key, twin + 1)
+        if f.entry.enabled { out.items.push(move item) } else { out.disabled.push(move item) }
+    }
+    out
+}
+
+/// Presses `item`, which `menus` listed, and brings its app to the front for it. The item is looked up again
+/// first. If it has gone, or has another name, hotkey or number of twins by now, nothing is pressed.
+pub fn press(pid: i32, item: Item) -> Pressed needs { Bars, std.sys.Clock } fails { Trouble } {
+    need_permission()?
+    let pool = Bars.open()
+    defer Bars.close(pool)
+    let l = limit(PRESS_NS, ANSWER_NS)
+    let w = walk(pid, item.path, l)?
+    // What did not answer could be a twin, and then the count below would point at the wrong one.
+    if !w.whole { fail .Silent }
+    if w.found.len() != item.twins { fail .Gone }
+    let it = w.found[item.twin].at
+    if hotkey(w.found[item.twin].entry.key) != item.hotkey { fail .Gone }
+    if !w.found[item.twin].entry.enabled { fail .Disabled }
+    // An item acts on the window in front. An app that will not come forward still gets the press.
+    let wait = l.wait()?
+    match (try Bars.come_forward(pid, wait)) {
+        .Ok(_) | .Err(.Unwilling) => {}
+        .Err(why) => { fail why }
+    }
+    // Coming forward can change it, as `Hide` and `Show` take turns.
+    let now = Bars.entry(it, l.wait()?)?
+    if tidy(now.title) != item.path[item.path.len() - 1] || hotkey(now.key) != item.hotkey { fail .Gone }
+    if !now.enabled { fail .Disabled }
+    pressed(it)?
+}
+
+/// Presses, and tells an app that is busy with it from one that refused.
+fn pressed(e: Element) -> Pressed needs { Bars } fails { Trouble } {
+    try { Bars.press(e, DONE_NS)?; .Done } catch { Trouble.Silent => .Busy, _ => ? }
+}
+
+/// The item ready to draw. `app` is its app's bundle ID.
+pub fn Item.row(i: Item, app: str) -> blast.core.Row {
+    let detail: str = ""
+    for part in i.path[..i.path.len() - 1] { detail.push(if detail.is_empty() { part.clone() } else { " › $part" }) }
+    blast.core.Row { kind: .MenuItem, key: i.key(app), title: i.path[i.path.len() - 1].clone(), detail, side: i.hotkey.clone() }
+}
+
+/// `menu:com.apple.Safari/File/Export`: what hotkeys and the command line call this item.
+pub fn Item.key(i: Item, app: str) -> str {
+    let id = app.clone()
+    for part in i.path { id.push("/${part.replace("%", "%25").replace("/", "%2F")}") }
+    // No name can end like this, since a name's own % is written as %25.
+    if i.twin > 0 { id.push("%:${i.twin + 1}") }
+    blast.core.key_of(.MenuItem, id)
+}
+
+/// The place in `items` of the one that `key` names.
+pub fn Menus.find(m: Menus, app: str, key: str) -> Option<u64> { m.items.find_index({ i => i.key(app) == key }) }
+
+/// One item as the walk met it.
+struct Found { path: Vec<str>, place: Vec<u64>, at: Element, entry: Entry }
+
+/// A menu still to be read, and the items above it.
+priv struct Spot { menu: Element, path: Vec<str>, place: Vec<u64> }
+
+struct Walk {
+    /// In the order of the menu bar.
+    found: Vec<Found> = []
+    whole: bool = true
+    /// Questions in a row that got no answer.
+    priv silent: u64 = 0
+    priv over: bool = false
+}
+
+/// Reads the menus level by level, so that a limit costs the deepest items and never the last menus. With a
+/// `want` it goes only where that path leads, and finds only what has that path.
+priv fn walk(pid: i32, want: [str], l: Limit) -> Walk needs { Bars, std.sys.Clock } fails { Trouble } {
+    let w = Walk {}
+    let todo: Vec<Spot> = [Spot { menu: Bars.menu_bar(pid, l.wait()?)?, path: [], place: [] }]
+    let next: u64 = 0
+    while next < todo.len() && !w.over {
+        let (path, place) = (todo[next].path.clone(), todo[next].place.clone())
+        let menu = w.ask(todo[next].menu, l)?
+        // Without the bar itself there is nothing to show.
+        if next == 0 && menu is .None { fail .Silent }
+        next += 1
+        let .Some(menu) = menu else { continue }
+        // The Apple menu is always first, and the same in every app.
+        for i in (if next == 1 { 1u64 } else { 0 })..menu.inside.len() {
+            if w.over { break }
+            let .Some(entry) = w.ask(menu.inside[i], l)? else { continue }
+            let title = tidy(entry.title)
+            // A separator has no title.
+            if title.is_empty() && entry.inside.is_empty() { continue }
+            let (here, spot) = (path.clone(), place.clone())
+            if !title.is_empty() { here.push(title) }
+            spot.push(i)
+            if !entry.inside.is_empty() && entry.enabled {
+                if !leads(here, want) { continue }
+                if spot.len() > DEEPEST { w.whole = false } else { todo.push(Spot { menu: entry.inside[0], path: here, place: spot }) }
+                continue
+            }
+            if here.is_empty() || (want.len() > 0 && here.view_of() != want) { continue }
+            if w.found.len() == ITEMS_MOST { w.whole = false; w.over = true; break }
+            w.found.push(Found { path: here, place: spot, at: menu.inside[i], entry })
+        }
+    }
+    w.found.sort_by { a, b => a.place.cmp(b.place) }
+    w
+}
+
+/// Whether what is wanted can lie under `path`.
+priv fn leads(path: [str], want: [str]) -> bool {
+    if want.len() == 0 { return true }
+    path.len() < want.len() && path == want[..path.len()]
+}
+
+/// What `e` says. `None` for one that the app has taken away or that got no answer. One slow menu is passed
+/// over; a second silence in a row means that the app hangs, and ends the walk.
+priv fn Walk.ask(mut w: Walk, e: Element, l: Limit) -> Option<Entry> needs { Bars, std.sys.Clock } fails { Trouble } {
+    let .Ok(wait) = (try l.wait()) else { w.whole = false; w.over = true; return .None }
+    try {
+        let entry = Bars.entry(e, wait)?
+        w.silent = 0
+        .Some(entry)
+    } catch {
+        Trouble.NotAllowed => fail .NotAllowed
+        Trouble.Silent => {
+            w.whole = false
+            w.silent += 1
+            w.over = w.silent == 2
+            .None
+        }
+        // It is no menu or item any more.
+        Trouble.Gone | Trouble.Unwilling | Trouble.NoMenus | Trouble.Disabled | Trouble.OffScreen => .None
+    }
+}
+
+/// Titles can hold any text but this.
+priv fn joined(path: [str]) -> str {
+    let out = ""
+    for part in path { out.push(part); out.push("\u{1}") }
+    out
+}
+
+/// A title on one line, without the spaces around it, and cut when an app puts a whole text there.
+fn tidy(title: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in title.trim().chars() {
+        if count == TITLE_MOST { break }
+        std.text.push_scalar(mut out, if c < 0x20 || c == 0x7f || c == 0x2028 || c == 0x2029 { ' ' } else { c })
+        count += 1
+    }
+    out
+}

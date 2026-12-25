@@ -1,0 +1,117 @@
+/// What this package asks macOS for, as one service. `Bars.Live` is the real thing. The tests stand in for
+/// it with apps that are slow, hang, change their menus meanwhile, and have 4,000 items.
+///
+/// A question to another app waits for that app, so each one says how long it may take. Call everything
+/// here on a worker except `screens`.
+namespace blast.mac.menus
+
+/// A menu, an item or an icon of another app. It lasts until its pool closes.
+@derive(Copy, Eq) @repr(transparent)
+pub struct Element { priv raw: u64 }
+
+@derive(Copy)
+pub struct Pool { priv held: Option<blast.mac.base.Ref> }
+
+@derive(Eq)
+pub struct App {
+    pub pid: i32
+    /// The bundle ID, `com.apple.Safari`.
+    pub id: str
+    pub name: str
+}
+
+/// The key an item answers to, as Accessibility gives it.
+@derive(Eq)
+pub struct Key {
+    pub char: str = ""
+    /// Carbon's number for the picture of a key that has no letter.
+    pub glyph: i64 = 0
+    pub modifiers: i64 = 0
+}
+
+/// One element of a menu bar: the bar, a menu, or an item.
+@derive(Eq)
+pub struct Entry {
+    pub title: str = ""
+    pub enabled: bool = false
+    pub key: Key = Key {}
+    /// The items of a menu, or the one menu of an item that opens one.
+    pub inside: Vec<Element> = []
+}
+
+/// One icon at the right of the menu bar.
+@derive(Eq)
+pub struct Badge {
+    pub title: str = ""
+    pub about: str = ""
+    pub help: str = ""
+    /// What its app calls it in code. The title can change every minute, and this does not.
+    pub ident: str = ""
+    pub enabled: bool = true
+    pub frame: Option<Rect> = .None
+    pub inside: Vec<Element> = []
+}
+
+/// In points from the top left of the main display, as Accessibility counts.
+@derive(Copy, Eq)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// A display, and the part of its menu bar that the camera takes away.
+@derive(Eq)
+pub struct Screen { pub frame: Rect, pub notch: Option<Rect> = .None }
+
+/// Why a call did not do what it was asked.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// The person has not given blast the Accessibility permission.
+    NotAllowed
+    NoMenus
+    /// It is not there any more, or something else is in its place. Nothing was pressed.
+    Gone
+    Disabled
+    /// The app did not answer in time. Nothing was pressed.
+    Silent
+    /// The app does not let other programs press it.
+    Unwilling
+    /// The icon is off screen, and pressing it showed nothing.
+    OffScreen
+}
+
+pub fn Trouble.says(t: Trouble) -> str {
+    match t {
+        .NotAllowed => "blast needs the Accessibility permission: System Settings, Privacy & Security, Accessibility"
+        .NoMenus => "That app has no menu bar"
+        .Gone => "That is not there any more. Search again"
+        .Disabled => "The app does not allow that right now"
+        .Silent => "The app did not answer"
+        .Unwilling => "The app does not let blast press that"
+        .OffScreen => "macOS has no room for this icon in the menu bar, and nothing appeared when blast pressed it. Quit an app that has an icon there, then try again"
+    }
+}
+
+/// Every `wait` is in nanoseconds.
+pub shareable service Bars {
+    /// Whether blast has the permission. Never asks for it.
+    fn allowed() -> bool
+    /// The running apps that can have an icon in the menu bar, without blast.
+    fn apps() -> Vec<App>
+    /// Every display. AppKit keeps them on the main thread, so call this there and hand them on.
+    fn screens() -> Vec<Screen>
+    /// Every element belongs to the pool that was open when it was read.
+    fn open() -> Pool
+    fn close(pool: Pool)
+    /// The app's menus, from the Apple menu on.
+    fn menu_bar(pid: i32, wait: u64) -> Element fails { Trouble }
+    /// The bar that holds the app's icons, if it has any.
+    fn icon_bar(pid: i32, wait: u64) -> Option<Element> fails { Trouble }
+    /// Reading a menu does not open it.
+    fn entry(e: Element, wait: u64) -> Entry fails { Trouble }
+    fn badge(e: Element, wait: u64) -> Badge fails { Trouble }
+    fn press(e: Element, wait: u64) fails { Trouble }
+    /// Closes a menu that `press` opened.
+    fn cancel(menu: Element, wait: u64) fails { Trouble }
+    /// Makes the app the one in front, if it is not.
+    fn come_forward(pid: i32, wait: u64) fails { Trouble }
+    /// Where each window on the screen is, with its number. It says nothing of what they show.
+    fn windows() -> Vec<(u32, Rect)>
+}
