@@ -1,0 +1,140 @@
+namespace blast.mac.panel
+
+priv fn plain_item(title: str) -> Item {
+    Item { row: blast.core.Row { kind: .App, key: "app:$title", title: title.clone(), detail: "a detail", side: "side" }, icon: .Color(0x336699) }
+}
+
+/// `count` items in groups of four.
+priv fn listed(count: u64, picked: u64, move layout: Layout) -> View {
+    let groups: Vec<Group> = []
+    for i in 0..count {
+        if i % 4 == 0 { groups.push(Group { title: "Group $i", items: [] }) }
+        let last = groups.len() - 1
+        groups[last].items.push(plain_item("item $i"))
+    }
+    let actions: Vec<Action> = [Action { title: "Open", keys: "↵" }, Action { title: "Remove", keys: "⌘⌫", harms: true }]
+    View { layout: move layout, crumb: "Files", count: "$count results", groups: move groups, picked, actions: move actions }
+}
+
+priv fn beside() -> Layout { .Split { preview: Preview { body: .Text("one\ntwo"), facts: [Fact { name: "Size", value: "2 KB" }] } } }
+
+priv fn page_of(v: View, scroll: Scroll) -> Page needs { Native } {
+    let memory = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(memory)
+    let s = new_setter()
+    let page = arrange(v, mut s, scroll, true)
+    free_setter(move s)
+    page
+}
+
+priv fn row_at(p: Page, at: u64) -> Option<blast.mac.base.Rect> {
+    for s in p.spots { if s.1 == .Item(at) { return .Some(s.0) } }
+    .None
+}
+
+priv fn whole(n: f64) -> bool { (n - std.f64.round(n)).abs() < 0.000_001 }
+
+test "every box lands on whole pixels at 1x and 2x, in the same place" {
+    provide { Native } {
+        for rows in [Density.Roomy, Density.Compact] {
+            for split in [false, true] {
+                let v = View { rows, menu: .Some(1), ..listed(9, 2, if split { beside() } else { .Column }) }
+                let boxes: u64 = 0
+                for mark in page_of(v, Scroll {}).marks {
+                    let .Box { at, .. } = mark else { continue }
+                    let (one, two) = (placed(at, 1.0), placed(at, 2.0))
+                    assert whole(one.x) && whole(one.y) && whole(one.w) && whole(one.h)
+                    assert whole(two.x * 2.0) && whole(two.y * 2.0) && whole(two.w * 2.0) && whole(two.h * 2.0)
+                    assert (one.x - two.x).abs() <= 0.5 && (one.y - two.y).abs() <= 0.5
+                    assert (one.x + one.w - two.x - two.w).abs() <= 0.5 && (one.y + one.h - two.y - two.h).abs() <= 0.5
+                    // Nothing thins away to nothing.
+                    assert one.w >= 1.0 && one.h >= 1.0
+                    boxes += 1
+                }
+                assert boxes > 10
+            }
+        }
+    }
+}
+
+test "rows touch without a gap at 1x and 2x" {
+    provide { Native } {
+        let page = page_of(listed(4, 0, beside()), Scroll {})
+        for scale in [1.0f64, 2.0] {
+            for i in 0..3u64 {
+                assert row_at(page, i) is .Some(a) && row_at(page, i + 1) is .Some(b) && placed(a, scale).y == placed(b, scale).y + placed(b, scale).h
+            }
+        }
+    }
+}
+
+test "rows are as tall as the mockup's" {
+    provide { Native } {
+        assert row_at(page_of(listed(3, 0, .Column), Scroll {}), 1) is .Some(r) && r == rect(8.0, 122.0, 668.0, 40.0)
+        assert row_at(page_of(listed(3, 0, beside()), Scroll {}), 1) is .Some(r) && r == rect(8.0, 126.5, 266.0, 46.0)
+        let both: Vec<Layout> = [.Column, beside()]
+        for layout in move both {
+            assert row_at(page_of(View { rows: .Compact, ..listed(3, 0, move layout) }, Scroll {}), 1) is .Some(r) && r.h == 29.0
+        }
+    }
+}
+
+test "the picked row stays in sight, down a long list and back up" {
+    provide { Native } {
+        for split in [false, true] {
+            let scroll = Scroll {}
+            for step in 0..79u64 {
+                let picked = if step < 40 { step } else { 78 - step }
+                let page = page_of(listed(40, picked, if split { beside() } else { .Column }), scroll)
+                let list = if split { SPLIT.at } else { COLUMN.at }
+                assert row_at(page, picked) is .Some(r) && r.y >= list.y && r.y + r.h <= list.y + list.h
+                scroll.top = page.top
+            }
+            // Back at the first row, its heading shows too.
+            assert scroll.top == 0.0
+        }
+    }
+}
+
+test "scrolling by hand stops at both ends and may leave the picked row" {
+    provide { Native } {
+        let v = listed(40, 0, .Column)
+        assert page_of(v, Scroll { top: -50.0, follow: false }).top == 0.0
+        let end = page_of(v, Scroll { top: 9e9, follow: false })
+        assert end.top == end.reach && end.reach > 0.0
+        assert row_at(end, 0) is .None && row_at(end, 39) is .Some(_)
+    }
+}
+
+test "a click finds what is on top" {
+    provide { Native } {
+        let v = View { menu: .Some(0), ..listed(9, 0, .Column) }
+        // The menu lies over the rows at the bottom right.
+        assert spot_at(page_of(v, Scroll {}).spots, 560.0, 370.0) == .Some(.Action(0))
+        assert spot_at(page_of(v, Scroll {}).spots, 100.0, 100.0) == .Some(.Item(0))
+        assert spot_at(page_of(v, Scroll {}).spots, 100.0, 20.0) is .None
+    }
+}
+
+test "a question leaves only its two answers to click, side by side and the same size" {
+    provide { Native } {
+        for split in [false, true] {
+            let ask: Question = Question { text: "Move “a rather long file name that will not fit on a line.txt” to the Trash?", icon: .Color(0), agree: "Move to Trash", harms: true }
+            let page = page_of(View { ask: .Some(ask), ..listed(9, 0, if split { beside() } else { .Column }) }, Scroll {})
+            assert page.spots.len() == 2
+            assert page.spots[0].1 == .Cancel && page.spots[1].1 == .Agree
+            let (a, b) = (page.spots[0].0, page.spots[1].0)
+            assert a.w == b.w && a.h == b.h && a.y == b.y && a.x + a.w < b.x
+        }
+    }
+}
+
+test "a view with nothing in it still draws" {
+    provide { Native } {
+        let both: Vec<Layout> = [.Column, .Split { preview: Preview {} }]
+        for layout in move both {
+            let page = page_of(View { layout: move layout, empty: "Nothing found" }, Scroll {})
+            assert page.spots.is_empty() && page.marks.len() > 0
+        }
+    }
+}

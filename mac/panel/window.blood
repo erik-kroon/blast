@@ -1,0 +1,551 @@
+/// The window: a panel over every app that takes the keyboard without taking the front from the app
+/// below it. It holds a real text box, so input methods, dictation and undo work as they do anywhere.
+/// A `Panel` belongs to the main thread. Only `wake` may be called from another.
+namespace blast.mac.panel
+
+/// `Away` is for tests and measurements: off every display, and it refuses the keyboard. A panel that
+/// accepts it takes the keyboard from the person even when it cannot be seen.
+@derive(Copy, Eq)
+pub enum Stage { Desktop, Away }
+
+/// What the person or macOS did.
+@derive(Eq)
+pub enum Input {
+    /// The number it was bound with.
+    Hotkey(u32)
+    /// The text box now says this.
+    Typed(str)
+    Key(Key)
+    /// A key held with Command, spelled as `Action.keys` is: `⌘K`, `⌘⇧C`, `⌘⌫`. The text box has not
+    /// seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
+    Chord(str)
+    /// `twice` on the second click of two.
+    Click { on: Spot, twice: bool }
+    /// The person went to another window.
+    Left
+    /// macOS went light or dark.
+    Mode(Mode)
+    /// Another thread called `wake`.
+    Woken
+}
+
+/// How many frames were drawn, and how many had to wait for a free surface.
+@derive(Copy, Eq)
+pub struct Drawn { pub frames: u64 = 0, pub waits: u64 = 0 }
+
+pub struct Panel {
+    pub drawn: Drawn
+    priv app: blast.mac.base.Ref
+    priv window: blast.mac.base.Ref
+    priv layer: blast.mac.base.Ref
+    priv field: blast.mac.base.Ref
+    /// Where callbacks leave their notes.
+    priv box: blast.mac.base.Ref
+    priv stage: Stage
+    priv shown: bool
+    priv theme: Theme
+    priv view: View
+    /// The view has changed since it was last drawn.
+    priv stale: bool
+    priv scroll: Scroll
+    priv spots: Vec<(blast.mac.base.Rect, Spot)>
+    priv field_at: blast.mac.base.Rect
+    priv pool: Pool
+    priv setter: Setter
+    priv shade: Option<Shade>
+    priv voice: Voice
+    priv hotkeys: Vec<blast.mac.base.Ref>
+    /// A key has been typed since the last frame.
+    priv typed: bool
+    /// The event behind the last `Chord`.
+    priv chord: Option<blast.mac.base.Ref>
+    /// Seconds between two refreshes of the display.
+    priv refresh: f64
+}
+
+/// `NSWindowStyleMaskNonactivatingPanel`, with no title or border.
+priv const PANEL_STYLE: u64 = 128
+/// `NSStatusWindowLevel`: over apps and the Dock, under menus.
+priv const LEVEL: i64 = 25
+/// Every space, full screen apps included, and never in the window cycle.
+priv const SPACES: u64 = 1 | 64 | 256
+priv const AWAY: f64 = -20000.0
+
+/// The window, not yet shown but already drawn with `view`.
+pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    // `QOS_CLASS_USER_INTERACTIVE`. blast is never the front app, so without this macOS may run it on a slow
+    // core while something compiles, and every key takes three times as long.
+    let _ = Mac.priority(0x21, 0)
+    let app = Mac.app(Mac.c_app())
+    // An accessory: no Dock icon and no menu bar.
+    let _ = Mac.policy(app, 1)
+    Mac.launched(app)
+    let ear = new_ear()
+    let class = new_class(Mac.c_panel(), c"BlastPanel")
+    let _ = Mac.class_yes(class, Mac.selector(c"canBecomeKeyWindow"), if stage == .Desktop { Mac.yes_work() } else { Mac.no_work() }, c"B@:")
+    Mac.class_ready(class)
+    let bounds = rect(0.0, 0.0, WIDTH, HEIGHT)
+    let window = Mac.window(Mac.alloc(class), rect(AWAY, AWAY, WIDTH, HEIGHT), PANEL_STYLE, 2, 0)
+    Mac.frees(window, 0)
+    Mac.level(window, LEVEL)
+    Mac.spaces(window, SPACES)
+    Mac.hides(window, 0)
+    Mac.opaque(window, 0)
+    Mac.background(window, Mac.ns_clear(Mac.c_color()))
+    Mac.shadowed(window, 1)
+    // `NSWindowAnimationBehaviorNone`: it opens and closes at once.
+    Mac.moves(window, 2)
+    let blur = new_blur(bounds)
+    Mac.content(window, blur)
+    let sheet = Mac.framed(Mac.alloc(Mac.c_view()), bounds)
+    let layer = Mac.init(Mac.alloc(Mac.c_layer()))
+    Mac.set_layer(sheet, layer)
+    Mac.layered(sheet, 1)
+    Mac.add_view(blur, sheet)
+    let field = new_field(ear)
+    Mac.add_view(blur, field)
+    Mac.delegate(window, ear)
+    let box = Mac.memory(ear)
+    let _ = hear_hotkeys(box)
+    Mac.watch(app, ear, ns("effectiveAppearance"), 0, .None)
+    let screen = Mac.screen(Mac.c_screen())
+    let scale: f64 = match screen { .Some(s) => Mac.screen_scale(s), .None => 2.0 }
+    let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
+    let p = Panel {
+        app, window, layer, field, box, stage, theme: theme.clone(), view: move view
+        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0)
+        pool: new_pool(scale), setter: new_setter(), shade: .None, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
+        refresh: 1.0 / std.num.max(rate, 30).to_f64()
+    }
+    let _ = Mac.focus(window, field)
+    p.dress()
+    p.flush()
+    p
+}
+
+/// The desktop, blurred, cut to the panel's round corners.
+priv fn new_blur(bounds: blast.mac.base.Rect) -> blast.mac.base.Ref needs { Native } {
+    let blur = Mac.framed(Mac.alloc(Mac.c_blur()), bounds)
+    Mac.material(blur, UNDER_WINDOW)
+    // Behind the window, and as bright when another app is in front.
+    Mac.blending(blur, 0)
+    Mac.state(blur, 1)
+    // Only as large as its corners. macOS stretches the middle, where a full-size one takes 15 MB.
+    let side = ROUND * 2.0 + 2.0
+    if new_canvas(.None, (side * 2.0).to_u64(), (side * 2.0).to_u64(), 0) is .Some(c) {
+        Mac.scale(c, 2.0, 2.0)
+        fill_with(c, rgb(0, 1.0))
+        add_rounded(c, rect(0.0, 0.0, side, side), ROUND)
+        Mac.fill(c)
+        if Mac.picture_of(c) is .Some(shape) {
+            let image = pooled(Mac.image(Mac.alloc(Mac.c_image()), shape, point(side, side)))
+            Mac.caps(image, rect(ROUND, ROUND, ROUND, ROUND))
+            // `NSImageResizingModeStretch`.
+            Mac.resizing(image, 1)
+            Mac.mask(blur, image)
+            blast.mac.base.Cf.release(shape)
+        }
+        blast.mac.base.Cf.release(c)
+    }
+    blur
+}
+
+/// `NSVisualEffectMaterialUnderWindowBackground`, which adds the least color of its own.
+priv const UNDER_WINDOW: i64 = 21
+
+priv fn new_field(ear: blast.mac.base.Ref) -> blast.mac.base.Ref needs { Native } {
+    let field = Mac.framed(Mac.alloc(Mac.c_field()), rect(16.0, 420.0, 640.0, 22.0))
+    Mac.bezeled(field, 0)
+    Mac.bordered(field, 0)
+    Mac.backed(field, 0)
+    // `NSFocusRingTypeNone`.
+    Mac.ring(field, 1)
+    Mac.single(field, 1)
+    Mac.scrolls(Mac.cell(field), 1)
+    Mac.set_font(field, font_of(style_of(.Query)))
+    Mac.label(field, ns("Search"))
+    Mac.delegate(field, ear)
+    field
+}
+
+/// Light or dark, as the person has set macOS.
+pub fn system_mode() -> Mode needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let names = pooled(Mac.init(Mac.alloc(Mac.c_array())))
+    Mac.add(names, ns(AQUA))
+    Mac.add(names, ns(DARK_AQUA))
+    let best = Mac.best_of(Mac.appearance(Mac.app(Mac.c_app())), names)
+    if blast.mac.base.text_of(best) == .Some(DARK_AQUA) { .Dark } else { .Light }
+}
+
+priv const AQUA: str = "NSAppearanceNameAqua"
+priv const DARK_AQUA: str = "NSAppearanceNameDarkAqua"
+
+priv fn ns_color(c: Color) -> blast.mac.base.Ref needs { Native } { Mac.ns_color(Mac.c_color(), c.r, c.g, c.b, c.a) }
+
+/// Gives the parts macOS draws, the blur and the text box, the theme's colors.
+priv fn Panel.dress(mut p: Panel) needs { Native } {
+    let name = if p.theme.mode == .Dark { DARK_AQUA } else { AQUA }
+    if Mac.appearance_named(Mac.c_appearance(), ns(name)) is .Some(look) { Mac.set_appearance(p.window, look) }
+    Mac.text_color(p.field, ns_color(p.theme.foreground))
+    p.dress_editor()
+    p.put_hint()
+}
+
+/// The editor is macOS's own text view, lent to the text box. It must take what is typed as it is: a
+/// curled quote or a corrected word would find nothing.
+priv fn Panel.dress_editor(p: Panel) needs { Native } {
+    let .Some(e) = Mac.editor(p.field) else { return }
+    Mac.caret_color(e, ns_color(p.theme.accent))
+    Mac.corrects(e, 0)
+    Mac.checks(e, 0)
+    Mac.replaces(e, 0)
+    Mac.curls_quotes(e, 0)
+    Mac.joins_dashes(e, 0)
+    Mac.completes(e, 0)
+    // `NSTextInputTraitTypeNo`.
+    Mac.predicts(e, 1)
+}
+
+priv fn Panel.put_hint(p: Panel) needs { Native } {
+    let look = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
+    Mac.put(look, font_of(style_of(.Query)), ns("NSFont"))
+    Mac.put(look, ns_color(color_of(.Hint, p.theme)), ns("NSColor"))
+    Mac.put(look, Mac.real(Mac.c_number(), style_of(.Query).spread), ns("NSKern"))
+    Mac.hint(p.field, pooled(Mac.styled(.None, ns(p.view.hint), look)))
+}
+
+/// Draws in `theme` from now on.
+pub fn Panel.wear(mut p: Panel, theme: Theme) needs { Native } {
+    if theme == p.theme { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    p.theme = theme.clone()
+    p.dress()
+    p.stale = true
+    p.flush()
+}
+
+/// Shows `view`: at once if a surface is free, or else at the next refresh. A newer view replaces one
+/// that still waits.
+pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
+    if view == p.view { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let hinted = view.hint != p.view.hint
+    p.view = move view
+    if hinted {
+        p.put_hint()
+        // A text box that is being edited keeps the hint it began with, so it begins again.
+        let _ = Mac.focus(p.window, p.field)
+        p.dress_editor()
+        if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
+    }
+    let now = blast.mac.base.text_of(Mac.text(p.field)) ?? ""
+    if now != p.view.query {
+        Mac.set_text(p.field, ns(p.view.query))
+        if Mac.editor(p.field) is .Some(e) { Mac.to_end(e, .None) }
+    }
+    p.scroll.follow = true
+    p.stale = true
+    p.flush()
+}
+
+/// Puts the newest view on a free surface and hands it to the window server, together with whatever
+/// the text box has changed, so that both appear in one frame.
+priv fn Panel.flush(mut p: Panel) needs { Native } {
+    let .Some(i) = free_surface(mut p.pool) else {
+        p.drawn.waits += 1
+        return
+    }
+    let page = arrange(p.view, mut p.setter, p.scroll, false)
+    draw_on(p.pool, i, page, p.theme, mut p.shade)
+    end_frame(mut p.setter)
+    Mac.begin(Mac.c_commit())
+    Mac.still(Mac.c_commit(), 1)
+    Mac.contents(p.layer, p.pool.all[i].shared)
+    p.place_field(page.field)
+    Mac.commit(Mac.c_commit())
+    Mac.display(p.window)
+    Mac.flush(Mac.c_commit())
+    p.pool.last = .Some(i)
+    p.stale = false
+    p.drawn.frames += 1
+    p.scroll.top = page.top
+    describe(mut p.voice, p.view, page.spots)
+    p.spots = move page.spots
+    if p.shown { say_pick(mut p.voice, p.view, p.window) }
+    if !p.shown { spare_surfaces(mut p.pool) }
+    if p.typed && p.stage == .Desktop { Mac.hide_pointer(Mac.c_cursor(), 1) }
+    p.typed = false
+}
+
+/// Puts the text box so that its letters stand where `snap` draws them.
+priv fn Panel.place_field(mut p: Panel, at: blast.mac.base.Rect) needs { Native } {
+    if at == p.field_at { return }
+    p.field_at = at
+    let tall = Mac.frame(p.field).h
+    let base = to_pixel(at.y + at.h / 2.0 + p.setter.drops[slot_of(.Query)], p.pool.scale)
+    // A text box keeps 2 points clear on each side of its text.
+    Mac.set_frame(p.field, rect(at.x - 2.0, HEIGHT - base + Mac.first_base(p.field) - tall, at.w + 4.0, tall))
+}
+
+/// Shows the window with whatever was drawn last, and gives it the keyboard.
+pub fn Panel.show(mut p: Panel) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    p.shown = true
+    p.voice.said = ""
+    if p.stage == .Desktop { p.find_screen() }
+    if p.stale { p.flush() }
+    Mac.front(p.window)
+    if p.stage == .Desktop { Mac.key_window(p.window) }
+    if Mac.editor(p.field) is .None {
+        let _ = Mac.focus(p.window, p.field)
+        p.dress_editor()
+    }
+    // Without this the window waits for the loop's next pass.
+    Mac.flush(Mac.c_commit())
+    say_pick(mut p.voice, p.view, p.window)
+}
+
+/// Moves to the screen the person is working on, a little above its middle.
+priv fn Panel.find_screen(mut p: Panel) needs { Native } {
+    let .Some(screen) = Mac.screen(Mac.c_screen()) else { return }
+    let at = Mac.screen_frame(screen)
+    let scale = Mac.screen_scale(screen)
+    p.refresh = 1.0 / std.num.max(Mac.screen_rate(screen), 30).to_f64()
+    Mac.origin(p.window, point(to_pixel(at.x + (at.w - WIDTH) / 2.0, scale), to_pixel(at.y + (at.h - HEIGHT) * 0.72, scale)))
+    if scale == p.pool.scale { return }
+    free_pool(std.mem.replace(mut p.pool, new_pool(scale)))
+    p.stale = true
+}
+
+/// Hides the window. The app that was in front gets the keyboard back.
+pub fn Panel.hide(mut p: Panel) needs { Native } {
+    p.shown = false
+    Mac.away(p.window, .None)
+    Mac.flush(Mac.c_commit())
+    spare_surfaces(mut p.pool)
+}
+
+/// Makes `chord` answer as `Input.Hotkey(id)` in every app. False if another app or macOS has it.
+pub fn Panel.bind(mut p: Panel, chord: Chord, id: u32) -> bool needs { Native } {
+    let .Some(key) = bind_chord(chord, id) else { return false }
+    p.hotkeys.push(key)
+    true
+}
+
+/// Gives every hotkey back.
+pub fn Panel.unbind(mut p: Panel) needs { Native } {
+    for key in p.hotkeys { let _ = Mac.hot_drop(key) }
+    p.hotkeys.clear()
+}
+
+/// Makes `next` answer `Woken`. Any thread may call it: put a result where the main thread looks, then
+/// wake it.
+pub fn wake() needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    post_own(WOKEN)
+}
+
+/// Puts an event of this program's own in its queue, so that a loop that waits goes round once.
+priv fn post_own(why: i16) needs { Native } {
+    if Mac.other(Mac.c_event(), APP_EVENT, point(0.0, 0.0), 0, 0.0, 0, .None, why, 0, 0) is .Some(e) { Mac.post(Mac.app(Mac.c_app()), e, 0) }
+}
+
+/// Why an event of this program's own was sent.
+priv const WOKEN: i16 = 0
+priv const NOTED: i16 = 1
+
+/// `NSEventType`.
+priv const MOUSE_DOWN: u64 = 1
+priv const KEY_DOWN: u64 = 10
+priv const APP_EVENT: u64 = 15
+priv const WHEEL: u64 = 22
+
+/// Waits until something happens and answers what, in order. With `seconds`, it gives up after that
+/// long and answers nothing. A view that waits for a surface is drawn from in here.
+pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Native } {
+    let out: Vec<Input> = []
+    let end: Option<u64> = seconds.map({ move s => std.perf.now_ns() + (s * 1e9).to_u64() })
+    while true {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let left: Option<f64> = match end { .Some(at) => .Some(at.to_f64() / 1e9 - std.perf.now_ns().to_f64() / 1e9), .None => .None }
+        let until = if p.stale { Mac.soon(Mac.c_date(), std.f64.min(p.refresh, left ?? p.refresh)) } else {
+            match left { .Some(s) => Mac.soon(Mac.c_date(), s), .None => Mac.never(Mac.c_date()) }
+        }
+        let event = Mac.next(p.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1)
+        // The hotkey is noted while macOS looks for the next event, and that event can already be the
+        // first letter typed after it. The letter goes back in line until the window is up.
+        p.hear(mut out)
+        if event is .Some(e) {
+            if out.len() > 0 { Mac.post(p.app, e, 1) } else {
+                p.take(e, mut out)
+                p.hear(mut out)
+            }
+        }
+        if p.stale { p.flush() }
+        if out.len() > 0 || event is .None && (left ?? 1.0) <= 0.0 { break }
+    }
+    out
+}
+
+/// Turns what the callbacks noted into inputs.
+priv fn Panel.hear(p: Panel, mut out: Vec<Input>) needs { Native } {
+    for note in collect(p.box) {
+        out.push(match note {
+            .Typed => .Typed(blast.mac.base.text_of(Mac.text(p.field)) ?? "")
+            .Key(key) => .Key(key)
+            .Left => .Left
+            .Theme => .Mode(system_mode())
+            .Hotkey(id) => .Hotkey(id)
+        })
+    }
+}
+
+priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>) needs { Native } {
+    match Mac.kind(event) {
+        KEY_DOWN => {
+            // A key can still be on its way after the window has gone.
+            if !p.shown { return }
+            let mods = Mac.mods(event)
+            if mods & COMMAND == 0 {
+                p.type_key(event)
+                return
+            }
+            if p.chord is .Some(old) { blast.mac.base.Cf.release(old) }
+            p.chord = .Some(blast.mac.base.Cf.retain(event))
+            out.push(.Chord(chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")))
+        }
+        MOUSE_DOWN => {
+            let at = Mac.pointer(event)
+            let hit = if Mac.number(event) == Mac.number(p.window) { spot_at(p.spots, at.x, HEIGHT - at.y) } else { Option<Spot>.None }
+            match hit {
+                .Some(on) => out.push(.Click { on, twice: Mac.clicks(event) == 2 })
+                .None => Mac.send(p.app, event)
+            }
+        }
+        WHEEL => {
+            // A wheel that clicks counts lines, not points.
+            let by = Mac.wheel(event) * (if Mac.precise(event) != 0 { 1.0 } else { 20.0 })
+            p.scroll = Scroll { top: p.scroll.top - by, follow: false }
+            p.stale = true
+        }
+        APP_EVENT => if Mac.subtype(event) == WOKEN { out.push(.Woken) }
+        _ => Mac.send(p.app, event)
+    }
+}
+
+/// Gives a key to the text box. The usual way, through the window, first asks the window server to hide the
+/// pointer and waits for its answer, which can take 3 ms on a busy Mac. This is the step after that, so
+/// input methods and dead keys work the same, and the pointer is hidden once the frame is out.
+priv fn Panel.type_key(mut p: Panel, event: blast.mac.base.Ref) needs { Native } {
+    let .Some(e) = Mac.editor(p.field) else {
+        Mac.send(p.window, event)
+        return
+    }
+    let one = pooled(Mac.init(Mac.alloc(Mac.c_array())))
+    Mac.add(one, event)
+    Mac.interpret(e, one)
+    p.typed = true
+}
+
+/// The topmost spot under a point.
+priv fn spot_at(spots: Vec<(blast.mac.base.Rect, Spot)>, x: f64, y: f64) -> Option<Spot> {
+    let hit: Option<Spot> = .None
+    for s in spots {
+        if x >= s.0.x && x < s.0.x + s.0.w && y >= s.0.y && y < s.0.y + s.0.h { hit = .Some(s.1) }
+    }
+    hit
+}
+
+/// `NSEventModifierFlag`.
+priv const SHIFT: u64 = 1 << 17
+priv const CONTROL: u64 = 1 << 18
+priv const OPTION: u64 = 1 << 19
+priv const COMMAND: u64 = 1 << 20
+
+priv fn chord_name(mods: u64, plain: str) -> str {
+    let out = ""
+    if mods & CONTROL != 0 { out.push("⌃") }
+    if mods & OPTION != 0 { out.push("⌥") }
+    if mods & COMMAND != 0 { out.push("⌘") }
+    if mods & SHIFT != 0 { out.push("⇧") }
+    out.push(match plain {
+        "\r" | "\u{3}" => "↵"
+        "\u{7f}" | "\u{8}" => "⌫"
+        "\u{1b}" => "⎋"
+        "\t" | "\u{19}" => "⇥"
+        " " => "Space"
+        "\u{f700}" => "↑"
+        "\u{f701}" => "↓"
+        "\u{f702}" => "←"
+        "\u{f703}" => "→"
+        _ => std.text.upper(plain)
+    })
+    out
+}
+
+/// Lets the text box have the last `Chord` after all.
+pub fn Panel.pass(mut p: Panel) needs { Native } {
+    let .Some(event) = p.chord else { return }
+    p.chord = .None
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let mods = Mac.mods(event)
+    let name = chord_name(mods, blast.mac.base.text_of(Mac.plain(event)) ?? "")
+    if Mac.editor(p.field) is .Some(e) {
+        // An accessory app has no Edit menu to give these their meaning.
+        match name {
+            "⌘A" => Mac.select_all(e, .None)
+            "⌘C" => Mac.copy(e, .None)
+            "⌘X" => Mac.cut(e, .None)
+            "⌘V" => Mac.paste(e, .None)
+            "⌘Z" => if Mac.undoer(e) is .Some(m) { Mac.undo(m) }
+            "⌘⇧Z" => if Mac.undoer(e) is .Some(m) { Mac.redo(m) }
+            _ => Mac.send(p.window, event)
+        }
+    }
+    blast.mac.base.Cf.release(event)
+}
+
+/// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not
+/// letters.
+pub enum Replay { Hotkey(u32), Key { text: str, code: u16 = 0, command: bool = false } }
+
+/// Puts an event at the end of this program's own queue, as macOS would, for tests and measurements. It
+/// presses no key, and no other program sees it.
+pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    match what {
+        .Hotkey(id) => replay_hotkey(id)
+        .Key { text, code, command } => {
+            let chars = ns(text)
+            let mods: u64 = if command { COMMAND } else { 0 }
+            let .Some(e) = Mac.key(Mac.c_event(), KEY_DOWN, point(0.0, 0.0), mods, 0.0, Mac.number(p.window), .None, chars, chars, 0, code) else { return false }
+            Mac.post(p.app, e, 0)
+            true
+        }
+    }
+}
+
+/// Whether macOS lists the window as on screen.
+pub fn Panel.listed(p: Panel) -> bool needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(all) = Mac.windows(ONE_WINDOW, Mac.number(p.window).to_u32()) else { return false }
+    match Mac.first(pooled(all)) { .Some(about) => Mac.value(about, ns("kCGWindowIsOnscreen")) is .Some(_), .None => false }
+}
+
+/// `kCGWindowListOptionIncludingWindow`, alone: only this window, on screen or not.
+priv const ONE_WINDOW: u32 = 8
+
+/// Whether the window has the keyboard. In a test it must not.
+pub fn Panel.has_keyboard(p: Panel) -> bool needs { Native } { Mac.is_key(p.window) != 0 }

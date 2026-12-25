@@ -1,0 +1,93 @@
+/// What VoiceOver hears. blast draws its own rows, so each visible one is also described to macOS, and
+/// a newly picked one is read out while the keyboard stays in the text box.
+namespace blast.mac.panel
+
+priv struct Voice {
+    /// The view the rows are drawn in, described as a list.
+    list: blast.mac.base.Ref
+    /// Reused from frame to frame. The first `used` are the list's children.
+    parts: Vec<Part>
+    used: u64 = 0
+    /// What was read out last.
+    said: str = ""
+}
+
+priv struct Part { element: blast.mac.base.Ref, label: str = "", at: blast.mac.base.Rect }
+
+priv fn new_voice(list: blast.mac.base.Ref) -> Voice needs { Native } {
+    Mac.spoken(list, 1)
+    Mac.role(list, ns("AXList"))
+    Mac.label(list, ns("Results"))
+    Voice { list, parts: [] }
+}
+
+/// An item as VoiceOver reads it: its name first, then what the row shows beside it.
+priv fn spoken_item(i: Item) -> str {
+    let out = i.row.title.clone()
+    if i.tick is .Some(t) { out.push(match t { .On => ", ticked", .Off => ", not ticked", .Locked => ", locked" }) }
+    if i.row.detail.len() > 0 { out.push(", ${i.row.detail}") }
+    if i.row.side.len() > 0 { out.push(if i.keys { ", hotkey ${i.row.side}" } else { ", ${i.row.side}" }) }
+    out
+}
+
+/// What the keyboard acts on: the question, a line of the actions menu while it is open, or else a row.
+priv fn spoken_pick(v: View) -> str {
+    if v.ask is .Some(q) { return "${q.text} Return: ${q.agree}. Escape: Cancel." }
+    if v.menu is .Some(at) && v.actions.get_view(at) is .Some(a) { return "${a.title}, action" }
+    match v.item(v.picked) { .Some(i) => spoken_item(i), .None => v.empty.clone() }
+}
+
+priv fn describe(mut o: Voice, v: View, spots: Vec<(blast.mac.base.Rect, Spot)>) needs { Native } {
+    let (n, chosen): (u64, Option<u64>) = (0, .None)
+    for s in spots {
+        let label = match s.1 {
+            .Item(at) => {
+                if at == v.picked { chosen = .Some(n) }
+                match v.item(at) { .Some(item) => spoken_item(item), .None => continue }
+            }
+            .Agree => match v.ask { .Some(q) => "${q.agree}, Return", .None => continue }
+            .Cancel => "Cancel, Escape"
+            // Read out as they are picked.
+            .Action(_) | .Menu => continue
+        }
+        set_part(mut o, n, label, rect(s.0.x, HEIGHT - s.0.y - s.0.h, s.0.w, s.0.h))
+        n += 1
+    }
+    if n != o.used {
+        let all = pooled(Mac.init(Mac.alloc(Mac.c_array())))
+        for i in 0..n { Mac.add(all, o.parts[i].element) }
+        Mac.children(o.list, all)
+        o.used = n
+    }
+    let picked = pooled(Mac.init(Mac.alloc(Mac.c_array())))
+    if chosen is .Some(i) { Mac.add(picked, o.parts[i].element) }
+    Mac.chosen_children(o.list, picked)
+}
+
+priv fn set_part(mut o: Voice, i: u64, label: str, at: blast.mac.base.Rect) needs { Native } {
+    if i == o.parts.len() {
+        let element = Mac.init(Mac.alloc(Mac.c_voice()))
+        Mac.role(element, ns("AXStaticText"))
+        Mac.parent(element, o.list)
+        o.parts.push(Part { element, at: rect(0.0, 0.0, 0.0, 0.0) })
+    }
+    if o.parts[i].at != at {
+        Mac.within(o.parts[i].element, at)
+        o.parts[i].at = at
+    }
+    if o.parts[i].label != label {
+        Mac.label(o.parts[i].element, ns(label))
+        o.parts[i].label = label.clone()
+    }
+}
+
+/// Reads out what is picked, if that is news.
+priv fn say_pick(mut o: Voice, v: View, window: blast.mac.base.Ref) needs { Native } {
+    let words = spoken_pick(v)
+    if words == o.said { return }
+    let about = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
+    Mac.put(about, ns(words), ns("AXAnnouncementKey"))
+    Mac.put(about, Mac.whole(Mac.c_number(), 90), ns("AXPriorityKey"))
+    Mac.announce(window, ns("AXAnnouncementRequested"), about)
+    o.said = move words
+}

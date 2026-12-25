@@ -135,11 +135,11 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U2 Window
 
-- [ ] Needs: U1
-- [ ] Edits: `mac/panel/`, `app/`
-- [ ] Builds: the panel, text box, event loop, hotkey, surfaces, light and dark themes, and Mixed layout, filled with the sample rows
+- [x] Needs: U1
+- [x] Edits: `mac/panel/`, `app/`
+- [x] Builds: the panel, text box, event loop, hotkey, surfaces, light and dark themes, and Mixed layout, filled with the sample rows
 - [ ] Result: Option-Space opens blast, and typing changes the text
-- [ ] Unit: the surface pool never returns a surface that is in use, and layout numbers match at 1x and 2x
+- [x] Unit: the surface pool never returns a surface that is in use, and layout numbers match at 1x and 2x
 - [ ] Live: `blast snap SCREEN out.png` matches the agreed mockup for all five screens, light and dark. Type `schema` straight after the hotkey, 50 times. All 300 letters arrive
 - [ ] Perf: `blast bench keys` and `blast bench show`. Baseline 3.7 ms p99 and 7 ms median. Fails over 4 ms or 10 ms
 
@@ -270,7 +270,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U13 Main search
 
 - [ ] Needs: U2, U3, U6, U20
-- [ ] Edits: `app/search.blood`, `app/menu.blood`, `app/context.blood`
+- [ ] Edits: `app/`. Remove `app/samples/` and `app/samples.blood`, which hold other companies' icons, once no screen needs them
 - [ ] Give `find` each settings place with the page it is `within`, and put tabs in as `.Private`
 - [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
 - [ ] Result: with `~/blast` in front, `readme` finds blast's own file first

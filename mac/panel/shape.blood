@@ -1,0 +1,112 @@
+/// SVG path data, for the small drawings on tiles.
+namespace blast.mac.panel
+
+/// One step of a path, in the drawing's own 24 by 24 box.
+@derive(Copy, Eq)
+priv enum Step {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Curve { ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64 }
+    Close
+}
+
+/// The numbers and letters of `text`: a letter is its code and `.None`.
+priv fn tokens(text: str) -> Vec<(u8, Option<f64>)> {
+    let out: Vec<(u8, Option<f64>)> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == ',' { i += 1; continue }
+        if c >= 'A' && c <= 'z' { out.push((c, .None)); i += 1; continue }
+        let from = i
+        let dot = c == '.'
+        i += 1
+        while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.' && !dot) {
+            if b[i] == '.' { dot = true }
+            i += 1
+        }
+        out.push((0, .Some(std.num.parse_f64(text[from..i]) ?? 0.0)))
+    }
+    out
+}
+
+priv struct Pen { steps: Vec<Step>, x: f64 = 0.0, y: f64 = 0.0, from_x: f64 = 0.0, from_y: f64 = 0.0 }
+
+priv fn Pen.line(mut p: Pen, x: f64, y: f64) {
+    p.steps.push(.Line { x, y })
+    p.x = x
+    p.y = y
+}
+
+/// An arc of a circle, as curves of at most a quarter turn each.
+priv fn Pen.arc(mut p: Pen, r0: f64, large: bool, clockwise: bool, x: f64, y: f64) {
+    let (dx, dy) = ((x - p.x) / 2.0, (y - p.y) / 2.0)
+    let half = std.f64.hypot(dx, dy)
+    if half == 0.0 { return }
+    let r = std.f64.max(r0, half)
+    let away = (r * r - half * half).max(0.0).sqrt() / half * (if large == clockwise { -1.0 } else { 1.0 })
+    let (cx, cy) = (p.x + dx - dy * away, p.y + dy + dx * away)
+    let start = std.f64.atan2(p.y - cy, p.x - cx)
+    let turn = std.f64.atan2(y - cy, x - cx) - start
+    if clockwise && turn < 0.0 { turn += std.f64.TAU }
+    if !clockwise && turn > 0.0 { turn -= std.f64.TAU }
+    let parts = (turn.abs() / std.f64.HALF_PI - 0.001).ceil().max(1.0)
+    let step = turn / parts
+    let reach = 4.0 / 3.0 * std.f64.tan(step / 4.0) * r
+    for i in 0..parts.to_u64() {
+        let (a, b) = (start + step * i.to_f64(), start + step * (i + 1).to_f64())
+        let (sa, ca) = std.f64.sin_cos(a)
+        let (sb, cb) = std.f64.sin_cos(b)
+        p.steps.push(.Curve { ax: cx + r * ca - reach * sa, ay: cy + r * sa + reach * ca, bx: cx + r * cb + reach * sb, by: cy + r * sb - reach * cb, x: cx + r * cb, y: cy + r * sb })
+    }
+    p.x = x
+    p.y = y
+}
+
+/// The steps of `text`, up to the first part it cannot read.
+priv fn steps_of(text: str) -> Vec<Step> {
+    let all = tokens(text)
+    let p = Pen { steps: [] }
+    let (i, last): (u64, u8) = (0, 0)
+    while i < all.len() {
+        if all[i].1 is .None { last = all[i].0; i += 1 }
+        let small = last >= 'a'
+        let kind = if small { last - 32 } else { last }
+        let need: u64 = match kind { 'M' | 'L' => 2, 'H' | 'V' => 1, 'C' => 6, 'A' => 7, 'Z' => 0, _ => return p.steps }
+        let n: [f64; 7] = [0.0f64; 7]
+        for k in 0..need {
+            if i + k >= all.len() { return p.steps }
+            let .Some(number) = all[i + k].1 else { return p.steps }
+            n[k] = number
+        }
+        i += need
+        let (ox, oy): (f64, f64) = if small { (p.x, p.y) } else { (0.0, 0.0) }
+        match kind {
+            'M' => {
+                p.x = ox + n[0]
+                p.y = oy + n[1]
+                p.from_x = p.x
+                p.from_y = p.y
+                p.steps.push(.Move { x: p.x, y: p.y })
+                last = if small { 'l' } else { 'L' }
+            }
+            'L' => p.line(ox + n[0], oy + n[1])
+            'H' => p.line(ox + n[0], p.y)
+            'V' => p.line(p.x, oy + n[0])
+            'C' => {
+                p.steps.push(.Curve { ax: ox + n[0], ay: oy + n[1], bx: ox + n[2], by: oy + n[3], x: ox + n[4], y: oy + n[5] })
+                p.x = ox + n[4]
+                p.y = oy + n[5]
+            }
+            'A' => p.arc(n[0], n[3] != 0.0, n[4] != 0.0, ox + n[5], oy + n[6])
+            _ => {
+                p.steps.push(.Close)
+                p.x = p.from_x
+                p.y = p.from_y
+                if i < all.len() && all[i].1 is .Some(_) { return p.steps }
+            }
+        }
+    }
+    p.steps
+}

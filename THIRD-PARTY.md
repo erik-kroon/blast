@@ -11,6 +11,7 @@ When you adapt code from another project, add its name, link, license text, and 
 - `mac/apps/`: `apps.blood`, `icons.blood`, `running.blood`, `watch.blood`, `pipe.blood`, and the script and block parts of `system.blood` and `color.blood`
 - `mac/access/access.blood` and `mac/access/live.blood`: calls to Accessibility
 - `mac/clipboard/clipboard.blood` and `mac/clipboard/paste.blood`: reading, writing and pasting
+- `mac/panel/keys.blood`: hotkeys
 - `remove/` and `mac/trash/trash.blood`: finding an app's files and moving them to the Trash
 - `texts/placeholders.blood` and `texts/emoji.blood`: the ideas and the syntax of its snippets and emoji plugins
 
