@@ -1,0 +1,116 @@
+/// The text of a preview, which scrolls where it is longer than the preview is tall. The panel keeps how far, as it does for
+/// the list, so no app has to know how many lines a text has. They are found only as far down as they show: a text of many
+/// pages takes no longer to draw than one of a few lines.
+namespace blast.mac.panel
+
+/// A text and its lines, as far as they were found. The `Setter` keeps it from frame to frame.
+struct Folded {
+    text: str
+    wide: f64
+    /// Where each begins and ends, in bytes, and where the next will.
+    lines: Vec<(u32, u32)> = []
+    next: u64 = 0
+}
+
+fn Folded.is_whole(f: Folded) -> bool { f.next >= f.text.len() }
+
+/// Finds one more line. `across` is how many letters fit side by side, as each is as wide as the next.
+fn Folded.step(mut f: Folded, s: Setter, across: u64) needs { Native } {
+    let from = f.next
+    let bytes: [u8] = f.text
+    // A letter takes four bytes at the most, so no line goes on for longer than this.
+    let reach = f.text.floor_char_boundary(std.num.min(from + across * 4 + 4, bytes.len()))
+    let end = std.num.min(std.bytes.find_byte2(bytes, from, reach, '\n', '\n'), reach)
+    let ended = end < reach || reach == bytes.len()
+    let (to, next): (u64, u64) = if !bytes[from..end].all({ b => b >= ' ' && b < 0x7f }) {
+        let part: str = f.text[from..end].clone()
+        let n = measured(part, s, f.wide)
+        (from + n, from + n)
+    } else if end - from <= across { (end, end) } else {
+        let at = last_break(bytes[from..from + across + 1])
+        (from + at, from + at)
+    }
+    if to == end && ended { f.lines.push((from.to_u32(), end.to_u32())); f.next = end + 1; return }
+    f.lines.push((from.to_u32(), to.to_u32()))
+    // The spaces at a break belong to neither line, and nor does a line's end right after them.
+    while next < bytes.len() && bytes[next] == ' ' { next += 1 }
+    f.next = if next < bytes.len() && bytes[next] == '\n' { next + 1 } else { next }
+}
+
+/// Where to break a line that is one letter too long: at its last space or after its last hyphen, and otherwise at its end.
+priv fn last_break(line: [u8]) -> u64 {
+    let begins: u64 = 0
+    while begins < line.len() && line[begins] == ' ' { begins += 1 }
+    for k in 0..line.len() - 1 {
+        let at = line.len() - 1 - k
+        if at <= begins { break }
+        if line[at] == ' ' || line[at - 1] == '-' { return at }
+    }
+    line.len() - 1
+}
+
+/// How many bytes of `part` fit in a line, where letters are not all as wide as each other.
+priv fn measured(part: str, s: Setter, wide: f64) -> u64 needs { Native } {
+    let setter = pooled(Mac.setter(styled(s, part, .Code)))
+    // macOS counts in UTF-16, where a letter takes one or two.
+    let (to, units, byte): (i64, i64, u64) = (std.num.max(Mac.set_break(setter, 0, wide), 1), 0, 0)
+    while units < to && byte < part.len() {
+        let c = part.byte(byte)
+        byte += if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        units += if c >= 240 { 2 } else { 1 }
+    }
+    byte
+}
+
+/// Draws `text` in `at` from its line `from` on, or from as far down as there is a whole page of it left. The last line may
+/// use the margin under it.
+fn Page.put_text(mut p: Page, mut s: Setter, text: str, at: blast.mac.base.Rect, from: u64) needs { Native } {
+    let most = std.f64.max((at.h + PANE_ROOM) / CODE_LEADING, 0.0).to_u64()
+    let across = std.num.max((at.w / one_line(mut s, "0", .Code).width).to_u64(), 1)
+    let kept = std.mem.take(mut s.folded)
+    let f = match kept { .Some(k) if k.wide == at.w && k.text == text => k, _ => Folded { text: text.clone(), wide: at.w } }
+    while f.lines.len() <= from + most && !f.is_whole() { f.step(s, across) }
+    let n = f.lines.len()
+    let first = std.num.min(from, n - std.num.min(n, most))
+    for i in first..std.num.min(n, first + most) {
+        let (a, b) = f.lines[i]
+        if a == b { continue }
+        let line: str = f.text[a.to_u64()..b.to_u64()].clone()
+        let words = one_line(mut s, line, .Code)
+        p.say(words, s, .Code, .Text, at.x, at.y + ((i - first).to_f64() + 0.5) * CODE_LEADING)
+    }
+    if n > most {
+        p.pane = rect(at.x - PANE_ROOM, at.y - PANE_ROOM, at.w + PANE_ROOM * 2.0, at.h + PANE_ROOM * 2.0)
+        p.read_from = first
+        p.read_lines = most
+        // By bytes, since nobody has counted the lines that are further down.
+        let (before, shown, all) = (f.lines[first].0.to_f64(), (f.lines[first + most - 1].1 - f.lines[first].0).to_f64(), text.len().to_f64())
+        let tall = std.f64.max(at.h * std.f64.min(shown / all, 1.0), THUMB_LEAST)
+        let down = if f.is_whole() && first + most == n { 1.0 } else { std.f64.clamp(before / std.f64.max(all - shown, 1.0), 0.0, 1.0) }
+        p.marks.push(.Box { at: rect(at.x + at.w + (PANE_ROOM - THUMB) / 2.0, at.y + (at.h - tall) * down, THUMB, tall), round: ROUND_THUMB, tint: .Thumb })
+    }
+    s.folded = .Some(move f)
+}
+
+/// Whether both show the same text beside their list.
+fn same_beside(a: View, b: View) -> bool {
+    match (a.layout, b.layout) {
+        (.Split { preview: x }, .Split { preview: y }) => match (x.body, y.body) { (.Text(s), .Text(t)) => s == t, _ => false }
+        _ => false
+    }
+}
+
+/// Scrolls the text beside the list by so many pages, each of which keeps a line of the one before.
+pub fn Panel.turn_page(mut p: Panel, by: i64) needs { Native } {
+    if p.read_lines < 2 { return }
+    p.read_by(by * (p.read_lines.to_i64() - 1))
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    p.flush()
+}
+
+/// The same by lines. How far it can go is found out as it is drawn.
+fn Panel.read_by(mut p: Panel, by: i64) {
+    p.scroll.read = std.num.max(p.scroll.read.to_i64() + by, 0).to_u64()
+    p.stale = true
+}

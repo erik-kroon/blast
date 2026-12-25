@@ -1,0 +1,119 @@
+/// Moving through blast. → and Return go in, ← and Escape go back, and back is always where the person was, with the same
+/// words and the same row. `blast.core.State.trail` keeps the way from screen to screen, and a tool the steps within it.
+/// Each of them is one step for both keys, so they are listed here once.
+namespace blast
+
+/// ← where the text begins, and → where it ends: nothing is left for them to do in the text. A key that is held down
+/// stops there, since whoever holds it moves the caret.
+pub fn Blast.hear_way(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    if input is .Click { on: .Back, .. } { b.said = ""; b.go_back(); return true }
+    if b.page.grid || !(input is .Key(.Left | .Right)) { return false }
+    if b.held_down || !(b.state.phase is .Shown { .. }) { return true }
+    b.said = ""
+    if input is .Key(.Left) { b.go_back() } else { b.go_in() }
+    true
+}
+
+/// One step back, whatever is typed. It never closes the window: Escape does, where there is nothing to go back to.
+priv fn Blast.go_back(mut b: Blast) {
+    if b.state.phase is .Shown { menu: .Some(_), .. } { b.apply(.Back); return }
+    // A message is no place, and there is nothing under it.
+    if b.layer() is .Some(l) && l.over is .Said { .. } { return }
+    if b.layer() is .Some(_) { b.step_back_over(); return }
+    if b.stop_moving() || b.leave_shelf() || b.leave_this_mac() || b.step_within() { return }
+    b.apply(.Back)
+}
+
+/// Whether ← or a click on the name of the place has a step to take.
+pub fn Blast.can_go_back(b: Blast) -> bool {
+    if b.layer() is .Some(l) { return !(l.over is .Said { .. }) }
+    b.moving is .Some(_) || b.shelf is .Some(_) || b.mac.can_go_back() || !b.state.trail.is_empty() || b.is_within()
+}
+
+/// Into what the picked row leads to. Any other row has its actions, and they are one step in as well.
+priv fn Blast.go_in(mut b: Blast) {
+    let .Shown { menu: .None, .. } = b.state.phase else { return }
+    let .Some(line) = b.picked() else { return }
+    let line = line.to_owned()
+    if b.is_folder(line) { b.look_into(line); return }
+    b.apply(if leads_somewhere(line) { .Return } else { .Menu })
+}
+
+/// Whether Return on it only shows another place in blast.
+priv fn leads_somewhere(l: Line) -> bool {
+    let id = id_of(l.row.key)
+    match l.row.kind {
+        .Command if is_vital_row(l.row.key) => vital_leads(l.row.key)
+        .Command => id == ON_IN_FILES || id == THIS_MAC || shelf_called(id) is .Some(_) || blast.core.command(id) is .Some(c) && c.does is .Go(_)
+        .Choice => id.starts_with(UNINSTALL)
+        _ => false
+    }
+}
+
+/// Whether file search can go on in it. Within a step of file search a folder is what the step is about.
+priv fn Blast.is_folder(b: Blast, l: Line) -> bool { l.row.kind == .File && l.art == Art.Of(FOLDER_ICON) && !(b.on(.Files) && b.files.last() is .Some(_)) && !b.on(.Uninstall) }
+
+/// Shows what is in a folder, as if its path had been typed.
+priv fn Blast.look_into(mut b: Blast, folder: Line) {
+    let path = from_home(id_of(folder.row.key), b.config.home)
+    b.files.by_path = false
+    b.apply(.Go { screen: .Files, query: if path.ends_with("/") { path } else { "$path/" } })
+}
+
+/// Back from moving a window to the search that it was chosen in.
+pub fn Blast.stop_moving(mut b: Blast) -> bool {
+    let .Some(m) = std.mem.take(mut b.moving) else { return false }
+    b.apply(.Typed { text: m.from, pick: m.key })
+    true
+}
+
+// ---- from the settings back into the window
+
+/// The person went to the settings from the window, and Escape there leads back to it.
+@derive(Copy, Eq)
+pub struct Returning {
+    /// The settings window is closed.
+    pub closed: bool = false
+    /// macOS has put the app from before in front. The window comes after that, or it would lose the keyboard again.
+    pub settled: bool = false
+    /// It comes at this moment in any case.
+    pub until: i64 = 0
+}
+
+/// How long to wait for macOS, in nanoseconds.
+priv const SETTLES_NS: i64 = 250_000_000
+
+/// Remembers where the person is, when they leave for the settings.
+pub fn Blast.leave_for_settings(mut b: Blast) {
+    if b.state.spot() is .Some(here) {
+        b.left_from = b.state.trail.clone()
+        b.left_from.push(here)
+        b.apply(.Hotkey)
+    } else if !b.room.open { b.left_from = [] }
+}
+
+/// Escape in the settings window with nothing left to take back there.
+pub fn Blast.leave_settings(mut b: Blast) {
+    b.room.open = false
+    b.jobs.push(.Settings(.Show(.Close)))
+    if !b.left_from.is_empty() { b.returning = .Some(Returning {}) }
+}
+
+/// The settings window is closed, by Escape or in another way.
+pub fn Blast.settings_closed(mut b: Blast) {
+    match b.returning {
+        .Some(r) => { b.returning = .Some(Returning { closed: true, until: b.now + SETTLES_NS, ..r }); b.come_back() }
+        .None => b.left_from = []
+    }
+}
+
+/// Opens the window where the person left it, as soon as it can have the keyboard.
+pub fn Blast.come_back(mut b: Blast) {
+    let .Some(r) = b.returning else { return }
+    if !r.closed || !r.settled && b.now < r.until { return }
+    b.returning = .None
+    let trail = std.mem.take(mut b.left_from)
+    if b.is_open() { return }
+    b.apply(.Resume { trail })
+    b.select_text = b.state.carried
+}

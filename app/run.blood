@@ -98,14 +98,14 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     let gone = std.mem.take(mut r.blast.pictures.gone)
     let theme = r.blast.settings.theme(r.blast.config.themes, r.mode)
     let dark = theme.mode == .Dark
-    if (r.mode == .Dark) != r.blast.config.dark { r.blast.config.dark = r.mode == .Dark; r.blast.show_settings() }
+    r.blast.turn_dark(r.mode == .Dark)
     r.panel.wear(theme)
     let (name, side): (str, str) = if dark { (r.blast.settings.dark.clone(), "dark") } else { (r.blast.settings.light.clone(), "light") }
     // One name can stand for both sides.
     let worn = "$side $name"
     if worn != r.worn { if !r.worn.is_empty() { r.blast.happened("theme.changed", [name, side]) }; r.worn = worn }
     r.panel.opens_on = r.blast.settings.opens_on
-    r.panel.hear_front(!r.blast.settings.not_in.is_empty())
+    r.panel.hear_front(!r.blast.settings.not_in.is_empty() || r.blast.returning is .Some(_))
     // Hidden, it draws what the next show needs. Shown, it is drawn before anyone sees it.
     r.panel.draw(r.blast.view())
     for p in gone { blast.mac.base.Cf.release(p) }
@@ -113,12 +113,18 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     let given = std.mem.take(mut r.blast.giving)
     if !given.is_empty() { let _ = r.panel.drag_out(given) }
     if std.mem.replace(mut r.blast.select_text, false) && open { r.panel.select_text() }
+    let pages = std.mem.replace(mut r.blast.pages, 0)
+    if pages != 0 && open { r.panel.turn_page(pages) }
     r.shown = open
+    r.blast.end_notice()
+    r.panel.notify(r.blast.notice())
 }
 
 /// Gives every job to its worker. The window is as it should be by now.
 pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
     for job in move std.mem.take(mut r.blast.jobs) {
+        // Only this thread may ask which key types a c.
+        if job is .Clips(.Catch { link, .. }) && r.stand is .None { job = .Clips(.Catch { copy: blast.mac.clipboard.Keys.code_of('c') ?? blast.mac.clipboard.USUAL_C, link: link.clone() }) }
         if r.stands_in_for(job) { r.stand_in(move job, lanes) } else { lanes.send(move job, r.blast.settings) }
     }
     if r.blast.config.rebind && r.stand is .None { if r.blast.may_bind() { r.bind_all() } else { r.blast.config.rebind = false; r.panel.unbind() } }
@@ -155,29 +161,34 @@ pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
 /// new one: with a list of only the ones that do, whatever nobody thought of would reach the person's Mac.
 pub fn Job.reaches_out(j: Job) -> bool {
     match j {
-        .Do { .. } | .ReadCopied | .LastOpened { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Menus(_) | .Fetch => true
+        .Do { .. } | .ReadCopied | .LastOpened { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Switches { .. } | .Tabs(_) | .Menus(_) | .Fetch => true
         .Snippets(what) => match what {
             .Write { .. } | .Wait { .. } => true
             .Read | .Add { .. } | .Change { .. } | .Trash { .. } => false
         }
         .Settings(what) => match what {
             .Login(_) | .AskTabs | .OpenPlace { .. } | .SaveLayout(_) | .Expand { .. } | .PutBack(_) => true
-            .Facts | .Permits | .Allow(_) | .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .Show(_) => false
+            .Facts | .Given | .Permits | .Allow(_) | .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .KeepPast(_) | .Show(_) => false
         }
         .Extra(what) => match what {
             .StayAwake(_) => true
             // What a test types after `>` is run, in the test's own folder.
             .Read | .Remember(_) | .Unlearn(_) | .Start(_) | .Stop(_) | .Ask(_) => false
         }
-        // These have a clipboard and a history of the test's own: see `Running.own_board`.
-        .Clips(_) => false
+        .Clips(what) => match what {
+            // It presses ⌘C in the app in front.
+            .Catch { .. } => true
+            // These have a clipboard and a history of the test's own: see `Running.own_board`.
+            .Open | .Find(_) | .Peek { .. } | .Thumb { .. } | .Add(_) | .Pin { .. } | .Delete { .. } | .Use { .. } | .Lend { .. } | .Formats { .. } | .SaveSnippet { .. } | .Whole { .. } | .Rules(_) | .Clear => false
+        }
+        .Inbox(what) => match what { .Look => true, .Read { .. } | .Add { .. } | .Change { .. } | .Into { .. } => false }
         // `stands_in_for` lets these through only for a home folder of the test's own.
         .Files(_) | .Remove(_) | .Peek(_) | .Openers(_) => false
         // These only look at which programs run, what they have open and how the Mac is. Ending or pausing one is a `Do`.
         .Procs(_) | .Space | .WhoHas { .. } | .Paused => false
         // The dictionary is macOS's own, and the word is the test's.
         .Define(_) => false
-        .List | .Recall | .Save(_) | .ReadConfig | .ChangeConfig(_) | .Reply { .. } | .AddNote(_) | .Hook(_) | .Reckon | .Draw { .. } | .Emoji(_) | .Notes(_) | .Rest => false
+        .List | .Recall | .Save(_) | .ReadConfig | .ChangeConfig(_) | .Reply { .. } | .Hook(_) | .Reckon | .Draw { .. } | .Emoji(_) | .Notes(_) | .Rest => false
     }
 }
 
@@ -434,6 +445,7 @@ pub fn start(home: str, how: Start) -> u8
     let at = match trial { .Some(folder) => Place { home: whose, folder: folder.clone(), root: "$folder/config", apart: true, environment: test_environment(folder) }, .None => Place { home: whose, folder: folder_in(home), root: root_in(home), environment: blast.extend.Environment.read() } }
     at.plugins = own_plugins()
     if how.bundle is .Some(_) { at.own = own_program() }
+    let past = read_past(at.folder, at.root)
     make_folder(at.folder)?
     std.sys.Fs.make_dir_all(at.root)?
     if trial is .None && !blast.mac.settings.keep_private(at.folder, true) { std.sys.Stdio.eprintln("blast: ${at.folder} is not this user's own folder."); return 1 }
@@ -449,16 +461,24 @@ pub fn start(home: str, how: Start) -> u8
     let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand { own }) } else { .None })
     r.blast.config.home = at.home.clone()
     r.blast.take_config(read_config(at.root))
+    // One that a terminal starts has the permissions of the terminal, and those say nothing of blast.
+    let build: str = if how.bundle is .Some(_) || trial is .Some(_) { match own_program() { .Some(p) => p.build.name(), .None => "" } } else { "" }
+    // It ends before anyone has opened it, perhaps, and leaves a folder that is not empty any more.
+    if !past.greeted { save_past(at.folder, past) }
+    r.blast.begin_with(past, build)
     let bound = trial is .Some(_) || r.bind_first()
+    // Whoever opened the app sees no terminal, and without the hotkey there would be no way in. The first time, blast's own
+    // window says so and has the row that picks others.
+    let greets = how.show && r.blast.greets()
     if !bound {
         if how.bundle is .None { return NO_HOTKEY }
-        // Whoever opened the app sees no terminal, and without the hotkey there would be no way in.
-        r.blast.ask_for_hotkey()
+        if !greets { r.blast.ask_for_hotkey() }
     }
     if trial is .None { try { write_schema(at.root)? } catch { std.sys.IoError { .. } => r.blast.report("blast can’t write into ${at.root}.") } }
-    let part: Part = if trial is .Some(_) { .Rehearse } else { .Serve { show: how.show && bound } }
+    let part: Part = if trial is .Some(_) { .Rehearse } else { .Serve { show: how.show && (bound || greets) } }
     match how.bundle {
         .Some(app) => {
+            if page_left_open(last_errors(at.folder)) is .Some(page) { r.blast.open_again(page) }
             let keeper = start_keeper(app, at.folder, how.crashes)?
             defer std.sys.PipeChild.abort(move keeper)
             let _ = with_workers(mut r, at, part)
@@ -494,8 +514,10 @@ priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, bl
         if r.blast.replaced && !r.blast.quitting && r.blast.can_rest() && !blast.mac.apps.is_awake() { next = true; r.blast.quitting = true }
     }
     r.panel.unbind()
+    let page: Option<SettingsPage> = if r.blast.room.open { .Some(r.blast.room.page) } else { .None }
     finish(mut r, lanes)
-    if next { say_next() }
+    // The window goes with this process, and the new one opens it again.
+    if next { say_next(page) }
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
 }

@@ -3,6 +3,7 @@
 ///
 ///     blood build blast.probe.clipboard.main -o build/clips-live
 ///     build/clips-live kinds
+///     build/clips-live borrow
 ///     build/clips-live make FOLDER && build/clips-live check FOLDER
 ///     build/clips-live idle SECONDS & build/clips-live idle-own SECONDS & wait
 ///     build/clips-live fill FOLDER & build/clips-live fill-long OTHER & wait
@@ -36,11 +37,12 @@ pub fn run_live(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     defer board.discard()
     let failed: u64 = match name {
         "kinds" => kinds(board)?
+        "borrow" => borrow(board)?
         "make" => make(board, rest)?
         "check" => check(board, rest)?
         "idle" => idle(board, .None, std.num.parse_u64(rest) ?? 60)?
         "idle-own" => idle(board, .Some(Board.general()), std.num.parse_u64(rest) ?? 60)?
-        _ => { std.sys.Stdio.eprintln("Say kinds, make FOLDER, check FOLDER, idle SECONDS, idle-own SECONDS, fill FOLDER, fill-long FOLDER or search FOLDER."); return 2 }
+        _ => { std.sys.Stdio.eprintln("Say kinds, borrow, make FOLDER, check FOLDER, idle SECONDS, idle-own SECONDS, fill FOLDER, fill-long FOLDER or search FOLDER."); return 2 }
     }
     if failed == 0 { 0 } else { say("$failed failed")?; 1 }
 }
@@ -234,6 +236,90 @@ priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast
     pieces_on(b)
 }
 
+/// An app in front that has `selected` and copies it on ⌘C, `late` milliseconds after the press.
+priv layer Keys.Copying(b: Board, selected: str, mark: str, beside: Vec<u8>): Keys needs { blast.mac.base.Cf, Pb } {
+    fn allowed() -> bool { true }
+    fn code_of(_letter: u8) -> Option<u16> { .None }
+    fn press(p: Press) fails { Trouble } {
+        if !p.down || p.code != USUAL_C || p.flags != COMMAND || selected.is_empty() { return }
+        put_on(b, blast.clips.Copied.of(selected).pieces, if mark.is_empty() { [] } else { [mark.clone()] })?
+        if beside.is_empty() { return }
+        // As a browser does it: another kind on the item that has the text.
+        let item = Pb.new(Pb.item_class())
+        defer blast.mac.base.Cf.release(item)
+        set(item, blast.clips.Form.Text.uti(), std.bytes.of_str(selected))?
+        set(item, EDITOR_KINDS[0], beside)?
+        let list = Pb.array(Pb.array_class())
+        Pb.add(list, item)
+        let _ = Pb.clear(b.ref)
+        let _ = Pb.write(b.ref, list)
+    }
+}
+
+/// What a page puts beside a copy, as a browser hands it to macOS: how long it all is, how many there are, and for each its
+/// kind and its text with their lengths, two bytes to a letter and filled up to four.
+priv fn web_data(all: [(str, str)]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(all.len().to_u32())
+    for (kind, text) in all {
+        for part in [kind.clone(), text.clone()] {
+            let units = std.utf16.utf8_to_utf16(part)
+            body.push_u32_le(units.len().to_u32())
+            for u in units { body.push_u16_le(u) }
+            if units.len() % 2 == 1 { body.push_u16_le(0) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Stands for what an editor says when it copies the line with the caret.
+priv const LINE: str = "line"
+
+/// Borrows the clipboard as the inbox does, with the watcher looking before and after.
+priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let app = blast.clips.App { id: "com.example.source", name: "Source" }
+    let own: Vec<Vec<blast.clips.Part>> = [[part(.Text, "mine"), part(.Rtf, "{\\rtf1 mine}")], [part(.Text, "and more")]]
+    // What the person had, what is selected and how it is marked, whether the watcher had seen the first yet, what comes of
+    // the borrow, and what the watcher makes of it all.
+    for (name, had, selected, mark, seen, want, news) in [
+        ("a selection", true, "theirs", "", true, "theirs", false)
+        ("a selection, just after a copy that nobody has seen yet", true, "theirs", "", false, "theirs", true)
+        ("nothing selected", true, "", "", true, "nothing", false)
+        ("a whole line of an editor", true, "the line", LINE, true, "nothing", false)
+        ("a secret", true, "hunter2", "org.nspasteboard.ConcealedType", true, "withheld", false)
+        ("an empty clipboard", false, "theirs", "", true, "theirs", false)
+    ] {
+        let _ = Pb.clear(b.ref)
+        let w = Watch.new(b, [])
+        if had { put_on(b, own, []) catch { _ => { failed += 1 } } }
+        if seen { let _ = look_with(mut w, app) }
+        let lent = Lent {}
+        let from = std.sys.Clock.now()
+        let beside: Vec<u8> = if mark == LINE { web_data([(EDITOR_KINDS[1], "{\"version\":1,\"isFromEmptySelection\":true}")]) } else { [] }
+        let got: str = provide { Keys.Copying(b, selected.clone(), if mark == LINE { "" } else { mark.clone() }, beside) } {
+            match try b.borrow_copy(USUAL_C, 1000, mut lent) { .Ok(.Text(t)) => t.clone(), .Ok(.Nothing) => "nothing", .Ok(.Withheld) => "withheld", .Err(why) => why.why() }
+        }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        let back = if had { alike(pieces_on(b), own) } else { pieces_on(b).is_empty() }
+        let told = look_with(mut w, app, lent)
+        let right = if news { told is .New(c) && alike(c.pieces, own) } else { !(told is .New(_)) }
+        let good = got == want && back && right
+        if !good { failed += 1 }
+        say("${if good { "ok  " } else { "FAIL" }} $name: got “$got” in $ms ms, ${if back { "the clipboard is as it was" } else { "the clipboard CHANGED" }}, ${if right { "the history is right" } else { "the history is WRONG" }}")?
+    }
+    // What an app marked as private cannot be put back, so nothing is pressed.
+    put_on(b, own, ["org.nspasteboard.ConcealedType"]) catch { _ => { failed += 1 } }
+    let (count, lent) = (b.count(), Lent {})
+    let refused = provide { Keys.Copying(b, "theirs", "", []) } { try b.borrow_copy(USUAL_C, 1000, mut lent) }
+    let good = refused is .Err(.Refused { .. }) && b.count() == count
+    say("${if good { "ok  " } else { "FAIL" }} a private copy stays untouched")?
+    if good { failed } else { failed + 1 }
+}
+
 /// The `n`th of a hundred copies, eight kinds in turn, each with text of its own.
 priv fn sample(b: Board, n: u64) -> (blast.clips.Kind, Vec<Vec<blast.clips.Part>>) needs { blast.mac.base.Cf, Pb, Bench } {
     match n % 8 {
@@ -341,7 +427,7 @@ priv fn kinds(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, b
     if mine != .Some("two") { failed += 1 }
     say("macOS says about reading this clipboard: ${b.access()}")?
     let v = code_typing('v') ?? USUAL_V
-    say("a paste would press: ${paste_presses(v)}")?
+    say("a paste would press: ${presses_of(v)}")?
     // With the permission this would press real keys, so it is only tried without.
     if KeySys.trusted() != 0 { say("This program may press keys, so the refusal wasn't tried.")?; return failed }
     let refusal = refused_paste()

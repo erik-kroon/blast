@@ -1,0 +1,201 @@
+/// The inbox file: what is read from it, what an edit leaves alone, and another program that writes there too.
+namespace blast.texts
+
+priv const FILE: str = """
+---
+tags: [a, b]
+---
+# My inbox
+
+buy milk
+- call Ann
+- [ ] write to Bob
+  about the *garden*
+
+      and its code
+- [x] done already
+
+---
+
+## Work
+* [ ] first
+- [X] second
+	with a tab
+#tag is no heading
+### Smaller
+  - [ ] indented
+
+## Empty
+
+## Work
+- [ ] later
+"""
+
+priv fn says(e: Entry) -> str { "${e.section}/${if e.done { "x" } else { " " }}/${e.text.replace("\n", "⏎")}${if e.link.is_empty() { "" } else { " <${e.link}>" }}" }
+priv fn all_of(file: str) -> Vec<str> { [says(e) for e in Inbox.read(file).entries] }
+/// The entry of `file` whose text begins with `text`.
+priv fn entry(file: str, text: str) -> Entry {
+    let i = Inbox.read(file)
+    i.entries[i.entries.find_index({ e => e.text.starts_with(text) }) ?? 0].clone()
+}
+priv fn after(file: str, edit: InboxEdit) -> str { Inbox.read(file).edit(edit).file.clone() }
+priv fn add(text: str, section: str) -> InboxEdit { .Add { text: text.clone(), link: "", section: section.clone() } }
+
+test "tasks, lists and plain lines are entries, and titles, rules and properties are not" {
+    assert all_of(FILE) == [
+        "/ /buy milk", "/ /call Ann", "/ /write to Bob⏎about the *garden*⏎⏎    and its code", "/x/done already"
+        "Work/ /first", "Work/x/second⏎with a tab", "Work/ /#tag is no heading", "Work/ /indented", "Work/ /later"
+    ]
+    assert Inbox.read(FILE).sections == ["Work", "Empty"]
+    assert all_of("") == [] && all_of("\n\n") == [] && all_of("---\nno end") == ["/ /no end"] && all_of("- [ ]") == ["/ /"]
+}
+
+test "an edit changes the bytes it is about and no others" {
+    // Marked done and back again, a task that blast wrote is what it was.
+    for text in ["write to Bob", "later"] {
+        let e = entry(FILE, text)
+        let done = after(FILE, .Finish { which: [e], on: true })
+        assert done == FILE.replace("- [ ] $text", "- [x] $text")
+        assert after(done, .Finish { which: [entry(done, text)], on: false }) == FILE
+    }
+    // A plain line becomes a task once somebody does something to it.
+    assert after(FILE, .Finish { which: [entry(FILE, "buy milk")], on: true }) == FILE.replace("buy milk", "- [x] buy milk")
+    assert after(FILE, .Change { which: entry(FILE, "call Ann"), text: "call Ann\nor Bob" }) == FILE.replace("- call Ann\n", "- [ ] call Ann\n  or Bob\n")
+    assert after(FILE, .Drop([entry(FILE, "write to Bob"), entry(FILE, "first")])) == FILE.replace("- [ ] write to Bob\n  about the *garden*\n\n      and its code\n", "").replace("* [ ] first\n", "")
+}
+
+test "something new goes to the end of its section, and a missing section is made" {
+    assert after("", add("buy milk", "")) == "- [ ] buy milk\n"
+    assert after("buy milk", add("eggs", "")) == "buy milk\n- [ ] eggs\n"
+    assert after("a\n\n## Work\n- [ ] b\n", add("c", "")) == "a\n- [ ] c\n\n## Work\n- [ ] b\n"
+    assert after("a\n\n## Work\n- [ ] b\n\n## Home\n", add("c", "Work")) == "a\n\n## Work\n- [ ] b\n- [ ] c\n\n## Home\n"
+    assert after("a\n", add("c", "Work")) == "a\n\n## Work\n- [ ] c\n" && after("", add("c", "Work")) == "## Work\n- [ ] c\n"
+    assert after(FILE, .Section("Work")) == FILE && after("a\n", .Section("Home")) == "a\n\n## Home\n"
+    // The properties at the top stay at the top.
+    assert after("---\nx: 1\n---\n", add("c", "")) == "---\nx: 1\n---\n- [ ] c\n"
+}
+
+test "whatever is added is read back as it was" {
+    for text in [
+        "one line", "two\nlines", "if x:\n    y()\n\n\n    z()", "# not a title", "- [x] not done", "## no section\n## either", "---", "- a\n- b\n  - c", "```js\nlet a = 1;\n```", "ends in a tag <b>", "Grüße 😀\n\tand a tab", "\\ * _"
+    ] {
+        for before in ["", "buy milk", FILE, "a\r\n"] {
+            let file = after(before, .Add { text: text.clone(), link: "https://example.com/a?b=c", section: "New one" })
+            let all = Inbox.read(file).entries
+            assert (all[all.len() - 1].text.clone(), all[all.len() - 1].link.clone(), all[all.len() - 1].done, all[all.len() - 1].section.clone()) == (text.clone(), "https://example.com/a?b=c", false, "New one")
+            assert all.len() == Inbox.read(before).entries.len() + 1 && file.starts_with(before)
+        }
+    }
+    // What was selected in the middle of indented code, by an app that ends lines its own way.
+    assert tidy("\r\n    if x:\r\n        y()\r\n\r\n") == "if x:\n    y()" && tidy("  a\nb  ") == "a\nb" && tidy(" \n\t") == ""
+    assert after("a\n", add(" \n ", "")) == "a\n"
+}
+
+test "a file from Windows keeps its line breaks" {
+    let file = "a\r\n- [ ] b\r\n  c\r\n"
+    assert all_of(file) == ["/ /a", "/ /b⏎c"]
+    assert after(file, add("d\ne", "")) == "${file}- [ ] d\r\n  e\r\n"
+    assert after(file, .Finish { which: [entry(file, "b")], on: true }) == "a\r\n- [x] b\r\n  c\r\n"
+}
+
+test "entries move to another section in the order in which they came, and several become one" {
+    let file = "a\n- [ ] b\n  <https://b.example/>\n- [x] c\n\n## Work\n- [ ] d\n"
+    let which: Vec<Entry> = [entry(file, "c"), entry(file, "a")]
+    assert after(file, .Move { which, section: "Work" }) == "- [ ] b\n  <https://b.example/>\n\n## Work\n- [ ] d\na\n- [x] c\n"
+    assert after(file, .Move { which: [entry(file, "d")], section: "" }) == "a\n- [ ] b\n  <https://b.example/>\n- [x] c\n- [ ] d\n\n## Work\n"
+    assert after(file, .Move { which: [entry(file, "d")], section: "Work" }) == file
+    let one = after(file, .Merge([entry(file, "b"), entry(file, "a"), entry(file, "d")]))
+    assert all_of(one) == ["/ /b⏎<https://b.example/>⏎⏎a⏎⏎d", "/x/c"]
+    assert after(file, .Merge([entry(file, "a")])) == file
+}
+
+test "whatever blast changed last is taken back to the last byte, as long as nobody else wrote since" {
+    let e = [entry(FILE, x) for x in ["buy milk", "call Ann", "write to Bob", "first", "later"]]
+    for edit in [
+        InboxEdit.Finish { which: e.clone(), on: true }, .Drop(e.clone()), .Merge(e.clone()), .Move { which: e.clone(), section: "Empty" }, .Move { which: [e[0].clone()], section: "New" }
+        .Change { which: e[2].clone(), text: "write\nto Cid" }, .Add { text: "eggs", link: "", section: "Work" }
+    ] {
+        let now = after(FILE, edit)
+        let back = InboxEdit.Back(Undo.of(FILE, now))
+        assert now != FILE && after(now, back) == FILE
+        // Theirs is not blast's to undo, and nothing of it is lost.
+        let theirs = Inbox.read("${now}theirs\n").edit(back)
+        assert theirs.file == "${now}theirs\n" && theirs.found == 0
+    }
+}
+
+test "what is caught again is there once, and comes to the top of its section" {
+    let again = Inbox.read("a\nb\n- [ ] c\n## Work\na\n").edit(add("a", ""))
+    assert again.again && again.file == "b\n- [ ] c\na\n## Work\na\n"
+    // At the top already, nothing changes, but for the page that it is from.
+    let top = Inbox.read("a\n- [ ] b\n").edit(add(" b ", ""))
+    assert top.again && top.file == "a\n- [ ] b\n"
+    assert after("a\n- [ ] b\n", .Add { text: "b", link: "https://b.example/", section: "" }) == "a\n- [ ] b\n  <https://b.example/>\n"
+    assert after("a\nb", add("a", "")) == "b\na\n"
+    // What is done, or in another section, is another thing.
+    for (file, section) in [("- [x] a\n", ""), ("a\n", "Work")] { assert !Inbox.read(file).edit(add("a", section)).again && Inbox.read(after(file, add("a", section))).entries.len() == 2 }
+}
+
+test "an entry is found by what it says, wherever another program has put it" {
+    let e = entry(FILE, "first")
+    let moved = "# x\n- [ ] first\n"
+    assert Inbox.read(moved).find(e) == .Some(0u64) && Inbox.read("- [x] first\n").find(e) == .Some(0) && Inbox.read("- [ ] first one\n").find(e) is .None
+    assert Inbox.read("a\na\n").edit(.Drop([entry("a\na\n", "a")])).file == "a\n"
+    let gone = Inbox.read("other\n").edit(.Finish { which: [e], on: true })
+    assert gone.file == "other\n" && gone.found == 0
+    // Changed on both sides, both stay.
+    assert after("other\n", .Change { which: entry("mine\n", "mine"), text: "mine too" }) == "other\n- [ ] mine too\n"
+}
+
+test "several are copied as a Markdown list, and one as it is" {
+    assert as_list(["a\nb"]) == "a\nb" && as_list(["a\n\n  b", "c"]) == "- a\n\n    b\n- c"
+}
+
+priv fn works(folder: str, edit: InboxEdit) -> bool needs { std.sys.Fs } { try { let _ = change_inbox(folder, edit)?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false } }
+
+/// Another program that adds a line just before blast puts its version in place, `times` times. Every other swap is
+/// blast taking its version back. `marker` counts them.
+priv layer Busy(move marker: str, times: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = (std.sys.Fs.read(marker) ?? []).len()
+        std.sys.Fs.write(marker, Vec.filled(n + 1, 'x'))?
+        if n % 2 == 0 && n / 2 < times {
+            let now = std.sys.Fs.read(to)?
+            now.append_copy(std.bytes.of_str("theirs ${n / 2}\n"))
+            std.sys.Fs.write(to, now)?
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+test "whatever another program writes meanwhile, both changes are in the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-inbox")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder = t.join("notes")?
+        let _ = change_inbox(folder, add("one", ""))?
+        assert std.sys.Fs.read_text("$folder/Inbox.md")? == "- [ ] one\n"
+        provide { Busy(t.join("marker")?, 3) } {
+            let done = change_inbox(folder, .Finish { which: Inbox.read("- [ ] one\n").entries, on: true })?
+            assert done.found == 1 && change_inbox(folder, .Back(done.undo ?? Undo.of("", "")))?.found == 1
+            assert change_inbox(folder, .Finish { which: Inbox.read("- [ ] one\n").entries, on: true })?.undo is .Some(_)
+        }
+        assert std.sys.Fs.read_text("$folder/Inbox.md")? == "- [x] one\ntheirs 0\ntheirs 1\ntheirs 2\n"
+        assert std.sys.Fs.list(folder)?.len() == 1
+        // One that never stops: blast says so, and has changed nothing.
+        provide { Busy(t.join("another")?, 1000) } { assert !works(folder, .Drop(read_inbox(folder)?.entries)) }
+        assert std.sys.Fs.read_text("$folder/Inbox.md")?.starts_with("- [x] one\ntheirs 0\ntheirs 1\ntheirs 2\ntheirs 0\n") && std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+
+test "the inbox is the note of that name, however it is written, and one that is no text stays as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/inbox.markdown", "buy milk\n")?
+        assert change_inbox("/notes", add("eggs", ""))?.file == "buy milk\n- [ ] eggs\n" && std.sys.Fs.list("/notes")?.len() == 1
+        std.sys.Fs.write("/notes/inbox.markdown", [255, 254, 'a'])?
+        assert !works("/notes", add("eggs", "")) && std.sys.Fs.read("/notes/inbox.markdown")? == [255, 254, 'a']
+        assert read_inbox("/none")?.entries.is_empty()
+    }
+}

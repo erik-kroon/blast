@@ -105,7 +105,8 @@ test "a large upload is what the network row is about, and `cpu` has one row" {
     let d = ready()
     open_it(mut d)
     type_text(mut d, "cpu")
-    assert d.page.rows().filter({ r => r.key == "cmd:vital.cpu" || r.key == "cmd:open.this-mac" }).len() == 1
+    tell(mut d, checkup(5.0))
+    assert d.page.rows().filter({ r => is_vital_row(r.key) || r.key == "cmd:open.this-mac" }).len() == 1
     type_text(mut d, "this mac")
     assert d.page.rows()[0].key == "cmd:open.this-mac"
 }
@@ -209,10 +210,11 @@ test "a word about this Mac has its answer in one row, first" {
         let b = ready()
         open_it(mut b)
         type_text(mut b, typed)
-        // The row is there at once, and the answer in it when the gauge has said.
-        assert b.jobs.filter({ j => j is .Procs(.Ask) }).len() == 1 && b.page.rows()[0].key.starts_with("cmd:vital.")
+        // The row and the answer in it come together, as soon as the gauge has said.
+        assert b.jobs.filter({ j => j is .Procs(.Ask) }).len() == 1 && b.expects_rows()
         tell(mut b, checkup(23.0))
         let r = b.page.rows()[0].clone()
+        assert is_vital_row(r.key) && b.jobs.filter({ j => j is .Procs(.Ask) }).len() == 1
         assert "$typed: ${r.title}, ${r.detail}" == "$typed: $title, $detail"
     }
 }
@@ -221,6 +223,8 @@ test "the free space comes from a worker with time" {
     let b = ready()
     open_it(mut b)
     type_text(mut b, "disk space")
+    tell(mut b, checkup(5.0))
+    // It takes longer than all the rest, and what is known does not wait for it.
     assert b.page.rows()[0].title == "Disk space" && b.jobs.any({ j => j is .Space })
     b.land(.Space(.Some(blast.procs.Space { free: 236_000_000_000, size: 926_000_000_000 })))
     assert b.page.rows()[0].title == "236 GB free" && b.page.rows()[0].detail == "of 926 GB"
@@ -407,4 +411,113 @@ test "the words that people look for lead to This Mac" {
         type_text(mut b, word)
         assert "$word ${keys_shown(b).contains("cmd:open.this-mac")}" == "$word true"
     }
+}
+
+// ---- the way in and back
+
+priv fn goes(mut b: Blast, key: blast.mac.panel.Key) { let _ = b.hear(.Key(key)) }
+
+/// Where the person is: the name of the screen, the words, and the picked row.
+priv fn stands(b: Blast) -> str { "${b.view().crumb}|${b.view().query}|${match b.picked() { .Some(l) => l.row.title.clone(), .None => "" }}" }
+
+test "right goes on from a reading and left comes back to it, with the same words" {
+    let b = on_mac()
+    to_vital(mut b, "Memory")
+    goes(mut b, .Right)
+    assert b.on(.Processes) && b.view().groups[0].title == "By memory"
+    goes(mut b, .Left)
+    assert stands(b) == "This Mac||Memory"
+    type_text(mut b, "mem")
+    goes(mut b, .Return)
+    assert b.on(.Processes)
+    goes(mut b, .Left)
+    assert stands(b) == "This Mac|mem|Memory"
+    // And from there to the search, where it was opened.
+    goes(mut b, .Left)
+    assert b.view().crumb == "" && b.view().query == "" && b.is_open()
+    goes(mut b, .Left)
+    assert b.is_open()
+}
+
+test "right on what leads nowhere opens its actions" {
+    let b = on_mac()
+    to_vital(mut b, "Network")
+    goes(mut b, .Right)
+    assert stands(b).starts_with("This Mac|") && b.view().menu is .Some(_)
+    goes(mut b, .Left)
+    assert b.view().menu is .None && stands(b) == "This Mac||Network"
+}
+
+test "an answer in the search leads on, and back is the question with the same row" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "battery")
+    tell(mut b, checkup(23.0))
+    goes(mut b, .Right)
+    assert stands(b) == "This Mac||Battery"
+    goes(mut b, .Right)
+    assert b.on(.Processes)
+    goes(mut b, .Left)
+    goes(mut b, .Left)
+    assert stands(b) == "|battery|Battery 82%"
+}
+
+test "opened from outside, back is out" {
+    let b = ready()
+    b.open_this_mac()
+    tell(mut b, checkup(23.0))
+    assert !b.can_go_back()
+    goes(mut b, .Left)
+    assert stands(b) == "This Mac||CPU"
+    goes(mut b, .Escape)
+    assert !b.is_open()
+}
+
+test "a Return that is early waits for the answer, and copies no empty text" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "my ip")
+    goes(mut b, .Return)
+    assert acts(b).is_empty() && b.awaits is .Some(_)
+    tell(mut b, checkup(23.0))
+    assert acts(b) == ["copy “192.168.1.20”"]
+    // One for a question that is gone does nothing to the next.
+    let c = ready()
+    open_it(mut c)
+    type_text(mut c, "my ip")
+    goes(mut c, .Return)
+    type_text(mut c, "slate")
+    tell(mut c, checkup(23.0))
+    assert acts(c).is_empty() && c.is_open()
+}
+
+test "from the settings the person comes back to This Mac, and from there to where they were" {
+    let b = on_mac()
+    to_vital(mut b, "Disk")
+    b.open_settings("")
+    assert !b.is_open()
+    b.leave_settings()
+    b.settings_closed()
+    b.now += 1_000_000_000
+    b.come_back()
+    tell(mut b, checkup(23.0))
+    assert b.is_open() && stands(b) == "This Mac||Disk"
+}
+
+test "Escape from who has a file open is the file again, in the place it was asked" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    hit_down(mut b)
+    let line = b.picked() ?? { assert false; return }
+    b.carry_out(WHO_HAS, line.to_owned())
+    b.land(.Holders { path: "/w/b.txt", turn: b.state.turn, pids: [9] })
+    assert b.on(.Processes)
+    goes(mut b, .Escape)
+    assert b.on(.Files) && b.view().query == "notes" && b.state.wanted == "file:/w/b.txt"
+}
+
+test "neither a paused process nor the ten minutes hold back a new blast" {
+    let b = ready()
+    b.land(.Paused([made_paused(8, "node")]))
+    b.jobs = []
+    assert b.settings.keep_past && b.can_rest()
 }

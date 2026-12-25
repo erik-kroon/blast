@@ -50,8 +50,106 @@ test "the new one waits for whatever would be lost" {
     b.expect(.Open, b.line_for("app:com.test.Slate"))
     assert !b.can_rest()
     b.doing = []
-    b.room.open = true
+    assert b.can_rest()
+}
+
+/// blast with its settings open at `page`, and nobody there for a while.
+priv fn forgotten(page: str) -> Blast {
+    let b = at_page(page)
+    b.replaced = true
+    b.now += 60_000_000_000
+    b.jobs = []
+    b
+}
+
+test "a settings window that was forgotten keeps no old blast running" {
+    for p in PAGES { assert forgotten(p.name()).can_rest() }
+    // Something looked at is not something begun: an empty form, the names to skip as they are, a search, and the maker.
+    for id in ["form:Alias", "form:Skip", "more"] {
+        let b = forgotten("files")
+        does(mut b, .Pressed(id.clone()))
+        b.now += 60_000_000_000
+        b.jobs = []
+        assert b.can_rest()
+    }
+    let b = forgotten("appearance")
+    does(mut b, .Typed { id: FIND, text: "row" })
+    does(mut b, .Typed { id: FIND, text: "" })
+    does(mut b, .Chosen { id: "set:look.light", at: b.choices(.Light).len() })
+    assert b.is_making()
+    b.now += 60_000_000_000
+    b.jobs = []
+    assert b.can_rest()
+}
+
+test "what is half done in the settings window keeps the old one running until it is done or left" {
+    let form = forgotten("search")
+    does(mut form, .Pressed("form:Alias"))
+    does(mut form, .Typed { id: "field:what", text: "pe" })
+    let hotkey = forgotten("hotkeys")
+    does(mut hotkey, .Pressed("keys:cmd:blast.show"))
+    let theme = forgotten("appearance")
+    does(mut theme, .Chosen { id: "set:look.dark", at: theme.choices(.Dark).len() })
+    does(mut theme, .Typed { id: "code:background", text: "#112233" })
+    // On another page the theme waits as it was left.
+    let left = forgotten("appearance")
+    does(mut left, .Chosen { id: "set:look.dark", at: left.choices(.Dark).len() })
+    does(mut left, .Typed { id: "maker-name", text: "Night Sky" })
+    does(mut left, .Tab(0))
+    let all: Vec<Blast> = []
+    all.push(move form)
+    all.push(move hotkey)
+    all.push(move theme)
+    all.push(move left)
+    for b in mut all {
+        b.now += 3_600_000_000_000
+        b.jobs = []
+        assert b.is_half_done() && !b.can_rest()
+        // With the window gone, there is nobody who would come back to it.
+        does(mut b, .Closed)
+        b.jobs = []
+        assert !b.is_half_done() && b.can_rest()
+    }
+}
+
+test "nobody's window goes while they use it, and the loop wakes when they have left it alone" {
+    let b = forgotten("windows")
+    for input in [blast.mac.settings.Input.Front, .Switched { id: "set:windows.cycle", on: false }] {
+        does(mut b, input)
+        b.jobs = []
+        assert !b.can_rest() && !b.is_half_done()
+        let .Some(s) = b.nap() else { assert false; return }
+        assert s <= 10.0
+        b.now += (s * 1e9).to_i64() + 1
+        assert b.can_rest()
+    }
+    // Without a new blast in its place there is nothing to wake for.
+    b.replaced = false
+    does(mut b, .Front)
+    assert b.nap() is .None
+}
+
+test "it waits while a notice is read, and until what was caught is in the file" {
+    let b = ready()
+    b.say("Copied")
     assert !b.can_rest()
+    b.now += 10_000_000_000
+    b.end_notice()
+    assert b.can_rest()
+    b.catch_selected()
+    // The worker looks, and then the app has to copy: the clipboard is not the person's meanwhile.
+    b.jobs = []
+    assert !b.can_rest()
+    b.land(.Inbox(.Caught { what: .Unsure, link: "" }))
+    b.jobs = []
+    assert !b.can_rest()
+    b.land(.Inbox(.Caught { what: .Text("a thought"), link: "" }))
+    b.jobs = []
+    b.doing = []
+    assert !b.can_rest() && b.saving == 1
+    b.land(.Inbox(.Changed { key: "", form: "", now: .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read("- [ ] a thought\n"), ""), found: 1 }) }))
+    b.noticed = .None
+    assert b.can_rest()
 }
 
 test "a note that was left half written keeps the old one running" {
@@ -66,5 +164,22 @@ test "a note that was left half written keeps the old one running" {
 
 test "the process beside blast starts the new one only when told to" {
     assert tells_of_next("2026-12-25 blast[1] Connection invalid\nblast: the new one begins\n")
+    assert tells_of_next("${next_words(.Some(.Windows))}\n2026-12-25 blast[1] Connection invalid\n")
     for other in ["", "blast: another app has ⌥Space.", "said “blast: the new one begins” once"] { assert !tells_of_next(other) }
+}
+
+test "the page of the settings window goes to the next blast by its name, and nothing else is taken for one" {
+    for p in PAGES { assert page_left_open("noise\n${next_words(.Some(p))}\nmore noise") == .Some(p) }
+    assert next_words(.Some(.Windows)) == "blast: the new one begins, with Settings at Windows"
+    // The window was closed, blast crashed, or a newer one had a page that this one lacks.
+    for none in ["", next_words(.None), "blood trap: bounds_check", "blast: the new one begins, with Settings at Horoscope", "x ${next_words(.Some(.Windows))}"] { assert page_left_open(none) is .None }
+    assert page_left_open("${next_words(.Some(.Windows))}\n${next_words(.None)}\n") is .None
+}
+
+test "the new blast opens the window again at the same page, behind what the person works in" {
+    let b = loaded()
+    b.open_again(.Windows)
+    let shown: Vec<str> = []
+    for j in b.jobs { if j is .Settings(.Show(.Again(v))) { shown.push(v.title.clone()) }; assert !(j is .Settings(.Show(.Open(_)))) }
+    assert shown == ["Windows"] && b.room.open && b.jobs.any({ j => j is .Settings(.Facts) })
 }

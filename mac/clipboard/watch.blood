@@ -43,26 +43,26 @@ pub fn Watch.new(board: Board, excluded: Vec<str>) -> Watch needs { blast.mac.ba
     Watch { excluded: excluded.clone(), board, count: board.count(), front: front_app() }
 }
 
-/// Waits about half a second and looks. Call it over and over on a worker, and check in between whether to stop.
-pub fn next(mut w: Watch) -> Seen needs { blast.mac.base.Cf, Pb, Pics, Naps } {
-    nap(EVERY_MS, SLACK_MS)
-    look(mut w)
-}
+/// Waits about half a second. Call it before each `look` on a worker, and check in between whether to stop.
+pub fn wait() needs { Naps } { nap(EVERY_MS, SLACK_MS) }
 
-/// Looks once, without waiting.
-pub fn look(mut w: Watch) -> Seen needs { blast.mac.base.Cf, Pb, Pics } { look_with(mut w, front_app()) }
+/// Looks once, without waiting. Whoever borrows the clipboard says in `lent` what of it is no copy of the person's.
+pub fn look(mut w: Watch, lent: Lent = Lent {}) -> Seen needs { blast.mac.base.Cf, Pb, Pics } { look_with(mut w, front_app(), lent) }
 
 /// The same, with the app that is in front given.
-priv fn look_with(mut w: Watch, front: blast.clips.App) -> Seen needs { blast.mac.base.Cf, Pb, Pics } {
+priv fn look_with(mut w: Watch, front: blast.clips.App, lent: Lent = Lent {}) -> Seen needs { blast.mac.base.Cf, Pb, Pics } {
     let before = std.mem.replace(mut w.front, front.clone())
     let count = w.board.count()
     if count == w.count { return .Same }
-    w.count = count
+    let seen = std.mem.replace(mut w.count, count)
+    // What blast has put back is the person's own last copy. It is news only if it was copied after the last look.
+    let returned = count == lent.to && lent.to != 0
+    if returned && seen == lent.from { return .Same }
     // An app may have come to the front since the copy, so either one could have made it.
     if w.excluded.contains(front.id) || w.excluded.contains(before.id) { return .Skipped(.Excluded) }
     if w.board.access() is .Asks | .Denied { return .Skipped(.NoAccess) }
     // A person copies and then changes apps far more often than the other way round.
-    match move w.board.read(if before.id.is_empty() { front } else { before }, w.most) {
+    match move w.board.read_marked(if before.id.is_empty() { front } else { before }, w.most, returned) {
         .Ok(copied) => .New(move copied)
         .Err(why) => {
             if why is .Changed { w.count -= 1 }
@@ -72,7 +72,7 @@ priv fn look_with(mut w: Watch, front: blast.clips.App) -> Seen needs { blast.ma
 }
 
 /// Sleeps for `ms`, and up to `slack` longer when that lets macOS wake up once for several programs.
-priv fn nap(ms: u64, slack: u64) needs { Naps } {
+fn nap(ms: u64, slack: u64) needs { Naps } {
     let queue = Naps.queue()
     // `EVFILT_TIMER`, `EV_ADD | EV_ONESHOT`, and `NOTE_USECONDS | NOTE_LEEWAY`.
     let wake = Wake { id: 1, kind: -7, what: 0x11, unit: 0x12, after: (ms * 1000).to_i64(), tag: 0, spare: 0, slack: slack * 1000 }

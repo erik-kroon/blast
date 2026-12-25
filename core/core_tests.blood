@@ -125,13 +125,96 @@ test "Escape goes back one step at a time" {
     assert s.phase is .Shown { query, menu: .None, .. } && query == "s"
     let _ = send(mut s, .Escape)
     assert s.phase is .Shown { query, .. } && query == ""
-    let _ = send(mut s, .Escape)
-    assert screen_of(s) == .Some(Screen.Search)
+    // It came from outside, so that is where back leads.
     assert send(mut s, .Escape) == [Effect.Hide]
 }
 
+/// The rows for the question of now.
+priv fn answer(mut s: State, keys: [str]) {
+    let turn = s.turn
+    let _ = send(mut s, .Landed { turn, rows: [row(.File, k) for k in keys] })
+}
+
+priv fn where_of(s: State) -> (Option<Screen>, str, u64) {
+    match s.phase { .Shown { screen, query, picked, .. } | .Asking { screen, query, picked, .. } => (.Some(screen), query.clone(), picked), .Hidden => (.None, "", 0) }
+}
+
+test "back is where the person was: the same screen, words and row, however far they went" {
+    for back in [true, false] {
+        let s = State {}
+        let _ = send(mut s, .Hotkey)
+        let _ = send(mut s, .Typed { text: "cl" })
+        answer(mut s, ["a", "b", "c"])
+        let _ = send(mut s, .Move { by: 2 })
+        let _ = send(mut s, .Go { screen: .Files, query: "cl" })
+        answer(mut s, ["x", "y"])
+        let _ = send(mut s, .Move { by: 1 })
+        let _ = send(mut s, .Go { screen: .Files, query: "y/" })
+        answer(mut s, ["y/1"])
+        assert s.trail.len() == 2
+        for (place, keys) in [((Option<Screen>.Some(.Files), "cl", 1u64), ["x", "y"].to_vec()), ((.Some(.Search), "cl", 2), ["a", "b", "c"].to_vec())] {
+            // What came along was not typed here, so it is no step of its own.
+            let _ = send(mut s, if back { .Back } else { .Escape })
+            answer(mut s, keys)
+            assert where_of(s) == place
+        }
+        // The first search is the end of the way. Only Escape goes on from there: first the words, and then the window.
+        assert send(mut s, .Back).is_empty() && where_of(s) == (.Some(.Search), "cl", 2)
+        let _ = send(mut s, .Escape)
+        assert where_of(s).1 == "" && send(mut s, .Escape) == [Effect.Hide] && s.trail.is_empty()
+    }
+}
+
+test "what was typed on the way is one step for Escape, and none for the way back" {
+    let s = shown(.Search, [row(.Command, "open.files")])
+    let _ = send(mut s, .Go { screen: .Files, query: "s" })
+    let _ = send(mut s, .Typed { text: "sa" })
+    let _ = send(mut s, .Escape)
+    assert where_of(s) == (.Some(.Files), "", 0)
+    let _ = send(mut s, .Escape)
+    assert where_of(s).0 == .Some(.Search) && where_of(s).1 == "s"
+    let _ = send(mut s, .Go { screen: .Files })
+    let _ = send(mut s, .Typed { text: "sa" })
+    let _ = send(mut s, .Back)
+    assert where_of(s).0 == .Some(.Search) && where_of(s).1 == "s"
+}
+
+test "the row that the person left from is picked when it comes, unless they have moved on" {
+    for moves in [false, true] {
+        let s = shown(.Search, [row(.File, "a"), row(.File, "b")])
+        let _ = send(mut s, .Move { by: 1 })
+        let _ = send(mut s, .Go { screen: .Files })
+        let _ = send(mut s, .Back)
+        answer(mut s, ["a", "c", "d"])
+        if moves { let _ = send(mut s, .Move { by: 1 }) }
+        answer(mut s, ["a", "c", "d", "b"])
+        assert where_of(s).2 == (if moves { 1 } else { 3 })
+    }
+}
+
+test "the window can open again where it was, with the way there" {
+    let s = shown(.Search, [row(.Command, "open.files")])
+    let _ = send(mut s, .Go { screen: .Files })
+    let _ = send(mut s, .Typed { text: "notes" })
+    answer(mut s, ["a", "b"])
+    let _ = send(mut s, .Move { by: 1 })
+    let trail = s.trail.clone()
+    trail.push(s.spot() ?? Spot { screen: .Search })
+    let _ = send(mut s, .Hotkey)
+    assert s.trail.is_empty()
+    assert send(mut s, .Resume { trail })[0] == Effect.Show
+    answer(mut s, ["a", "b"])
+    assert where_of(s) == (.Some(.Files), "notes", 1) && s.trail.len() == 1
+    let _ = send(mut s, .Back)
+    assert where_of(s).0 == .Some(.Search)
+    // Open already, it stays as it is, and with nowhere to go it does not open.
+    assert send(mut s, .Resume { trail: [Spot { screen: .Notes }] }).is_empty()
+    let _ = send(mut s, .Hotkey)
+    assert send(mut s, .Resume { trail: [] }).is_empty() && s.phase == Phase.Hidden
+}
+
 test "Escape always ends hidden, from every screen" {
-    for screen in [Screen.Search, Screen.Files, Screen.Clipboard, Screen.Processes, Screen.Uninstall, Screen.Menus, Screen.Emoji, Screen.Snippets, Screen.Notes] {
+    for screen in [Screen.Search, Screen.Files, Screen.Clipboard, Screen.Processes, Screen.Uninstall, Screen.Menus, Screen.Emoji, Screen.Snippets, Screen.Notes, Screen.Inbox] {
         let s = shown(screen, [row(.App, "one")])
         let _ = send(mut s, .Menu)
         for _ in 0..4u64 { let _ = send(mut s, .Escape) }
@@ -164,7 +247,7 @@ test "whatever takes something away asks first, on every kind that has it" {
     for k in KINDS {
         for v in verbs(k) {
             if k == .Command { continue }
-            assert asks_first(k, v, key_of(k, "x"), Ways {}, false) == (v is .Trash | .TrashTicked | .Delete | .ForceQuit | .ThrowAway)
+            assert asks_first(k, v, key_of(k, "x"), Ways {}, false) == (v is .Trash | .TrashTicked | .Delete | .ForceQuit | .ThrowAway | .Remove)
         }
     }
     assert verbs(.File).contains(.Trash) && verbs(.Clip).contains(.Delete) && verbs(.Leftover)[0] == .TrashTicked
@@ -210,7 +293,7 @@ test "only a question whose answer blast can take back can be left out" {
     let ways = Ways { unasked: all }
     let left: Vec<(Kind, Verb)> = []
     for k in KINDS { for v in verbs(k) { if k != .Command && asks_first(k, v, key_of(k, "x"), Ways {}, false) && !asks_first(k, v, key_of(k, "x"), ways, false) { left.push((k, v)) } } }
-    assert left == [(Kind.File, Verb.Trash), (.Leftover, .TrashTicked)]
+    assert left == [(Kind.File, Verb.Trash), (.Leftover, .TrashTicked), (.Item, .Remove)]
     for c in commands() { assert asks_first(.Command, .Run, key_of(.Command, c.id), ways, false) == c.asks }
     // Nor one that also has an app quit.
     for (k, v) in left { assert asks_first(k, v, key_of(k, "x"), ways, true) }
@@ -289,5 +372,16 @@ test "past the last row comes the first and the other way round, in the menu too
         let _ = send(mut one, .Move { by: 1 })
         let _ = send(mut one, .Move { by: -1 })
         assert place_of(one) == (0, .None)
+    }
+}
+
+test "setting a hotkey, an alias or hiding is done at once, costs nothing for good, and is no pick" {
+    for verb in [Verb.SetHotkey, .SetAlias, .Hide] {
+        for k in KINDS { assert !verbs(k).contains(verb) || loss(k, verb) == .Nothing }
+        let s = State {}
+        let _ = update(mut s, .Hotkey)
+        let turn = s.turn
+        let _ = update(mut s, .Landed { turn, rows: [Row { kind: .App, key: "app:one", title: "One" }] })
+        assert update(mut s, .Do { verb }) == [Effect.Do { verb, key: "app:one" }]
     }
 }

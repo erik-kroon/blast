@@ -1,0 +1,178 @@
+/// The first opening, and what blast says after an update that macOS lost track of.
+namespace blast
+
+priv fn fresh(past: Past) -> Blast {
+    let b = ready()
+    b.config.keys = [(0u32, "A"), (9, "V"), (40, "K"), (49, "Space")]
+    b.begin_with(past, "build-2")
+    b.jobs = []
+    b
+}
+
+/// The rows of blast's own at the top, as `title: detail | side`.
+priv fn first_there(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.page.sections { for l in s.lines { if l.row.key.starts_with("choice:$FIRST") { out.push("${l.row.title}: ${l.row.detail} | ${l.row.side}") } } }
+    out
+}
+
+priv fn kept_past(b: Blast) -> Vec<Past> {
+    let out: Vec<Past> = []
+    for j in b.jobs { if j is .Settings(.KeepPast(p)) { out.push(p.clone()) } }
+    out
+}
+
+test "the first opening has three rows, and any way out of it is the end of them" {
+    for how in [blast.mac.panel.Input.Key(.Escape), .Hotkey(1), .Left] {
+        let b = fresh(Past {})
+        let _ = b.hear(.Hotkey(1))
+        assert b.page.sections[0].title == "Welcome to blast" && first_there(b).len() == 3 && b.view().count.starts_with("Escape")
+        let _ = b.hear(how)
+        assert !b.is_open() && kept_past(b) == [Past { greeted: true }]
+        let _ = b.hear(.Hotkey(1))
+        assert first_there(b).is_empty() && b.view().count.is_empty()
+    }
+}
+
+test "whoever types goes on at once, and what they pick ends the greeting too" {
+    let b = fresh(Past {})
+    open_it(mut b)
+    type_text(mut b, "sketch")
+    assert first_there(b).is_empty() && b.picked() is .Some(l) && l.row.key == "app:com.test.Sketch"
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["open /Applications/Sketch.app"] && kept_past(b) == [Past { greeted: true }]
+}
+
+test "a first opening on another screen says nothing, and does not use the greeting up" {
+    let b = fresh(Past {})
+    let _ = b.hear(.Hotkey(2))
+    assert b.on(.Clipboard)
+    let _ = b.hear(.Hotkey(2))
+    assert !b.is_open() && kept_past(b).is_empty()
+    let _ = b.hear(.Hotkey(1))
+    assert first_there(b).len() == 3
+}
+
+test "nothing is turned on by itself, and each row says how it stands" {
+    let b = fresh(Past {})
+    let _ = b.hear(.Hotkey(1))
+    assert !b.jobs.any({ j => j is .Settings(.Login(_)) || j is .Do { .. } })
+    assert first_there(b) == ["Open blast from any app: Return picks other keys | ⌥Space", "Open blast at login:  | Off", "Move windows and paste for you: Needs Accessibility. The rest works without | Not allowed"]
+    b.pick("choice:${FIRST}login")
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert b.is_open() && b.jobs.any({ j => j is .Settings(.Login(true)) })
+    b.land_settings(.Facts(Facts { known: true, login: .On, accessibility: true }))
+    assert first_there(b)[1] == "Open blast at login:  | On" && first_there(b)[2].ends_with("| Allowed")
+}
+
+test "another app that has the keys is named, and others are picked right there" {
+    let b = fresh(Past {})
+    b.config.unbound = [("⌥Space", "Another app has it.")]
+    let _ = b.hear(.Hotkey(1))
+    assert first_there(b)[0] == "Pick the keys that open blast: Another app has ⌥ Space | Not set"
+    let _ = b.hear(.Key(.Return))
+    let v = b.view()
+    assert v.records && v.reading is .Some(r) && r.title == "Hotkey for blast" && v.more.contains("Spotlight")
+    b.jobs = []
+    let _ = b.hear(.Recorded(blast.mac.panel.Chord { code: 40, option: true }))
+    assert edits(mut b) == ["items/blast.show/hotkey=\"option+k\""] && b.view().count == "⌥ K opens blast now" && first_there(b).len() == 3
+}
+
+test "whoever goes to System Settings for a row finds the rest when they come back" {
+    let b = fresh(Past {})
+    let _ = b.hear(.Hotkey(1))
+    b.pick("choice:${FIRST}windows")
+    let _ = b.hear(.Key(.Return))
+    assert !b.is_open() && acts(b) == ["ask about Accessibility"] && kept_past(b).is_empty()
+    b.jobs = []
+    let _ = b.hear(.Hotkey(1))
+    // The rows ask how things are by now.
+    assert first_there(b).len() == 3 && b.jobs.any({ j => j is .Settings(.Facts) })
+    let _ = b.hear(.Key(.Escape))
+    assert kept_past(b) == [Past { greeted: true }]
+}
+
+test "after an update that macOS lost track of, one row says so in one opening of each build" {
+    let b = fresh(Past { greeted: true, trusted: "build-1" })
+    // Until the permissions were read, nothing is known.
+    let _ = b.hear(.Hotkey(1))
+    assert first_there(b).is_empty()
+    b.land_settings(.Facts(Facts { known: true }))
+    let _ = b.hear(.Hotkey(1))
+    b.jobs = []
+    let _ = b.hear(.Hotkey(1))
+    assert b.page.sections[0].title == "After the update" && first_there(b).len() == 1
+    let _ = b.hear(.Key(.Return))
+    assert !b.is_open() && b.jobs.any({ j => j is .Settings(.OpenPlace { what: "open", name: "Accessibility" }) })
+    assert kept_past(b) == [Past { greeted: true, trusted: "build-1", told: "build-2" }]
+    let _ = b.hear(.Hotkey(1))
+    assert first_there(b).is_empty()
+    // Settings says it for as long as it is so.
+    b.room.page = .Permissions
+    assert said_there(b).len() == 1 && said_there(b)[0].contains("−")
+    b.jobs = []
+    b.land_settings(.Facts(Facts { known: true, accessibility: true }))
+    assert said_there(b).is_empty() && kept_past(b) == [Past { greeted: true, trusted: "build-2", told: "build-2" }]
+}
+
+test "nobody is told that blast was forgotten who never allowed it, or took it back in the same build" {
+    for trusted in ["", "build-2"] {
+        let b = fresh(Past { greeted: true, trusted: trusted.clone() })
+        b.land_settings(.Facts(Facts { known: true }))
+        let _ = b.hear(.Hotkey(1))
+        assert first_there(b).is_empty() && !b.was_forgotten()
+    }
+    // Started in a terminal, the permission is the terminal's.
+    let b = fresh(Past { greeted: true })
+    b.first.build = ""
+    b.land_settings(.Facts(Facts { known: true, accessibility: true }))
+    assert kept_past(b).is_empty()
+}
+
+test "only someone in whose folders there is nothing is new, whatever an older blast has left there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-first")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (folder, root) = ("${t.path()}/own", "${t.path()}/config")
+        // Neither is there yet, and then both are and hold nothing.
+        assert !read_past(folder, root).greeted
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$folder/.DS_Store", "")?
+        assert !read_past(folder, root).greeted
+        // One of these alone is enough: somebody may never have picked a row or changed a setting.
+        for left in ["$folder/lock", "$folder/history.txt", "$folder/errors.txt", "$folder/files.index", "$root/settings.toml", "$root/settings.schema.json", "$root/links.json"] {
+            std.sys.write_text(left, "")?
+            assert read_past(folder, root) == Past { greeted: true }
+            std.sys.Fs.remove(left)?
+        }
+        assert !read_past(folder, root).greeted
+    }
+}
+
+test "what blast remembers comes back, and a file that something else wrote greets nobody" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-first")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder: str = t.path().clone()
+        // A first start that nobody has opened yet: the folder is not empty any more, and they are new all the same.
+        for p in [Past {}, Past { greeted: true, trusted: "a", told: "b" }] {
+            std.sys.write_text("$folder/lock", "")?
+            save_past(folder, p)
+            assert read_past(folder, "$folder/config") == p
+        }
+        std.sys.write_text("$folder/past.json", "{")?
+        assert read_past(folder, "$folder/config") == Past { greeted: true }
+    }
+}
+
+test "blast does not end before it has kept that somebody was greeted" {
+    let b = fresh(Past {})
+    let _ = b.hear(.Hotkey(1))
+    let _ = b.hear(.Key(.Escape))
+    b.jobs = []
+    assert b.saving == 1 && !b.can_rest()
+    b.land_settings(.Kept)
+    assert b.saving == 0 && b.can_rest()
+}

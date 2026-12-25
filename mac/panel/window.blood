@@ -28,6 +28,8 @@ pub enum Input {
     /// text box has not seen it: call `Panel.pass` to let it cut, copy, paste, select or undo.
     Chord(str)
     ChordAgain(str)
+    /// A key that was pressed while `View.records`, whatever it does otherwise.
+    Recorded(Chord)
     /// A part of the text is selected. It comes before a chord that is about that part then.
     Marked(bool)
     /// The keys now held that go before another, spelled as a chord with nothing after them: `⌘`, `⌘⇧`, or
@@ -86,6 +88,9 @@ pub struct Panel {
     /// Where a long text is, and how far the wheel has turned over it since the last whole line.
     priv paper_at: blast.mac.base.Rect
     priv turned: f64
+    /// The same for a longer text beside the list, and how many lines of it show.
+    priv pane_at: blast.mac.base.Rect
+    priv read_lines: u64 = 0
     priv pool: Pool
     priv setter: Setter
     priv kept: Pictures
@@ -103,6 +108,8 @@ pub struct Panel {
     priv grip: Option<Grip> = .None
     /// Seconds between two refreshes of the display.
     priv refresh: f64
+    /// The notice that shows while the window does not.
+    priv slip: Option<Slip> = .None
 }
 
 /// `NSWindowStyleMaskNonactivatingPanel`, with no title or border.
@@ -161,7 +168,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let rate: i64 = match screen { .Some(s) => Mac.screen_rate(s), .None => 60 }
     let p = Panel {
         app, window, sheet, layer, field, seek, seek_at: rect(0.0, 0.0, 0.0, 0.0), caret_was: Span { at: 0, len: 0 }, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
-        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
+        drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), pane_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
         pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
@@ -318,7 +325,9 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     let hinted = view.hint != p.view.hint
     // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
-    if view.picked != p.view.picked || view.query != p.view.query { p.scroll.follow = true }
+    if view.picked != p.view.picked || view.query != p.view.query { p.scroll = Scroll { follow: true, read: 0, ..p.scroll } }
+    // The preview of the picked row can come a moment later than the row.
+    if p.scroll.read > 0 && !same_beside(view, p.view) { p.scroll.read = 0 }
     p.view = move view
     p.fit()
     p.leave_menu()
@@ -337,8 +346,12 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     p.flush()
 }
 
-/// Selects all that the text box says, so that typing replaces it and an arrow keeps it.
-pub fn Panel.select_text(p: Panel) needs { Native } { if p.writer() is .Some(e) { Mac.select_all(e, .None) } }
+/// Selects all that the text box says, so that typing replaces it and an arrow keeps it. With a step back left, ← takes that.
+pub fn Panel.select_text(p: Panel) needs { Native } {
+    let .Some(e) = p.writer() else { return }
+    Mac.select_all(e, .None)
+    poke(p.box.offset(CAME_BACK_AT), if p.view.back { 1 } else { 0 })
+}
 
 /// Makes the text box say what the view says.
 priv fn Panel.put_query(p: Panel) needs { Native } {
@@ -351,7 +364,7 @@ priv fn Panel.put_query(p: Panel) needs { Native } {
 
 /// Puts the newest view on a free surface and hands it to the window server, together with whatever
 /// the text box has changed, so that both appear in one frame.
-priv fn Panel.flush(mut p: Panel) needs { Native } {
+fn Panel.flush(mut p: Panel) needs { Native } {
     let .Some(i) = free_surface(mut p.pool) else {
         p.drawn.waits += 1
         return
@@ -372,6 +385,9 @@ priv fn Panel.flush(mut p: Panel) needs { Native } {
     p.drawn.frames += 1
     p.scroll.top = page.top
     p.paper_at = page.paper
+    p.pane_at = page.pane
+    p.scroll.read = page.read_from
+    p.read_lines = page.read_lines
     describe(mut p.voice, page)
     p.spots = move page.spots
     if p.shown { say_pick(mut p.voice, p.view, p.window) }
@@ -460,7 +476,7 @@ priv fn front_id() -> str needs { Native } {
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
     p.let_go()
-    if !p.scroll.follow {
+    if !p.scroll.follow || p.scroll.read > 0 {
         // The next show starts at the top.
         p.scroll = Scroll {}
         p.stale = true
@@ -560,6 +576,10 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             if !p.shown { return }
             let mods = Mac.mods(event)
             p.again = Mac.repeats(event) != 0
+            if p.view.records {
+                if !p.again { out.push(.Recorded(Chord { code: Mac.key_code(event).to_u32(), command: mods & COMMAND != 0, shift: mods & SHIFT != 0, option: mods & OPTION != 0, control: mods & CONTROL != 0 })) }
+                return
+            }
             let name = chord_of_event(event)
             // The groups of a list are gone through with these two. Whatever else ⌥ does is the text's, and so are they in a form.
             if mods & COMMAND == 0 && !(name is "⌥↑" | "⌥↓" && (p.open is .None || p.seeks)) {
@@ -616,7 +636,14 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
                 if lines != 0 { out.push(.Scrolled(lines)) }
                 return
             }
-            p.scroll = Scroll { top: p.scroll.top - by, follow: false }
+            if within(p.pane_at, at.x, p.pool.tall - at.y) {
+                p.turned -= by / CODE_LEADING
+                let lines = p.turned.to_i64()
+                p.turned -= lines.to_f64()
+                if lines != 0 { p.read_by(lines) }
+                return
+            }
+            p.scroll = Scroll { top: p.scroll.top - by, follow: false, ..p.scroll }
             p.stale = true
         }
         APP_EVENT => if Mac.subtype(event) == WOKEN { out.push(.Woken) }
@@ -726,12 +753,14 @@ pub struct With { pub command: bool = false, pub shift: bool = false, pub option
 
 /// Something to pretend happened. `code` says where a key sits, and only matters for keys that are not Latin letters.
 /// `plain` is what it types with nothing held, where that is not `text`. `Held` is keys such as ⌘ going down or up by
-/// themselves. `Mouse` is an `NSEventType` at a point from the top left.
+/// themselves. `Mouse` is an `NSEventType` at a point from the top left. `Wheel` turns it there by so many points, down where
+/// `by` is more than 0.
 pub enum Replay {
     Hotkey(u32)
     Key { text: str, code: u16 = 0, with: With = With {}, plain: str = "", again: bool = false }
     Held(With)
     Mouse { kind: u64, x: f64, y: f64, clicks: i64 = 1 }
+    Wheel { by: i32, x: f64, y: f64 }
 }
 
 /// Where the caret is in the text box that has the keyboard, and how much is selected from there, in UTF-16 as macOS
@@ -768,6 +797,19 @@ pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
             Mac.post(p.app, e, 0)
             true
         }
+        .Wheel { by, x, y } => {
+            // 0 counts points.
+            let .Some(raw) = Mac.new_wheel(.None, 0, 1, -by, 0, 0) else { return false }
+            defer blast.mac.base.Cf.release(raw)
+            // It belongs to no window, so its place is one on the displays, which counts from the other end.
+            Mac.put_wheel(raw, point(0.0, 0.0))
+            let .Some(from) = Mac.event_of(Mac.c_event(), raw) else { return false }
+            let zero = Mac.pointer(from)
+            Mac.put_wheel(raw, point(x - zero.x, zero.y - (p.pool.tall - y)))
+            let .Some(e) = Mac.event_of(Mac.c_event(), raw) else { return false }
+            Mac.post(p.app, e, 0)
+            true
+        }
     }
 }
 
@@ -792,5 +834,5 @@ pub fn Panel.listed(p: Panel) -> bool needs { Native } {
 /// `kCGWindowListOptionIncludingWindow`, alone: only this window, on screen or not.
 priv const ONE_WINDOW: u32 = 8
 
-/// Whether the window has the keyboard. In a test it must not.
-pub fn Panel.has_keyboard(p: Panel) -> bool needs { Native } { Mac.is_key(p.window) != 0 }
+/// Whether the window has the keyboard, or the notice, which never may. In a test neither must.
+pub fn Panel.has_keyboard(p: Panel) -> bool needs { Native } { Mac.is_key(p.window) != 0 || p.slip is .Some(s) && Mac.is_key(s.window) != 0 }

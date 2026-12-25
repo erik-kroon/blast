@@ -33,6 +33,8 @@ pub enum ClipJob {
     Lend { key: str }
     /// All of its text, for what `plugin` offers for it.
     Whole { key: str, plugin: str, run: str, title: str }
+    /// Has the app in front copy what is selected, for the inbox. `copy` is the key that types a c.
+    Catch { copy: u16, link: str }
     /// What the settings say now. The watcher gets it too.
     Rules(ClipRules)
     /// Remove everything that isn't pinned.
@@ -250,8 +252,7 @@ pub fn Blast.step_back_clips(mut b: Blast) -> bool {
         b.show_kind(.None, "")
         return true
     }
-    b.back_to = .Some(f.key.clone())
-    b.apply(.Typed { text: f.query.clone() })
+    b.apply(.Typed { text: f.query.clone(), pick: f.key.clone() })
     true
 }
 
@@ -268,9 +269,9 @@ priv const EXPIRE_MS: i64 = 3_600_000
 
 /// Holds the store and does everything to it, until its lane closes. `boards` has the clipboard, and is empty when
 /// macOS keeps it out of reach.
-pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, boards: [blast.mac.clipboard.Board], folder: str, limits: blast.clips.Limits)
+pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, boards: [blast.mac.clipboard.Board], folder: str, limits: blast.clips.Limits, lent: std.sync.Shared<std.sync.Mutex<blast.mac.clipboard.Lent>>)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let .Some(store) = open_store(jobs, done, clips_folder(folder), limits) else { return }
+    let .Some(store) = open_store(jobs, done, clips_folder(folder), limits, boards, lent) else { return }
     let expired = now_ms()
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
@@ -305,6 +306,7 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
                 } else { hand_back(done, .Did { key, said: match used { .Ok(_) => .Ok("Copied"), .Err(why) => .Err(why) } }) }
             }
             .Whole { key, plugin, run, title } => hand_back(done, .Clips(.Whole { text: clip_text(store, key), plugin, run, title }))
+            .Catch { copy, link } => hand_back(done, .Inbox(.Caught { what: catch_copy(boards, copy, lent), link }))
             .Lend { key } => hand_back(done, .Clips(.Lent(lend(store, key, folder) ?? [])))
             .Formats { key } => hand_back(done, .Clips(.Formats { lines: formats_of(clip_text(store, key) ?? ""), key }))
             .SaveSnippet { key } => {
@@ -326,7 +328,7 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
 }
 
 /// The store, once it opens. While it can't, whoever asks hears why. Nothing when the lane closes first.
-priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, at: str, first: blast.clips.Limits) -> Option<blast.clips.Store> needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, at: str, first: blast.clips.Limits, boards: [blast.mac.clipboard.Board], lent: std.sync.Shared<std.sync.Mutex<blast.mac.clipboard.Lent>>) -> Option<blast.clips.Store> needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
     let limits = first
     loop {
         match move (try blast.clips.open(at, limits, now_ms())) {
@@ -340,6 +342,7 @@ priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, a
         loop {
             let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
             if job is .Rules(r) { limits = r.limits }
+            if job is .Catch { copy, link } { hand_back(done, .Inbox(.Caught { what: catch_copy(boards, copy, lent), link: link.clone() })) }
             if job is .Clear { hand_back(done, .Settings(.Wrote(.Err(NOT_CLEARED)))) }
             if job is .Open | .Find(_) { break }
         }
@@ -358,6 +361,22 @@ priv fn use_clip(mut s: blast.clips.Store, key: str, boards: [blast.mac.clipboar
     // It was used, so it goes to the top. When the disk won't have that, it still was copied.
     s.raise(id, now) ?? ()
 }
+
+/// Has the app in front copy what is selected. The clipboard is as it was afterwards, and the watcher keeps nothing of it.
+priv fn catch_copy(boards: [blast.mac.clipboard.Board], copy: u16, lent: std.sync.Shared<std.sync.Mutex<blast.mac.clipboard.Lent>>) -> Caught needs { Hands, blast.mac.base.Cf, std.sys.Clock } {
+    if boards.is_empty() { return .Refused(Trouble { text: "macOS doesn’t let blast use the clipboard." }) }
+    let got = lent.with_mutex { mut l => try boards[0].borrow_copy(copy, MOST_CAUGHT, mut l) }
+    match got {
+        .Ok(.Text(text)) => .Text(text.clone())
+        .Ok(.Nothing) => .Nothing
+        .Ok(.Withheld) => .TooLong
+        .Err(.NoAccess) => .Refused(CANT_SEE)
+        .Err(.Refused { why }) => .Refused(Trouble { text: sentence(why) })
+    }
+}
+
+/// As much as may be selected where the app says it itself.
+priv const MOST_CAUGHT: u64 = blast.mac.access.MOST_SELECTED * 3
 
 priv const NOT_CLEARED: Trouble = Trouble { text: "The history can’t be changed on the disk, so nothing was cleared." }
 priv const UNCHANGED: Trouble = Trouble { text: "The history can’t be changed on the disk, so that item stays as it was." }
@@ -591,7 +610,7 @@ priv fn save_snippet(text: str, folder: str) -> str needs { std.sys.Fs } fails {
 
 /// Gives each new copy to the keeper, until `told` closes. The slow part, saving a big one, is done here. A
 /// test says which app every copy is `from`, so that it learns nothing of the person's own.
-pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str)
+pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str, lent: std.sync.Shared<std.sync.Mutex<blast.mac.clipboard.Lent>>)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if boards.is_empty() { return }
     let (board, rules) = (boards[0], first.clone())
@@ -609,7 +628,8 @@ pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards:
         if told.is_closed() { return }
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
-        let seen = blast.mac.clipboard.next(mut w)
+        blast.mac.clipboard.wait()
+        let seen = lent.with_mutex { mut l => blast.mac.clipboard.look(mut w, l) }
         // It costs a question to macOS, so only at the start, after a copy, and while blast is kept out.
         if known is .None | .Some(.Asks | .Denied) || !(seen is .Same) {
             let now = board.access()

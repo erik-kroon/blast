@@ -1,0 +1,72 @@
+/// Shift twice, told from everything else that people do with Shift, and through the whole listener.
+namespace blast.mac.typing
+
+/// Whether these changes end in Shift twice: what is held, how much was pressed by then, and when, in milliseconds.
+priv fn heard_twice(all: [(u64, u64, u64)]) -> bool {
+    let (t, last) = (Twice {}, false)
+    for (flags, presses, ms) in all { last = t.step(flags, presses, 1_000 * MS + ms * MS) }
+    last
+}
+
+test "Shift down and up twice counts, and only within 400 ms" {
+    assert heard_twice([(SHIFT, 5, 0), (0, 5, 80), (SHIFT, 5, 200), (0, 5, 280)])
+    assert heard_twice([(SHIFT, 5, 0), (0, 5, 100), (SHIFT, 5, 300), (0, 5, 400)]) && !heard_twice([(SHIFT, 5, 0), (0, 5, 100), (SHIFT, 5, 300), (0, 5, 401)])
+    // Caps lock being on changes nothing.
+    assert heard_twice([(SHIFT | CAPS, 5, 0), (CAPS, 5, 80), (SHIFT | CAPS, 5, 200), (CAPS, 5, 280)])
+    // Slow at first, and then again quickly.
+    assert heard_twice([(SHIFT, 5, 0), (0, 5, 900), (SHIFT, 5, 1000), (0, 5, 1080), (SHIFT, 5, 1160), (0, 5, 1240)])
+}
+
+test "capitals, other modifiers and both Shift keys at once do not count" {
+    // “AB”, with Shift let go between them.
+    assert !heard_twice([(SHIFT, 5, 0), (0, 6, 80), (SHIFT, 6, 150), (0, 7, 230)])
+    // A key or a click between the two.
+    assert !heard_twice([(SHIFT, 5, 0), (0, 5, 80), (SHIFT, 6, 150), (0, 6, 230)])
+    assert !heard_twice([(SHIFT, 5, 0), (0, 5, 80), (SHIFT, 5, 150), (0, 6, 230)])
+    for other in [COMMAND, CONTROL, OPTION] {
+        assert !heard_twice([(SHIFT, 5, 0), (SHIFT | other, 5, 40), (0, 5, 80), (SHIFT, 5, 150), (0, 5, 230)])
+        assert !heard_twice([(SHIFT, 5, 0), (0, 5, 80), (other, 5, 120), (0, 5, 140), (SHIFT, 5, 180), (0, 5, 230)])
+        assert !heard_twice([(other, 5, 0), (0, 5, 80), (other, 5, 150), (0, 5, 230)])
+    }
+    assert !heard_twice([(SHIFT, 5, 0), (SHIFT, 5, 40), (SHIFT, 5, 80), (0, 5, 120)])
+    // Three times is once and a half, and four times is twice.
+    assert !heard_twice([(SHIFT, 5, 0), (0, 5, 50), (SHIFT, 5, 100), (0, 5, 150), (SHIFT, 5, 200), (0, 5, 250)])
+    assert heard_twice([(SHIFT, 5, 0), (0, 5, 40), (SHIFT, 5, 80), (0, 5, 120), (SHIFT, 5, 160), (0, 5, 200), (SHIFT, 5, 240), (0, 5, 280)])
+}
+
+/// A person who presses Shift twice, types a keyword and presses it twice again.
+priv fn shifting() -> FakeMac {
+    let m = mac("")
+    m.plan = [(500 * MS, Do.Shift), (600 * MS, .Shift)]
+    for x in typed(";sig", 100 * MS) { m.plan.push((x.0 + 500 * MS, x.1)) }
+    for at in [2_000u64, 2_100] { m.plan.push((at * MS, .Shift)) }
+    m
+}
+
+test "Shift twice is heard without looking at any key, and beside the keywords" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = run(shifting(), [], 0, true)
+        assert m.told == ["twice", "twice"] && m.apps[0].text == ";sig"
+        // No key was read, no app was asked anything, and macOS was only asked for the modifiers.
+        assert m.apps[0].read == 0 && m.apps[0].asked == 0 && m.hears == Hears { held: true }
+        let m = run(shifting(), [";sig"], 0, true)
+        assert m.told == ["twice", "typed ;sig", "replaced", "twice"] && m.hears == Hears { keys: true, held: true }
+        let m = run(shifting(), [";sig"], 0)
+        assert m.told == ["typed ;sig", "replaced"] && m.hears == Hears { keys: true }
+    }
+}
+
+test "nothing is heard of Shift in a password field, nor when a letter comes between" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let m = shifting()
+        m.apps[0].password = true
+        assert run(m, [], 0, true).told == []
+        let m = mac("")
+        m.plan = [(500 * MS, Do.Shift), (550 * MS, .Letter(chr("a"))), (600 * MS, .Shift)]
+        assert run(m, [], 0, true).told == []
+    }
+}

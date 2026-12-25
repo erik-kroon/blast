@@ -20,8 +20,6 @@ pub enum Job {
     Reply { to: i32, reply: Reply }
     /// Reads the clipboard for a command that may.
     ReadCopied
-    /// Adds a line to the person's notes.
-    AddNote(str)
     /// Tells the person's hooks what happened, by names.
     Hook(blast.extend.Happened)
     /// Build the calculator, with the rates that were downloaded last.
@@ -34,12 +32,15 @@ pub enum Job {
     Look { opening: u64 }
     /// Which window was in front.
     Front { opening: u64 }
+    /// How these switches of the Mac stand.
+    Switches { opening: u64, which: Vec<MacSwitch> }
     /// Find a window of `app`, to move it.
     WindowOf { app: blast.mac.apps.App, key: str }
     Tabs(blast.mac.browser.Job)
     Emoji(EmojiJob)
     Snippets(SnippetJob)
     Notes(NoteJob)
+    Inbox(InboxJob)
     Menus(MenuJob)
     /// For the finder: `serve_finder`.
     Files(FileJob)
@@ -125,6 +126,7 @@ pub enum Done {
     Drawn { path: str, picture: Option<blast.mac.base.Ref> }
     Seen { opening: u64, seen: blast.mac.access.Seen, offers: Vec<Line> }
     Front { opening: u64, window: Option<blast.windows.WindowId> }
+    Switches { opening: u64, all: Vec<(MacSwitch, bool)> }
     WindowOf { key: str, app: str, window: Result<blast.windows.WindowId, Trouble> }
     /// Another blast that works is where this one was started from.
     Replaced
@@ -132,6 +134,7 @@ pub enum Done {
     Emoji(EmojiDone)
     Snippets(SnippetDone)
     Notes(NoteDone)
+    Inbox(InboxDone)
     Menus(MenuDone)
     /// What there is to say of it, or why it did not happen.
     Did { key: str, said: Result<str, Trouble> }
@@ -199,13 +202,15 @@ pub fn Job.lane(j: Job) -> Lane {
     match j {
         .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) => .Files
         // One worker for both, as its desk keeps what the notes say. It never reads for longer than some 20 ms at a time.
-        .Notes(_) | .AddNote(_) => .Files
+        .Notes(_) => .Files
         // They share a list on the disk.
         .Paused | .Do { act: .Pause { .. }, .. } => .Files
         .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
         // The keychain and macOS's own questions can wait for the person.
         .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
         .Settings(_) | .Hook(_) => .Files
+        // It waits for the app in front.
+        .Inbox(what) => if what is .Look { .Hands } else { .Files }
         .ReadCopied => .Hands
         // Whoever asked may read slowly, and nothing else waits in this lane for long.
         .Reply { .. } => .Net
@@ -216,7 +221,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Space | .WhoHas { .. } | .Remove(_) | .Extra(_) | .Define(_) => .Hands
+        .Switches { .. } | .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Space | .WhoHas { .. } | .Remove(_) | .Extra(_) | .Define(_) => .Hands
         .Fetch => .Net
         .Peek(_) | .Rest => .Peek
     }
@@ -265,7 +270,6 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Save(text) => .Saved(save(desk.folder, text))
         .Reply { to, reply } => { answer_on(to, reply); .Answered }
         .ReadCopied => .CopiedRead(try copied(blast.mac.clipboard.Board.general()))
-        .AddNote(line) => .Did { key: "note", said: try add_note(mut desk, line) }
         // `serve_hook` does these.
         .Hook(_) => .Touched
         .Settings(what) => .Settings(work_settings(move what, desk, displays))
@@ -296,6 +300,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             let window: Option<blast.windows.WindowId> = match (try blast.mac.access.front_window()) { .Ok(w) => .Some(w.id), .Err(_) => .None }
             .Front { opening, window }
         }
+        .Switches { opening, which } => .Switches { opening, all: read_switches(which) }
         .WindowOf { app, key } => .WindowOf { key, app: app.name.clone(), window: try window_of(app) }
         .Openers(path) => .Files(.Openers { lines: openers_of(path), path })
         .LastOpened { opening, folders } => .Files(.Opened { opening, files: last_opened(folders) })
@@ -329,6 +334,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             let _ = blast.files.never_download(.Thread)
             .Notes(work_notes(what, mut desk))
         }
+        .Inbox(what) => .Inbox(work_inbox(what, desk))
         .Menus(what) => .Menus(work_menus(move what))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
@@ -434,13 +440,6 @@ priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { bla
     let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why) }
     for w in all.windows { if app.id == .Some(w.app.clone()) && !w.minimized { return w.id } }
     fail Trouble { text: "${app.name} has no window open here." }
-}
-
-priv fn add_note(mut desk: Desk, line: str) -> str needs { std.sys.Fs } fails { Trouble } {
-    let folder = desk.notes_folder()
-    desk.notes.look(folder)
-    try { desk.notes.append(blast.texts.INBOX, line)? } catch { std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." } }
-    "Added to ${blast.texts.INBOX}"
 }
 
 /// `why` as a whole sentence.
