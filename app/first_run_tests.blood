@@ -130,22 +130,39 @@ test "nobody is told that blast was forgotten who never allowed it, or took it b
     assert kept_past(b).is_empty()
 }
 
-test "only an empty folder is a first time, and what is kept comes back" {
+test "only someone in whose folders there is nothing is new, whatever an older blast has left there" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("blast-first")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let (folder, root) = (t.path().clone(), "${t.path()}/config")
-        std.sys.Fs.make_dir_all(root)?
+        let (folder, root) = ("${t.path()}/own", "${t.path()}/config")
+        // Neither is there yet, and then both are and hold nothing.
         assert !read_past(folder, root).greeted
-        let p = Past { greeted: true, trusted: "a", told: "b" }
-        save_past(folder, p)
-        assert read_past(folder, root) == p
-        // Something else wrote there.
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$folder/.DS_Store", "")?
+        assert !read_past(folder, root).greeted
+        // One of these alone is enough: somebody may never have picked a row or changed a setting.
+        for left in ["$folder/lock", "$folder/history.txt", "$folder/errors.txt", "$folder/files.index", "$root/settings.toml", "$root/settings.schema.json", "$root/links.json"] {
+            std.sys.write_text(left, "")?
+            assert read_past(folder, root) == Past { greeted: true }
+            std.sys.Fs.remove(left)?
+        }
+        assert !read_past(folder, root).greeted
+    }
+}
+
+test "what blast remembers comes back, and a file that something else wrote greets nobody" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-first")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder: str = t.path().clone()
+        // A first start that nobody has opened yet: the folder is not empty any more, and they are new all the same.
+        for p in [Past {}, Past { greeted: true, trusted: "a", told: "b" }] {
+            std.sys.write_text("$folder/lock", "")?
+            save_past(folder, p)
+            assert read_past(folder, "$folder/config") == p
+        }
         std.sys.write_text("$folder/past.json", "{")?
-        assert read_past(folder, root) == Past { greeted: true }
-        std.sys.Fs.remove("$folder/past.json")?
-        // Someone from a version before this one.
-        std.sys.write_text("$root/settings.toml", "")?
-        assert read_past(folder, root).greeted
+        assert read_past(folder, "$folder/config") == Past { greeted: true }
     }
 }
