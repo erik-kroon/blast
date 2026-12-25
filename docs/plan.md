@@ -400,7 +400,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] A theme without a color for chosen options gets a quiet one, and not its full accent
 - [x] Perf: a new color shows in 2 to 6 ms of the window's main thread
 - [ ] Live, by Erik: macOS's own color panel, with its picker for any color on the screen, and Remove with the real Trash
-- [ ] A name such as "Night Sky" becomes `night-sky` by itself. For now it is refused with the reason
+- [x] A name such as "Night Sky" becomes `night-sky` by itself, and the page says so
 
 ### U26 Your own way
 
