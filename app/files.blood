@@ -63,6 +63,8 @@ pub enum FileDone {
     Found { turn: u64, lines: Vec<Line>, more: bool }
     /// There is no index yet, and one is being made.
     Listing
+    /// One is being made in place of the one that answers meanwhile.
+    Making
     /// The index is open. `how` is there when it was only just made.
     Ready { count: u64, how: Option<ListedFiles> }
     Failed(str)
@@ -98,7 +100,14 @@ pub struct Files {
     priv closed: ListedFiles = ListedFiles {}
     /// What went to the Trash and may still be in the index.
     priv gone: Set<str>
+    /// A new index is being made, and the one there is answers meanwhile.
+    priv anew: bool = false
 }
+
+/// How many files and folders the open index has.
+pub fn Files.count(f: Files) -> Option<u64> { if f.state is .Ready { count } { .Some(count) } else { .None } }
+
+pub fn Files.is_making(f: Files) -> bool { f.anew || f.state is .Listing }
 
 pub fn Files.new() -> Files { Files { gone: [] } }
 
@@ -243,10 +252,15 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
         }
         .Listing => {
             b.files.state = .Listing
+            b.show_settings()
             b.answered()
         }
+        .Making => { b.files.anew = true; b.show_settings() }
         .Ready { count, how } => {
             b.files.state = .Ready { count }
+            b.files.anew = false
+            // It is another size now, too.
+            if b.room.open { b.jobs.push(.Settings(.Facts)) }
             if how is .Some(h) { b.files.closed = h.clone(); b.files.gone = [] }
             if !b.on(.Files) { return }
             let turn = b.state.turn
@@ -259,6 +273,7 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
         }
         .Failed(why) => {
             b.files.state = .Failed(why)
+            b.show_settings()
             b.answered()
         }
         .Changed => if b.on(.Files) && b.awaits is .None { b.ask_files_again() }
@@ -372,7 +387,8 @@ priv fn first_index(jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<Fol
 
 priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, follower: std.sync.Sink<FollowJob>, done: std.sync.Sink<Done>, mut scope: blast.files.Scope, path: str, home: str)
     needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let making = false
+    // A new index is being made, and the person asked for it.
+    let (making, wanted) = (false, false)
     let _ = follower.try_send(.Follow(ix.mark()))
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
@@ -391,16 +407,32 @@ priv fn find_in(mut ix: blast.files.Index, jobs: std.sync.Channel<FileJob>, foll
                 if new == scope { continue }
                 scope = move new
                 making = true
+                hand_back(done, .Files(.Making))
                 let _ = follower.try_send(.Build(scope.clone()))
             }
-            .Rebuild => { making = true; let _ = follower.try_send(.Build(scope.clone())) }
+            .Rebuild => {
+                making = true
+                wanted = true
+                hand_back(done, .Files(.Making))
+                let _ = follower.try_send(.Build(scope.clone()))
+            }
             .Built(what) => {
                 making = false
-                // Without a new list the old one still answers.
-                let .Ok(how) = move what else { continue }
-                if (try ix.reopen(path, scope)) is .Ok(_) {
-                    let _ = follower.try_send(.Follow(ix.mark()))
-                    hand_back(done, .Files(.Ready { count: ix.len(), how: .Some(how) }))
+                match move what {
+                    .Ok(how) => if (try ix.reopen(path, scope)) is .Ok(_) {
+                        wanted = false
+                        let _ = follower.try_send(.Follow(ix.mark()))
+                        hand_back(done, .Files(.Ready { count: ix.len(), how: .Some(how) }))
+                    }
+                    // Without a new list the old one still answers.
+                    .Err(why) => {
+                        hand_back(done, .Files(.Ready { count: ix.len(), how: .None }))
+                        if !wanted { continue }
+                        wanted = false
+                        hand_back(done, .Settings(.Wrote(.Err(Trouble { text: why }))))
+                        // Making it had stopped the follower.
+                        let _ = follower.try_send(.Follow(ix.mark()))
+                    }
                 }
             }
         }
