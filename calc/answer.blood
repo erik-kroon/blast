@@ -1,0 +1,92 @@
+/// From a query to its answer. Its readings are ranked by phrase words matched, then by phrases
+/// used, fewest first. What is still a tie goes to the first found.
+namespace blast.calc
+
+/// Why a query gets no answer.
+@derive(Eq, Show)
+pub enum Silence {
+    Empty
+    /// It doesn't read as an expression.
+    Unreadable(str)
+    /// A number, a name, a date or `5 m` alone.
+    NothingToDo
+    /// Every reading failed; the first one's error.
+    Failed(str)
+    /// The answer is a function or a bare zone (`new york` alone), which have nothing to show.
+    NotShowable(Kind)
+}
+
+/// In words: `divide by zero`.
+pub fn Silence.text(s: Silence) -> str {
+    match s {
+        .Empty => "empty"
+        .Unreadable(why) => "doesn't read as an expression: ${why}"
+        .NothingToDo => "nothing to do (a lone number, name or quantity)"
+        .Failed(why) => why.clone()
+        .NotShowable(kind) => "a ${kind.name()} has nothing to show"
+    }
+}
+
+/// `query` as tokens of `g`.
+fn Grammar.read_query(g: Grammar, query: str) -> Tree fails { Wrong } {
+    let tree = Tree { flag: QUERY }
+    let toks = tokenize(query, mut tree)?
+    for i in 0..toks.len() {
+        let word = g.index.lookup_str(toks[i].low) ?? NOTHING
+        toks[i].word = word
+        toks[i].sym = if toks[i].low == toks[i].text { word } else { g.index.lookup_str(toks[i].text) ?? NOTHING }
+        if toks[i].sym != NOTHING { continue }
+        // A word the grammar never uses is known by where the query first has it.
+        let first = i
+        for j in 0..i { if toks[j].text == toks[i].text { first = j; break } }
+        toks[i].sym = first.to_u32() | QUERY
+    }
+    tree.tokens = toks
+    tree
+}
+
+/// Whether an answer is out of the question: some word means nothing, no phrase uses it, and
+/// nothing in the query could give it a meaning or leave it unread. Most of what is typed is the
+/// name of an app, and this settles it before any reading is tried.
+fn Grammar.hopeless(g: Grammar, tree: Tree, phrases: [u32]) -> bool {
+    for t in tree.tokens { if t.mark is .Arrow | .Let | .If | .And | .Or { return false } }
+    for t in tree.tokens {
+        if !t.is_name() || month_named(t.low) > 0 || t.low == "am" || t.low == "pm" { continue }
+        if g.meaning_of(t) != NOTHING { continue }
+        let used = false
+        for id in phrases { if g.phrases[id].parts.contains(.Word(t.word)) { used = true } }
+        if !used { return true }
+    }
+    false
+}
+
+priv fn Grammar.meaning_of(g: Grammar, t: Token) -> u32 { if t.sym & QUERY == 0 { g.meaning(t.sym) } else { g.meaning_low(t.word) } }
+
+/// Evaluates the readings, best first, up to the first that works.
+fn Calculator.evaluate(c: Calculator, now: Instant, mut tree: Tree, move phrases: Vec<u32>) -> Answer fails { Silence } {
+    let rs = readings(mut tree, 0, c.grammar.phrases.view_of(), move phrases)
+    if rs.is_empty() { fail Silence.Unreadable("no way to read it") }
+    let w = World { g: c.grammar, zones: c.zones, now, query: tree }
+    let run = Run {}
+    let failed: Option<str> = .None
+    for r in rs {
+        run.priced = false
+        run.frames.clear()
+        match (try w.eval(mut run, r, 0, 0)) {
+            .Ok(v) => {
+                if !tree.does_something(r) { fail Silence.NothingToDo }
+                if v is .Function(_) | .Zone(_) { fail Silence.NotShowable(v.kind()) }
+                let a = Answer { text: w.show(run, v, .Some(r), true), copy: w.show(run, v, .Some(r), false) }
+                if run.priced {
+                    if c.rates is .Some(rates) {
+                        a.note = rates.note(now)
+                        a.rates_of = .Some(std.time.format_date(rates.date))
+                    }
+                }
+                return a
+            }
+            .Err(e) => { if failed is .None { failed = .Some(World.said(c.grammar, tree, e)) } }
+        }
+    }
+    fail Silence.Failed(failed ?? "")
+}

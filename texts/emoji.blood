@@ -1,0 +1,273 @@
+/// Emoji and symbols: found by name and by the words people use for them, in the skin tone someone
+/// picked, with the ones they used last first.
+namespace blast.texts
+
+/// How many recently used ones are kept: two lines of a grid.
+priv const MOST_RECENT: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Default, Light, MediumLight, Medium, MediumDark, Dark }
+
+pub const TONES: [Tone; 6] = [.Default, .Light, .MediumLight, .Medium, .MediumDark, .Dark]
+
+/// As a settings file has it.
+pub fn Tone.name(t: Tone) -> str {
+    match t {
+        .Default => "default"
+        .Light => "light"
+        .MediumLight => "medium-light"
+        .Medium => "medium"
+        .MediumDark => "medium-dark"
+        .Dark => "dark"
+    }
+}
+
+/// The character that follows a person or a hand to color it.
+priv fn Tone.modifier(t: Tone) -> str {
+    match t {
+        .Default => ""
+        .Light => "🏻"
+        .MediumLight => "🏼"
+        .Medium => "🏽"
+        .MediumDark => "🏾"
+        .Dark => "🏿"
+    }
+}
+
+/// A part of `EMOJI`, or of `Emojis.words`.
+@derive(Copy)
+struct Part { from: u32, to: u32 }
+
+@derive(Copy)
+struct Symbol {
+    glyph: Part
+    name: Part
+    group: Part
+    /// Its name, and then its other words, as `folded` writes them.
+    low_name: Part
+    low_words: Part
+    /// The letters in both, to pass over most symbols at a glance.
+    mask: u64
+    toned: bool
+}
+
+pub struct Emojis {
+    pub tone: Tone
+    priv all: Vec<Symbol>
+    priv words: Vec<u8>
+    /// Places in `all`, last used first.
+    priv recent: Vec<u32>
+    priv file: str
+}
+
+/// Every emoji and symbol. `file` keeps the recently used ones, one to a line, and is made on the
+/// first use.
+pub fn Emojis.open(file: str, tone: Tone) -> Emojis needs { std.sys.Fs } {
+    let e = Emojis { tone, all: Vec.with_capacity(2400), words: Vec.with_capacity(EMOJI.len()), recent: [], file: file.clone() }
+    e.read_table()
+    let saved = std.sys.Fs.read_text(file) ?? ""
+    for line in saved.lines() { if e.find(line.trim()) is .Some(at) { if !e.recent.contains(at) && e.recent.len() < MOST_RECENT { e.recent.push(at) } } }
+    e
+}
+
+priv fn Emojis.read_table(mut e: Emojis) {
+    let table: [u8] = EMOJI
+    let group = Part { from: 0, to: 0 }
+    let at: u64 = 0
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), '\n')
+        if table[at] == '\t' {
+            group = Part { from: at.to_u32() + 1, to: end.to_u32() }
+        } else {
+            let name = std.bytes.find_byte(table, at, end, '\t') + 1
+            let words = std.bytes.find_byte(table, name, end, '\t') + 1
+            let stop = std.bytes.find_byte(table, words, end, '\t')
+            let low_name = e.fold_in(name, words - 1)
+            let low_words = e.fold_in(words, stop)
+            e.all.push(Symbol {
+                glyph: Part { from: at.to_u32(), to: name.to_u32() - 1 }, name: Part { from: name.to_u32(), to: words.to_u32() - 1 }, group, low_name, low_words
+                mask: blast.find.mask_of(e.words.view_of()[low_name.from..low_words.to]), toned: stop < end
+            })
+        }
+        at = end + 1
+    }
+}
+
+priv fn Emojis.fold_in(mut e: Emojis, from: u64, to: u64) -> Part {
+    let start = e.words.len().to_u32()
+    fold_into(mut e.words, EMOJI[from..to])
+    Part { from: start, to: e.words.len().to_u32() }
+}
+
+priv const ACCENTS: [(str, u8); 8] = [("àáâãäåāǎă", 'a'), ("èéêëēě", 'e'), ("ìíîïīǐ", 'i'), ("òóôõöøōǒ", 'o'), ("ùúûüūǔ", 'u'), ("ñ", 'n'), ("çč", 'c'), ("ýÿ", 'y')]
+
+/// Adds `text` as it is compared: lowercase, no accents or quotes, and `_` as a space, so that
+/// `Piñata` is found by `pinata` and `twelve o’clock` by `oclock`.
+priv fn fold_into(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar < 128 {
+            if scalar != '\'' && scalar != '"' { out.push(if scalar == '_' { ' ' } else { blast.find.fold(scalar.to_u8()) }) }
+            continue
+        }
+        if scalar == 0x2018 || scalar == 0x2019 || scalar == 0x201C || scalar == 0x201D { continue }
+        let one = ""
+        one.push_scalar(scalar)
+        one = std.text.lower(one)
+        let plain: u8 = 0
+        for a in ACCENTS { if a.0.contains(one) { plain = a.1 } }
+        if plain > 0 { out.push(plain) } else { for i in 0..one.len() { out.push(one.byte(i)) } }
+    }
+}
+
+/// How well a word of the query stands in a text: not at all, at the start of a word, or as one.
+@derive(Copy, Eq, Ord)
+enum Fit { No, Start, Whole }
+
+/// The symbols that answer `query`, best first, and the recently used before others that are as
+/// good. Everything for an empty query, the recently used first.
+pub fn Emojis.search(e: Emojis, query: str) -> Vec<blast.core.Hit> {
+    let typed: Vec<u8> = []
+    // `:tada:` is how chat apps write one.
+    fold_into(mut typed, query.trim_matches(":"))
+    let text = std.text.from_utf8_lossy(typed).trim()
+    if text.is_empty() { return e.everything() }
+    let q = blast.find.Query.new(text)
+    let words = std.text.split_whitespace(text)
+    let mask: u64 = 0
+    for w in words { mask |= blast.find.mask_of(w) }
+    // The place in the order packed in a number: how good, how recent, how short a name, how early.
+    let found: Vec<u64> = []
+    for i in 0..e.all.len() {
+        let s = e.all[i]
+        if s.mask & mask != mask { continue }
+        let rank = e.rank(s, text, words)
+        if rank > 0 { found.push(e.order(i, rank)) }
+    }
+    if found.is_empty() {
+        if e.find(query.trim()) is .Some(at) { found.push(e.order(at.to_u64(), 16)) }
+    }
+    if found.is_empty() { return e.loosely(q) }
+    found.sort_by { a, b => b.cmp(a) }
+    // On `find`'s own scale, where the query itself would be a perfect match.
+    let perfect = blast.find.score(text, q)
+    [blast.core.Hit { kind: .Emoji, at: 0xFFFF - (f & 0xFFFF).to_u32(), score: std.num.max((perfect.to_u64() * (f >> 48) / 16).to_u32(), 1) } for f in found]
+}
+
+/// How good a match is, in sixteenths of a perfect one, or 0.
+priv fn Emojis.rank(e: Emojis, s: Symbol, text: str, words: Vec<str>) -> u64 {
+    let all = e.words.view_of()
+    let name = all[s.low_name.from..s.low_name.to]
+    if name.eq(text) { return 16 }
+    let (named, anywhere): (Fit, Fit) = (.Whole, .Whole)
+    for w in words {
+        let in_name = fit(name, w)
+        named = std.num.min(named, in_name)
+        anywhere = std.num.min(anywhere, if in_name == .Whole { in_name } else { std.num.max(in_name, fit(all[s.low_words.from..s.low_words.to], w)) })
+        if anywhere == .No { return 0 }
+    }
+    if named == .Whole { return 14 }
+    if anywhere == .Whole { return if named == .Start { 13 } else { 12 } }
+    if named == .Start { 10 } else { 8 }
+}
+
+priv fn fit(text: [u8], word: [u8]) -> Fit {
+    let best = Fit.No
+    let at: u64 = 0
+    while at + word.len() <= text.len() {
+        at = std.bytes.find_byte(text, at, text.len(), word[0])
+        if at + word.len() > text.len() { break }
+        if (at == 0 || splits(text[at - 1])) && text[at..at + word.len()].eq(word) {
+            if at + word.len() == text.len() || splits(text[at + word.len()]) { return .Whole }
+            best = .Start
+        }
+        at += 1
+    }
+    best
+}
+
+/// Whether a word can start after this character.
+priv fn splits(b: u8) -> bool { b == ' ' || b == '-' || b == ':' || b == '(' || b == '.' || b == ',' }
+
+priv fn Emojis.order(e: Emojis, at: u64, rank: u64) -> u64 {
+    let recency: u64 = 0
+    for k in 0..e.recent.len() { if e.recent[k].to_u64() == at { recency = MOST_RECENT - k } }
+    let long = std.num.min((e.all[at].low_name.to - e.all[at].low_name.from).to_u64(), 255)
+    rank << 48 | recency << 32 | (255 - long) << 16 | (0xFFFF - at)
+}
+
+priv fn Emojis.everything(e: Emojis) -> Vec<blast.core.Hit> {
+    let out: Vec<blast.core.Hit> = Vec.with_capacity(e.all.len())
+    for at in e.recent { out.push(blast.core.Hit { kind: .Emoji, at, score: 1 }) }
+    for i in 0..e.all.len() { if !e.recent.contains(i.to_u32()) { out.push(blast.core.Hit { kind: .Emoji, at: i.to_u32(), score: 1 }) } }
+    out
+}
+
+/// Names with the query's letters in order, for when no word matches: `hrt` finds hearts.
+priv fn Emojis.loosely(e: Emojis, q: blast.find.Query) -> Vec<blast.core.Hit> {
+    let out: Vec<blast.core.Hit> = []
+    let all = e.words.view_of()
+    for i in 0..e.all.len() {
+        let s = e.all[i]
+        if s.mask & q.mask != q.mask { continue }
+        let score = blast.find.score(all[s.low_name.from..s.low_name.to], q)
+        if score > 0 { out.push(blast.core.Hit { kind: .Emoji, at: i.to_u32(), score }) }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out
+}
+
+priv fn cut(p: Part) -> str { EMOJI[p.from.to_u64()..p.to.to_u64()].clone() }
+
+pub fn Emojis.len(e: Emojis) -> u64 { e.all.len() }
+
+/// What to paste: the emoji, in the chosen skin tone if it takes one.
+pub fn Emojis.glyph(e: Emojis, at: u32) -> str {
+    let s = e.all[at]
+    if s.toned { with_tone(cut(s.glyph), e.tone) } else { cut(s.glyph) }
+}
+
+/// `red heart`.
+pub fn Emojis.name(e: Emojis, at: u32) -> str { cut(e.all[at].name) }
+
+/// `Smileys & Emotion`, the heading it goes under.
+pub fn Emojis.group(e: Emojis, at: u32) -> str { cut(e.all[at].group) }
+
+/// The emoji a row's key names, after its `emoji:`. Keys have no skin tone.
+pub fn Emojis.find(e: Emojis, id: str) -> Option<u32> {
+    if id.is_empty() { return .None }
+    for i in 0..e.all.len() { if cut(e.all[i].glyph) == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Emojis.row(e: Emojis, at: u32) -> blast.core.Row {
+    let name = e.name(at)
+    blast.core.Row { kind: .Emoji, key: blast.core.key_of(.Emoji, cut(e.all[at].glyph)), title: "${std.text.upper(name[..name.floor_char_boundary(1)])}${name[name.floor_char_boundary(1)..]}", detail: e.group(at), side: e.glyph(at) }
+}
+
+/// The emoji in a skin tone: every person in it takes the tone, and a first character that asked to
+/// be drawn as a picture (`✌️`) no longer has to.
+fn with_tone(glyph: str, tone: Tone) -> str {
+    if tone == .Default { return glyph.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in glyph.chars() {
+        let scalar: u32 = c
+        let person = scalar == 0x1F468 || scalar == 0x1F469 || scalar == 0x1F9D1
+        if !(n == 1 && scalar == 0xFE0F) { out.push_scalar(scalar) }
+        if n == 0 || person { out.push(tone.modifier()) }
+        n += 1
+    }
+    out
+}
+
+/// Puts the emoji first among the recently used, and saves them.
+pub fn Emojis.used(mut e: Emojis, at: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recent: Vec<u32> = [at]
+    for r in e.recent { if r != at && recent.len() < MOST_RECENT { recent.push(r) } }
+    e.recent = recent
+    let lines = ""
+    for r in e.recent { lines.push("${cut(e.all[r].glyph)}\n") }
+    std.sys.Fs.make_dir_all(folder_of(e.file))?
+    std.sys.Fs.write_atomic(e.file, lines)?
+}

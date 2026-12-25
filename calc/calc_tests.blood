@@ -1,0 +1,129 @@
+/// The calculator as the rest of blast uses it: what blast answers beyond Blood Type, the rates and
+/// their age, and the grammar's own tables.
+namespace blast.calc
+
+priv fn row(c: Calculator, query: str) -> str { if c.answer(NOW, query) is .Some(a) { a.text.clone() } else { "" } }
+
+test "the queries blast promises" {
+    provide { std.sys.Host } {
+        let c = everything()?
+        assert row(c, "15% of 340") == "51"
+        assert row(c, "120 usd to eur") == "103.20 eur"
+        assert row(c, "3 days from now") == "Fri 25 Dec 2026"
+        assert row(c, "5pm london in stockholm") == "Tue 22 Dec 2026, 18:00"
+        assert row(c, "10 km in miles") == "6.213712 miles"
+        assert row(c, "safari") == ""
+        assert row(c, "c") == ""
+    }
+}
+
+test "amounts as they are written elsewhere" {
+    let c = Calculator.new(Zones.utc())
+    assert row(c, "1,234.56 * 2") == "2,469.12"
+    assert row(c, "1,000 + 2,000") == "3,000"
+    assert row(c, "1,234,567 * 1") == "1,234,567"
+    // Inside brackets a comma still separates values.
+    assert row(c, "max_of(1,200)") == "200"
+    assert row(c, "[1,200] + [3]") == "[1, 200, 3]"
+    assert row(c, "5 − 3") == "2"
+    assert row(c, "5 x 3") == "15"
+    assert row(c, "map([1, 2], x => 2 * x)") == "[2, 4]"
+    assert row(c, "23 c to f") == "73.4 °F"
+    assert row(c, "72 F in C") == "22.222222 °C"
+}
+
+test "leap days" {
+    let c = Calculator.new(Zones.utc())
+    assert row(c, "feb 28 2028 + 1 day") == "Tue 29 Feb 2028"
+    assert row(c, "feb 28 2027 + 1 day") == "Mon 1 Mar 2027"
+    assert row(c, "feb 29 2028 + 1 year") == "Wed 28 Feb 2029"
+    assert row(c, "feb 28 2100 + 1 day") == "Mon 1 Mar 2100"
+    assert row(c, "feb 28 2000 + 1 day") == "Tue 29 Feb 2000"
+    assert row(c, "2028-01-01 to 2029-01-01") == "366 days"
+    assert c.answer(NOW, "date(2027, 2, 29)") is .None
+}
+
+test "decimals are exact" {
+    let c = Calculator.new(Zones.utc())
+    assert row(c, "0.1 + 0.2 == 0.3") == "true"
+    assert row(c, "1 / 3 * 3 == 1") == "true"
+    assert row(c, "0.1 * 3 - 0.3") == "0"
+    assert row(c, "1e300 * 1e300") == "1e600"
+}
+
+test "queries that would run away, overflow or divide by nothing get no answer" {
+    provide { std.sys.Host } {
+        let c = everything()?
+        for q in ["10 ^ 10 ^ 10", "2 ^ 99999999", "1e20 unix", "today + 1000000 years", "now + 1e30 s", "25:00 + 1 h", "5 m to 0 m", "99999 factorial", "reduce(range(1, 90000), (a, b) => a * b, 1)", "map(range(1, 5000), x => 9 ^ 4096)", "is 9 ^ 4096 prime", "cbrt(7 ^ 4000)"] {
+            assert c.answer(NOW, q) is .None
+        }
+        assert row(c, "1000 factorial") == "4.02387e2567"
+        let long = "1"
+        for _ in 0..2000 { long.push(" + 1") }
+        assert c.answer(NOW, long) is .None
+        assert c.answer(NOW, "((((((((((((((((((((((((((((((") is .None
+    }
+}
+
+test "every table entry is read, and every unit and phrase works" {
+    provide { std.sys.Host } {
+        let zones = Zones.new(zone_files(), "UTC")
+        let every = "{\"date\":\"2026-12-09\",\"eur\":{\"${std.text.join(CURRENCIES.split(" "), "\":2,\"")}\":2,\"${std.text.join([c.0.clone() for c in COINS], "\":2,\"")}\":2}}"
+        let g = Grammar.new(zones, .Some(Rates.parse(every)?))
+        assert std.text.join(g.wrong, "; ") == ""
+        // A unit or constant nothing could work out would have no known value.
+        for n in g.names {
+            if n.entry is .Unit { .. } | .Prefixed { .. } {
+                if n.known is .None { assert g.words[n.sym].text == "worked out" }
+            }
+        }
+    }
+}
+
+test "rates know their age, and say their day once they are old" {
+    let c = Calculator.new(Zones.utc(), .Some(Rates.parse(RATES)?))
+    let day = 1_796_774_400
+    let at = Instant { secs: day, nanos: 0 }
+    assert c.zones.show(Moment { at, zone: 0, precision: .Minute }) == "Wed 9 Dec 2026, 00:00"
+    let .Some(rates) = c.rates() else { assert false; return }
+    assert rates.age_days(at) == 0
+    assert rates.age_days(Instant { secs: day + DAY_SECONDS * 2 - 1, nanos: 0 }) == 1
+    assert rates.age_days(Instant { secs: day + DAY_SECONDS * 2, nanos: 0 }) == 2
+    let .Some(fresh) = c.answer(Instant { secs: day + DAY_SECONDS, nanos: 0 }, "120 usd to eur") else { assert false; return }
+    assert fresh.note == ""
+    assert fresh.rates_of == Option<str>.Some("2026-12-09")
+    let .Some(old) = c.answer(Instant { secs: day + DAY_SECONDS * 2, nanos: 0 }, "120 usd to eur") else { assert false; return }
+    assert old.note == "rates from 9 Dec 2026"
+    let .Some(plain) = c.answer(at, "2 + 2") else { assert false; return }
+    assert plain.rates_of is .None
+    assert plain.note == ""
+}
+
+test "no rates, no currencies; new rates change the answer" {
+    let c = Calculator.new(Zones.utc())
+    assert c.rates() is .None
+    assert c.answer(NOW, "120 usd to eur") is .None
+    c.set_rates(Rates.parse("{\"date\":\"2026-12-22\",\"eur\":{\"usd\":2}}")?)
+    assert row(c, "120 usd to eur") == "60.00 eur"
+    c.set_rates(Rates.parse("{\"date\":\"2026-12-22\",\"eur\":{\"usd\":3}}")?)
+    assert row(c, "120 usd to eur") == "40.00 eur"
+}
+
+test "a document that isn't the rates is refused, and a bad rate leaves its currency out" {
+    for bad in ["", "<html>", "{}", "[1]", "{\"date\":\"soon\",\"eur\":{\"usd\":1}}", "{\"date\":\"2026-12-22\"}", "{\"date\":\"2026-12-22\",\"eur\":{}}", "{\"date\":\"2026-12-22\",\"eur\":{\"usd\":0}}", "{\"date\":\"2026-12-22\",\"eur\":{\"usd\":1"] {
+        assert (try Rates.parse(bad)) is .Err(_)
+    }
+    let c = Calculator.new(Zones.utc(), .Some(Rates.parse("{\"date\":\"2026-12-22\",\"eur\":{\"usd\":2,\"sek\":-1,\"gbp\":\"1\",\"jpy\":1e999,\"nok\":0}}")?))
+    assert row(c, "1 eur to usd") == "2.00 usd"
+    for q in ["1 eur to sek", "1 eur to gbp", "1 eur to jpy", "1 eur to nok"] { assert c.answer(NOW, q) is .None }
+}
+
+test "an answer is a row whose key asks again" {
+    let c = Calculator.new(Zones.utc())
+    let .Some(a) = c.answer(NOW, "2^10") else { assert false; return }
+    let r = a.row("2^10")
+    assert r.kind == .Answer
+    assert r.key == "answer:2^10"
+    assert r.title == "1,024"
+    assert a.copy == "1024"
+}

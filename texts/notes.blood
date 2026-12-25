@@ -1,0 +1,135 @@
+/// Notes: Markdown files in one folder, which any editor can open and change at the same time.
+namespace blast.texts
+
+/// The note that `note buy milk` adds its line to.
+pub const INBOX: str = "Inbox"
+
+priv const NOTE_ENDINGS: [str; 2] = [".md", ".markdown"]
+
+/// A longer note is found by its name alone, so one huge file can't fill the memory.
+priv const LONGEST_SEARCHED: u64 = 1 << 20
+
+/// The notes in a folder, as last looked at. Newest change first.
+pub struct Notes {
+    pub folder: str
+    priv all: Vec<Kept>
+}
+
+struct Kept {
+    file: str
+    name: str
+    stamp: Stamp
+    text: str
+    /// `text` lowercased, for searching.
+    low: str
+}
+
+/// A note as it was read, to edit and save.
+pub struct Note {
+    pub name: str
+    pub path: str
+    /// What the file held when it was read, or last saved.
+    pub text: str
+}
+
+/// The notes in `folder`. A folder that isn't there has none, and is made for the first note.
+pub fn Notes.open(folder: str) -> Notes needs { std.sys.Fs } {
+    let n = Notes { folder: folder.clone(), all: [] }
+    n.refresh()
+    n
+}
+
+/// Looks at the folder again, and reads only the files that changed.
+pub fn Notes.refresh(mut n: Notes) needs { std.sys.Fs } {
+    let old: Map<str, Kept> = Map.new()
+    for k in move std.mem.replace(mut n.all, []) { old.insert(k.file.clone(), k) }
+    for f in listed(n.folder, NOTE_ENDINGS) {
+        if old.remove(f.file) is .Some(k) && k.stamp == f.stamp {
+            n.all.push(k)
+            continue
+        }
+        let text = if f.stamp.len > LONGEST_SEARCHED { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(n.folder, f.file)) ?? []) }
+        n.all.push(Kept { file: f.file.clone(), name: name_parts(f.file).0, stamp: f.stamp, low: std.text.lower(text), text })
+    }
+    n.all.sort_by { a, b => b.stamp.modified.cmp(a.stamp.modified) }
+}
+
+pub fn Notes.len(n: Notes) -> u64 { n.all.len() }
+
+/// The notes that answer `query`, best first: by name, then those that hold all its words. Every note
+/// for an empty query.
+pub fn Notes.search(n: Notes, query: str) -> Vec<blast.core.Hit> {
+    let q = blast.find.Query.new(query.trim())
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let out: Vec<blast.core.Hit> = []
+    for i in 0..n.all.len() {
+        let named = if q.text.is_empty() { 1 } else { blast.find.score(n.all[i].name, q) }
+        if named > 0 || holds_all(n.all[i].low, words) { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: std.num.max(named, 1) }) }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out
+}
+
+fn holds_all(low: str, words: Vec<str>) -> bool {
+    for w in words { if !low.contains(w) { return false } }
+    true
+}
+
+/// A note as a row, with the first line that holds a word of `query` beside its name.
+pub fn Notes.row(n: Notes, at: u32, query: str) -> blast.core.Row {
+    let k = n.all[at]
+    blast.core.Row { kind: .Note, key: blast.core.key_of(.Note, k.file), title: k.name.clone(), detail: k.line_for(std.text.split_whitespace(std.text.lower(query))) }
+}
+
+/// When the note last changed, in nanoseconds since 1970.
+pub fn Notes.modified(n: Notes, at: u32) -> i64 { n.all[at].stamp.modified }
+
+/// The first line with one of `words`, else the first line that says anything.
+priv fn Kept.line_for(k: Kept, words: Vec<str>) -> str {
+    let (lines, lows) = (k.text.lines(), k.low.lines())
+    for i in 0..lows.len() { for w in words { if lows[i].contains(w) && i < lines.len() { return lines[i].trim() } } }
+    for l in lines { if !l.trim().is_empty() { return l.trim() } }
+    ""
+}
+
+/// The note a row's key names, after its `note:`.
+pub fn Notes.find(n: Notes, id: str) -> Option<u32> {
+    for i in 0..n.all.len() { if n.all[i].file == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Reads a note from its file, to edit it. One that isn't text fails as `Malformed`.
+pub fn Notes.read(n: Notes, at: u32) -> Note needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(n.folder, n.all[at].file)
+    Note { name: n.all[at].name.clone(), text: std.sys.Fs.read_text(path)?, path }
+}
+
+/// Makes a new note. A name that is taken gets a number after it.
+pub fn Notes.create(mut n: Notes, title: str, text: str) -> Note needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(n.folder)?
+    let path = save_new(n.folder, file_stem(title), ".md", text)?
+    n.refresh()
+    Note { name: name_parts(path).0, path, text: text.clone() }
+}
+
+/// Adds a line to the note called `name`, such as `INBOX`, and makes it if there is none.
+pub fn Notes.append(mut n: Notes, name: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(n.folder)?
+    let file = "${file_stem(name)}.md"
+    for k in n.all { if std.text.eq_fold(k.name, name.trim()) { file = k.file.clone() } }
+    append_line(std.path.join(n.folder, file), line)?
+    n.refresh()
+}
+
+/// Saves the note as `text`. When another program changed the file since it was read, both versions
+/// stay: the file keeps the other one, `text` goes to a new file beside it, this note becomes that
+/// file, and its path is the answer, to tell the person.
+pub fn Note.save(mut n: Note, text: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moved = save_over(n.path, n.text, text)?
+    n.text = text.clone()
+    if moved is .Some(path) {
+        n.name = name_parts(path).0
+        n.path = path.clone()
+    }
+    moved
+}

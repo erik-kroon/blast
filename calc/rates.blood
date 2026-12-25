@@ -1,0 +1,89 @@
+/// Exchange rates, read from a day's published table. This package never downloads anything: the
+/// app fetches `RATE_ADDRESSES`, keeps the document as it came, and hands its bytes to `Rates.parse`.
+namespace blast.calc
+
+/// Where the table is, freshest first: fawazahmed0/exchange-api, a free daily list of currency and
+/// coin rates in the public domain (CC0) that needs no account. Use the second when the first fails.
+pub const RATE_ADDRESSES: [str; 2] = [
+    "https://latest.currency-api.pages.dev/v1/currencies/eur.json",
+    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json",
+]
+
+/// One day's rates.
+pub struct Rates {
+    /// The day they were published for, in UTC.
+    pub date: std.time.Date
+    /// How much of each currency one euro buys, as the document writes it, by lowercase code.
+    priv per_euro: Map<str, str>
+}
+
+/// Why a document isn't a table of rates.
+@derive(Eq, Show)
+pub struct BadRates { pub why: str }
+
+/// The currencies in use (ISO 4217). The document mixes them with thousands of coins and metals
+/// whose codes are also words, so only these are read. `cup` stays the kitchen's and `all` the
+/// function's.
+const CURRENCIES: str = "aed afn amd ang aoa ars aud awg azn bam bbd bdt bgn bhd bif bmd bnd bob brl bsd btn bwp byn bzd cad cdf chf clp cny cop crc cve czk djf dkk dop dzd egp ern etb fjd fkp gbp gel ghs gip gmd gnf gtq gyd hkd hnl htg huf idr ils inr iqd irr isk jmd jod jpy kes kgs khr kmf kpw krw kwd kyd kzt lak lbp lkr lrd lsl lyd mad mdl mga mkd mmk mnt mop mru mur mvr mwk mxn myr mzn nad ngn nio nok npr nzd omr pab pen pgk php pkr pln pyg qar ron rsd rub rwf sar sbd scr sdg sek sgd shp sle sos srd ssp stn svc syp szl thb tjs tmt tnd top try ttd twd tzs uah ugx usd uyu uzs ves vnd vuv wst xaf xcd xcg xof xpf yer zar zmw zwg"
+
+/// Other spellings, where one currency is the usual reading. `$5` reads as `5 $`.
+const SPELLINGS: [(str, str); 3] = [("usd", "$$ dollar dollars"), ("gbp", "£"), ("jpy", "¥ yen")]
+
+/// Coins: code, other spellings, and the decimals of an answer in them.
+const COINS: [(str, str, u32); 10] = [
+    ("btc", "bitcoin bitcoins", 8), ("eth", "ether ethereum", 8), ("sol", "solana", 8), ("xrp", "", 8), ("doge", "dogecoin", 8),
+    ("ada", "cardano", 8), ("ltc", "litecoin", 8), ("bnb", "", 8), ("usdt", "tether", 2), ("usdc", "", 2),
+]
+
+/// Reads a downloaded or saved document: `{ "date": "2026-12-25", "eur": { "usd": 1.17, … } }`.
+pub fn Rates.parse(document: [u8]) -> Rates fails { BadRates } {
+    try {
+        let top = std.json.Cursor.new(document)
+        let date = std.time.parse_date(top.field("date")?.as_str()?)?
+        let table = top.field("eur")?
+        let per_euro: Map<str, str> = Map.new()
+        for code in CURRENCIES.split(" ") { read_rate(table, code, mut per_euro)? }
+        for coin in COINS { read_rate(table, coin.0, mut per_euro)? }
+        if !per_euro.contains("usd") { fail BadRates { why: "the document has no rate for the dollar" } }
+        Rates { date, per_euro }
+    } catch {
+        std.json.Bad { .. } => fail BadRates { why: "the document is not the table of rates it should be" }
+        std.Malformed { .. } => fail BadRates { why: "the document has no date" }
+        BadRates { why } => fail BadRates { why }
+    }
+}
+
+/// Keeps `code`'s rate. One that is missing, or no positive number, leaves that currency out.
+priv fn read_rate(table: std.json.Cursor, code: str, mut into: Map<str, str>) fails { std.json.Bad } {
+    let .Some(found) = table.get_field(code)? else { return }
+    if !(found.kind()? is .Number) { return }
+    let text = std.text.from_utf8_lossy(found.raw()?).trim()
+    if Num.parse_decimal(text) is .Some(n) { if !n.is_zero() && !n.is_negative() { into.insert(code.clone(), text) } }
+}
+
+/// How many days have begun in UTC since the rates' own day: 0 for today's, 1 for yesterday's.
+pub fn Rates.age_days(r: Rates, now: Instant) -> i64 {
+    std.i64.div_floor(now.secs, DAY_SECONDS) - std.time.days_from_civil(r.date)
+}
+
+/// `rates from 9 Dec 2026`, once they are more than a day old. A new table comes out daily, so
+/// yesterday's is what a fresh download can still give.
+fn Rates.note(r: Rates, now: Instant) -> str {
+    if r.age_days(now) <= 1 { return "" }
+    "rates from ${r.date.day.to_i64()} ${std.time.month_short(r.date.month)} ${r.date.year.to_i64()}"
+}
+
+/// `eur` as the unit of money, and every currency and coin the rates know as so much of it.
+fn Grammar.add_money(mut g: Grammar, r: Rates) {
+    g.pricing = true
+    g.base("eur", "money", .None, "€ euro euros", .Some(2))
+    for code in CURRENCIES.split(" ") {
+        let spellings = ""
+        for s in SPELLINGS { if s.0 == code { spellings = s.1.clone() } }
+        if r.per_euro.get_view(code) is .Some(rate) { g.unit(code, "eur / ${rate}", .None, spellings) }
+    }
+    for c in COINS {
+        if r.per_euro.get_view(c.0) is .Some(rate) { g.unit(c.0, "eur / ${rate}", .None, c.1, "", .Some(c.2)) }
+    }
+    g.pricing = false
+}

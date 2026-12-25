@@ -1,0 +1,380 @@
+/// What a snippet's placeholders stand for:
+///
+/// - `{clipboard}`, `{selection}`, and `{cursor}` for where the caret goes
+/// - `{date}`, `{time}`, `{datetime}` and `{day}`, each with `format="yyyy-MM-dd"` or `offset="+3h -1d"`
+/// - `{argument name="To" default="you" options="you, all"}`, which is asked for
+/// - any of them changed on the way: `{clipboard | trim | uppercase}`
+///
+/// Other launchers write them the same way, so their snippets work here. Anything else in braces is
+/// ordinary text and stays as it is, so a snippet can hold code.
+namespace blast.texts
+
+/// What to fill in. The app reads the clipboard only when `wants` says so.
+pub struct Values {
+    /// The time on this Mac's clock.
+    pub now: std.time.DateTime
+    pub clipboard: str = ""
+    pub selection: str = ""
+    /// Arguments by name.
+    pub arguments: Vec<(str, str)> = []
+}
+
+/// An argument to ask for.
+@derive(Eq, Show)
+pub struct Asked {
+    pub name: str
+    /// What to choose from. Empty when anything goes.
+    pub options: Vec<str>
+    /// What it is when nothing is given.
+    pub fallback: Option<str>
+}
+
+/// What a text needs before it can be expanded.
+@derive(Eq, Show)
+pub struct Wants { pub clipboard: bool = false, pub selection: bool = false, pub arguments: Vec<Asked> = [] }
+
+@derive(Eq, Show)
+pub struct Expansion {
+    pub text: str
+    /// How many characters before the end the caret goes, which is how often to press the left
+    /// arrow. `.None` leaves it at the end.
+    pub back: Option<u64>
+}
+
+enum Piece {
+    Text(str)
+    Cursor
+    /// `source` is the placeholder as written, for when there is nothing to put there.
+    Fill { what: What, changes: Vec<Change>, source: str }
+}
+
+enum What {
+    Clipboard
+    Selection
+    Date { format: str, shifts: Vec<(i64, u8)> }
+    Argument(Asked)
+}
+
+@derive(Copy)
+enum Change { Upper, Lower, Trim, Percent, Json, Raw }
+
+const CHANGES: [(str, Change); 6] = [("uppercase", .Upper), ("lowercase", .Lower), ("trim", .Trim), ("percent-encode", .Percent), ("json-stringify", .Json), ("raw", .Raw)]
+
+/// What `text` needs, before it is expanded.
+pub fn wants(text: str) -> Wants {
+    let w = Wants {}
+    for p in pieces(text) {
+        let .Fill { what, .. } = p else { continue }
+        match what {
+            .Clipboard => w.clipboard = true
+            .Selection => w.selection = true
+            .Date { .. } => {}
+            .Argument(a) => {
+                let known = false
+                for b in w.arguments { if b.name == a.name { known = true } }
+                if !known { w.arguments.push(a.clone()) }
+            }
+        }
+    }
+    w
+}
+
+/// `text` with everything filled in. An argument with no value and no fallback stays as written.
+/// What goes in is not read for placeholders again.
+pub fn expand(text: str, values: Values) -> Expansion {
+    let out = ""
+    let caret: Option<u64> = .None
+    for p in pieces(text) {
+        match p {
+            .Text(t) => out.push(t)
+            .Cursor => { if caret is .None { caret = .Some(out.len()) } }
+            .Fill { what, changes, source } => {
+                let filled: Option<str> = match what {
+                    .Clipboard => .Some(values.clipboard.clone())
+                    .Selection => .Some(values.selection.clone())
+                    .Date { format, shifts } => .Some(format_time(format, shifted(values.now, shifts)))
+                    .Argument(a) => values.argument(a)
+                }
+                let .Some(value) = filled else { out.push(source); continue }
+                for c in changes { value = c.apply(value) }
+                out.push(value)
+            }
+        }
+    }
+    let back: Option<u64> = if caret is .Some(at) { .Some(std.text.grapheme_count(out[at..])) } else { .None }
+    Expansion { text: out, back }
+}
+
+priv fn Values.argument(v: Values, a: Asked) -> Option<str> {
+    for given in v.arguments { if given.0 == a.name { return .Some(given.1.clone()) } }
+    a.fallback.clone()
+}
+
+priv fn Change.apply(c: Change, value: str) -> str {
+    match c {
+        .Upper => std.text.upper(value)
+        .Lower => std.text.lower(value)
+        .Trim => value.trim()
+        .Percent => {
+            let out = ""
+            for i in 0..value.len() {
+                let b = value.byte(i)
+                if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { out.push_scalar(b.to_u32()) } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+            }
+            out
+        }
+        .Json => {
+            let quoted = std.json.encode(value)
+            quoted[1..quoted.len() - 1].clone()
+        }
+        .Raw => value.clone()
+    }
+}
+
+/// `text` cut into what to keep and what to fill in.
+priv fn pieces(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (kept, at): (u64, u64) = (0, 0)
+    while std.text.find_byte_from(text, at, { b => b == '{' }) is .Some(open) {
+        let s = Scan { text: text.clone(), at: open + 1 }
+        let .Some(piece) = s.placeholder() else {
+            at = open + 1
+            continue
+        }
+        if open > kept { out.push(.Text(text[kept..open].clone())) }
+        out.push(move piece)
+        kept = s.at
+        at = s.at
+    }
+    if kept < text.len() { out.push(.Text(text[kept..].clone())) }
+    out
+}
+
+/// Reads one placeholder, from just after its `{`.
+struct Scan { text: str, at: u64 }
+
+priv fn Scan.peek(s: Scan) -> u8 { if s.at < s.text.len() { s.text.byte(s.at) } else { 0 } }
+
+/// Passes over `b`, if it is next.
+priv fn Scan.eat(mut s: Scan, b: u8) -> bool {
+    if s.peek() != b { return false }
+    s.at += 1
+    true
+}
+
+priv fn Scan.space(mut s: Scan) { while s.peek() == ' ' || s.peek() == '\n' || s.peek() == '\t' { s.at += 1 } }
+
+/// Letters and hyphens, lowercased.
+priv fn Scan.word(mut s: Scan) -> str {
+    let from = s.at
+    while std.text.is_ascii_alpha(s.peek()) || s.peek() == '-' { s.at += 1 }
+    std.text.lower(s.text[from..s.at].clone())
+}
+
+priv fn Scan.placeholder(mut s: Scan) -> Option<Piece> {
+    let open = s.at - 1
+    s.space()
+    let head = s.word()
+    let given: Vec<(str, str)> = []
+    s.space()
+    while std.text.is_ascii_alpha(s.peek()) {
+        let name = s.word()
+        s.space()
+        if !s.eat('=') { return .None }
+        s.space()
+        given.push((name, s.value()?))
+        s.space()
+    }
+    let changes: Vec<Change> = []
+    while s.eat('|') {
+        s.space()
+        let name = s.word()
+        let found: Option<Change> = .None
+        for c in CHANGES { if c.0 == name { found = .Some(c.1) } }
+        changes.push(found?)
+        s.space()
+    }
+    if !s.eat('}') { return .None }
+    if head == "cursor" { return if given.is_empty() && changes.is_empty() { .Some(.Cursor) } else { .None } }
+    .Some(.Fill { what: what_is(head, given)?, changes, source: s.text[open..s.at].clone() })
+}
+
+/// A value in straight or curly quotes, where `\` keeps the character after it, or one bare word.
+priv fn Scan.value(mut s: Scan) -> Option<str> {
+    let rest: view str = s.text[s.at..]
+    let close: str = if rest.starts_with("\"") { "\"" } else if rest.starts_with("“") { "”" } else { "" }
+    let out = ""
+    if close.is_empty() {
+        while s.at < s.text.len() {
+            let b = s.peek()
+            if b == ' ' || b == '\n' || b == '\t' || b == '|' || b == '}' || b == '"' { break }
+            s.keep(mut out)
+        }
+        return if out.is_empty() { .None } else { .Some(out) }
+    }
+    // Both opening quotes are as long as the ones that close them.
+    s.at += close.len()
+    while s.at < s.text.len() {
+        if s.text[s.at..].starts_with(close) {
+            s.at += close.len()
+            return .Some(out)
+        }
+        if s.eat('\\') {
+            let b = s.peek()
+            if b == 'n' || b == 't' || b == 'r' {
+                out.push(if b == 'n' { "\n" } else if b == 't' { "\t" } else { "\r" })
+                s.at += 1
+                continue
+            }
+            if s.at == s.text.len() { return .None }
+        }
+        s.keep(mut out)
+    }
+    .None
+}
+
+/// Moves one character into `out`.
+priv fn Scan.keep(mut s: Scan, mut out: str) {
+    let d = std.text.decode_char(s.text, s.at)
+    out.push(s.text[s.at..s.at + d.len])
+    s.at += d.len
+}
+
+/// What each placeholder is, or `.None` for a name or setting nobody knows.
+priv fn what_is(head: str, given: Vec<(str, str)>) -> Option<What> {
+    let takes: Vec<str> = match head {
+        "clipboard" | "selection" | "selectedtext" => []
+        "date" | "time" | "datetime" | "day" => ["format", "offset"]
+        "argument" | "query" => ["name", "default", "options"]
+        _ => return .None
+    }
+    for i in 0..given.len() {
+        if !takes.contains(given[i].0) { return .None }
+        for j in 0..i { if given[j].0 == given[i].0 { return .None } }
+    }
+    match head {
+        "clipboard" => .Some(.Clipboard)
+        "selection" | "selectedtext" => .Some(.Selection)
+        "argument" | "query" => {
+            let options: Vec<str> = []
+            for o in (setting(given, "options") ?? "").split(",") { if !o.trim().is_empty() { options.push(o.trim()) } }
+            .Some(.Argument(Asked { name: (setting(given, "name") ?? "Argument").trim(), options, fallback: setting(given, "default") }))
+        }
+        _ => {
+            let usual = match head { "date" => "d MMM yyyy", "time" => "HH:mm", "day" => "EEEE", _ => "d MMM yyyy, HH:mm" }
+            .Some(.Date { format: setting(given, "format") ?? usual, shifts: if setting(given, "offset") is .Some(o) { shifts_of(o)? } else { [] } })
+        }
+    }
+}
+
+priv fn setting(given: Vec<(str, str)>, name: str) -> Option<str> {
+    for g in given { if g.0 == name { return .Some(g.1.clone()) } }
+    .None
+}
+
+/// `+3h -1d` as steps: minutes `m`, hours `h`, days `d`, weeks `w`, months `M`, years `y`.
+priv fn shifts_of(text: str) -> Option<Vec<(i64, u8)>> {
+    let out: Vec<(i64, u8)> = []
+    for w in std.text.split_whitespace(text) {
+        let unit = w.byte(w.len() - 1)
+        if !(unit == 'm' || unit == 'h' || unit == 'd' || unit == 'w' || unit == 'M' || unit == 'y') { return .None }
+        let digits: str = w[if w.starts_with("+") { 1u64 } else { 0u64 }..w.len() - 1]
+        let by = std.num.parse_i64(digits) ?? return .None
+        // A century either way, so no sum below can overflow.
+        if by.abs() > 60_000_000 { return .None }
+        out.push((by, unit))
+    }
+    .Some(out)
+}
+
+/// `from` moved by each step in turn. A month on from the 31st is the month's last day.
+priv fn shifted(from: std.time.DateTime, shifts: Vec<(i64, u8)>) -> std.time.DateTime {
+    let (date, time) = (from.date, from.time)
+    for s in shifts {
+        let moved = match s.1 {
+            'M' => std.time.add_months_checked(date, s.0)
+            'y' => std.time.add_months_checked(date, s.0 * 12)
+            'd' => std.time.add_days_checked(date, s.0)
+            'w' => std.time.add_days_checked(date, s.0 * 7)
+            _ => {
+                let minutes = time.hour.to_i64() * 60 + time.minute.to_i64() + if s.1 == 'h' { s.0 * 60 } else { s.0 }
+                let left = std.i64.rem_floor(minutes, 1440)
+                time = std.time.TimeOfDay { hour: std.time.Hour((left / 60).to_u8()), minute: std.time.Minute((left % 60).to_u8()), ..time }
+                std.time.add_days_checked(date, std.i64.div_floor(minutes, 1440))
+            }
+        }
+        date = moved ?? date
+    }
+    std.time.DateTime { date, time }
+}
+
+/// Writes a time as a Unicode date pattern asks (`yyyy-MM-dd HH:mm`), in English. Text in single
+/// quotes stays as it is, and so do letters that mean nothing here.
+fn format_time(pattern: str, t: std.time.DateTime) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        if b == '\'' {
+            at = quoted_part(pattern, at, mut out)
+            continue
+        }
+        let n: u64 = 1
+        while std.text.is_ascii_alpha(b) && at + n < pattern.len() && pattern.byte(at + n) == b { n += 1 }
+        if !push_field(mut out, t, b, n) { out.push(pattern[at..at + n]) }
+        at += n
+    }
+    out
+}
+
+/// Text in single quotes from `at` on, where `''` is a quote, and where it ends.
+priv fn quoted_part(pattern: str, from: u64, mut out: str) -> u64 {
+    if from + 1 < pattern.len() && pattern.byte(from + 1) == '\'' { out.push("'"); return from + 2 }
+    let at = from + 1
+    while at < pattern.len() {
+        let end = std.text.find_byte_from(pattern, at, { b => b == '\'' }) ?? pattern.len()
+        out.push(pattern[at..end])
+        if end + 1 >= pattern.len() || pattern.byte(end + 1) != '\'' { return end + 1 }
+        out.push("'")
+        at = end + 2
+    }
+    at
+}
+
+/// Writes the part of `t` that `n` times the letter `b` stands for.
+priv fn push_field(mut out: str, t: std.time.DateTime, b: u8, n: u64) -> bool {
+    let (year, month, hour) = (t.date.year.to_i64(), t.date.month.to_i64(), t.time.hour.to_i64())
+    match b {
+        'y' | 'Y' | 'u' => push_padded(mut out, if n == 2 { std.i64.rem_floor(year, 100) } else { year }, n)
+        'M' | 'L' => if n < 3 { push_padded(mut out, month, n) } else { out.push(named(std.time.month_long(t.date.month), n)) }
+        'd' => push_padded(mut out, t.date.day.to_i64(), n)
+        'E' | 'e' | 'c' => out.push(named(std.time.weekday_long(std.time.weekday(t.date)), n))
+        'w' => push_padded(mut out, week_of(t.date), n)
+        'Q' | 'q' => { if n > 2 { out.push("Q") }; push_padded(mut out, (month + 2) / 3, if n > 2 { 1 } else { n }) }
+        'a' => out.push(if hour < 12 { "AM" } else { "PM" })
+        'H' => push_padded(mut out, hour, n)
+        'h' => push_padded(mut out, (hour + 11) % 12 + 1, n)
+        'm' => push_padded(mut out, t.time.minute.to_i64(), n)
+        's' => push_padded(mut out, t.time.second.to_i64(), n)
+        _ => return false
+    }
+    true
+}
+
+priv fn push_padded(mut out: str, x: i64, width: u64) {
+    let digits = "${x.abs()}"
+    if x < 0 { out.push("-") }
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+}
+
+/// `December` for four letters, `D` for five, and `Dec` otherwise.
+priv fn named(word: str, n: u64) -> str { if n == 4 { word.clone() } else if n == 5 { word[..1].clone() } else { word[..3].clone() } }
+
+/// The week's number: weeks begin on Monday, and week 1 holds the year's first Thursday (ISO 8601).
+priv fn week_of(d: std.time.Date) -> i64 {
+    let days = std.time.days_from_civil(d)
+    let thursday = days - std.i64.rem_floor(days + 3, 7) + 3
+    let year = std.time.civil_from_days(thursday).year
+    (thursday - std.time.days_from_civil(std.time.Date { year, month: std.time.Month(1), day: std.time.Day(1) })) / 7 + 1
+}

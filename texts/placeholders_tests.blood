@@ -1,0 +1,82 @@
+/// Expanding snippets: every placeholder, and everything that only looks like one.
+namespace blast.texts
+
+/// Friday 25 December 2026, 18:05:09.
+priv const NOW: std.time.DateTime = std.time.DateTime { date: std.time.Date { year: 2026, month: 12, day: 25 }, time: std.time.TimeOfDay { hour: 18, minute: 5, second: 9, nano: 0 } }
+
+priv fn filled(text: str) -> str {
+    expand(text, Values { now: NOW, clipboard: " Copied {date} ", selection: "Selected", arguments: [("To", "Ann"), ("Empty", "")] }).text
+}
+
+test "placeholders are filled in" {
+    let cases: [(str, str); 27] = [
+        ("Hi {argument name=\"To\"}, it is {date}.", "Hi Ann, it is 25 Dec 2026.")
+        ("{time} {day} {datetime}", "18:05 Friday 25 Dec 2026, 18:05")
+        ("{selection}{selectedText}", "SelectedSelected")
+        // What goes in is not read for placeholders again.
+        ("[{clipboard}]", "[ Copied {date} ]")
+        ("[{clipboard | trim | uppercase}]", "[COPIED {DATE}]")
+        ("{selection|lowercase}", "selected")
+        ("{clipboard | percent-encode}", "%20Copied%20%7Bdate%7D%20")
+        ("{argument name=\"Missing\" default=\"a \\\"b\\\" å\" | json-stringify}", "a \\\"b\\\" å")
+        ("{argument name=\"Empty\"}.", ".")
+        ("{argument name=To}", "Ann")
+        ("{query name=“To”}", "Ann")
+        ("{ date }", "25 Dec 2026")
+        ("{DATE}", "25 Dec 2026")
+        ("{date format=\"yyyy-MM-dd'T'HH:mm:ss\"}", "2026-12-25T18:05:09")
+        ("{date format=\"EEE d MMMM yy, h:mm a\"}", "Fri 25 December 26, 6:05 PM")
+        ("{date format=\"'week' w, Q'th', '' QQQ\"}", "week 52, 4th, ' Q4")
+        ("{date format=\"MMMMM EEEEE MM.dd\"}", "D F 12.25")
+        ("{date offset=\"+1d\"}", "26 Dec 2026")
+        ("{date offset=\"-1M +2w\"}", "9 Dec 2026")
+        ("{date offset=\"+1y\" format=yyyy}", "2027")
+        ("{datetime offset=\"+6h\"}", "26 Dec 2026, 00:05")
+        ("{datetime offset=\"-1086m\"}", "24 Dec 2026, 23:59")
+        ("{date offset=\"-10M +4d\" format=\"d MMM\"}", "1 Mar")
+        ("{cursor}x{cursor}", "x")
+        ("no placeholders at all", "no placeholders at all")
+        ("", "")
+        ("åäö {argument name=\"To\"} 👩‍🚀", "åäö Ann 👩‍🚀")
+    ]
+    for c in cases { assert "${c.0} is ${filled(c.0)}" == "${c.0} is ${c.1}" }
+}
+
+test "anything else in braces stays as it is" {
+    for text in [
+        "{", "}", "{}", "{ }", "{{date", "{unknown}", "{datex}", "{\"a\": {\"b\": 1}}", "if (x) { return y; }", "{date format}", "{date format=}", "{date format=\"yyyy}"
+        "{date locale=\"sv\"}", "{date format=\"d\" format=\"M\"}", "{date | shout}", "{date |}", "{date offset=\"soon\"}", "{date offset=\"+99999999999y\"}", "{clipboard offset=1}", "{cursor | trim}", "{date"
+    ] {
+        assert filled(text) == text
+    }
+    // One that isn't a placeholder doesn't hide the next one.
+    assert filled("{x {date} }") == "{x 25 Dec 2026 }"
+}
+
+test "an argument with no value stays, and one with a fallback uses it" {
+    let v = Values { now: NOW }
+    assert expand("Hi {argument name=\"To\"}", v).text == "Hi {argument name=\"To\"}"
+    assert expand("Hi {argument name=\"To\" default=\"you\"}", v).text == "Hi you"
+    assert expand("Hi {argument}", v).text == "Hi {argument}"
+}
+
+test "the caret goes where the cursor was, counted in characters" {
+    let v = Values { now: NOW, clipboard: "👩‍🚀é" }
+    assert expand("a{cursor}bc", v).back == Option<u64>.Some(2)
+    assert expand("Dear {cursor},\nBye {clipboard}{cursor}", v).back == Option<u64>.Some(8)
+    assert expand("end{cursor}", v).back == Option<u64>.Some(0)
+    assert expand("none", v).back is .None
+}
+
+test "a text says what it needs, so nothing else is read" {
+    let w = wants("{clipboard} {argument name=\"To\" options=\"you, all ,\"} {argument name=\"To\"} {argument name=\"From\" default=\"me\"}")
+    assert w.clipboard
+    assert !w.selection
+    assert w.arguments == [Asked { name: "To", options: ["you", "all"], fallback: .None }, Asked { name: "From", options: [], fallback: .Some("me") }]
+    assert wants("{date} {cursor} {unknown}") == Wants {}
+}
+
+test "weeks are numbered as calendars do" {
+    let cases: [(str, i64); 7] = [("2026-01-01", 1), ("2026-12-31", 53), ("2027-01-01", 53), ("2027-01-04", 1), ("2024-12-30", 1), ("2023-01-01", 52), ("2028-02-29", 9)]
+    for c in cases { assert "${c.0} ${week_of(std.time.parse_date(c.0)?)}" == "${c.0} ${c.1}" }
+}

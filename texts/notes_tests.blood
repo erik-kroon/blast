@@ -1,0 +1,162 @@
+/// Notes that other programs change at the same time. The real disk is a temporary folder.
+namespace blast.texts
+
+/// Everything in a folder, as `name=text`, hidden files included.
+priv fn everything_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder)? { out.push("${e.name}=${std.sys.Fs.read_text(std.path.join(folder, e.name))?}") }
+    out.sort()
+    std.text.join(out, "|")
+}
+
+test "a line is added to a file any editor can open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-notes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let n = Notes.open(t.join("new/notes")?)
+        n.append(INBOX, "buy milk")?
+        n.append(INBOX, "call Ann\n")?
+        assert everything_in(n.folder)? == "Inbox.md=buy milk\ncall Ann\n"
+        // An editor that leaves out the last line break doesn't get its line joined to ours.
+        std.sys.write_text(t.join("new/notes/Inbox.md")?, "buy milk\ncall Bob")?
+        n.append("inbox", "call Cid")?
+        assert everything_in(n.folder)? == "Inbox.md=buy milk\ncall Bob\ncall Cid\n"
+    }
+}
+
+test "a note is saved in place, with its link, its permissions and nothing left behind" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-notes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let real = t.join("Real.txt")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(real), .CreateNew, 0x180)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.symlink(real, t.join("Linked.md")?)?
+        let n = Notes.open(t.path())
+        let note = n.read(0)?
+        assert note.save("one")? is .None
+        assert note.save("two")? is .None
+        assert std.sys.Fs.read_text(real)? == "two"
+        assert std.sys.Fs.lstat(note.path)?.kind is .Symlink
+        assert std.sys.Fs.stat(real)?.mode & 0x1FF == 0x180
+        assert std.sys.Fs.list(t.path())?.len() == 2
+    }
+}
+
+test "a note another program changed is never overwritten" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-notes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let n = Notes.open(t.path())
+        let note = n.create("Shopping", "milk\n")?
+        std.sys.write_text(note.path, "milk\neggs\n")?
+        let .Some(beside) = note.save("milk\nbread\n")? else { assert false; return }
+        assert std.path.file_name(beside)? == "Shopping (edited in blast).md"
+        assert everything_in(n.folder)? == "Shopping (edited in blast).md=milk\nbread\n|Shopping.md=milk\neggs\n"
+        // From here on the note is the new file, so typing on makes no more copies.
+        assert note.path == beside
+        assert note.save("milk\nbread\nbutter\n")? is .None
+        assert everything_in(n.folder)? == "Shopping (edited in blast).md=milk\nbread\nbutter\n|Shopping.md=milk\neggs\n"
+    }
+}
+
+test "the same change from both is no conflict, and a deleted note comes back" {
+    provide { std.sys.MemFs } {
+        let n = Notes.open("/notes")
+        let note = n.create("A", "one")?
+        std.sys.write_text(note.path, "two")?
+        assert note.save("two")? is .None
+        std.sys.Fs.remove(note.path)?
+        assert note.save("three")? is .None
+        assert everything_in("/notes")? == "A.md=three"
+    }
+}
+
+/// Another program that writes at the worst moment: after the note was looked at, and before it is
+/// replaced. It does so once, and `marker` says that it has.
+layer Quicker(move marker: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if !(std.sys.Fs.exists(marker)?) {
+            std.sys.write_text(marker, "")?
+            std.sys.write_text(to, "theirs")?
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// A disk that can't swap two files.
+layer NoSwap: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code: std.os.ENOTSUP }, path: "" } }
+    ..
+}
+
+/// The same disk, and another program that writes just before the last look.
+layer NoSwapQuicker: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, to: str) fails { std.sys.IoError } {
+        std.sys.write_text(to, "theirs")?
+        fail std.sys.IoError { kind: .Other { code: std.os.ENOTSUP }, path: "" }
+    }
+    ..
+}
+
+test "a change made in the middle of a save is kept too" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast-notes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let n = Notes.open(t.join("notes")?)
+        let note = n.create("A", "base")?
+        provide { Quicker(t.join("quicker")?) } { assert note.save("ours")? is .Some(_) }
+        assert everything_in(n.folder)? == "A (edited in blast).md=ours|A.md=theirs"
+    }
+}
+
+test "a disk that can't swap files still saves, and still keeps both" {
+    provide { std.sys.MemFs } {
+        let n = Notes.open("/notes")
+        let note = n.create("A", "base")?
+        provide { NoSwap } { assert note.save("ours")? is .None }
+        assert everything_in("/notes")? == "A.md=ours"
+        provide { NoSwapQuicker } { assert note.save("ours again")? is .Some(_) }
+        assert everything_in("/notes")? == "A (edited in blast).md=ours again|A.md=theirs"
+    }
+}
+
+test "names are safe to use as files, and never replace one" {
+    provide { std.sys.MemFs } {
+        let n = Notes.open("/notes")
+        let cases: [(str, str); 7] = [("Plan", "Plan.md"), ("Plan", "Plan 2.md"), ("a/b: c", "a-b- c.md"), ("../../etc", "-..-etc.md"), ("  ", "Untitled.md"), (".hidden", "hidden.md"), ("two\nlines", "two lines.md")]
+        for c in cases { assert std.path.file_name(n.create(c.0, "x")?.path)? == c.1 }
+        let long = ""
+        for _ in 0..100 { long.push("åäö") }
+        assert n.create(long, "x")?.name.len() <= 180
+        assert n.len() == 8
+    }
+}
+
+test "notes are found by name and by what they say" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/notes/folder.md")?
+        let n = Notes.open("/notes")
+        n.create("Recipes", "# Dinner\n\nÅl with potatoes\n")?
+        n.create("Travel", "\nPassport, tickets")?
+        std.sys.Fs.write("/notes/photo.md", [0xFF, 0xD8, 0x00])?
+        std.sys.write_text("/notes/list.csv", "no")?
+        n.refresh()
+        assert n.len() == 3
+        assert n.search("").len() == 3
+        assert n.row(n.search("recipes")[0].at, "recipes") == blast.core.Row { kind: .Note, key: "note:Recipes.md", title: "Recipes", detail: "# Dinner" }
+        let found = n.search("ål potatoes")
+        assert found.len() == 1
+        assert n.row(found[0].at, "ål potatoes").detail == "Ål with potatoes"
+        assert n.search("tickets passport").len() == 1
+        assert n.search("zebra").is_empty()
+        let picture: Option<Note> = try n.read(n.find("photo.md") ?? 0)
+        assert picture is .None
+        // What another program writes is found after a refresh.
+        std.sys.write_text("/notes/Travel.md", "Zebra crossing")?
+        n.refresh()
+        assert n.search("zebra").len() == 1
+        assert n.search("passport").is_empty()
+    }
+}
