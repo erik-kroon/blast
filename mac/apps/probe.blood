@@ -1,0 +1,150 @@
+/// Looks at this Mac through the package, for the checks that tests must not make:
+/// `blood build blast.mac.apps.probe.main -o build/probe`, then `build/probe lists`.
+/// `open`, `reveal`, `quit`, `force` and `pick` disturb whoever uses the Mac, so a person runs those.
+namespace blast.mac.apps.probe
+
+priv const HELP: str = "probe lists | time ROUNDS | icons ROUNDS [GROW] | state | awake SECONDS | watch SECONDS | quit PID | force PID | open TARGET [APP] | reveal PATH | openers TARGET | pick\n"
+
+@target(os: "macos")
+pub shareable extern service LoopSys {
+    fn run(mode: blast.mac.base.Ref, seconds: f64, once: u8) -> i32 = "CFRunLoopRunInMode"
+    fn app() -> u8 = "NSApplicationLoad"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let word: str = if args.len() > 0 { args[0].clone() } else { "" }
+    let more: str = if args.len() > 1 { args[1].clone() } else { "" }
+    provide { blast.mac.apps.Native, blast.mac.base.Cf, LoopSys, std.tasks.PoolTasks } {
+        let said = try {
+            match word {
+                "lists" => lists(home)
+                "time" => timed(home, std.num.parse_u64(more) ?? 100)
+                "icons" => icons(home, std.num.parse_u64(more) ?? 1, if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 })
+                "state" => state()
+                "awake" => awake(std.num.parse_u64(more) ?? 5)?
+                "watch" => watched(home, std.num.parse_u64(more) ?? 5)?
+                "quit" => ask(more, false)?
+                "force" => ask(more, true)?
+                "open" => { if args.len() > 2 { blast.mac.apps.open_with(args[2], more)? } else { blast.mac.apps.open(more)? }; "opened\n" }
+                "reveal" => { blast.mac.apps.reveal(more)?; "shown\n" }
+                "pick" => picked()
+                "openers" => "${std.text.join(blast.mac.apps.openers(more), "\n")}\n"
+                _ => HELP
+            }
+        } catch { blast.mac.apps.Refused { why } => "refused: $why\n" }
+        std.sys.Stdio.write_out(said)?
+    }
+    0
+}
+
+priv fn lists(home: str) -> str needs { blast.mac.base.Cf, blast.mac.apps.PlistSys, blast.mac.apps.FactSys, std.sys.Fs } {
+    let out = ""
+    for a in blast.mac.apps.apps(home) { out.push("app\t${a.path}\t${a.name}\t${a.key}\t${a.version ?? "-"}\t${std.text.join(a.others, " / ")}\t${a.apart ?? ""}\n") }
+    for p in blast.mac.apps.panes(home) { out.push("pane\t${p.address()}\t${p.name}\t${p.within}\t${p.path}\n") }
+    out
+}
+
+priv fn middle(move ns: Vec<u64>) -> str {
+    if ns.is_empty() { return "no runs" }
+    ns.sort()
+    "n=${ns.len()} median ${ns[ns.len() / 2] / 1000} us, p99 ${ns[ns.len() * 99 / 100] / 1000} us, max ${ns[ns.len() - 1] / 1000} us"
+}
+
+priv fn timed(home: str, rounds: u64) -> str needs { blast.mac.base.Cf, blast.mac.apps.PlistSys, blast.mac.apps.FactSys, std.sys.Fs } {
+    let runs: Vec<u64> = []
+    let (apps, panes): (u64, u64) = (0, 0)
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        apps = blast.mac.apps.apps(home).len()
+        panes = blast.mac.apps.panes(home).len()
+        runs.push(std.perf.now_ns() - t0)
+    }
+    if runs.is_empty() { return "no runs\n" }
+    let first = runs[0] / 1000
+    "$apps apps and $panes settings pages and places. This process's first run: $first us. All: ${middle(move runs)}\n"
+}
+
+/// Draws every app's and page's icon, each round `grow` pixels bigger than the one before.
+priv fn icons(home: str, rounds: u64, grow: u64) -> str needs { blast.mac.base.Cf, blast.mac.apps.PlistSys, blast.mac.apps.FactSys, blast.mac.apps.IconSys, std.sys.Fs } {
+    let store = blast.mac.apps.Icons.new()
+    let of: Vec<blast.mac.apps.IconOf> = [.Folder, .Ending("pdf"), .Ending("txt"), .Ending("png"), .Ending("zip")]
+    for a in blast.mac.apps.apps(home) { of.push(.File(a.path.clone())) }
+    for p in blast.mac.apps.panes(home) { if p.within.is_empty() { of.push(.File(p.path.clone())) } }
+    let out = ""
+    for round in 0..rounds {
+        let px = (64 + round * grow).to_u32()
+        let runs: Vec<u64> = []
+        let seen: Set<u64> = []
+        for one in of {
+            let _ = store.wants(one, px)
+            let t0 = std.perf.now_ns()
+            let drawn = blast.mac.apps.draw_icon(one, px)
+            runs.push(std.perf.now_ns() - t0)
+            if drawn is .Some(icon) { let _ = seen.insert(std.hash.xxh64(icon.pixels, 0)) }
+            store.keep(one, px, move drawn)
+        }
+        let kept: u64 = 0
+        for one in of { if store.get(one, px) is .Some(_) { kept += 1 } }
+        out.push("${of.len()} icons of $px px: ${seen.len()} different, $kept kept, store ${store.size()} bytes. ${middle(move runs)}\n")
+    }
+    store.forget()
+    "$out${store.size()} bytes after forgetting\n"
+}
+
+priv fn state() -> str needs { blast.mac.apps.Machine } {
+    let out = "${blast.mac.apps.Machine.sound()}\nwifi ${blast.mac.apps.Machine.wifi()}, bluetooth ${blast.mac.apps.Machine.bluetooth()}\ndisks ${blast.mac.apps.Machine.disks().len()}\nawake ${blast.mac.apps.Machine.awake()}\n"
+    for r in blast.mac.apps.running() { out.push("${r.pid}\t${r.name}\t${r.id ?? "-"}\t${r.path}\tdocked ${r.docked} front ${r.front} hidden ${r.hidden}\n") }
+    out
+}
+
+/// Runs the main event loop, as blast does, and prints each change with the time it took to hear of it.
+priv fn watched(home: str, seconds: u64) -> str needs { blast.mac.base.Cf, blast.mac.apps.PlistSys, blast.mac.apps.IconSys, blast.mac.apps.WatchSys, blast.mac.apps.AppSys, LoopSys, std.os.Libc } fails { blast.mac.apps.Refused } {
+    let w = blast.mac.apps.start_watch(home)?
+    let .Some(mode) = blast.mac.base.string("kCFRunLoopDefaultMode") else { return "" }
+    let _ = LoopSys.run(mode, seconds.to_f64(), 0)
+    blast.mac.apps.stop_watch(w)
+    let out = ""
+    while blast.mac.apps.next_change(w) is .Some(c) { out.push("$c\n") }
+    out.push("the watch ended\n")
+    out
+}
+
+/// Shows the color picker from a worker while this thread runs the event loop, as blast will.
+priv fn picked() -> str needs { blast.mac.base.Cf, blast.mac.apps.Machine, LoopSys, std.tasks.Tasks } {
+    let .Some(mode) = blast.mac.base.string("kCFRunLoopDefaultMode") else { return "" }
+    let _ = LoopSys.app()
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let asked = fork {
+            let said = try { blast.mac.apps.run("system.pick-color")? } catch { blast.mac.apps.Refused { why } => "refused: $why" }
+            done.store(true, .Release)
+            said
+        }
+        while !done.load(.Acquire) { let _ = LoopSys.run(mode, 0.05, 0) }
+        "picked ${std.tasks.Task.join_ok(move asked)}\n"
+    }
+}
+
+priv fn assertions() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pmset")
+    for a in ["-g", "assertions"] { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run_status(cmd)?.stdout.clone() } catch { std.sys.IoError { .. } => return "  pmset didn't run\n" }
+    let lines = out.lines().filter { l => l.contains("blast") }
+    if lines.is_empty() { "  pmset lists nothing from blast\n" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+priv fn awake(seconds: u64) -> str needs { blast.mac.apps.Machine, std.sys.Process, std.sys.Clock } fails { blast.mac.apps.Refused } {
+    let out = "before\n${assertions()}"
+    for _ in 0..2u64 {
+        out.push("${blast.mac.apps.run("system.keep-awake")?}, is_awake ${blast.mac.apps.is_awake()}\n${assertions()}")
+        std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+    }
+    out
+}
+
+priv fn ask(pid: str, force: bool) -> str needs { blast.mac.apps.Machine } fails { blast.mac.apps.Refused } {
+    for r in blast.mac.apps.running() { if "${r.pid}" == pid { blast.mac.apps.quit(r, force)?; return "asked ${r.name}\n" } }
+    "no app has process number $pid\n"
+}

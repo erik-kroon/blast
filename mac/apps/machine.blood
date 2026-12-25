@@ -1,0 +1,118 @@
+/// The one door to everything that changes this Mac.
+///
+/// Each change is a `Call`, so a test can put a layer of its own behind `Machine` and read the exact
+/// calls a command makes. `Machine.Live` makes them.
+namespace blast.mac.apps
+
+/// Something macOS wouldn't do, said for the person.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+@derive(Eq, Show)
+pub enum Call {
+    /// `LSOpenFromURLSpec`: an app, file, folder or address, with the app at `with` or the one macOS
+    /// would choose.
+    Open { target: str, with: Option<str> }
+    /// `selectFile:inFileViewerRootedAtPath:`
+    Reveal(str)
+    /// A program and exactly these arguments, with no shell.
+    Run { program: str, args: Vec<str> }
+    /// `terminate`, or `forceTerminate`. `path` is the app it must still be.
+    Quit { pid: i32, path: str, force: bool }
+    /// `hide`
+    Hide { pid: i32 }
+    /// `SACLockScreenImmediate`, which is private: macOS has no public call that locks.
+    Lock
+    /// `IOPMSleepSystem`
+    Sleep
+    /// `IOPMAssertionCreateWithName`, which keeps the display on too.
+    StayAwake
+    /// `IOPMAssertionRelease`
+    LetSleep(u32)
+    /// `kAudioHardwareServiceDeviceProperty_VirtualMainVolume` of the output in use, 0 to 1.
+    Volume(f64)
+    /// `kAudioDevicePropertyMute` of the output in use.
+    Mute(bool)
+    /// `setPower:error:`
+    Wifi(bool)
+    /// `IOBluetoothPreferenceSetControllerPowerState`, which is private: macOS has no public one.
+    Bluetooth(bool)
+    /// `unmountAndEjectDeviceAtURL:error:`
+    Eject(str)
+    /// `showSamplerWithSelectionHandler:`
+    PickColor
+}
+
+/// The output in use. Nothing where it has no such control, as many displays don't.
+@derive(Copy, Eq, Show)
+pub struct Sound { pub level: Option<f64> = .None, pub muted: Option<bool> = .None }
+
+/// Call it from a worker: a call may wait for macOS, a program or the person.
+pub shareable service Machine {
+    /// Makes the call, and returns what it printed or picked.
+    fn make(call: Call) -> str fails { Refused }
+    /// Every app with a Dock icon or a menu bar item.
+    fn running() -> Vec<Running>
+    fn sound() -> Sound
+    /// Whether it is on. Nothing when this Mac has none.
+    fn wifi() -> Option<bool>
+    fn bluetooth() -> Option<bool>
+    /// The folders of the disks that can be ejected.
+    fn disks() -> Vec<str>
+    /// The number of blast's own request to stay awake, while there is one.
+    fn awake() -> Option<u32>
+}
+
+pub layer Machine.Live: Machine needs { blast.mac.base.Cf, PlistSys, IconSys, OpenSys, AppSys, PowerSys, SoundSys, RadioSys, DiskSys, ColorSys, LookupSys, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    fn make(call: Call) -> str fails { Refused } {
+        match call {
+            .Run { program, args } => return run_program(program, args)?
+            .PickColor => return pick_color()?
+            .Open { target, with } => open_now(target, with)?
+            .Reveal(path) => reveal_now(path)?
+            .Quit { pid, path, force } => quit_now(pid, path, force)?
+            .Hide { pid } => hide_now(pid)
+            .Lock => lock_now()?
+            .Sleep => sleep_now()?
+            .StayAwake => stay_awake()?
+            .LetSleep(id) => let_sleep(id)?
+            .Volume(level) => set_volume(level)?
+            .Mute(yes) => set_mute(yes)?
+            .Wifi(on) => set_wifi(on)?
+            .Bluetooth(on) => set_bluetooth(on)?
+            .Eject(disk) => eject_now(disk)?
+        }
+        ""
+    }
+    fn running() -> Vec<Running> { list_running() }
+    fn sound() -> Sound { read_sound() }
+    fn wifi() -> Option<bool> { read_wifi() }
+    fn bluetooth() -> Option<bool> { read_bluetooth() }
+    fn disks() -> Vec<str> { list_disks() }
+    fn awake() -> Option<u32> { find_awake() }
+}
+
+/// Everything this package asks of macOS. `main` provides it beside `blast.mac.base.Cf`,
+/// `std.os.Libc` and `std.sys.Host`.
+pub bundle Native = { Machine.Live, PlistSys, FactSys, IconSys, OpenSys, AppSys, PowerSys, SoundSys, RadioSys, DiskSys, ColorSys, LookupSys, WatchSys }
+
+/// Stops a program that hangs. Emptying a very full Trash can take minutes.
+priv const RUN_NS: u64 = 600_000_000_000
+
+priv fn run_program(program: str, args: [str]) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, RUN_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail Refused { why: "$program didn't run" } }
+    if !(out.status is .Code(0)) { fail Refused { why: program_said(program, out.stderr) } }
+    out.stdout.trim().clone()
+}
+
+/// What went wrong, without the script positions that `osascript` puts in front.
+priv fn program_said(program: str, stderr: str) -> str {
+    let said = stderr.trim()
+    // `errAEEventNotPermitted`, `errAEEventWouldRequireUserConsent`.
+    if said.contains("(-1743)") || said.contains("(-1744)") { return "Allow blast under System Settings, Privacy & Security, Automation" }
+    if said.is_empty() { return "$program failed" }
+    match try { Option.Some(said.split_once("execution error: ")?.after.clone()) } catch { std.NotFound { .. } => .None } { .Some(rest) => rest, .None => said.clone() }
+}

@@ -1,0 +1,93 @@
+/// The color picker. macOS shows it from the main thread and answers there later, so the worker that
+/// asked waits on a pipe.
+namespace blast.mac.apps
+
+@target(os: "macos")
+pub shareable extern service ColorSys {
+    fn is_main() -> i32 = "pthread_main_np"
+    fn on_main(queue: std.ffi.Ptr<u8>, context: blast.mac.base.Ref, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>) = "dispatch_async_f"
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>
+    @c_symbol("blast_apps_show_sampler") fn show_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>
+    @c_symbol("blast_apps_picked") fn picked_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> ()>
+    @objc_class("NSColorSampler") fn sampler_class() -> blast.mac.base.Ref
+    @objc("new") fn make(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("showSamplerWithSelectionHandler:") fn show(sampler: blast.mac.base.Ref, block: blast.mac.base.Ref)
+    @objc_class("NSColorSpace") fn space_class() -> blast.mac.base.Ref
+    @objc("sRGBColorSpace") fn srgb(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("colorUsingColorSpace:") fn converted(color: blast.mac.base.Ref, space: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("redComponent") fn red(color: blast.mac.base.Ref) -> f64
+    @objc("greenComponent") fn green(color: blast.mac.base.Ref) -> f64
+    @objc("blueComponent") fn blue(color: blast.mac.base.Ref) -> f64
+}
+
+priv const CANCELLED: u32 = 0
+priv const PICKED: u32 = 1
+
+/// Where a block's own values start: after its class, flags, function and description.
+priv const BLOCK_OWN: u64 = 32
+
+/// An Objective-C block that calls `blast_apps_picked`, with the pipe to answer on. It is laid out as a
+/// global block, which nobody copies or frees, and it is left in place because macOS may still hold it
+/// when the answer comes: 56 bytes for each time the picker is used.
+priv fn answer_block(write: i32) -> blast.mac.base.Ref needs { blast.mac.base.Cf, ColorSys } {
+    let block = blast.mac.base.Cf.calloc(56, 1)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(ColorSys.block_class().raw())
+    // `BLOCK_IS_GLOBAL`
+    out.push_u64_le(0x1000_0000)
+    out.push_u64_le(ColorSys.picked_work().raw())
+    out.push_u64_le(block.offset(40).raw)
+    out.push_u64_le(write.to_u64())
+    // The description: a reserved word and the size of the block.
+    out.push_u64_le(0)
+    out.push_u64_le(40)
+    let _ = blast.mac.base.Cf.put(block, out.view_of())
+    block
+}
+
+priv fn pick_color() -> str needs { blast.mac.base.Cf, ColorSys, std.os.Libc } fails { Refused } {
+    // Waiting there would stop the picker that it waits for.
+    if ColorSys.is_main() != 0 { fail Refused { why: "The color picker was started on blast's main thread" } }
+    let pipe = open_pipe()?
+    ColorSys.on_main(ColorSys.main_queue(), answer_block(pipe.write), ColorSys.show_work())
+    let answer = receive(pipe.read)
+    close_end(pipe.read)
+    close_end(pipe.write)
+    match answer { .Some((PICKED, rgb)) => hex_of(rgb), _ => "" }
+}
+
+priv fn hex_of(rgb: u32) -> str { "#${std.enc.hex_str_in([(rgb >> 16).to_u8(), (rgb >> 8).to_u8(), rgb.to_u8()], .Upper)}" }
+
+@c_fn("blast_apps_show_sampler")
+pub fn on_show_sampler(block: Option<blast.mac.base.Ref>) {
+    let .Some(answer) = block else { return }
+    provide { blast.mac.base.Cf, ColorSys } {
+        let sampler = ColorSys.make(ColorSys.sampler_class())
+        ColorSys.show(sampler, answer)
+        // macOS keeps it until the person is done.
+        blast.mac.base.Cf.release(sampler)
+    }
+}
+
+/// `color` is nothing when the person pressed Escape.
+@c_fn("blast_apps_picked")
+pub fn on_picked(block: Option<blast.mac.base.Ref>, color: Option<blast.mac.base.Ref>) {
+    let .Some(me) = block else { return }
+    provide { blast.mac.base.Cf, ColorSys, std.os.Libc } {
+        let raw = [0u8; 4]
+        let _ = blast.mac.base.Cf.get(mut raw[0..4], me.offset(BLOCK_OWN), 4)
+        let _ = match packed(color) { .Some(rgb) => send(word_at(raw, 0).to_i32(), PICKED, rgb), .None => send(word_at(raw, 0).to_i32(), CANCELLED, 0) }
+    }
+}
+
+/// A color as `0xRRGGBB` in sRGB.
+priv fn packed(color: Option<blast.mac.base.Ref>) -> Option<u32> needs { blast.mac.base.Cf, ColorSys } {
+    let .Some(any) = color else { return .None }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(c) = ColorSys.converted(any, ColorSys.srgb(ColorSys.space_class())) else { return .None }
+    .Some(byte_of(ColorSys.red(c)) << 16 | byte_of(ColorSys.green(c)) << 8 | byte_of(ColorSys.blue(c)))
+}
+
+priv fn byte_of(part: f64) -> u32 { std.f64.round(std.num.clamp(part, 0.0, 1.0) * 255.0).to_u32() }

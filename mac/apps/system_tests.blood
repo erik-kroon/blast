@@ -1,0 +1,183 @@
+/// Every `system.*` command against a pretend Mac, which writes down each call and makes none.
+namespace blast.mac.apps
+
+/// What the pretend Mac says about itself.
+priv struct Pretend {
+    sound: Sound = Sound { level: .Some(0.5), muted: .Some(false) }
+    wifi: Option<bool> = .Some(true)
+    bluetooth: Option<bool> = .Some(false)
+    disks: Vec<str> = []
+    awake: Option<u32> = .None
+    running: Vec<Running> = []
+    /// What a program prints.
+    prints: str = ""
+    /// Calls on this app or disk fail.
+    stuck: str = "nothing"
+}
+
+priv layer Machine.Pretend(move calls: std.sync.Shared<std.sync.Mutex<Vec<Call>>>, move mac: Pretend): Machine {
+    fn make(call: Call) -> str fails { Refused } {
+        std.sync.Shared.with_mutex(calls) { mut all => all.push(call.clone()) }
+        if call is .Eject(disk) && disk == mac.stuck { fail Refused { why: "$disk is in use" } }
+        if call is .Quit { path, .. } && path == mac.stuck { fail Refused { why: "$path wouldn't quit" } }
+        match call { .Run { .. } => mac.prints.clone(), .PickColor => "#0A84FF", _ => "" }
+    }
+    fn running() -> Vec<Running> { mac.running.clone() }
+    fn sound() -> Sound { mac.sound }
+    fn wifi() -> Option<bool> { mac.wifi }
+    fn bluetooth() -> Option<bool> { mac.bluetooth }
+    fn disks() -> Vec<str> { mac.disks.clone() }
+    fn awake() -> Option<u32> { mac.awake }
+}
+
+/// What `id` says on `mac`, and the calls it makes.
+priv fn tried(id: str, move mac: Pretend) -> (str, Vec<Call>) {
+    let calls = std.sync.Shared.new_mutex<Vec<Call>>([])
+    let said = provide { Machine.Pretend(calls.share(), move mac) } { try { run(id)? } catch { Refused { why } => "refused: $why" } }
+    (said, written(move calls))
+}
+
+priv fn written(move calls: std.sync.Shared<std.sync.Mutex<Vec<Call>>>) -> Vec<Call> {
+    let all = std.sync.Shared.with_mutex(calls) { mut v => v.clone() }
+    std.sync.Shared.release_mutex(move calls)
+    all
+}
+
+priv fn osascript(text: str) -> Call { .Run { program: "/usr/bin/osascript", args: ["-e", text.clone()] } }
+
+test "every system command in the table is known here" {
+    let known: u64 = 0
+    for c in blast.core.commands() {
+        let (said, calls) = tried(c.id, Pretend { running: [Running { pid: 7, name: "Pen", path: "/Pen.app" }], disks: ["/Volumes/Stick"] })
+        if c.does is .System {
+            assert calls.len() > 0
+            assert !said.starts_with("refused")
+            known += 1
+        } else { assert said == "refused: There is no system command called ${c.id}" }
+    }
+    assert known == 20
+}
+
+test "the calls that end work are these and no others" {
+        assert tried("system.lock", Pretend {}).1 == [Call.Lock]
+    assert tried("system.sleep", Pretend {}).1 == [Call.Sleep]
+    assert tried("system.sleep-displays", Pretend {}).1 == [Call.Run { program: "/usr/bin/pmset", args: ["displaysleepnow"] }]
+    assert tried("system.screen-saver", Pretend {}).1 == [Call.Open { target: "/System/Library/CoreServices/ScreenSaverEngine.app", with: .None }]
+    assert tried("system.log-out", Pretend {}).1 == [osascript("tell application \"loginwindow\" to «event aevtrlgo»")]
+    assert tried("system.restart", Pretend {}).1 == [osascript("tell application \"loginwindow\" to «event aevtrest»")]
+    assert tried("system.shut-down", Pretend {}).1 == [osascript("tell application \"loginwindow\" to «event aevtshut»")]
+    let (said, calls) = tried("system.empty-trash", Pretend { prints: "The Trash is already empty" })
+    assert said == "The Trash is already empty"
+    assert calls.len() == 1 && calls[0] is .Run { program, args } && program == "/usr/bin/osascript" && args[1].contains("tell application \"Finder\"") && args[1].contains("\nempty trash\n")
+    assert tried("system.show-desktop", Pretend {}).1 == [Call.Run { program: "/usr/bin/open", args: ["-a", "Mission Control", "--args", "1"] }]
+}
+
+test "dark mode says where it landed" {
+    assert tried("system.dark-mode", Pretend { prints: "true" }).0 == "Dark appearance"
+    assert tried("system.dark-mode", Pretend { prints: "false" }).0 == "Light appearance"
+}
+
+test "sound moves by one press of a volume key and stops at both ends" {
+    assert tried("system.volume-up", Pretend {}) == ("Volume 56%", [Call.Volume(0.5625)])
+    assert tried("system.volume-down", Pretend {}) == ("Volume 44%", [Call.Volume(0.4375)])
+    assert tried("system.volume-up", Pretend { sound: Sound { level: .Some(0.99), muted: .Some(true) } }) == ("Volume 100%", [Call.Volume(1.0), Call.Mute(false)])
+    assert tried("system.volume-down", Pretend { sound: Sound { level: .Some(0.01), muted: .None } }) == ("Volume 0%", [Call.Volume(0.0)])
+    assert tried("system.mute", Pretend {}) == ("Muted", [Call.Mute(true)])
+    assert tried("system.mute", Pretend { sound: Sound { muted: .Some(true) } }) == ("Sound on", [Call.Mute(false)])
+}
+
+test "a switch that this Mac lacks is said plainly, and nothing is called" {
+    let bare = Pretend { sound: Sound {}, wifi: .None, bluetooth: .None }
+    assert tried("system.volume-up", bare.clone()) == ("refused: This sound output has no volume control", [])
+    assert tried("system.mute", bare.clone()) == ("refused: This sound output can't be muted", [])
+    assert tried("system.wifi", bare.clone()) == ("refused: Wi-Fi isn't available on this Mac", [])
+    assert tried("system.bluetooth", bare.clone()) == ("refused: Bluetooth isn't available on this Mac", [])
+}
+
+test "radios switch to what they are not" {
+    assert tried("system.wifi", Pretend {}) == ("Wi-Fi off", [Call.Wifi(false)])
+    assert tried("system.bluetooth", Pretend {}) == ("Bluetooth on", [Call.Bluetooth(true)])
+}
+
+test "keep awake is on until it is run again" {
+    assert tried("system.keep-awake", Pretend {}) == ("Keeping this Mac awake", [Call.StayAwake])
+    assert tried("system.keep-awake", Pretend { awake: .Some(41) }) == ("This Mac may sleep again", [Call.LetSleep(41)])
+}
+
+test "the color picker gives back the color" { assert tried("system.pick-color", Pretend {}) == ("#0A84FF", [Call.PickColor]) }
+
+test "every disk is asked to go, and one in use is named" {
+    assert tried("system.eject-all", Pretend {}) == ("No disks to eject", [])
+    let two: Vec<str> = ["/Volumes/A", "/Volumes/B"]
+    assert tried("system.eject-all", Pretend { disks: two.clone() }) == ("Ejected 2 disks", [Call.Eject("/Volumes/A"), Call.Eject("/Volumes/B")])
+    let (said, calls) = tried("system.eject-all", Pretend { disks: two.clone(), stuck: "/Volumes/A" })
+    assert said == "refused: /Volumes/A is in use"
+    assert calls.len() == 2
+}
+
+test "quitting and hiding leave Finder, blast and menu bar apps alone" {
+    let running: Vec<Running> = [
+        Running { pid: 1, name: "Finder", id: .Some("com.apple.finder"), path: "/Finder.app" }
+        Running { pid: 2, name: "Pen", path: "/Pen.app", front: true }
+        Running { pid: 3, name: "Ink", path: "/Ink.app" }
+        Running { pid: 4, name: "Clock", path: "/Clock.app", docked: false }
+        Running { pid: 5, name: "blast", path: "/Blast.app", own: true }
+        Running { pid: 6, name: "Away", path: "/Away.app", hidden: true }
+    ]
+    let (said, calls) = tried("system.quit-all", Pretend { running: running.clone() })
+    assert said == "Asked 3 apps to quit"
+    assert calls == [Call.Quit { pid: 2, path: "/Pen.app", force: false }, Call.Quit { pid: 3, path: "/Ink.app", force: false }, Call.Quit { pid: 6, path: "/Away.app", force: false }]
+    assert tried("system.quit-all", Pretend { running: running.clone(), stuck: "/Ink.app" }).0 == "refused: /Ink.app wouldn't quit"
+    assert tried("system.quit-all", Pretend {}) == ("No apps to quit", [])
+    assert tried("system.hide-others", Pretend { running }).1 == [Call.Hide { pid: 1 }, Call.Hide { pid: 3 }]
+}
+
+test "opening, showing and quitting make one call each" {
+    let calls = std.sync.Shared.new_mutex<Vec<Call>>([])
+    let refused = provide { Machine.Pretend(calls.share(), Pretend {}) } {
+        try {
+            open("https://example.com")?
+            open_with("/Pen.app", "/tmp/a.txt")?
+            reveal("/tmp/a.txt")?
+            quit(Running { pid: 9, name: "Pen", path: "/Pen.app" }, true)?
+            ""
+        } catch { Refused { why } => why.clone() }
+    }
+    assert refused == ""
+    assert written(move calls) == [
+        Call.Open { target: "https://example.com", with: .None }
+        Call.Open { target: "/tmp/a.txt", with: .Some("/Pen.app") }
+        Call.Reveal("/tmp/a.txt")
+        Call.Quit { pid: 9, path: "/Pen.app", force: true }
+    ]
+}
+
+test "a running app is matched to its own copy" {
+    let pen = App { key: "a.pen", name: "Pen", path: "/Applications/Pen.app", id: .Some("a.pen") }
+    let old = App { key: "/Old/Pen.app", name: "Pen", path: "/Old/Pen.app", id: .Some("a.pen"), apart: .Some("1.0, /Old/Pen.app") }
+    let nameless = App { key: "/Applications/Raw.app", name: "Raw", path: "/Applications/Raw.app" }
+    let running: Vec<Running> = [
+        // macOS names Safari by its place in the system volume, not by the link in `/Applications`.
+        Running { pid: 1, name: "Pen", id: .Some("a.pen"), path: "/System/Volumes/Preboot/Pen.app" }
+        Running { pid: 2, name: "Pen", id: .Some("a.pen"), path: "/Old/Pen.app" }
+        Running { pid: 3, name: "Tool", path: "/usr/bin/tool" }
+    ]
+    assert [r.pid for r in copies_of(pen, running)] == [1i32, 2]
+    assert [r.pid for r in copies_of(old, running)] == [2i32]
+    assert copies_of(nameless, running).is_empty()
+}
+
+test "what a program complains about reaches the person as one sentence" {
+    assert program_said("/usr/bin/osascript", "36:41: execution error: Finder got an error: busy (-1712)\n") == "Finder got an error: busy (-1712)"
+    assert program_said("/usr/bin/osascript", "0:5: execution error: Not authorized to send Apple events to Finder. (-1743)") == "Allow blast under System Settings, Privacy & Security, Automation"
+    assert program_said("/usr/bin/pmset", "") == "/usr/bin/pmset failed"
+}
+
+test "only disks that aren't the Mac's own can go" {
+    let own = Disk { root: false, ejectable: false, removable: false, internal: true, local: true }
+    assert !can_go(own)
+    assert !can_go(Disk { root: true, ejectable: true, ..own })
+    assert can_go(Disk { ejectable: true, ..own })
+    assert can_go(Disk { internal: false, ..own })
+    assert can_go(Disk { local: false, ..own })
+}

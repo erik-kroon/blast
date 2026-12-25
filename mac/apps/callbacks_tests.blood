@@ -1,0 +1,142 @@
+/// The functions that macOS calls, called the way it does, and the icon store.
+namespace blast.mac.apps
+
+@target(os: "macos")
+pub shareable extern service PaintSys {
+    @objc_class("NSColor") fn color_class() -> blast.mac.base.Ref
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(class: blast.mac.base.Ref, r: f64, g: f64, b: f64, a: f64) -> blast.mac.base.Ref
+}
+
+test "a picked color comes through the block as its sRGB value, and Escape as nothing" {
+    provide { blast.mac.base.Cf, ColorSys, PaintSys, std.os.Libc } {
+        let pipe = open_pipe()?
+        let block = answer_block(pipe.write)
+        on_picked(.Some(block), .Some(PaintSys.color(PaintSys.color_class(), 0.0, 0.5, 1.0, 1.0)))
+        on_picked(.Some(block), .None)
+        assert receive(pipe.read) == .Some((PICKED, 0x0080FFu32))
+        assert receive(pipe.read) == .Some((CANCELLED, 0u32))
+        close_end(pipe.write)
+        assert receive(pipe.read) is .None
+        close_end(pipe.read)
+    }
+    assert hex_of(0x0A84FF) == "#0A84FF"
+}
+
+test "only a change that can change the list is passed on" {
+    for path in ["/Applications/", "/Applications/Utilities", "/Applications/Pen.app", "/Applications/Pen.app/", "/Applications/Pen.app/Contents/"] { assert matters(path, 0) }
+    for path in ["/Applications/Pen.app/Contents/Resources/", "/Applications/Pen.app/Contents/MacOS", "/Applications/Suite/Pen.app/Contents/Frameworks/X.framework/"] { assert !matters(path, 0) }
+    // macOS lost count, so anything may have changed.
+    assert matters("/Applications/Pen.app/Contents/Resources/", 1)
+}
+
+test "a report of folders becomes one change" {
+    provide { blast.mac.base.Cf, PlistSys, std.os.Libc } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let pipe = open_pipe()?
+        let flags = blast.mac.base.Cf.calloc(3, 4)
+        defer blast.mac.base.Cf.free(flags)
+        on_folders(.None, pipe.write.to_u64(), 2, .Some(text_array(["/A/Pen.app/Contents/MacOS/", "/A/Pen.app/Contents/Resources/"])), .Some(flags), .None)
+        on_folders(.None, pipe.write.to_u64(), 3, .Some(text_array(["/A/Pen.app/Contents/MacOS/", "/A/", "/A/Pen.app/"])), .Some(flags), .None)
+        close_end(pipe.write)
+        assert receive(pipe.read) == .Some((FOLDERS, 0u32))
+        assert receive(pipe.read) is .None
+        close_end(pipe.read)
+    }
+}
+
+priv fn square(px: u32) -> Icon { Icon { px, pixels: Vec.filled((px * px * 4).to_u64(), 1) } }
+
+test "an icon is asked for once, and one that doesn't exist isn't asked for again" {
+    let s = Icons.new()
+    let pen: IconOf = .File("/Pen.app")
+    assert s.wants(pen, 64)
+    assert !s.wants(pen, 64)
+    assert s.get(pen, 64) is .None
+    s.keep(pen, 64, .Some(square(64)))
+    assert s.get(pen, 64) is .Some(icon) && icon.px == 64
+    assert !s.wants(pen, 64)
+    assert s.wants(pen, 32)
+    s.keep(pen, 32, .None)
+    assert !s.wants(pen, 32)
+}
+
+test "icons stay within 4 MB, and those on screen stay longest" {
+    let s = Icons.new()
+    let first: IconOf = .File("/0.app")
+    // 64 KB each, so 64 of them fill it.
+    for i in 0..200u64 {
+        let of: IconOf = .File("/$i.app")
+        assert s.wants(of, 128)
+        s.keep(of, 128, .Some(square(128)))
+        assert !s.wants(first, 128)
+        assert s.size() <= ICON_BYTES
+    }
+    assert s.size() == ICON_BYTES
+    assert s.get(first, 128) is .Some(_)
+    assert s.get(.File("/1.app"), 128) is .None
+    assert s.get(.File("/199.app"), 128) is .Some(_)
+}
+
+test "after a change to apps, icons are asked for again and a late one is dropped" {
+    let s = Icons.new()
+    let pen: IconOf = .File("/Pen.app")
+    assert s.wants(pen, 64)
+    s.forget()
+    s.keep(pen, 64, .Some(square(64)))
+    assert s.size() == 0
+    assert s.wants(pen, 64)
+}
+
+test "an icon is square and its colors are multiplied by its alpha" {
+    provide { blast.mac.base.Cf, IconSys } {
+        for of in [IconOf.Folder, .Ending("txt"), .File("/System")] {
+            let .Some(icon) = draw_icon(of, 32) else { assert false; continue }
+            assert icon.pixels.len() == 32 * 32 * 4
+            let (seen, right): (bool, bool) = (false, true)
+            for i in 0..32 * 32u64 {
+                let a = icon.pixels[i * 4 + 3]
+                if a > 0 { seen = true }
+                for part in 0..3u64 { if icon.pixels[i * 4 + part] > a { right = false } }
+            }
+            assert seen && right
+        }
+        // A file nobody has a name for still gets a page, and one without an ending asks for nothing odd.
+        assert draw_icon(.Ending("no-such-kind"), 32) is .Some(_)
+        let _ = draw_icon(.Ending(""), 32)
+        assert draw_icon(.Folder, 0) is .None
+        assert draw_icon(.Folder, 1025) is .None
+    }
+}
+
+test "icons drawn on several workers at once are the same as one at a time" {
+    provide { blast.mac.base.Cf, IconSys, std.tasks.PoolTasks } {
+        let of: Vec<IconOf> = [.Folder, .Ending("txt"), .Ending("pdf"), .Ending("png"), .Folder, .Ending("zip")]
+        let alone = [draw_icon(one, 32) for one in of]
+        for _ in 0..5u64 { assert std.tasks.par_map(of, { one => draw_icon(one, 32) }) == alone }
+    }
+}
+
+test "a function found by name is called with its number and gives back its own" {
+    provide { LookupSys } {
+        let .Some(work) = look_up(c"/usr/lib/libSystem.B.dylib", c"abs") else { assert false; return }
+        assert call_found(work, -7) == 7
+        assert call_found(work, 12) == 12
+        assert look_up(c"/usr/lib/libSystem.B.dylib", c"blast_has_no_such_function") is .None
+        assert look_up(c"/usr/lib/no-such-library.dylib", c"abs") is .None
+    }
+}
+
+test "this macOS still has the private calls that locking and Bluetooth need" {
+    provide { LookupSys } {
+        assert find_lock() is .Some(_)
+        assert bluetooth(c"IOBluetoothPreferenceGetControllerPowerState") is .Some(_)
+        assert bluetooth(c"IOBluetoothPreferenceSetControllerPowerState") is .Some(_)
+    }
+}
+
+test "each way that opening fails is said in words" {
+    assert open_error(-10814, "x.zzz") == "No app on this Mac opens x.zzz"
+    assert open_error(-43, "/gone") == "There is nothing to open at /gone"
+    assert open_error(-50, "x:y") == "macOS couldn't open x:y (error -50)"
+}

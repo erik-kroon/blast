@@ -1,0 +1,107 @@
+/// The `system.*` commands of `core/commands.blood`: which calls each one makes, and what it says after.
+///
+/// `blast.core` marks the ones that must ask first. Nothing here asks.
+namespace blast.mac.apps
+
+/// One press of a volume key.
+priv const STEP: f64 = 0.0625
+
+/// Where Apple's Q&A 1134 sends these events, and unlike System Events it doesn't ask a second time.
+priv fn login_window(event: str) -> Call { script("tell application \"loginwindow\" to «event aevt$event»") }
+
+priv fn script(text: str) -> Call { .Run { program: "/usr/bin/osascript", args: ["-e", text.clone()] } }
+
+/// Runs the command called `id`, and returns what to tell the person, or nothing to say. For
+/// `system.pick-color` that is the colour as `#RRGGBB`, or nothing when they pressed Escape. Waits,
+/// so call it on a worker; the color picker also needs the main thread to be running its event loop.
+pub fn run(id: str) -> str needs { Machine } fails { Refused } {
+    match id {
+        "system.lock" => Machine.make(.Lock)?
+        "system.sleep" => Machine.make(.Sleep)?
+        "system.sleep-displays" => Machine.make(.Run { program: "/usr/bin/pmset", args: ["displaysleepnow"] })?
+        "system.screen-saver" => Machine.make(.Open { target: "/System/Library/CoreServices/ScreenSaverEngine.app", with: .None })?
+        "system.log-out" => Machine.make(login_window("rlgo"))?
+        "system.restart" => Machine.make(login_window("rest"))?
+        "system.shut-down" => Machine.make(login_window("shut"))?
+        // Finder fails on a Trash with nothing in it.
+        "system.empty-trash" => Machine.make(script("with timeout of 600 seconds\ntell application \"Finder\"\nif (count items of trash) is 0 then return \"The Trash is already empty\"\nempty trash\nend tell\nend timeout\nreturn \"Trash emptied\""))?
+        "system.dark-mode" => if Machine.make(script("tell application \"System Events\" to tell appearance preferences\nset dark mode to not dark mode\nreturn dark mode\nend tell"))? == "true" { "Dark appearance" } else { "Light appearance" }
+        "system.mute" => toggle_mute()?
+        "system.volume-up" => step_volume(STEP)?
+        "system.volume-down" => step_volume(-STEP)?
+        "system.wifi" => toggle_radio("Wi-Fi", Machine.wifi(), { on => Call.Wifi(on) })?
+        "system.bluetooth" => toggle_radio("Bluetooth", Machine.bluetooth(), { on => Call.Bluetooth(on) })?
+        "system.keep-awake" => toggle_awake()?
+        "system.pick-color" => Machine.make(.PickColor)?
+        "system.eject-all" => eject_all()?
+        // Mission Control shows the desktop when it is started with this argument.
+        "system.show-desktop" => Machine.make(.Run { program: "/usr/bin/open", args: ["-a", "Mission Control", "--args", "1"] })?
+        "system.hide-others" => hide_others()?
+        "system.quit-all" => quit_all()?
+        _ => fail Refused { why: "There is no system command called $id" }
+    }
+}
+
+priv fn toggle_mute() -> str needs { Machine } fails { Refused } {
+    let .Some(muted) = Machine.sound().muted else { fail Refused { why: "This sound output can't be muted" } }
+    Machine.make(.Mute(!muted))?
+    if muted { "Sound on" } else { "Muted" }
+}
+
+priv fn step_volume(by: f64) -> str needs { Machine } fails { Refused } {
+    let sound = Machine.sound()
+    let .Some(level) = sound.level else { fail Refused { why: "This sound output has no volume control" } }
+    let next = std.num.clamp(level + by, 0.0, 1.0)
+    Machine.make(.Volume(next))?
+    // As the volume keys do.
+    if by > 0.0 && sound.muted == .Some(true) { Machine.make(.Mute(false))? }
+    "Volume ${std.f64.round(next * 100.0).to_u64()}%"
+}
+
+priv fn toggle_radio(name: str, now: Option<bool>, call: bool -> Call from {}) -> str needs { Machine } fails { Refused } {
+    let .Some(on) = now else { fail Refused { why: "$name isn't available on this Mac" } }
+    Machine.make(call(!on))?
+    if on { "$name off" } else { "$name on" }
+}
+
+/// macOS itself knows whether blast keeps it awake, so nothing here can disagree with it. It forgets
+/// the request when blast ends.
+priv fn toggle_awake() -> str needs { Machine } fails { Refused } {
+    if Machine.awake() is .Some(id) { Machine.make(.LetSleep(id))?; return "This Mac may sleep again" }
+    Machine.make(.StayAwake)?
+    "Keeping this Mac awake"
+}
+
+/// Whether `system.keep-awake` is on.
+pub fn is_awake() -> bool needs { Machine } { Machine.awake() is .Some(_) }
+
+priv fn eject_all() -> str needs { Machine } fails { Refused } {
+    let disks = Machine.disks()
+    if disks.is_empty() { return "No disks to eject" }
+    let stuck: Vec<str> = []
+    for disk in disks {
+        // Ejecting one part of a disk takes its other parts along.
+        if !Machine.disks().contains(disk) { continue }
+        try { let _ = Machine.make(.Eject(disk.clone()))? } catch { Refused { why } => stuck.push(why.clone()) }
+    }
+    if !stuck.is_empty() { fail Refused { why: std.text.join(stuck, ". ") } }
+    "Ejected ${counted(disks.len(), "disk")}"
+}
+
+priv fn hide_others() -> str needs { Machine } fails { Refused } {
+    for app in Machine.running() { if app.docked && !app.front && !app.hidden && !app.own { Machine.make(.Hide { pid: app.pid })? } }
+    ""
+}
+
+/// Every app in the Dock but Finder, which has no work to lose and comes straight back.
+priv fn quit_all() -> str needs { Machine } fails { Refused } {
+    let (asked, stuck): (u64, Vec<str>) = (0, [])
+    for app in Machine.running() {
+        if !app.docked || app.own || app.id == .Some("com.apple.finder") { continue }
+        try { quit(app, false)?; asked += 1 } catch { Refused { why } => stuck.push(why.clone()) }
+    }
+    if !stuck.is_empty() { fail Refused { why: std.text.join(stuck, ". ") } }
+    if asked == 0 { "No apps to quit" } else { "Asked ${counted(asked, "app")} to quit" }
+}
+
+priv fn counted(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }

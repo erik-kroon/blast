@@ -1,0 +1,128 @@
+/// Apps made up in a temporary folder: subfolders, copies, languages, and broken descriptions.
+namespace blast.mac.apps
+
+/// A property list of `body`, in Apple's XML form.
+priv fn plist_of(body: str) -> Vec<u8> {
+    std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>$body</dict></plist>")
+}
+
+priv fn entry(key: str, value: str) -> str { "<key>$key</key><string>$value</string>" }
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn write_app(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file("$path/Contents/Info.plist", plist_of(body))? }
+
+priv fn described(id: str, name: str, version: str) -> str { "${entry("CFBundleIdentifier", id)}${entry("CFBundleName", name)}${entry("CFBundleShortVersionString", version)}" }
+
+test "apps are found one folder down and no deeper" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_app("$root/One.app", described("a.one", "One", "1"))?
+        write_app("$root/Suite/Two.app", described("a.two", "Two", "2"))?
+        write_app("$root/Suite/More/Three.app", described("a.three", "Three", "3"))?
+        write_app("$root/One.app/Contents/Helper.app", described("a.helper", "Helper", "1"))?
+        write_app("$root/.Trashed.app", described("a.trashed", "Trashed", "1"))?
+        let found = apps_in([root.clone(), "$root/Suite/One.app", "$root/nowhere"], root, ["en"])
+        assert [a.name.clone() for a in found] == ["One", "Two"]
+        assert [a.key.clone() for a in found] == ["a.one", "a.two"]
+        assert found[0].path == "$root/One.app"
+        assert found[1].version == .Some("2")
+        assert found[1].apart is .None
+    }
+}
+
+test "two copies of an app are both listed and can be told apart" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_app("$root/A/Pen.app", described("a.pen", "Pen", "2.1"))?
+        write_app("$root/B/Old/Pen.app", described("a.pen", "Pen", "1.0"))?
+        // Another maker's app of the same name is another app, but reads the same in a list.
+        write_app("$root/B/Ink.app", described("a.ink", "Ink", "1"))?
+        write_app("$root/A/Ink.app", described("b.ink", "Ink", "1"))?
+        let found = apps_in(["$root/A", "$root/B"], root, ["en"])
+        assert [a.name.clone() for a in found] == ["Ink", "Ink", "Pen", "Pen"]
+        assert [a.key.clone() for a in found] == ["b.ink", "a.ink", "a.pen", "$root/B/Old/Pen.app"]
+        assert [(a.apart ?? "").clone() for a in found] == ["1, ~/A/Ink.app", "1, ~/B/Ink.app", "2.1, ~/A/Pen.app", "1.0, ~/B/Old/Pen.app"]
+    }
+}
+
+test "one app reached by two paths is listed once" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_app("$root/Apps/One.app", described("a.one", "One", "1"))?
+        assert apps_in(["$root/Apps", "$root/Apps/../Apps", "$root/Apps/One.app"], root, ["en"]).len() == 1
+    }
+}
+
+test "an app has its name in the person's language, and is found by its others" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        // As Apple ships them: one table with every language.
+        let alternates = "<key>CFBundleAlternateNames</key><array><string>ALTERNATE_NAME_1</string><string>ALTERNATE_NAME_2</string><string>Locator</string></array>"
+        write_app("$root/FindMy.app", "${described("a.find", "FindMy", "5")}${entry("CFBundleDisplayName", "FindMy")}$alternates")?
+        let swedish = "${entry("CFBundleDisplayName", "Hitta")}${entry("ALTERNATE_NAME_1", "Hitta min iPhone")}"
+        write_file("$root/FindMy.app/Contents/Resources/InfoPlist.loctable", plist_of("<key>en</key><dict>${entry("CFBundleDisplayName", "Find")}${entry("CFBundleDisplayName-macos", "Find\n My")}</dict><key>sv</key><dict>$swedish</dict>"))?
+        // As others do: a file of strings in a folder for each language.
+        write_app("$root/Notes.app", described("a.notes", "Notes", "1"))?
+        write_file("$root/Notes.app/Contents/Resources/sv.lproj/InfoPlist.strings", std.bytes.of_str("/* names */\n\"CFBundleName\" = \"Anteckningar på svenska\";\n"))?
+        let sv = apps_in([root.clone()], root, ["sv-SE", "en"])
+        assert [a.name.clone() for a in sv] == ["Anteckningar på svenska", "Hitta"]
+        assert sv[0].others == ["Notes"]
+        assert sv[1].others == ["FindMy", "Hitta min iPhone", "Locator"]
+        let en = apps_in([root.clone()], root, ["en-US", "sv-SE"])
+        assert [a.name.clone() for a in en] == ["Find My", "Notes"]
+        // Neither app speaks Japanese, so each keeps the language it was written in.
+        assert [a.name.clone() for a in apps_in([root.clone()], root, ["ja"])] == ["Find My", "Notes"]
+    }
+}
+
+test "a file the person renamed keeps the name they gave it" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_app("$root/Visual Studio Code.app", "${described("a.code", "Code", "1")}${entry("CFBundleDisplayName", "Code")}")?
+        let found = apps_in([root.clone()], root, ["en"])
+        assert found[0].name == "Visual Studio Code"
+        assert found[0].others == ["Code"]
+    }
+}
+
+test "an iPhone app is read from the bundle it wraps" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_file("$root/Pocket.app/WrappedBundle/Info.plist", plist_of(described("a.pocket", "Pocket", "8")))?
+        assert [a.key.clone() for a in apps_in([root.clone()], root, ["en"])] == ["a.pocket"]
+    }
+}
+
+test "a description can hold anything" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        // Numbers and lists where text belongs.
+        let odd = "<key>CFBundleIdentifier</key><integer>7</integer><key>CFBundleName</key><array/><key>CFBundleAlternateNames</key><string>x</string><key>INAlternativeAppNames</key><array><integer>1</integer><dict/></array>"
+        write_app("$root/Odd.app", odd)?
+        write_file("$root/Odd.app/Contents/Resources/InfoPlist.loctable", plist_of("<key>en</key><string>no table</string>"))?
+        // Still being copied, or damaged.
+        std.sys.Fs.make_dir_all("$root/Half.app/Contents")?
+        write_file("$root/Torn.app/Contents/Info.plist", std.bytes.of_str("bplist00 and then nothing"))?
+        let found = apps_in([root.clone()], root, ["en"])
+        assert found.len() == 1
+        assert found[0] == App { key: "$root/Odd.app", name: "Odd", path: "$root/Odd.app" }
+    }
+}

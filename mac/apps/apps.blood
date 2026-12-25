@@ -1,4 +1,127 @@
+/// Installed apps: where they are, what they are called, and how to tell two copies apart.
+///
+/// The folders are read each time. That takes a few milliseconds, and no system index can lag
+/// behind an install. Adapted from Blood Type's `libs/os/bundles.blood` (MIT).
 namespace blast.mac.apps
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U6"
+@derive(Eq, Show)
+pub struct App {
+    /// What follows `app:` in a `Row.key`: the bundle id. A second copy, or an app without an id, has
+    /// its path here, so no two apps share a key.
+    pub key: str
+    /// The name in the person's language, as Finder shows it.
+    pub name: str
+    /// Other names that should find it.
+    pub others: Vec<str> = []
+    pub path: str
+    pub id: Option<str> = .None
+    pub version: Option<str> = .None
+    /// Set only when another app has the same name or id: its version and place.
+    pub apart: Option<str> = .None
+}
+
+/// Where macOS keeps apps. An earlier folder's copy of an app is the one that keeps the bundle id as
+/// its key.
+pub fn app_folders(home: str) -> Vec<str> {
+    [
+        "/Applications", "$home/Applications", "/System/Applications"
+        "/Applications/Utilities", "$home/Applications/Utilities", "/System/Applications/Utilities"
+        "/System/Library/CoreServices/Applications", "/System/Cryptexes/App/System/Applications"
+        "/System/Library/CoreServices/Finder.app"
+    ]
+}
+
+/// Every app on this Mac, by name. Reads files: call it on a worker.
+pub fn apps(home: str) -> Vec<App> needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } { apps_in(app_folders(home), home, languages()) }
+
+/// Every app in `folders` and one folder down, named for someone who prefers `wanted`.
+pub fn apps_in(folders: [str], home: str, wanted: [str]) -> Vec<App> needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+    let found: Vec<App> = []
+    let seen: Set<str> = []
+    for path in bundles(folders) {
+        // Safari is in its own volume and also linked from `/Applications`.
+        if !seen.insert(std.sys.Fs.resolve(path) ?? path.clone()) { continue }
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        if read_app(path, wanted) is .Some(app) { found.push(app.clone()) }
+    }
+    tell_apart(mut found, home)
+    found.sort_by { a, b =>
+        let order = std.text.cmp(a.name.lower(), b.name.lower())
+        if order is .Equal { std.text.cmp(a.path, b.path) } else { order }
+    }
+    found
+}
+
+priv fn bundles(folders: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in folders {
+        if folder.ends_with(".app") { out.push(folder.clone()); continue }
+        let below = app_entries(folder, mut out)
+        for sub in below { let _ = app_entries(sub, mut out) }
+    }
+    out
+}
+
+/// Adds the apps right inside `folder` to `out`, and returns its other folders.
+priv fn app_entries(folder: str, mut out: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let below: Vec<str> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return [] }
+    for e in entries {
+        if e.name.starts_with(".") || !(e.kind is .Dir | .Symlink) { continue }
+        if e.name.ends_with(".app") { out.push("$folder/${e.name}") } else { below.push("$folder/${e.name}") }
+    }
+    below
+}
+
+/// The app at `path`, or nothing when it has no description, as while it is still being copied.
+priv fn read_app(path: str, wanted: [str]) -> Option<App> needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+    // An iPhone or iPad app keeps its own bundle behind this link.
+    let inside: str = "$path/WrappedBundle"
+    let (info, resources) = match read_dict("$path/Contents/Info.plist") {
+        .Some(d) => (d, "$path/Contents/Resources")
+        .None => match read_dict("$inside/Info.plist") { .Some(d) => (d, inside), .None => return .None }
+    }
+    let words = read_words(resources, dict_text(info, "CFBundleDevelopmentRegion"), wanted)
+    let file: str = std.path.file_name(path) ?? path.clone()
+    let plain: str = file[0..file.len() - 4].clone()
+    let (display, short) = (mac_text(info, "CFBundleDisplayName"), mac_text(info, "CFBundleName"))
+    let shown = either(either(word(words, "CFBundleDisplayName"), display), word(words, "CFBundleName"))
+    // Finder's rule: a file the person renamed keeps the name they gave it.
+    let own = display == .Some(plain.clone()) || short == .Some(plain.clone())
+    let name: str = if own { shown.clone() ?? plain.clone() } else { plain.clone() }
+    let others: Vec<str> = []
+    for other in [Option.Some(plain.clone()), display, short, shown, word(words, "CFBundleName")] { also(mut others, name, other) }
+    for key in ["CFBundleAlternateNames", "INAlternativeAppNames"] {
+        for one in as_list(dict_value(info, key)) {
+            let said = if as_dict(.Some(one)) is .Some(d) { dict_text(d, "INAlternativeAppName") } else { as_text(.Some(one)) }
+            if said is .Some(s) { also(mut others, name, either(word(words, s), spoken(s))) }
+        }
+    }
+    if word(words, "kMDItemKeywords") is .Some(list) { for one in list.split(",") { also(mut others, name, .Some(one.trim().clone())) } }
+    let id = dict_text(info, "CFBundleIdentifier")
+    .Some(App { key: id.clone() ?? path.clone(), name, others, path: path.clone(), id, version: either(dict_text(info, "CFBundleShortVersionString"), dict_text(info, "CFBundleVersion")) })
+}
+
+priv fn also(mut others: Vec<str>, name: str, other: Option<str>) {
+    if other is .Some(s) && !s.is_empty() && s != name && !others.contains(s) { others.push(s.clone()) }
+}
+
+/// A name written out, and not the key of one that its table lacks, such as `ALTERNATE_NAME_1`.
+priv fn spoken(s: str) -> Option<str> { if s.contains("_") && s == s.upper() { .None } else { .Some(s.clone()) } }
+
+priv fn tell_apart(mut found: Vec<App>, home: str) {
+    let names: Map<str, u64> = []
+    let ids: Map<str, u64> = []
+    for a in found {
+        names.insert(a.name.lower(), (names.lookup(a.name.lower()) ?? 0) + 1)
+        ids.insert(a.key.clone(), (ids.lookup(a.key) ?? 0) + 1)
+    }
+    let taken: Set<str> = []
+    for a in mut found {
+        if (names.lookup(a.name.lower()) ?? 0) < 2 && (ids.lookup(a.key) ?? 0) < 2 { continue }
+        let place: str = if a.path.starts_with("$home/") { "~${a.path[home.len()..]}" } else { a.path.clone() }
+        a.apart = .Some(if a.version is .Some(v) { "$v, $place" } else { place })
+        if !taken.insert(a.key.clone()) { a.key = a.path.clone() }
+    }
+}

@@ -1,0 +1,156 @@
+/// Icons as Finder draws them, and a small store that keeps the ones in use.
+///
+/// `draw_icon` runs on a worker. `Icons` belongs to the main thread: it says which icons to ask a worker
+/// for, and keeps what comes back. Drawing is adapted from Blood Type's `libs/os/mac_icons.blood` (MIT).
+namespace blast.mac.apps
+
+/// What to draw the icon of.
+@derive(Eq, Show)
+pub enum IconOf {
+    /// The app, file or folder at a path.
+    File(str)
+    /// Any file with this ending, such as `pdf`, without touching a disk.
+    Ending(str)
+    Folder
+}
+
+/// `px * px` pixels, top row first: blue, green, red, alpha, a byte each, sRGB, colours already
+/// multiplied by alpha. That is the layout of blast's drawing surfaces.
+@derive(Eq)
+pub struct Icon { pub px: u32, pub pixels: Vec<u8> }
+
+/// The most that `Icons` keeps, in bytes of pixels.
+pub const ICON_BYTES: u64 = 4_194_304
+
+@target(os: "macos")
+pub shareable extern service IconSys {
+    @objc_class("NSWorkspace") fn workspace_class() -> blast.mac.base.Ref
+    @objc("sharedWorkspace") fn workspace(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("iconForFile:") fn of_file(workspace: blast.mac.base.Ref, path: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("iconForContentType:") fn of_type(workspace: blast.mac.base.Ref, kind: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("UTType") fn type_class() -> blast.mac.base.Ref
+    @objc("typeWithFilenameExtension:") fn ending(class: blast.mac.base.Ref, ending: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("typeWithIdentifier:") fn named(class: blast.mac.base.Ref, id: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("CGImageForProposedRect:context:hints:") fn image(icon: blast.mac.base.Ref, mut rect: blast.mac.base.Rect, context: Option<blast.mac.base.Ref>, hints: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref>
+    fn space(name: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGColorSpaceCreateWithName"
+    fn context(data: blast.mac.base.Ref, w: u64, h: u64, bits: u64, row: u64, space: blast.mac.base.Ref, info: u32) -> Option<blast.mac.base.Ref> = "CGBitmapContextCreate"
+    fn quality(context: blast.mac.base.Ref, quality: i32) = "CGContextSetInterpolationQuality"
+    fn draw(context: blast.mac.base.Ref, move rect: blast.mac.base.Rect, image: blast.mac.base.Ref) = "CGContextDrawImage"
+}
+
+/// `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`.
+priv const BGRA: u32 = 0x2002
+/// `kCGInterpolationHigh`.
+priv const HIGH: i32 = 3
+
+/// The icon of `of`, `px` pixels square, or nothing when macOS has none or `px` is 0 or over 1024. A
+/// path with nothing at it gets the blank page that Finder shows. Can take tens of milliseconds the
+/// first time: call it on a worker.
+pub fn draw_icon(of: IconOf, px: u32) -> Option<Icon> needs { blast.mac.base.Cf, IconSys } {
+    if px == 0 || px > 1024 { return .None }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(icon) = find_icon(of) else { return .None }
+    let side = px.to_u64()
+    let whole = blast.mac.base.Rect { x: 0.0, y: 0.0, w: px.to_f64(), h: px.to_f64() }
+    let asked = whole
+    // Picks the drawing made for this size, which is sharper than a big one scaled down.
+    let .Some(image) = IconSys.image(icon, mut asked, .None, .None) else { return .None }
+    // Each of these constants is a string that reads as its own name.
+    let .Some(name) = blast.mac.base.string("kCGColorSpaceSRGB") else { return .None }
+    defer blast.mac.base.Cf.release(name)
+    let .Some(space) = IconSys.space(name) else { return .None }
+    defer blast.mac.base.Cf.release(space)
+    let memory = blast.mac.base.Cf.calloc(side * side, 4)
+    defer blast.mac.base.Cf.free(memory)
+    let .Some(context) = IconSys.context(memory, side, side, 8, side * 4, space, BGRA) else { return .None }
+    defer blast.mac.base.Cf.release(context)
+    IconSys.quality(context, HIGH)
+    IconSys.draw(context, whole, image)
+    let pixels: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let _ = blast.mac.base.Cf.get(mut pixels[0..side * side * 4], memory, side * side * 4)
+    .Some(Icon { px, pixels })
+}
+
+priv fn find_icon(of: IconOf) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, IconSys } {
+    let workspace = IconSys.workspace(IconSys.workspace_class())
+    let text: str = match of { .File(path) => path.clone(), .Ending(ending) => ending.clone(), .Folder => "public.folder" }
+    let .Some(name) = blast.mac.base.string(text) else { return .None }
+    defer blast.mac.base.Cf.release(name)
+    let kind = match of {
+        .File(_) => return IconSys.of_file(workspace, name)
+        .Ending(_) => IconSys.ending(IconSys.type_class(), name)
+        .Folder => IconSys.named(IconSys.type_class(), name)
+    }
+    match kind { .Some(k) => IconSys.of_type(workspace, k), .None => .None }
+}
+
+/// The icons on screen and the last ones that were, in at most `most` bytes.
+pub struct Icons {
+    priv kept: Map<str, Icon>
+    /// Asked for and not back yet, or known to have no icon.
+    priv asked: Set<str>
+    /// When each kept one was last on screen, by `clock`.
+    priv used: Map<str, u64>
+    priv clock: u64 = 0
+    priv bytes: u64 = 0
+    priv most: u64 = ICON_BYTES
+}
+
+pub fn Icons.new() -> Icons { Icons { kept: [], asked: [], used: [] } }
+
+priv fn icon_key(of: IconOf, px: u32) -> str {
+    match of { .File(path) => "$px $path", .Ending(ending) => "$px .${ending.lower()}", .Folder => "$px" }
+}
+
+/// Whether `of` has to be drawn. True once: hand it to a worker, and give the answer to `keep`. Call
+/// it for every row on screen, since the icons it hasn't heard of for longest are the first to go.
+pub fn Icons.wants(mut s: Icons, of: IconOf, px: u32) -> bool {
+    let key = icon_key(of, px)
+    if !s.kept.contains(key) { return s.asked.insert(key) }
+    s.clock += 1
+    s.used.insert(key, s.clock)
+    false
+}
+
+/// The icon, if it is here.
+pub fn Icons.get(s: Icons, of: IconOf, px: u32) -> Option<view Icon> { s.kept.get_view(icon_key(of, px)) }
+
+/// Takes what `draw_icon` answered. Nothing means there is no icon, and it isn't asked for again.
+pub fn Icons.keep(mut s: Icons, of: IconOf, px: u32, move icon: Option<Icon>) {
+    let key = icon_key(of, px)
+    // Forgotten while the worker drew it: it may show the app as it was.
+    if !s.asked.contains(key) && !s.kept.contains(key) { return }
+    let .Some(drawn) = move icon else { return }
+    let size = drawn.pixels.len()
+    if size > s.most { return }
+    let _ = s.asked.remove(key)
+    s.drop_one(key)
+    while s.bytes + size > s.most { s.drop_oldest() }
+    s.clock += 1
+    s.used.insert(key.clone(), s.clock)
+    s.bytes += size
+    s.kept.insert(key, drawn)
+}
+
+/// Drops everything, for when apps were installed or updated. Icons on screen are asked for again.
+pub fn Icons.forget(mut s: Icons) {
+    s.kept = []
+    s.asked = []
+    s.used = []
+    s.bytes = 0
+}
+
+/// How many bytes of pixels it holds.
+pub fn Icons.size(s: Icons) -> u64 { s.bytes }
+
+priv fn Icons.drop_one(mut s: Icons, key: str) {
+    let _ = s.used.remove(key)
+    if s.kept.remove(key) is .Some(icon) { s.bytes -= icon.pixels.len() }
+}
+
+priv fn Icons.drop_oldest(mut s: Icons) {
+    let (oldest, at) = ("", std.u64.MAX)
+    s.used.for_each { key, n => if n < at { at = n; oldest = key.clone() } }
+    s.drop_one(oldest)
+}

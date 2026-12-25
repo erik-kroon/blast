@@ -1,0 +1,86 @@
+/// Locking, sleeping, and staying awake.
+namespace blast.mac.apps
+
+@target(os: "macos")
+pub shareable extern service PowerSys {
+    fn manager(port: u32) -> u32 = "IOPMFindPowerManagement"
+    fn sleep(manager: u32) -> i32 = "IOPMSleepSystem"
+    fn close(manager: u32) -> i32 = "IOServiceClose"
+    fn hold(kind: blast.mac.base.Ref, level: u32, name: blast.mac.base.Ref, mut id: u32) -> i32 = "IOPMAssertionCreateWithName"
+    fn release(id: u32) -> i32 = "IOPMAssertionRelease"
+    fn held(mut by: Option<blast.mac.base.Ref>) -> i32 = "IOPMCopyAssertionsByProcess"
+    @objc_class("NSNumber") fn number_class() -> blast.mac.base.Ref
+    @objc("numberWithInt:") fn number(class: blast.mac.base.Ref, n: i32) -> blast.mac.base.Ref
+    @objc("unsignedIntValue") fn whole(number: blast.mac.base.Ref) -> u32
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+}
+
+/// Finding what macOS has no header for, and what is too seldom used to load with blast.
+@target(os: "macos")
+pub shareable extern service LookupSys {
+    fn load(path: std.ffi.CStr, how: i32) -> Option<blast.mac.base.Ref> = "dlopen"
+    fn find(library: blast.mac.base.Ref, name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "dlsym"
+    fn class(name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "objc_lookUpClass"
+    fn thread(mut id: u64, how: Option<blast.mac.base.Ref>, work: u64, value: u64) -> i32 = "pthread_create"
+    fn join(id: u64, mut answer: u64) -> i32 = "pthread_join"
+}
+
+/// Calls the function at `work`, which `look_up` found, with one number that a function without
+/// parameters ignores. Blood can't call an address, and a thread can: this one ends with the call.
+priv fn call_found(work: u64, value: i32) -> i32 needs { LookupSys } {
+    let (thread, answer): (u64, u64) = (0, 0)
+    if LookupSys.thread(mut thread, .None, work, value.to_u32().to_u64()) != 0 { return -1 }
+    if LookupSys.join(thread, mut answer) != 0 { return -1 }
+    answer.to_i32()
+}
+
+/// `RTLD_LAZY`
+priv const LAZY: i32 = 1
+
+/// How `pmset -g assertions` lists it.
+priv const AWAKE: str = "blast keeps this Mac awake"
+
+/// The address of `name` in the library at `path`, or nothing when this macOS lacks either.
+priv fn look_up(path: std.ffi.CStr, name: std.ffi.CStr) -> Option<u64> needs { LookupSys } {
+    let .Some(library) = LookupSys.load(path, LAZY) else { return .None }
+    match LookupSys.find(library, name) { .Some(at) => .Some(at.raw), .None => .None }
+}
+
+priv fn find_lock() -> Option<u64> needs { LookupSys } { look_up(c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", c"SACLockScreenImmediate") }
+
+priv fn lock_now() needs { LookupSys } fails { Refused } {
+    let .Some(work) = find_lock() else { fail Refused { why: "This version of macOS has no way for blast to lock the screen" } }
+    if call_found(work, 0) != 0 { fail Refused { why: "macOS didn't lock the screen" } }
+}
+
+priv fn sleep_now() needs { PowerSys } fails { Refused } {
+    let manager = PowerSys.manager(0)
+    let status = if manager == 0 { -1 } else { PowerSys.sleep(manager) }
+    if manager != 0 { let _ = PowerSys.close(manager) }
+    if status != 0 { fail Refused { why: "macOS didn't go to sleep" } }
+}
+
+priv fn stay_awake() needs { blast.mac.base.Cf, PowerSys } fails { Refused } {
+    let (.Some(kind), .Some(name)) = (blast.mac.base.string("PreventUserIdleDisplaySleep"), blast.mac.base.string(AWAKE)) else { return }
+    defer blast.mac.base.Cf.release(kind)
+    defer blast.mac.base.Cf.release(name)
+    let id: u32 = 0
+    if PowerSys.hold(kind, 255, name, mut id) != 0 { fail Refused { why: "macOS wouldn't stay awake" } }
+}
+
+priv fn let_sleep(id: u32) needs { PowerSys } fails { Refused } { if PowerSys.release(id) != 0 { fail Refused { why: "macOS still keeps this Mac awake" } } }
+
+priv fn find_awake() -> Option<u32> needs { blast.mac.base.Cf, PlistSys, AppSys, PowerSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let by: Option<blast.mac.base.Ref> = .None
+    if PowerSys.held(mut by) != 0 { return .None }
+    let .Some(all) = by else { return .None }
+    defer blast.mac.base.Cf.release(all)
+    for one in as_list(PlistSys.value(all, PowerSys.number(PowerSys.number_class(), AppSys.own_pid()))) {
+        let .Some(d) = as_dict(.Some(one)) else { continue }
+        if dict_text(d, "AssertName") != .Some(AWAKE.clone()) { continue }
+        if dict_value(d, "AssertionId") is .Some(id) { if PlistSys.type_of(id) == PowerSys.number_type() { return .Some(PowerSys.whole(id)) } }
+    }
+    .None
+}
