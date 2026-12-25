@@ -1,0 +1,260 @@
+/// Sets of places in a name, a bit for each byte, and names loaded so that one question about all their
+/// places is a few instructions.
+namespace blast.find
+
+/// A set of places. The first place is the lowest bit.
+priv trait Set {
+    fn is_empty(s: Self) -> bool;
+    fn and(s: Self, t: Self) -> Self;
+    fn or(s: Self, t: Self) -> Self;
+    fn less(s: Self, t: Self) -> Self;
+    /// Every place one later, and one earlier.
+    fn later(s: Self) -> Self;
+    fn earlier(s: Self) -> Self;
+    /// The unbroken stretch of `through` from each place of `s` on, and the place after it. `s` is within `through`.
+    fn flood(s: Self, through: Self) -> Self;
+    /// The first place alone, and all the places after it. Both are empty for the empty set.
+    fn lowest(s: Self) -> Self;
+    fn after(s: Self) -> Self;
+    /// The last place alone, of a set that is not empty.
+    fn highest(s: Self) -> Self;
+}
+
+impl Set for u64 {
+    @inline(always) fn is_empty(s: u64) -> bool { s == 0 }
+    @inline(always) fn and(s: u64, t: u64) -> u64 { s & t }
+    @inline(always) fn or(s: u64, t: u64) -> u64 { s | t }
+    @inline(always) fn less(s: u64, t: u64) -> u64 { s & ~t }
+    @inline(always) fn later(s: u64) -> u64 { s << 1 }
+    @inline(always) fn earlier(s: u64) -> u64 { s >> 1 }
+    // Adding a bit to a stretch of ones clears it from there on and carries to the place after it.
+    @inline(always) @overflow(wrap) fn flood(s: u64, through: u64) -> u64 { s | ((through + s) ^ through) }
+    @inline(always) @overflow(wrap) fn lowest(s: u64) -> u64 { s & (0 - s) }
+    @inline(always) @overflow(wrap) fn after(s: u64) -> u64 { ~(s ^ (s - 1)) }
+    @inline(always) fn highest(s: u64) -> u64 { 1u64 << (63 - s.leading_zeros()) }
+}
+
+/// 256 places.
+@derive(Copy)
+priv struct Wide { w: [u64; 4] }
+
+impl Set for Wide {
+    @inline fn is_empty(s: Wide) -> bool { s.w[0] | s.w[1] | s.w[2] | s.w[3] == 0 }
+    @inline fn and(s: Wide, t: Wide) -> Wide { Wide { w: [s.w[0] & t.w[0], s.w[1] & t.w[1], s.w[2] & t.w[2], s.w[3] & t.w[3]] } }
+    @inline fn or(s: Wide, t: Wide) -> Wide { Wide { w: [s.w[0] | t.w[0], s.w[1] | t.w[1], s.w[2] | t.w[2], s.w[3] | t.w[3]] } }
+    @inline fn less(s: Wide, t: Wide) -> Wide { Wide { w: [s.w[0] & ~t.w[0], s.w[1] & ~t.w[1], s.w[2] & ~t.w[2], s.w[3] & ~t.w[3]] } }
+    @inline fn later(s: Wide) -> Wide { Wide { w: [s.w[0] << 1, s.w[1] << 1 | s.w[0] >> 63, s.w[2] << 1 | s.w[1] >> 63, s.w[3] << 1 | s.w[2] >> 63] } }
+    @inline fn earlier(s: Wide) -> Wide { Wide { w: [s.w[0] >> 1 | s.w[1] << 63, s.w[1] >> 1 | s.w[2] << 63, s.w[2] >> 1 | s.w[3] << 63, s.w[3] >> 1] } }
+    @inline @overflow(wrap) fn flood(s: Wide, through: Wide) -> Wide {
+        let (out, carry): ([u64; 4], u64) = ([0; 4], 0)
+        for i in 0..4u64 {
+            let part = through.w[i] + s.w[i]
+            let sum = part + carry
+            carry = if part < s.w[i] || sum < part { 1 } else { 0 }
+            out[i] = s.w[i] | (sum ^ through.w[i])
+        }
+        Wide { w: out }
+    }
+    @inline @overflow(wrap) fn lowest(s: Wide) -> Wide {
+        let out: [u64; 4] = [0; 4]
+        for i in 0..4u64 { if s.w[i] != 0 { out[i] = s.w[i] & (0 - s.w[i]); break } }
+        Wide { w: out }
+    }
+    @inline @overflow(wrap) fn after(s: Wide) -> Wide {
+        let (out, seen): ([u64; 4], bool) = ([0; 4], false)
+        for i in 0..4u64 {
+            out[i] = if seen { std.u64.MAX } else { ~(s.w[i] ^ (s.w[i] - 1)) }
+            seen = seen || s.w[i] != 0
+        }
+        Wide { w: out }
+    }
+    @inline fn highest(s: Wide) -> Wide {
+        let i: u64 = 3
+        while i > 0 && s.w[i] == 0 { i -= 1 }
+        let out: [u64; 4] = [0; 4]
+        out[i] = 1u64 << (63 - s.w[i].leading_zeros())
+        Wide { w: out }
+    }
+}
+
+/// What the places of a name are. A place that is not `inner` starts a word.
+@derive(Copy)
+priv struct Marks<S> {
+    /// Letters and digits.
+    letters: S
+    /// Those that do not start a word.
+    inner: S
+    /// Everything between words.
+    gaps: S
+    /// The first and the last place.
+    first: S
+    last: S
+}
+
+/// The marks of plain ASCII, the way `read` tells them. The last three are told by the length.
+@inline(always)
+priv fn marks_of<S: Set + std.Copy>(small: S, capital: S, digit: S, within: S, first: S, last: S) -> Marks<S> {
+    let letters = small.or(capital).or(digit)
+    let inner = small.and(letters.later()).or(digit.and(digit.later())).or(capital.and(capital.later()).less(small.earlier()))
+    Marks { letters, inner, gaps: within.less(letters), first, last }
+}
+
+/// `len` is 1 to 64.
+@inline(always)
+priv fn near_marks(small: u64, capital: u64, digit: u64, len: u64) -> Marks<u64> {
+    marks_of(small, capital, digit, std.u64.MAX >> (64 - len), 1, 1u64 << (len - 1))
+}
+
+/// A name's bytes, folded.
+priv trait Bytes<S> {
+    /// The places of `c`, which is folded.
+    fn places(n: Self, c: u8) -> S;
+    /// Whether `c` is not the first byte of its character, and so has no place but the one after that.
+    /// ASCII has no such byte, and `places` finds none.
+    fn goes_on(n: Self, c: u8) -> bool;
+}
+
+/// At most 16 bytes of ASCII.
+@derive(Copy)
+priv struct Tiny { a: simd<u8, 16> }
+
+/// 17 to 32 bytes of ASCII: the first 16 and then the last 16, which overlap. `by` is where the last begin.
+@derive(Copy)
+priv struct Short { both: simd<u8, 32>, by: u64 }
+
+/// 33 to 64 bytes of ASCII, the first 32 and the last 32.
+priv struct Long { a: simd<u8, 32>, b: simd<u8, 32>, by: u64 }
+
+/// Any other name, with zeros after it. What is past `ROOM` bytes is not compared.
+priv struct Laid { bytes: [u8; 256], len: u64 }
+
+priv const ROOM: u64 = 256
+
+@inline(always)
+priv fn joined(low: u32, high: u32, by: u64) -> u64 { low.to_u64() | high.to_u64() << by }
+
+/// The places of a mask of `Short.both`.
+@inline(always)
+priv fn halves(mask: u32, by: u64) -> u64 { joined(mask & 0xffff, mask >> 16, by) }
+
+impl Bytes<u64> for Tiny {
+    @inline(always)
+    fn places(n: Tiny, c: u8) -> u64 { (n.a == c).bitmask().to_u64() }
+    @inline(always)
+    fn goes_on(n: Tiny, c: u8) -> bool { false }
+}
+
+impl Bytes<u64> for Short {
+    @inline(always)
+    fn places(n: Short, c: u8) -> u64 { halves((n.both == c).bitmask(), n.by) }
+    @inline(always)
+    fn goes_on(n: Short, c: u8) -> bool { false }
+}
+
+impl Bytes<u64> for Long {
+    @inline(always)
+    fn places(n: Long, c: u8) -> u64 { joined((n.a == c).bitmask(), (n.b == c).bitmask(), n.by) }
+    @inline(always)
+    fn goes_on(n: Long, c: u8) -> bool { false }
+}
+
+impl Bytes<Wide> for Laid {
+    @inline
+    fn places(n: Laid, c: u8) -> Wide { wide_places(n.bytes, { v => v == c }) }
+    @inline
+    fn goes_on(n: Laid, c: u8) -> bool { c & 0xc0 == 0x80 }
+}
+
+/// The places of 256 bytes for which `ask` holds, 32 at a time.
+@inline(always)
+priv fn wide_places(bytes: [u8], ask: simd<u8, 32> -> simd<bool, 32>) -> Wide {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..8u64 { out[i / 2] |= ask(std.simd.u8x32.load_slice(bytes, i * 32)).bitmask().to_u64() << (i % 2 * 32) }
+    Wide { w: out }
+}
+
+/// Lays typed letters over `name` with `fit`, loaded the cheapest way that holds it.
+@inline
+priv fn fit_name(name: [u8], q: Query) -> Found {
+    let len = name.len()
+    if len <= 16 {
+        let few: [u8; 16] = [0; 16]
+        if len >= 8 {
+            // Two copies of a fixed length, which may overlap, where one of any length would be a call.
+            for i in 0..8u64 { few[i] = name[i] }
+            for i in len - 8..len { few[i] = name[i] }
+        } else {
+            for i in 0..len { few[i] = name[i] }
+        }
+        let raw = std.simd.u8x16.from_array(few)
+        if (raw >= 128).any() { return fit_wide(name, q) }
+        let capital = std.simd.u8x16.in_range(raw, 'A', 'Z')
+        let small = std.simd.u8x16.in_range(raw, 'a', 'z').bitmask()
+        let digit = std.simd.u8x16.in_range(raw, '0', '9').bitmask()
+        return fit(Tiny { a: raw | capital.select_u8(32, 0) }, near_marks(small.to_u64(), capital.bitmask().to_u64(), digit.to_u64(), len), q)
+    }
+    if len <= 32 {
+        let by = len - 16
+        let pair: [u8; 32] = [0; 32]
+        std.simd.u8x16.load_slice(name, 0).store_slice(mut pair, 0)
+        std.simd.u8x16.load_slice(name, by).store_slice(mut pair, 16)
+        let raw = std.simd.u8x32.load_slice(pair, 0)
+        if (raw >= 128).any() { return fit_wide(name, q) }
+        let capital = std.simd.u8x32.in_range(raw, 'A', 'Z')
+        let small = halves(std.simd.u8x32.in_range(raw, 'a', 'z').bitmask(), by)
+        let digit = halves(std.simd.u8x32.in_range(raw, '0', '9').bitmask(), by)
+        return fit(Short { both: raw | capital.select_u8(32, 0), by }, near_marks(small, halves(capital.bitmask(), by), digit, len), q)
+    }
+    if len <= 64 {
+        let by = len - 32
+        let (a, b) = (std.simd.u8x32.load_slice(name, 0), std.simd.u8x32.load_slice(name, by))
+        if ((a | b) >= 128).any() { return fit_wide(name, q) }
+        let (capital_a, capital_b) = (std.simd.u8x32.in_range(a, 'A', 'Z'), std.simd.u8x32.in_range(b, 'A', 'Z'))
+        let small = joined(std.simd.u8x32.in_range(a, 'a', 'z').bitmask(), std.simd.u8x32.in_range(b, 'a', 'z').bitmask(), by)
+        let digit = joined(std.simd.u8x32.in_range(a, '0', '9').bitmask(), std.simd.u8x32.in_range(b, '0', '9').bitmask(), by)
+        let marks = near_marks(small, joined(capital_a.bitmask(), capital_b.bitmask(), by), digit, len)
+        return fit(Long { a: a | capital_a.select_u8(32, 0), b: b | capital_b.select_u8(32, 0), by }, marks, q)
+    }
+    fit_wide(name, q)
+}
+
+@inline(never)
+priv fn fit_wide(name: [u8], q: Query) -> Found {
+    let none = Wide { w: [0; 4] }
+    let (first, last, within) = (Wide { w: [1, 0, 0, 0] }, none, none)
+    let l = Laid { bytes: [0; 256], len: std.num.min(name.len(), ROOM) }
+    let used = name[..l.len]
+    let bits: u8 = 0
+    for c in used { bits |= c }
+    if bits >= 128 {
+        let marks = Marks { letters: none, inner: none, gaps: none, first, last }
+        l.read_in(used, mut marks)
+        return if l.len == 0 { Found {} } else { fit(l, marks, q) }
+    }
+    for i in 0..used.len() { l.bytes[i] = used[i] }
+    last.w[(l.len - 1) >> 6] = 1u64 << ((l.len - 1) & 63)
+    for i in 0..4u64 { if l.len > i * 64 { within.w[i] = std.u64.MAX >> (64 - std.num.min(l.len - i * 64, 64)) } }
+    let small = wide_places(l.bytes, { v => std.simd.u8x32.in_range(v, 'a', 'z') })
+    let capital = wide_places(l.bytes, { v => std.simd.u8x32.in_range(v, 'A', 'Z') })
+    let digit = wide_places(l.bytes, { v => std.simd.u8x32.in_range(v, '0', '9') })
+    for i in 0..256u64 { l.bytes[i] = fold(l.bytes[i]) }
+    fit(l, marks_of(small, capital, digit, within, first, last), q)
+}
+
+/// Folds `name` into the bytes, and marks them, a character at a time.
+priv fn Laid.read_in(mut l: Laid, name: [u8], mut marks: Marks<Wide>) {
+    l.len = 0
+    let r = Reader {}
+    while r.at < name.len() {
+        let g = read(mut r, name)
+        if l.len + g.count.to_u64() > ROOM { break }
+        for i in 0..g.count {
+            let (word, bit) = (l.len >> 6, 1u64 << (l.len & 63))
+            l.bytes[l.len] = (g.bytes >> (i * 8)).to_u8()
+            if g.part is .Gap { marks.gaps.w[word] |= bit } else { marks.letters.w[word] |= bit }
+            if g.part is .Inner || g.part is .Start && i > 0 { marks.inner.w[word] |= bit }
+            l.len += 1
+        }
+    }
+    if l.len > 0 { marks.last.w[(l.len - 1) >> 6] = 1u64 << ((l.len - 1) & 63) }
+}

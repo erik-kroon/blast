@@ -1,0 +1,179 @@
+/// Text as it is compared: small letters, no accents, and what each character is to its word.
+/// Names and what is typed are read the same way, so two spellings of one thing match.
+namespace blast.find
+
+/// What a character is to the characters around it.
+@derive(Copy, Eq, Show)
+priv enum Part {
+    /// A space, a dot, a dash, a symbol: anything between words. It can be typed, and then it counts as the start of one.
+    Gap
+    /// The first character of a word: after a gap, a capital in "FaceTime", the P of "HTMLParser", a digit after letters.
+    Start
+    /// Any other character of a word.
+    Inner
+    /// An accent standing alone, or a character that only directs layout. It is not there.
+    Silent
+}
+
+/// The character before, as far as the next one's part depends on it.
+@derive(Copy, Eq)
+priv enum Prior { Gap, Small, Capital, Digit }
+
+/// One character as it is compared. Most are one byte, and `ß` is "ss".
+@derive(Copy)
+priv struct Glyph {
+    /// Up to four bytes of UTF-8, the first in the low bits.
+    bytes: u32
+    count: u32
+    part: Part
+}
+
+/// Reads a text a character at a time.
+@derive(Copy)
+priv struct Reader { at: u64 = 0, prior: Prior = .Gap }
+
+@inline pub fn fold(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+@inline priv fn is_small(c: u8) -> bool { c >= 'a' && c <= 'z' }
+@inline priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// The character at `r.at`, which is before the end of `text`.
+@inline
+priv fn read(mut r: Reader, text: [u8]) -> Glyph {
+    let c = text[r.at]
+    if c >= 128 { return r.wide(text) }
+    r.at += 1
+    let now: Prior = if is_small(c) { .Small } else if c >= 'A' && c <= 'Z' { .Capital } else if c >= '0' && c <= '9' { .Digit } else { .Gap }
+    Glyph { bytes: fold(c).to_u32(), count: 1, part: r.part(now, text) }
+}
+
+/// What `now` is after the character before it. `r.at` is past it already.
+@inline
+priv fn Reader.part(mut r: Reader, now: Prior, text: [u8]) -> Part {
+    let before = r.prior
+    r.prior = now
+    let inner = match now {
+        .Gap => return .Gap
+        .Small => before != Prior.Gap
+        .Capital => before == Prior.Capital && !(r.at < text.len() && is_small(text[r.at]))
+        .Digit => before == Prior.Digit
+    }
+    if inner { .Inner } else { .Start }
+}
+
+priv fn Reader.wide(mut r: Reader, text: [u8]) -> Glyph {
+    let d = std.bytes.decode_utf8_at(text, r.at) catch { std.Malformed { .. } => std.text.Decoded { c: std.text.Char(0xfffd), len: 1 } }
+    r.at += d.len
+    let c: u32 = d.c
+    if is_silent(c) { return Glyph { bytes: 0, count: 0, part: .Silent } }
+    // Full-width forms of ASCII.
+    if c >= 0xff01 && c <= 0xff5e {
+        let narrow = (c - 0xfee0).to_u8()
+        let now: Prior = if is_small(narrow) { .Small } else if is_small(fold(narrow)) { .Capital } else if is_letter(narrow) { .Digit } else { .Gap }
+        return Glyph { bytes: fold(narrow).to_u32(), count: 1, part: r.part(now, text) }
+    }
+    let small = std.text.lower_char(d.c)
+    if !std.text.is_alphanumeric(d.c) { return encoded(small, r.part(.Gap, text)) }
+    let part = r.part(if small != d.c { .Capital } else { .Small }, text)
+    match small {
+        0xdf => Glyph { bytes: 0x7373, count: 2, part }
+        0xe6 => Glyph { bytes: 0x6561, count: 2, part }
+        0x153 => Glyph { bytes: 0x656f, count: 2, part }
+        0xfe => Glyph { bytes: 0x6874, count: 2, part }
+        // Where words are written without spaces, any character may start one.
+        w => encoded(without_accent(w), if w >= 0x2e80 { .Start } else { part })
+    }
+}
+
+priv fn encoded(c: u32, part: Part) -> Glyph {
+    let (bytes, count): (u32, u32) = (0, 0)
+    let text = std.text.from_scalar(c)
+    for i in 0..text.len() {
+        bytes |= text.byte(i).to_u32() << (i.to_u32() * 8)
+        count += 1
+    }
+    Glyph { bytes, count, part }
+}
+
+priv fn is_silent(c: u32) -> bool {
+    c >= 0x300 && c <= 0x36f || c == 0xad || c == 0xfeff || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2064 || c >= 0xfe00 && c <= 0xfe0f
+}
+
+priv fn without_accent(c: u32) -> u32 {
+    let (low, high): (u64, u64) = (0, ACCENTS.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if ACCENTS[mid] >> 16 < c { low = mid + 1 } else { high = mid }
+    }
+    if low < ACCENTS.len() && ACCENTS[low] >> 16 == c { ACCENTS[low] & 0xffff } else { c }
+}
+
+/// Letters and digits have a bit each, and the rest share eight.
+@inline
+priv fn bit_of(c: u8) -> u64 {
+    let at: u8 = if is_small(c) { c - 'a' } else if c >= '0' && c <= '9' { 26 + c - '0' } else { 36 + c % 8 }
+    1u64 << at.to_u64()
+}
+
+/// A second bit, of the 20 left, for a character that starts a word.
+@inline
+priv fn start_bit_of(c: u8) -> u64 { 1u64 << (44 + c % 20).to_u64() }
+
+/// Which characters a name has, and which of them start its words. It can match only when it has every
+/// bit of the query's mask. An index that stores masks must be made again when this function changes.
+pub fn mask_of(text: [u8]) -> u64 {
+    let m: u64 = 0
+    let r = Reader {}
+    while r.at < text.len() {
+        let g = read(mut r, text)
+        if g.count == 0 { continue }
+        if !(g.part is .Inner) { m |= start_bit_of(g.bytes.to_u8()) }
+        for i in 0..g.count { m |= bit_of((g.bytes >> (i * 8)).to_u8()) }
+    }
+    m
+}
+
+/// What was typed, read once and then compared with many names.
+pub struct Query {
+    /// As it is compared, with one space between words. History remembers this spelling.
+    pub text: Vec<u8>
+    pub mask: u64
+    /// `text` without its spaces, `LONGEST` at most.
+    priv letters: Vec<u8>
+    /// Bit `i` says that letter `i` was typed after a space.
+    priv spaced: u64
+    /// Whether it may be found inside a word: three characters or more, and no space.
+    priv inside: bool
+}
+
+/// Letters after this many are not compared.
+priv const LONGEST: u64 = 64
+
+pub fn Query.new(text: str) -> Query {
+    let raw: [u8] = text
+    let q = Query { text: Vec.with_capacity(raw.len()), mask: 0, letters: Vec.with_capacity(raw.len()), spaced: 0, inside: false }
+    let r = Reader {}
+    let (gap, count): (bool, u64) = (false, 0)
+    while r.at < raw.len() {
+        let g = read(mut r, raw)
+        if g.count == 1 && g.bytes <= 32 { gap = true; continue }
+        if g.count > 0 { count += 1 }
+        for i in 0..g.count {
+            let c = (g.bytes >> (i * 8)).to_u8()
+            if gap && q.text.len() > 0 {
+                q.text.push(' ')
+                if q.letters.len() < LONGEST { q.spaced |= 1u64 << q.letters.len() }
+            }
+            gap = false
+            q.text.push(c)
+            if q.letters.len() < LONGEST {
+                q.letters.push(c)
+                q.mask |= bit_of(c)
+            }
+        }
+    }
+    q.inside = count > 2 && q.spaced == 0
+    // Then its first letter starts a word of every name it matches.
+    if !q.inside && !q.letters.is_empty() { q.mask |= start_bit_of(q.letters[0]) }
+    q
+}

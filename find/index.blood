@@ -1,0 +1,129 @@
+/// Everything small enough to keep in memory, searched together: apps, settings pages, commands, links,
+/// scripts, snippets and the like.
+namespace blast.find
+
+/// One thing a source has.
+pub struct Entry {
+    /// The key of its `Row`, such as `app:com.apple.Safari`. The source keeps it the same for the same thing.
+    pub key: str
+    pub title: str
+    /// Everyday words that find it and are not its name, with spaces between: "ocr" for a text capture.
+    pub words: str = ""
+    /// What the person chose to type for it.
+    pub alias: Option<str> = .None
+}
+
+/// An entry and what each search needs of it.
+priv struct Item {
+    entry: Entry
+    title_mask: u64
+    words_mask: u64
+    /// Folded, for rule 11.
+    order: Vec<u8>
+    /// Folded. Empty for none.
+    alias: Vec<u8>
+}
+
+/// The entries of one kind.
+priv struct Shelf { kind: blast.core.Kind, items: Vec<Item> }
+
+pub struct Index {
+    priv shelves: Vec<Shelf>
+    /// What was picked from any source, files too.
+    pub history: History
+}
+
+/// What becomes of a source's picks.
+@derive(Copy, Eq)
+pub enum Picks {
+    Learned
+    /// Its titles must not be kept: the history forgets its picks and ignores new ones.
+    Private
+}
+
+pub fn Index.new() -> Index { Index { shelves: [], history: History.new() } }
+
+/// Replaces every entry of `kind`. The work grows with `entries` alone, so it can follow every change.
+pub fn Index.put(mut x: Index, kind: blast.core.Kind, move entries: Vec<Entry>, picks: Picks = .Learned) {
+    set_private(mut x.history, kind, picks is .Private)
+    let items: Vec<Item> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        let (order, alias) = (Query.new(e.title).text, match e.alias { .Some(a) => Query.new(a).text, .None => [] })
+        items.push(Item { title_mask: mask_of(e.title), words_mask: mask_of(e.words), order: move order, alias: move alias, entry: move e })
+    }
+    x.shelves.retain { s => s.kind != kind }
+    x.shelves.push(Shelf { kind, items: move items })
+}
+
+/// The entries that answer `query`, best first, `limit` at most. An empty query finds everything, the most
+/// used first. `Hit.at` is the entry's place in what `put` was given, until the kind is replaced.
+pub fn Index.search(x: Index, query: Query, now: u64, limit: u64) -> Vec<blast.core.Hit> {
+    let hits: Vec<blast.core.Hit> = []
+    for shelf in x.shelves {
+        let (kind, more) = (place_of(shelf.kind), if shelf.kind is .Command { COMMAND } else { 0 })
+        for at in 0..shelf.items.len() {
+            let item = shelf.items[at]
+            let score = score_item(item, query, kind, more)
+            if score != 0 { hits.push(blast.core.Hit { kind: shelf.kind, at: at.to_u32(), score: x.history.raise(query, item.entry.key, score, now) }) }
+        }
+    }
+    hits.sort_by { (a: blast.core.Hit, b: blast.core.Hit) -> Ordering => if a.score != b.score { b.score.cmp(a.score) } else { x.compare(a, b) } }
+    hits.truncate(limit)
+    hits
+}
+
+/// Rule 11.
+priv fn Index.compare(x: Index, a: blast.core.Hit, b: blast.core.Hit) -> Ordering {
+    let (.Some(i), .Some(j)) = (x.item(a), x.item(b)) else { return .Equal }
+    let by_title = std.bytes.cmp(i.order, j.order)
+    if by_title is .Equal { std.bytes.cmp(i.entry.key, j.entry.key) } else { by_title }
+}
+
+priv fn Index.item(x: Index, hit: blast.core.Hit) -> Option<view Item> {
+    for shelf in x.shelves { if shelf.kind == hit.kind { return shelf.items.get_view(hit.at.to_u64()) } }
+    .None
+}
+
+/// `hit` ready to draw, unless its kind was replaced by fewer entries since, or is not kept here.
+pub fn Index.row(x: Index, hit: blast.core.Hit) -> Option<blast.core.Row> {
+    let .Some(item) = x.item(hit) else { return .None }
+    .Some(blast.core.Row { kind: hit.kind, key: item.entry.key.clone(), title: item.entry.title.clone() })
+}
+
+/// Rule 9. A kind that is not listed goes after those that are.
+priv fn place_of(kind: blast.core.Kind) -> u8 {
+    match kind {
+        .App => 8
+        .Pane => 7
+        .Command => 6
+        .Script => 5
+        .Link => 4
+        .Snippet => 3
+        .File => 0
+        _ => 2
+    }
+}
+
+/// A whole word of the other words, and the start of one.
+priv const OTHER_WORD: u8 = 2
+priv const OTHER_START: u8 = 3
+/// What any match of a command costs on top.
+priv const COMMAND: u8 = 1
+
+/// The rules for an entry, before what was learned about it. `more` is what its kind costs on top.
+priv fn score_item(item: Item, q: Query, kind: u8, more: u8) -> u32 {
+    let len = item.entry.title.len()
+    let alias = item.alias.view_of()
+    if !alias.is_empty() && alias.eq(q.text) { return score_of(Rank { step: ALIAS, cost: 0, kind, len }) }
+    // A word of what was typed may be in the other words alone.
+    let several = q.spaced != 0
+    let title = if several || item.title_mask & q.mask == q.mask { find(item.entry.title, q) } else { Found {} }
+    if title.whole { return score_of(Rank { step: WHOLE, cost: 0, end: true, kind, len }) }
+    if alias.starts_with(q.text) && !alias.is_empty() { return score_of(Rank { cost: more, end: title.cost == 0 && title.end, kind, len }) }
+    let other = if several || item.words_mask & q.mask == q.mask { find(item.entry.words, q) } else { Found {} }
+    let by_words = if several {
+        if (title.begun | other.begun).popcount() == q.spaced.popcount() + 1 { ANY_ORDER } else { NO_MATCH }
+    } else if other.begun == 0 { NO_MATCH } else if other.end { OTHER_WORD } else { OTHER_START }
+    if by_words < title.cost { return score_of(Rank { cost: by_words + more, named: false, kind, len }) }
+    if title.cost == NO_MATCH { 0 } else { score_of(Rank { cost: title.cost + more, end: title.end, kind, len }) }
+}
