@@ -34,11 +34,13 @@ priv struct Node {
     asked: bool = false
     /// It stays however small it is.
     stays: bool = false
+    /// It went to the Trash with all that is in it. Nobody finds it, and nothing around it counts it, until it comes back.
+    gone: bool = false
     there: bool = true
 }
 
 @derive(Copy, Eq)
-priv enum Fate { Waiting, Offered, Fresh, Gone }
+priv enum Fate { Waiting, Offered, Fresh }
 
 /// Somewhere that a rule has found.
 priv struct Place {
@@ -48,6 +50,8 @@ priv struct Place {
     around: str
     project: u32 = NONE
     fate: Fate
+    /// It is in the Trash.
+    gone: bool = false
     bytes: u64 = 0
     full: u64 = 0
     /// What nothing else shares.
@@ -105,7 +109,15 @@ pub struct Survey {
     priv in_trash: u64 = 0
 }
 
-priv struct Went { path: str, bytes: u64, full: u64, files: u64, fates: Vec<(u32, Fate)> }
+/// Something that went there, as it was: its folder if that is known by itself, and the folders in it still to be read.
+priv struct Went {
+    path: str
+    weight: Weight
+    node: u32 = NONE
+    queued: Vec<u32> = []
+    /// What the place that it was in lost by it, of what nothing else shares.
+    alone: u64 = 0
+}
 
 /// The home folder and `others`, to look for what can go as well as for sizes.
 pub fn Survey.new(home: str, others: [str], full_access: bool, now: u32) -> Survey {
@@ -137,7 +149,7 @@ pub fn Survey.next(mut s: Survey) -> Option<Errand> {
         s.turn = lane + 1
         s.out += 1
         let path = s.path_of(node)
-        return .Some(Errand { within: in_home(path, s.home), path, full_access: s.full_access, node, lane, place: s.nodes[node.to_u64()].place, rules: !s.home.is_empty() })
+        return .Some(Errand { within: in_home(path, s.home), path, full_access: s.full_access, node, lane, place: s.nodes[node.to_u64()].place, rules: !s.home.is_empty() && !is_in(path, "${s.home}/.Trash") })
     }
     .None
 }
@@ -289,7 +301,15 @@ priv fn Survey.finish(mut s: Survey, id: u32) {
         let (time, now) = (s.nodes[i].time, s.now)
         for p in mut s.places { if p.fate == .Waiting && p.project == id { p.fate = if has_rested(time, now, RULES[p.rule].rest()) { .Offered } else { .Fresh } } }
     }
-    if !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(id) }
+    if s.may_forget(id) { s.drop(id) }
+}
+
+/// Whether the folder `id` is small enough to be forgotten, and nothing that may come back from the Trash lies in it.
+priv fn Survey.may_forget(s: Survey, id: u32) -> bool {
+    let n: view Node = s.nodes[id.to_u64()]
+    if !n.there || n.open > 0 || n.stays || n.bytes >= s.small { return false }
+    for w in s.went { let at = w.node; while at != NONE { if at == id { return false }; at = s.nodes[at.to_u64()].up } }
+    true
 }
 
 /// Forgets the smallest folders, until at most `most` are left.
@@ -300,7 +320,7 @@ fn Survey.tidy(mut s: Survey, most: u64) {
         if whole <= most || s.small > 1 << 50 { break }
         s.small = std.num.max(s.small * 2, 4096)
         // Whatever is in a small folder is small too, so nobody is left without the folder around it.
-        for i in 0..s.nodes.len() { if s.nodes[i].there && s.nodes[i].open == 0 && !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(i.to_u32()) } }
+        for i in 0..s.nodes.len() { if s.may_forget(i.to_u32()) { s.drop(i.to_u32()) } }
     }
     s.tidy_at = std.num.max(MOST_KEPT, s.live * 2)
 }
@@ -314,6 +334,10 @@ pub fn Survey.pack(mut s: Survey) {
         if n.project != NONE { n.project = to[n.project.to_u64()] }
     }
     for p in mut s.places { if p.project != NONE { p.project = to[p.project.to_u64()] } }
+    for w in mut s.went {
+        if w.node != NONE { w.node = to[w.node.to_u64()] }
+        for q in mut w.queued { q = to[q.to_u64()] }
+    }
     s.nodes = move kept
     s.free = []
     s.lanes = [[to[n.to_u64()] for n in l] for l in s.lanes if !l.is_empty()]
@@ -342,12 +366,13 @@ priv fn Node.weight(n: Node) -> Weight { Weight { bytes: n.bytes, full: n.full, 
 priv fn Survey.node_at(s: Survey, path: str) -> Option<u32> {
     for r in 0..s.roots {
         let root: view str = s.nodes[r].name
+        if s.nodes[r].gone { continue }
         if path == root { return .Some(r.to_u32()) }
         if !path.starts_with(root) || path.byte(root.len()) != '/' { continue }
         let at = r.to_u32()
         let rest: str = path[root.len() + 1..].clone()
         for part in rest.split("/") {
-            let .Some(i) = s.nodes.find_index({ n => n.up == at && n.there && n.name == part }) else { return .None }
+            let .Some(i) = s.nodes.find_index({ n => n.up == at && n.there && !n.gone && n.name == part }) else { return .None }
             at = i.to_u32()
         }
         return .Some(at)
@@ -362,7 +387,7 @@ pub fn Survey.weight(s: Survey, path: str) -> Option<Weight> { match s.node_at(p
 pub fn Survey.folders_in(s: Survey, path: str) -> Option<Map<str, Weight>> {
     let .Some(at) = s.node_at(path) else { return .None }
     let out: Map<str, Weight> = Map.new()
-    for n in s.nodes { if n.up == at && n.there { out.insert(n.name.clone(), n.weight()) } }
+    for n in s.nodes { if n.up == at && n.there && !n.gone { out.insert(n.name.clone(), n.weight()) } }
     .Some(out)
 }
 
@@ -409,7 +434,7 @@ pub fn Survey.clearing(s: Survey) -> Clearing {
     let kinds: Vec<u64> = Vec.filled(s.places.len(), SORTS.len())
     for i in 0..s.places.len() {
         let p: view Place = s.places[i]
-        if p.fate != .Offered || p.full < WORTH { continue }
+        if p.gone || p.fate != .Offered || p.full < WORTH { continue }
         let sort = RULES[p.rule].sort
         let k = SORTS.find_index({ o => o == sort }) ?? 0
         if s.uses.who(p.around) is .Some(_) { out.used[k] += 1; continue }
@@ -438,51 +463,94 @@ pub fn Survey.trash(s: Survey) -> (u64, bool) {
 
 // ---- what goes and comes back
 
-/// Takes away what went to the Trash. `file` is its weight if it is no folder. Nobody may be reading meanwhile.
-pub fn Survey.went(mut s: Survey, path: str, file: Option<Weight>) {
-    let node = s.node_at(path)
-    let w = match node { .Some(i) => s.nodes[i.to_u64()].weight(), .None => file ?? Weight {} }
-    let one = Went { path: path.clone(), bytes: w.bytes, full: w.full, files: w.files, fates: [] }
-    for i in 0..s.places.len() { if s.places[i].fate != .Gone && is_in(s.places[i].path, path) { one.fates.push((i.to_u32(), s.places[i].fate)); s.places[i].fate = .Gone } }
-    let open: u32 = match node { .Some(i) => s.nodes[i.to_u64()].open, .None => 0 }
-    let up: Option<u32> = match node { .Some(i) => .Some(s.nodes[i.to_u64()].up), .None => s.nearest(path) }
-    if node is .Some(i) { s.forget(i) }
-    let (at, whole): (u32, Vec<u32>) = (up ?? NONE, [])
+/// Whether something that went to the Trash from here is still in it.
+pub fn Survey.has_binned(s: Survey) -> bool { !s.went.is_empty() }
+
+/// Sets aside what went to the Trash, whole, so that it can come back as it was. `weight` is what it takes, for a file and
+/// for a folder that is not known by itself. Nobody may be reading meanwhile.
+pub fn Survey.went(mut s: Survey, path: str, weight: Weight) {
+    let (up, open, one): (u32, u32, Went) = (s.nearest(path) ?? NONE, 0, Went { path: path.clone(), weight })
+    if s.node_at(path) is .Some(id) {
+        let i = id.to_u64()
+        one.node = id
+        one.weight = s.nodes[i].weight()
+        one.queued = s.unqueue(id)
+        s.nodes[i].gone = true
+        up = s.nodes[i].up
+        open = s.nodes[i].open
+    }
+    let w = one.weight
+    for p in mut s.places {
+        if is_in(p.path, path) { p.gone = true } else if is_in(path, p.path) {
+            one.alone = std.num.min(w.bytes, p.alone)
+            p.alone -= one.alone
+            p.bytes -= std.num.min(w.bytes, p.bytes)
+            p.full -= std.num.min(w.full, p.full)
+            p.files -= std.num.min(w.files, p.files)
+        }
+    }
+    s.in_trash += w.bytes
+    s.went.push(move one)
+    let (at, whole): (u32, Vec<u32>) = (up, [])
     while at != NONE {
         let i = at.to_u64()
         s.nodes[i].bytes -= std.num.min(w.bytes, s.nodes[i].bytes)
         s.nodes[i].full -= std.num.min(w.full, s.nodes[i].full)
         s.nodes[i].files -= std.num.min(w.files, s.nodes[i].files)
-        if open > 0 { s.nodes[i].open -= open; if s.nodes[i].open == 0 { whole.push(at) } }
+        s.nodes[i].open -= open
+        if open > 0 && s.nodes[i].open == 0 { whole.push(at) }
         at = s.nodes[i].up
     }
     for i in whole { s.finish(i) }
-    s.in_trash += w.bytes
-    s.went.push(move one)
 }
 
-/// Adds what came back from there. Its folders are sized again when somebody looks.
+/// Puts back what came from there, to where and as it was. What of it was still to be read goes on being read.
 pub fn Survey.came_back(mut s: Survey, path: str) {
     let .Some(i) = s.went.find_index({ w => w.path == path }) else { return }
     let one = s.went.swap_remove(i) ?? return
-    for (p, fate) in one.fates { s.places[p.to_u64()].fate = fate }
-    let at = s.nearest(path) ?? NONE
+    let (up, open, w): (u32, u32, Weight) = (s.nearest(path) ?? NONE, 0, one.weight)
+    if one.node != NONE {
+        let n = one.node.to_u64()
+        s.nodes[n].gone = false
+        up = s.nodes[n].up
+        open = s.nodes[n].open
+        if !one.queued.is_empty() { s.lanes.push(one.queued) }
+    }
+    for i in 0..s.places.len() {
+        let at: str = s.places[i].path.clone()
+        // Something in it can have gone before it, and still be there.
+        if is_in(at, path) { s.places[i].gone = s.went.any({ o => is_in(at, o.path) }) } else if is_in(path, at) {
+            s.places[i].alone += one.alone
+            s.places[i].bytes += w.bytes
+            s.places[i].full += w.full
+            s.places[i].files += w.files
+        }
+    }
+    s.in_trash -= std.num.min(w.bytes, s.in_trash)
+    let at = up
     while at != NONE {
         let i = at.to_u64()
-        s.nodes[i].bytes += one.bytes
-        s.nodes[i].full += one.full
-        s.nodes[i].files += one.files
+        s.nodes[i].bytes += w.bytes
+        s.nodes[i].full += w.full
+        s.nodes[i].files += w.files
+        s.nodes[i].open += open
         at = s.nodes[i].up
     }
-    s.in_trash -= std.num.min(one.bytes, s.in_trash)
 }
 
-/// The Trash was emptied.
+/// The Trash was emptied. Nothing comes back from there any more.
 pub fn Survey.emptied(mut s: Survey) {
-    let old = s.weight("${s.home}/.Trash")
-    if old is .Some(w) && w.done { s.went("${s.home}/.Trash", .None) }
-    s.went = []
+    for one in move std.mem.take(mut s.went) { if one.node != NONE { s.forget(one.node) } }
     s.in_trash = 0
+    let at = s.node_at("${s.home}/.Trash") ?? return
+    let w = s.nodes[at.to_u64()].weight()
+    while at != NONE {
+        let i = at.to_u64()
+        s.nodes[i].bytes -= std.num.min(w.bytes, s.nodes[i].bytes)
+        s.nodes[i].full -= std.num.min(w.full, s.nodes[i].full)
+        s.nodes[i].files -= std.num.min(w.files, s.nodes[i].files)
+        at = s.nodes[i].up
+    }
 }
 
 /// The nearest folder around `path` that is known.
@@ -492,8 +560,8 @@ priv fn Survey.nearest(s: Survey, path: str) -> Option<u32> {
     .None
 }
 
-/// Forgets a folder with all that is in it, and what of it was still to be read.
-priv fn Survey.forget(mut s: Survey, id: u32) {
+/// For each folder, whether it is `id` or in it.
+priv fn Survey.below(s: Survey, id: u32) -> Vec<bool> {
     let all: Vec<bool> = Vec.filled(s.nodes.len(), false)
     for i in 0..s.nodes.len() {
         if !s.nodes[i].there { continue }
@@ -501,7 +569,23 @@ priv fn Survey.forget(mut s: Survey, id: u32) {
         while at != NONE && at != id { at = s.nodes[at.to_u64()].up }
         all[i] = at == id
     }
-    for l in mut s.lanes { l.retain { one => !all[one.to_u64()] } }
+    all
+}
+
+/// Takes the folders in `id` that are still to be read off the lanes.
+priv fn Survey.unqueue(mut s: Survey, id: u32) -> Vec<u32> {
+    if s.nodes[id.to_u64()].open == 0 { return [] }
+    let (all, out): (Vec<bool>, Vec<u32>) = (s.below(id), [])
+    for l in mut s.lanes {
+        for one in l { if all[one.to_u64()] { out.push(one) } }
+        l.retain { one => !all[one.to_u64()] }
+    }
+    out
+}
+
+/// Forgets a folder with all that is in it.
+priv fn Survey.forget(mut s: Survey, id: u32) {
+    let all = s.below(id)
     for i in 0..all.len() { if all[i] { s.drop(i.to_u32()) } }
 }
 

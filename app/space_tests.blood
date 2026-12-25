@@ -246,7 +246,7 @@ test "moved, it is off the list at once, and ⌘Z brings it back" {
     let shop = "/home/code/shop/node_modules"
     assert acts(b) == ["clear $shop"]
     b.jobs = []
-    b.land(.Space(.Moved { key: "disk:$shop", out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: shop.clone(), to: "/T/n" }] }) }))
+    b.land(.Space(.Moved { key: "disk:$shop", takes: [(shop.clone(), 9_100_000_000)], out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: shop.clone(), to: "/T/n" }] }) }))
     assert names_shown(b) == ["photos-app", "site", "old", "Trash"] && b.view().count.contains("Empty the Trash to free the space")
     assert b.jobs.any({ j => j is .Space(.Went(all)) && all[0].0 == shop && all[0].1 == 9_100_000_000 })
     let _ = b.hear(.Chord("⌘Z"))
@@ -263,7 +263,7 @@ test "after the last one has gone, Return does not come to rest on the Trash by 
     let cache = "/home/.cache/blood"
     let _ = b.hear(.Chord("⌘⌫"))
     let _ = b.hear(.Key(.Return))
-    b.land(.Space(.Moved { key: "disk:$cache", out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: cache.clone(), to: "/T/b" }] }) }))
+    b.land(.Space(.Moved { key: "disk:$cache", takes: [(cache.clone(), 1_800_000_000)], out: .Ok(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: cache.clone(), to: "/T/b" }] }) }))
     assert b.picked() is .Some(l) && l.row.title == "Pen"
 }
 
@@ -272,7 +272,7 @@ test "what is open stays where it is, and says who has it" {
     let _ = b.hear(.Key(.Return))
     let _ = b.hear(.Chord("⌘⌫"))
     let _ = b.hear(.Key(.Return))
-    b.land(.Space(.Moved { key: "disk:/home/code/shop/node_modules", out: .Err(Trouble { text: "node has “shop” open, so nothing was moved. Quit it first." }) }))
+    b.land(.Space(.Moved { key: "disk:/home/code/shop/node_modules", takes: [], out: .Err(Trouble { text: "node has “shop” open, so nothing was moved. Quit it first." }) }))
     assert b.view().ask is .Some(q) && q.text.starts_with("node has") && q.agree == "Try Again" && names_shown(b).len() == 4
 }
 
@@ -282,6 +282,15 @@ test "a folder that a Mac needs is never offered to the Trash, and a file has no
         b.pick(key)
         assert b.view().actions[0].title == first && b.view().actions.any({ a => a.keys == "⌘⌫" }) == goes
     }
+}
+
+test "each action shows the key that does it: Space ticks, and Quick Look has its own" {
+    let b = in_space()
+    b.pick("disk:/home/holiday.mov")
+    assert shown_keys(b, "Tick") == "Space" && shown_keys(b, "Quick Look") == "⌘Y"
+    // What may not be ticked can be looked at with Space.
+    b.pick("disk:/home/Movies")
+    assert shown_keys(b, "Quick Look") == "Space"
 }
 
 test "the Trash asks before it is emptied, and the sizes hear of it" {
@@ -303,6 +312,158 @@ test "beside a sort stands what it is and what happens after" {
     assert !b.jobs.any({ j => j is .Space(.Map { .. }) })
     b.pick("disk:/home/code")
     assert b.jobs.any({ j => j is .Space(.Map { path, .. }) && path == "/home/code" }) || b.peek.asked is .Some(_)
+}
+
+// ---- to the Trash and back
+
+/// All that the page says: headings, rows with their sizes, and the picked one.
+priv fn whole_page(b: Blast) -> Vec<str> {
+    let (out, v, at): (Vec<str>, blast.mac.panel.View, u64) = ([], b.view(), 0)
+    for g in v.groups { out.push("== ${g.title}"); for i in g.items { out.push("${if at == v.picked { ">" } else { " " }} ${i.row.title} | ${i.row.detail} | ${i.row.side} | ${i.tick is .Some(_)}"); at += 1 } }
+    out
+}
+
+/// What the surveyor says once it has heard of everything.
+priv fn news(mut b: Blast, move t: SpaceNews) { t.heard = b.space.sent; b.land(.Space(.Told(move t))) }
+
+/// `t` without `paths`, which are in the Trash.
+priv fn less(move t: SpaceNews, paths: [str]) -> SpaceNews {
+    for p in paths { t.trash += t.size_at(p) }
+    for p in t.clearing.all { if paths.any({ g => blast.space.is_in(p.path, g) }) { t.clearing.free[sort_place(p.sort)] -= p.free } }
+    t.days = [t.days[i].clone() for i in 0..t.inside.items.len() if !paths.any({ p => p == t.inside.items[i].path })]
+    t.inside.items.retain { i => !paths.any({ p => p == i.path }) }
+    t.clearing.all.retain { p => !paths.any({ g => blast.space.is_in(p.path, g) }) }
+    t.binned = true
+    t
+}
+
+/// ⌘⌫ and Return on the picked row, and what comes of it. Answers what went.
+priv fn throw_out(mut b: Blast) -> Vec<str> {
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘⌫"))
+    way(mut b, .Return)
+    let (all, key): (Vec<(str, u64)>, str) = ([], "")
+    for j in b.jobs { if j is .Do { act: .Clear(a), key: k } { all = a.clone(); key = k.clone() } }
+    let out = blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: a.0.clone(), to: "/T/${a.0}" } for a in all] }
+    b.land(.Space(.Moved { key, takes: all.clone(), out: .Ok(out) }))
+    [a.0.clone() for a in all]
+}
+
+/// ⌘Z, and what comes of that. The surveyor has not answered yet.
+priv fn bring_back(mut b: Blast) {
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘Z"))
+    let moved: Vec<blast.mac.trash.Moved> = []
+    for j in b.jobs { if j is .Do { act: .PutBack(all), .. } { moved = all.clone() } }
+    b.land(.Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: m.to.clone(), to: m.from.clone() } for m in moved] }))
+}
+
+test "⌘Z leads to the same page as before ⌘⌫, with the row that came back picked: a folder, a file, a sort and several" {
+    for (ticks_first, key) in [("", "disk:/home/code"), ("", "disk:/home/holiday.mov"), ("", "disk:~2"), ("disk:/home/code", "disk:/home/holiday.mov"), ("disk:~0", "disk:/home/.cargo")] {
+        let b = in_space()
+        b.pick(key)
+        let before = whole_page(b)
+        if !ticks_first.is_empty() { for k in [ticks_first.clone(), key.clone()] { b.pick(k); let _ = b.hear(.Typed(" ")) } }
+        let went = throw_out(mut b)
+        assert !went.is_empty() && b.jobs.any({ j => j is .Space(.Went(all)) && all.len() == went.len() && all.all({ a => a.1 > 0 }) })
+        // Off the page before anybody has said so, and the Trash has it.
+        let (own, told): (Vec<str>, SpaceNews) = (whole_page(b), less(sample_disk(false), went))
+        assert !b.page.rows().any({ r => r.key == key }) && own != before
+        news(mut b, move told)
+        assert whole_page(b) == own && b.view().item(0) is .Some(_)
+        bring_back(mut b)
+        assert b.view().count.contains("back where") && b.jobs.any({ j => j is .Space(.Back(all)) && all.len() == went.len() })
+        // Nothing moves until the surveyor has answered.
+        assert whole_page(b) == own
+        news(mut b, sample_disk(false))
+        assert whole_page(b) == before
+    }
+}
+
+test "in a folder and on the page of a sort ⌘Z does the same" {
+    let b = in_space()
+    b.pick("disk:/home/code")
+    way(mut b, .Right)
+    news(mut b, sample_inside())
+    b.pick("disk:/home/code/engine")
+    let before = whole_page(b)
+    let went = throw_out(mut b)
+    assert went == ["/home/code/engine"] && b.view().groups[1].title == "In the Trash"
+    news(mut b, less(sample_inside(), went))
+    bring_back(mut b)
+    news(mut b, sample_inside())
+    assert whole_page(b) == before
+    let c = in_space()
+    c.pick("disk:~2")
+    way(mut c, .Right)
+    c.pick("disk:/home/Library/Caches/Browser")
+    let first = whole_page(c)
+    let gone = throw_out(mut c)
+    news(mut c, less(sample_disk(false), gone))
+    bring_back(mut c)
+    news(mut c, sample_disk(false))
+    assert whole_page(c) == first
+}
+
+test "left and opened again between the two, ⌘Z still brings the row back, and from another screen the surveyor hears of it" {
+    let b = in_space()
+    b.pick("disk:/home/code")
+    let before = whole_page(b)
+    let went = throw_out(mut b)
+    news(mut b, less(sample_disk(false), went))
+    way(mut b, .Left)
+    assert b.on(.Search)
+    way(mut b, .Return)
+    news(mut b, less(sample_disk(false), went))
+    assert !names_shown(b).contains("code") && b.page.rows().any({ r => r.title == "Trash" && r.detail == "Empty it to free space" })
+    bring_back(mut b)
+    news(mut b, sample_disk(false))
+    assert whole_page(b) == before
+    // From file search, which has a row for it.
+    let c = in_space()
+    c.pick("disk:/home/code")
+    let _ = throw_out(mut c)
+    way(mut c, .Left)
+    c.put_back()
+    c.land(.Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: "/T/home/code", to: "/home/code" }] }))
+    assert c.on(.Search) && c.awaits is .None && c.jobs.any({ j => j is .Space(.Back(all)) && all[0] == "/home/code" })
+}
+
+test "what the surveyor said before it heard of a move is not believed" {
+    let b = in_space()
+    b.pick("disk:/home/code")
+    let _ = throw_out(mut b)
+    let own = whole_page(b)
+    // It was on its way. Taken in, the row would be back though its folder is not.
+    b.land(.Space(.Told(sample_disk(false))))
+    assert whole_page(b) == own
+    bring_back(mut b)
+    let late = less(sample_disk(false), ["/home/code"])
+    late.heard = b.space.sent - 1
+    b.land(.Space(.Told(late)))
+    assert b.awaits is .Some(_)
+    // A key that comes before the answer waits for it.
+    way(mut b, .Return)
+    assert b.view().crumb == "Disk Space"
+    news(mut b, sample_disk(false))
+    assert b.view().crumb == "code"
+}
+
+test "in a list that was touched, new rows come under their own heading, and what counts the rest goes with the last of it" {
+    let b = in_space()
+    let t = sample_disk(true)
+    let last = t.inside.items.pop()?
+    t.closed = 0
+    news(mut b, move t)
+    way(mut b, .Down)
+    assert names_shown(b).contains("12 smaller ones")
+    let all = sample_disk(false)
+    all.closed = 0
+    all.inside.left = 0
+    all.inside.left_bytes = 0
+    news(mut b, move all)
+    assert titles_over(b) == ["Safe to clear, 59.2 GB", "Biggest folders"] && !names_shown(b).contains("12 smaller ones")
+    assert names_shown(b)[names_shown(b).len() - 1] == last.name
 }
 
 // The worker.
@@ -353,6 +514,43 @@ test "the surveyor reads a home folder, answers for a folder in it, and stops wh
         assert first is .Some(t) && [p.path.clone() for p in t.clearing.all] == ["$home/Library/Caches/Pen"] && t.clearing.free[2] >= 3_000_000
         assert inside is .Some(t) && [i.name.clone() for i in t.inside.items] == ["target", "small"]
         assert again is .Some(t) && !t.inside.busy && t.clearing.all.len() == 1 && [i.name.clone() for i in t.inside.items] == ["Library", "work"]
+        std.sync.Sink.release(move to)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}
+
+test "the surveyor's last word comes, whatever is asked of it meanwhile" {
+    provide { std.sys.Host, blast.mac.settings.Native, Hands, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        // Folders so small that they are only sized when somebody goes there.
+        for a in ["work", "play"] { for i in 0..12u64 { put_file("$home/$a/small$i/note", 3000)? } }
+        let (jobs, done): (std.sync.Channel<SpaceJob>, std.sync.Channel<Done>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        let (to, silent) = (done.sink(), "")
+        scope {
+            let t = fork { serve_space(jobs, to, home, []) }
+            let _ = jobs.try_send(.Open)
+            let _ = jobs.try_send(.Look { path: "", most: 50 })
+            let _ = told_whole(done, "")
+            for round in 0..30u64 {
+                let path = "$home/${if round % 2 == 0 { "work" } else { "play" }}"
+                let _ = jobs.try_send(.Look { path: path.clone(), most: 50 })
+                let over = false
+                while !over && silent.is_empty() {
+                    let .Ok(d) = move done.recv_timeout(3_000_000_000) else { silent = "in round $round"; break }
+                    if move d is .Space(.Told(n)) {
+                        over = n.path == path && !n.inside.busy
+                        // As the screen does: the preview of the picked row, while the last folders are read.
+                        if !over { let _ = jobs.try_send(.Map { key: "disk:$path", path: path.clone() }) }
+                    }
+                }
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert silent == ""
         std.sync.Sink.release(move to)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move done)

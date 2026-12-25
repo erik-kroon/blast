@@ -141,27 +141,116 @@ test "a cache that shares its blocks with what stays frees nothing of them" {
     assert c.all[1].free == mb(11) && c.all[1].full == mb(35) && c.free[2] == mb(11)
 }
 
-test "what goes to the Trash is gone from all around it, and comes back whole" {
-    let s = surveyed(some_home())
-    let before = s.clearing().free
-    s.went("$H/code/shop", .None)
-    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(1) + 5 && w.files == 3
-    assert s.weight("$H/code/shop") is .None && s.clearing().free[0] == 0 && s.trash() == (mb(45) + 100, false)
-    // A file is not known by itself.
-    s.went("$H/Movies/trip.mov", .Some(Weight { bytes: mb(300), full: mb(300), files: 1 }))
-    assert s.weight("$H/Movies") is .Some(w) && w.bytes == mb(200)
-    s.came_back("$H/code/shop")
-    s.came_back("$H/Movies/trip.mov")
-    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(46) + 105
-    assert s.clearing().free == before && s.trash().0 == 0
+/// Everything that anybody can ask of `s`.
+priv fn known(s: Survey) -> Vec<str> {
+    let (out, w, c, t): (Vec<str>, Weight, Clearing, (u64, bool)) = ([], s.whole(), s.clearing(), s.trash())
+    out.push("all ${w.bytes} ${w.full} ${w.files} ${w.done}, in the Trash ${t.0} ${t.1} ${s.has_binned()}")
+    for p in some_home() { if s.weight(p.path) is .Some(x) { out.push("${p.path} ${x.bytes} ${x.full} ${x.files} ${x.time} ${x.done}") } }
+    for x in c.all { out.push("${x.path} may go: ${x.free} ${x.full} ${x.files}") }
+    for f in c.free { out.push("$f") }
+    out
 }
 
-test "something can go while the rest is still being read" {
-    let s = Survey.new(H, [], true, NOW)
-    for _ in 0..3u64 { if s.next() is .Some(e) { let l = listing_of(some_home(), e); s.take_in(e, move l) } }
-    s.went("$H/code", .None)
-    read_all(mut s, some_home(), 2)
-    assert s.is_done() && s.whole().done && s.weight("$H/code") is .None && s.whole().bytes == mb(516) + 10
+priv fn a_file(n: u64) -> Weight { Weight { bytes: mb(n), full: mb(n), files: 1 } }
+
+test "what goes to the Trash is gone from all around it, and comes back whole" {
+    let s = surveyed(some_home())
+    let before = known(s)
+    s.went("$H/code/shop", Weight {})
+    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(1) + 5 && w.files == 3
+    assert s.weight("$H/code/shop") is .None && s.weight("$H/code/shop/src") is .None && s.folders_in("$H/code") is .Some(all) && all.is_empty()
+    assert s.clearing().free[0] == 0 && s.trash() == (mb(45) + 100, false) && s.has_binned()
+    s.came_back("$H/code/shop")
+    assert known(s) == before
+    // Nothing that is not there comes back.
+    s.came_back("$H/code/shop")
+    assert known(s) == before
+}
+
+test "a file, a folder, a folder in a folder, a place, and what is in a place each come back to the same" {
+    let s = surveyed(some_home())
+    let before = known(s)
+    for (path, weight) in [("$H/Movies/trip.mov", a_file(300)), ("$H/code", Weight {}), ("$H/code/shop/src", Weight {}), ("$H/code/shop/node_modules", Weight {}), ("$H/Library/Caches/Pen", Weight {}), ("$H/code/shop/node_modules/left", Weight {}), ("$H/Library/Caches/Pen/db", a_file(5)), ("/Applications/Pen.app", Weight {})] {
+        let had = s.whole().bytes
+        s.went(path, weight)
+        assert known(s) != before && s.whole().bytes < had && s.trash().0 == had - s.whole().bytes
+        s.came_back(path)
+        assert known(s) == before
+    }
+}
+
+test "what is taken out of a place is no longer in what it gives back" {
+    let s = surveyed(some_home())
+    s.went("$H/code/shop/node_modules/left", Weight {})
+    s.went("$H/Library/Caches/Pen/db", a_file(5))
+    assert s.clearing().free == [mb(40), 0, mb(2), 0, 0]
+}
+
+test "several at once come back in any order, and one that went before the folder around it stays there" {
+    let paths = ["$H/code/shop/node_modules", "$H/Library/Caches/Pen", "$H/Movies"]
+    for first in 0..3u64 {
+        let s = surveyed(some_home())
+        let before = known(s)
+        for p in paths { s.went(p, Weight {}) }
+        assert s.clearing().all.is_empty() && s.trash().0 == mb(549)
+        for i in 0..3u64 { s.came_back(paths[(first + i) % 3]) }
+        assert known(s) == before
+    }
+    let s = surveyed(some_home())
+    s.went("$H/code/shop/node_modules", Weight {})
+    s.went("$H/code", Weight {})
+    s.came_back("$H/code")
+    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(4) + 105 && s.clearing().free[0] == 0 && s.weight("$H/code/shop/node_modules") is .None
+    s.came_back("$H/code/shop/node_modules")
+    assert known(s) == known(surveyed(some_home()))
+}
+
+test "something can go and come back while the rest is still being read, and at rest between the two" {
+    let whole = known(surveyed(some_home()))
+    for stop in 1..13u64 {
+        for (rests, between) in [(false, 0u64), (true, 0), (false, 3), (true, 100)] {
+            for path in ["$H/code", "$H/Library/Caches"] {
+                let s = Survey.new(H, ["/Applications"], true, NOW)
+                for _ in 0..stop { if s.next() is .Some(e) { let l = listing_of(some_home(), e); s.take_in(e, move l) } }
+                let there = s.weight(path) is .Some(_)
+                s.went(path, Weight {})
+                if rests { s.rest() }
+                // Nothing of what is gone is read meanwhile.
+                for _ in 0..between { if s.next() is .Some(e) { assert !(there && is_in(e.path, path)); let l = listing_of(some_home(), e); s.take_in(e, move l) } }
+                s.came_back(path)
+                read_all(mut s, some_home(), 2)
+                assert known(s) == whole
+            }
+        }
+    }
+}
+
+test "the folder around something in the Trash is kept, however little is left in it" {
+    let s = surveyed(some_home())
+    let before = known(s)
+    s.went("$H/code/shop/node_modules", Weight {})
+    s.went("$H/code/shop/src", Weight {})
+    s.tidy(0)
+    assert s.weight("$H/code/shop") is .Some(w) && w.bytes == 100
+    s.came_back("$H/code/shop/src")
+    s.came_back("$H/code/shop/node_modules")
+    assert s.weight("$H/code/shop") is .Some(w) && w.bytes == mb(45) + 100 && s.whole() == surveyed(some_home()).whole() && before.len() > 0
+}
+
+test "from an emptied Trash nothing comes back, and nothing in the Trash is offered" {
+    let all = some_home()
+    for m in mut all { if m.path == H { m.folders.push(".Trash") } }
+    all.push(Made { path: "$H/.Trash", folders: ["shop"] })
+    all.push(Made { path: "$H/.Trash/shop", folders: ["node_modules"], signs: Signs { git: true, package: true }, time: OLD })
+    all.push(Made { path: "$H/.Trash/shop/node_modules", bytes: mb(33), files: 5 })
+    let s = surveyed(all)
+    assert s.trash() == (mb(33), true) && s.clearing().free[0] == mb(42)
+    let had = s.whole().bytes
+    s.went("$H/Movies", Weight {})
+    assert s.trash() == (mb(533), true)
+    s.emptied()
+    s.came_back("$H/Movies")
+    assert s.trash() == (0, true) && !s.has_binned() && s.whole().bytes == had - mb(533) && s.weight("$H/Movies") is .None
 }
 
 test "with a great many folders only the largest are kept, and no byte is lost" {
