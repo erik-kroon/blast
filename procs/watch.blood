@@ -1,0 +1,182 @@
+/// Refreshing the list while the screen is open, and the totals for the whole Mac.
+namespace blast.procs
+
+@derive(Copy, Eq)
+pub struct Totals {
+    /// Percent of every core together. `None` until there are two refreshes.
+    pub cpu: Option<f64> = .None
+    /// Bytes in use, as Activity Monitor counts them: apps, wired and compressed.
+    pub memory: u64 = 0
+    /// Bytes the Mac has.
+    pub installed: u64 = 0
+    /// `None` on a Mac without one.
+    pub battery: Option<Battery> = .None
+}
+
+/// What the refresh before knew about a process.
+priv struct Past {
+    started: u64
+    /// Processor time so far.
+    used: u64
+    /// The kernel's own name, which changes when the process becomes another program.
+    short: str
+    path: str
+    name: str
+}
+
+/// Holds what one refresh needs from the one before. It starts no thread and no timer: the caller waits
+/// for `next` and then calls `refresh` on a worker.
+pub struct Watch {
+    priv shown: bool = false
+    priv rounds: u64 = 0
+    priv at: u64 = 0
+    priv past: Map<u32, Past> = Map.new()
+    /// Ticks of all cores together, busy and altogether.
+    priv busy: u64 = 0
+    priv spent: u64 = 0
+    priv load: Option<f64> = .None
+    priv host: u32 = 0
+    priv table: Vec<u8> = []
+    priv files: Vec<u8> = []
+}
+
+/// The second refresh comes soon, as CPU can only be told from two.
+priv const FIRST_WAIT: u64 = 300_000_000
+priv const WAIT: u64 = 1_000_000_000
+
+pub fn Watch.new() -> Watch { Watch {} }
+
+/// The screen opened.
+pub fn Watch.open(mut w: Watch) { w.shown = true }
+
+/// The screen closed: nothing is kept and nothing more is read.
+pub fn Watch.close(mut w: Watch) { w = Watch { host: w.host } }
+
+/// How many nanoseconds to wait before the next refresh. `None` while the screen is closed.
+pub fn Watch.next(w: Watch) -> Option<u64> {
+    if !w.shown { return .None }
+    .Some(if w.rounds == 0 { 0 } else if w.rounds == 1 { FIRST_WAIT } else { WAIT })
+}
+
+/// Reads everything once. `None`, with nothing read, while the screen is closed.
+pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.mac.base.Cf } {
+    if !w.shown { return .None }
+    let now = Kernel.ticks()
+    let elapsed = now - w.at
+    let me = Kernel.user()
+    let own = own_program()
+    let before = std.mem.take(mut w.past)
+    let all: Vec<Process> = []
+    if w.files.is_empty() { w.files = Vec.zeroed_u8(1024 * FILE) }
+    for i in 0..read_all(mut w.table) {
+        let e = entry_at(w.table, i * ENTRY)
+        if e.ended || e.user != me || e.pid <= 1 { continue }
+        let short = short_name(w.table, i * ENTRY)
+        let past = known(before.remove(e.pid), e.started) ?? Past { started: e.started, used: 0, short: "", path: "", name: "" }
+        // Asking for a path is the slowest question here.
+        if past.short != short || past.path.is_empty() {
+            past.path = path_of(e.pid)
+            past.name = name_of(e.pid, past.path, short, mut w.files)
+            past.short = move short
+        }
+        if is_own(e.pid, past.path, own) { continue }
+        let used = usage_of(e.pid)
+        let cpu: Option<f64> = .None
+        if used is .Some(u) {
+            // One that is new since then did all its work since then.
+            if w.rounds > 0 && elapsed > 0 { cpu = .Some(percent(u.0 - std.num.min(past.used, u.0), elapsed)) }
+            past.used = u.0
+        }
+        all.push(Process {
+            pid: e.pid, parent: e.parent, started: e.started, cpu
+            name: past.name.clone()
+            folder: folder_of(e.pid)
+            memory: match used { .Some(u) => u.1, .None => 0 }
+            ports: ports_of(e.pid, mut w.files)
+            coalition: coalition_of(e.pid)
+            path: past.path.clone()
+        })
+        w.past.insert(e.pid, move past)
+    }
+    all.sort_by { a, b => if a.started == b.started { a.pid.cmp(b.pid) } else { a.started.cmp(b.started) } }
+    arrange(mut all)
+    let totals = w.totals()
+    w.at = now
+    w.rounds += 1
+    .Some(List { all, totals })
+}
+
+/// `past`, if it is about the process that started then.
+priv fn known(move past: Option<Past>, started: u64) -> Option<Past> {
+    match move past { .Some(p) => if p.started == started { .Some(move p) } else { .None }, .None => .None }
+}
+
+priv fn percent(part: u64, whole: u64) -> f64 { part.to_f64() * 100.0 / whole.to_f64() }
+
+/// The program's file name. Some tools install each version under its number, as in `versions/2.1.3`,
+/// and those go by what they were started as.
+priv fn name_of(pid: u32, path: str, short: str, mut room: Vec<u8>) -> str needs { Kernel } {
+    let file = std.path.file_name(path) ?? short.clone()
+    if file.is_empty() { return short.clone() }
+    if has_letter(file) { return file }
+    let word = called(pid, mut room)
+    let said = std.path.file_name(word) ?? ""
+    if has_letter(said) { said } else { file }
+}
+
+priv fn has_letter(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.any({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80 })
+}
+
+/// The program this is, to tell blast's own processes by.
+priv fn own_program() -> str needs { Kernel } { path_of(std.os.current_pid()) }
+
+/// Whether a process is blast: this one, another part of the same app, or `blast-index` beside `blast`.
+priv fn is_own(pid: u32, path: str, own: str) -> bool {
+    if pid == std.os.current_pid() { return true }
+    if path.is_empty() || own.is_empty() { return false }
+    if path == own { return true }
+    if bundle_of(own) is .Some(bundle) { return bundle_of(path) == .Some(bundle) }
+    let name = std.path.file_name(path) ?? ""
+    (std.path.parent(path) ?? "") == (std.path.parent(own) ?? "/") && name.starts_with("blast-")
+}
+
+priv const MEMORY_WORDS: u32 = 104
+
+/// Percent of all cores since the refresh before, and what memory holds.
+priv fn Watch.totals(mut w: Watch) -> Totals needs { Kernel, Power, blast.mac.base.Cf } {
+    let out = Totals { battery: battery(), installed: installed() }
+    if w.host == 0 { w.host = Kernel.host() }
+    let load: [u8; 16] = [0; 16]
+    let words: u32 = 4
+    if Kernel.totals(w.host, 3, mut load, mut words) == 0 {
+        // User, system, idle and low priority.
+        let idle = std.bytes.load_u32_le(load, 8).to_u64()
+        let busy = std.bytes.load_u32_le(load, 0).to_u64() + std.bytes.load_u32_le(load, 4).to_u64() + std.bytes.load_u32_le(load, 12).to_u64()
+        // All programs share a limit on this question. Past it macOS repeats itself, and so does this.
+        if w.rounds > 0 && busy + idle > w.spent && busy >= w.busy { w.load = .Some(percent(busy - w.busy, busy + idle - w.spent)) }
+        w.busy = busy
+        w.spent = busy + idle
+    }
+    out.cpu = w.load
+    let pages: [u8; 416] = [0; 416]
+    let count = MEMORY_WORDS
+    if Kernel.totals(w.host, 4, mut pages, mut count) == 0 {
+        // What apps hold less what they would give back, then wired and compressed.
+        let held = page_count(pages, 140) - std.num.min(page_count(pages, 88), page_count(pages, 140))
+        out.memory = (held + page_count(pages, 12) + page_count(pages, 128)) * PAGE
+    }
+    out
+}
+
+/// Bytes in a page on Apple silicon.
+priv const PAGE: u64 = 16384
+
+priv fn page_count(pages: [u8], at: u64) -> u64 { std.bytes.load_u32_le(pages, at).to_u64() }
+
+priv fn installed() -> u64 needs { Kernel } {
+    let name: [i32; 2] = [6, 24]
+    let to: [u8; 8] = [0; 8]
+    if read_table(name, mut to) == .Some(8) { std.bytes.load_u64_le(to, 0) } else { 0 }
+}

@@ -1,0 +1,150 @@
+/// What the kernel knows about processes. Offsets are those of `sys/sysctl.h`, `sys/proc_info.h`,
+/// `sys/resource.h` and `mach/vm_statistics.h` in the macOS 27 SDK, for Apple silicon.
+namespace blast.procs
+
+@target(os: "macos")
+pub shareable extern service Kernel {
+    fn table(@ptr name: [i32], parts: u32, @ptr mut to: [u8], mut size: u64, new: u64, new_size: u64) -> i32 fails { std.os.Errno } = "sysctl"
+    fn path(pid: i32, @ptr mut to: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn info(pid: i32, what: i32, extra: u64, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn file(pid: i32, fd: i32, what: i32, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidfdinfo"
+    fn usage(pid: i32, version: i32, @ptr mut to: [u8]) -> i32 = "proc_pid_rusage"
+    fn signal(pid: i32, number: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn user() -> u32 = "geteuid"
+    fn ticks() -> u64 = "mach_absolute_time"
+    fn host() -> u32 = "mach_host_self"
+    fn totals(host: u32, what: i32, @ptr mut to: [u8], mut count: u32) -> i32 = "host_statistics64"
+}
+
+/// `struct kinfo_proc`.
+priv const ENTRY: u64 = 648
+priv const ENDED: u8 = 5
+/// `struct proc_vnodepathinfo`: the working folder, then the root folder.
+priv const FOLDERS: u64 = 2352
+priv const FOLDER_AT: u64 = 152
+/// `struct proc_fdinfo` and `struct socket_fdinfo`.
+priv const FILE: u64 = 8
+priv const SOCKET: u64 = 792
+/// `struct rusage_info_v4`.
+priv const USAGE: u64 = 296
+priv const LONGEST_PATH: u64 = 4096
+
+/// One row of the kernel's process table.
+@derive(Copy, Eq)
+priv struct Entry { pid: u32, parent: u32, user: u32, started: u64, ended: bool }
+
+priv fn entry_at(table: [u8], at: u64) -> Entry {
+    Entry {
+        started: std.bytes.load_u64_le(table, at) * 1_000_000 + std.bytes.load_u32_le(table, at + 8).to_u64()
+        ended: table[at + 36] == ENDED
+        pid: std.bytes.load_u32_le(table, at + 40)
+        user: std.bytes.load_u32_le(table, at + 420)
+        parent: std.bytes.load_u32_le(table, at + 560)
+    }
+}
+
+/// The name the kernel keeps, cut at 16 letters.
+priv fn short_name(table: [u8], at: u64) -> str { text_in(table[at + 243..at + 260]) }
+
+/// Text up to the first NUL.
+priv fn text_in(bytes: [u8]) -> str {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, 0)
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// macOS allows a few thousand processes.
+priv const MOST_ENTRIES: u64 = 32_768
+
+/// Reads what `name` asks for into `to`. Answers its size, or `None` when it doesn't fit or macOS refuses.
+priv fn read_table(name: [i32], mut to: [u8]) -> Option<u64> needs { Kernel } {
+    let size = to.len
+    try { let _ = Kernel.table(name, name.len.to_u32(), mut to, mut size, 0, 0)?; .Some(size) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Every process there is, into `table`, which grows to fit. Answers how many.
+priv fn read_all(mut table: Vec<u8>) -> u64 needs { Kernel } {
+    let name: [i32; 3] = [1, 14, 0]
+    if table.is_empty() { table.resize_u8(1024 * ENTRY, 0) }
+    loop {
+        if read_table(name, mut table) is .Some(size) { return size / ENTRY }
+        if table.len() >= MOST_ENTRIES * ENTRY { return 0 }
+        table.resize_u8(table.len() * 2, 0)
+    }
+}
+
+/// What the kernel says now about `pid`.
+priv fn entry_of(pid: u32) -> Option<Entry> needs { Kernel } {
+    let name: [i32; 4] = [1, 14, 1, pid.to_i32()]
+    let table: [u8; 648] = [0; 648]
+    // A process ID that no one has is an answer of nothing.
+    if read_table(name, mut table) != .Some(ENTRY) { return .None }
+    let found = entry_at(table, 0)
+    if found.pid == pid { .Some(found) } else { .None }
+}
+
+/// The program `pid` runs, or `""` when macOS doesn't say.
+priv fn path_of(pid: u32) -> str needs { Kernel } {
+    let to: [u8; 4096] = [0; 4096]
+    let n = Kernel.path(pid.to_i32(), mut to, LONGEST_PATH.to_u32())
+    if n > 0 { std.text.from_utf8_lossy(to[0..n.to_u64()]) } else { "" }
+}
+
+priv fn folder_of(pid: u32) -> str needs { Kernel } {
+    let to: [u8; 2352] = [0; 2352]
+    if Kernel.info(pid.to_i32(), 9, 0, mut to, FOLDERS.to_i32()) <= 0 { return "" }
+    text_in(to[FOLDER_AT..FOLDER_AT + 1024])
+}
+
+/// The coalition `pid` belongs to. The number of this question is not in Apple's headers, so a macOS
+/// that stops answering it leaves an app's system services on their own rows, and nothing else changes.
+priv fn coalition_of(pid: u32) -> u64 needs { Kernel } {
+    let to: [u8; 40] = [0; 40]
+    if Kernel.info(pid.to_i32(), 20, 0, mut to, 40) <= 0 { 0 } else { std.bytes.load_u64_le(to, 0) }
+}
+
+/// Processor time in the units of `Kernel.ticks`, and memory in bytes.
+priv fn usage_of(pid: u32) -> Option<(u64, u64)> needs { Kernel } {
+    let to: [u8; 296] = [0; 296]
+    if Kernel.usage(pid.to_i32(), 4, mut to) != 0 { return .None }
+    .Some((std.bytes.load_u64_le(to, 16) + std.bytes.load_u64_le(to, 24), std.bytes.load_u64_le(to, 72)))
+}
+
+/// The first word a program was started with, which it may have changed since.
+priv fn called(pid: u32, mut room: Vec<u8>) -> str needs { Kernel } {
+    let name: [i32; 3] = [1, 49, pid.to_i32()]
+    room.resize_u8(std.num.max(room.len(), 1024 * 1024), 0)
+    let size = read_table(name, mut room) ?? 0
+    if size < 5 { return "" }
+    // A count, the program's path, NULs up to a boundary, then the words.
+    let at = std.bytes.find_byte(room, 4, size, 0)
+    while at < size && room[at] == 0 { at += 1 }
+    text_in(room[at..size])
+}
+
+priv const MOST_FILES: u64 = 1_048_576
+
+/// The TCP ports `pid` listens on, lowest first. `files` is room for its open files, and grows to fit.
+priv fn ports_of(pid: u32, mut files: Vec<u8>) -> Vec<u16> needs { Kernel } {
+    let out: Vec<u16> = []
+    let got: u64 = 0
+    loop {
+        let room = files.len()
+        let n = Kernel.info(pid.to_i32(), 1, 0, mut files, room.to_i32())
+        if n <= 0 { return out }
+        got = n.to_u64()
+        if got + FILE <= room || room >= MOST_FILES * FILE { break }
+        files.resize_u8(room * 2, 0)
+    }
+    let socket: [u8; 792] = [0; 792]
+    for i in 0..got / FILE {
+        if std.bytes.load_u32_le(files, i * FILE + 4) != 2 { continue }
+        let fd = std.bytes.load_u32_le(files, i * FILE).to_i32()
+        if Kernel.file(pid.to_i32(), fd, 3, mut socket, SOCKET.to_i32()) < SOCKET.to_i32() { continue }
+        // A TCP socket that listens. The port is in network order.
+        if std.bytes.load_u32_le(socket, 256) != 2 || std.bytes.load_u32_le(socket, 344) != 1 { continue }
+        out.push(socket[268].to_u16() << 8 | socket[269].to_u16())
+    }
+    out.sort()
+    out.dedup()
+    out
+}

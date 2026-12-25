@@ -1,0 +1,90 @@
+/// Quitting. Nothing is signalled before the kernel has said, just then, that the process is still the
+/// one that was picked.
+namespace blast.procs
+
+/// Why a process was left alone.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// It has ended. Its process ID may be another's by now.
+    Gone
+    Own
+    System
+    /// Another user's.
+    Foreign
+    Denied
+}
+
+pub fn Refusal.why(r: Refusal) -> str {
+    match r {
+        .Gone => "It has already quit."
+        .Own => "This is blast itself."
+        .System => "macOS needs this one."
+        .Foreign => "It belongs to another user."
+        .Denied => "macOS didn't allow it."
+    }
+}
+
+@target(os: "macos")
+pub shareable extern service Apps {
+    @objc_class("NSRunningApplication") fn class() -> blast.mac.base.Ref
+    @objc("runningApplicationWithProcessIdentifier:") fn with_pid(class: blast.mac.base.Ref, pid: i32) -> Option<blast.mac.base.Ref>
+    @objc("activationPolicy") fn policy(app: blast.mac.base.Ref) -> i64
+    @objc("terminate") fn terminate(app: blast.mac.base.Ref) -> u8
+}
+
+priv const ASK_TO_END: i32 = 15
+priv const END: i32 = 9
+
+/// Asks `t` to quit, as the Dock does for an app and with SIGTERM for anything else. It may take a while,
+/// or ask the person to save, or not quit at all: `is_running` tells.
+pub fn quit(t: Target) needs { Kernel, Apps, blast.mac.base.Cf } fails { Refusal } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    check(t)?
+    if app_of(t.pid) is .Some(app) {
+        // Looked up by process ID, so checked again now that the app is in hand.
+        check(t)?
+        if Apps.terminate(app) == 0 { fail .Denied }
+        return
+    }
+    send(t, ASK_TO_END)?
+}
+
+/// Ends `targets` at once: the one that was picked, then its helpers, as `List.targets` gives them. Fails
+/// when the first can't be ended. A helper that is gone by its turn is what was wanted.
+pub fn force_quit(targets: [Target]) needs { Kernel } fails { Refusal } {
+    for i in 0..targets.len() {
+        try { send(targets[i], END)? } catch { r => if i == 0 { fail r } }
+    }
+}
+
+/// Whether `t` is still running.
+pub fn is_running(t: Target) -> bool needs { Kernel } {
+    match entry_of(t.pid) { .Some(e) => !e.ended && e.started == t.started, .None => false }
+}
+
+/// The app `pid` is, if it is one that takes a normal quit. Helpers and tools don't.
+priv fn app_of(pid: u32) -> Option<blast.mac.base.Ref> needs { Apps } {
+    let .Some(app) = Apps.with_pid(Apps.class(), pid.to_i32()) else { return .None }
+    // 0 is an app in the Dock, 1 one in the menu bar, 2 one that never shows itself.
+    if Apps.policy(app) < 2 { .Some(app) } else { .None }
+}
+
+priv fn send(t: Target, signal: i32) needs { Kernel } fails { Refusal } {
+    check(t)?
+    try { let _ = Kernel.signal(t.pid.to_i32(), signal)? } catch { std.os.Errno { code } => fail if code == std.os.ESRCH { Refusal.Gone } else { Refusal.Denied } }
+}
+
+priv fn check(t: Target) needs { Kernel } fails { Refusal } {
+    if refusal(t, entry_of(t.pid), Kernel.user(), is_own(t.pid, path_of(t.pid), own_program())) is .Some(why) { fail why }
+}
+
+/// Why `t` must be left alone, going by what the kernel says `now` about its process ID.
+priv fn refusal(t: Target, now: Option<Entry>, me: u32, own: bool) -> Option<Refusal> {
+    if t.pid <= 1 { return .Some(.System) }
+    let .Some(e) = now else { return .Some(.Gone) }
+    if e.pid != t.pid || e.started != t.started || e.ended { return .Some(.Gone) }
+    if own { return .Some(.Own) }
+    if e.user != me { return .Some(.Foreign) }
+    .None
+}

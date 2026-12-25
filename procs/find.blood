@@ -1,0 +1,91 @@
+/// What a query finds among the processes, and how a match reads.
+namespace blast.procs
+
+/// What a typed query asks for.
+@derive(Eq, Show)
+pub enum Ask {
+    All
+    /// `:3000`. `:` alone is every process that listens.
+    Port(str)
+    /// `3000`: a process ID or a port.
+    Number(str)
+    Name(str)
+}
+
+pub fn Ask.parse(query: str) -> Ask {
+    let text = query.trim()
+    if text.is_empty() { return .All }
+    if text.starts_with(":") && is_digits(text[1..]) { return .Port(text[1..].clone()) }
+    if is_digits(text) { .Number(text) } else { .Name(text) }
+}
+
+priv fn is_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.all({ b => b >= '0' && b <= '9' })
+}
+
+/// The matches for `query`, best first and then in `order`. A number finds the very process, a helper
+/// too, so that acting on it doesn't touch the rest of the app. A name finds apps and processes on their
+/// own.
+pub fn List.find(l: List, query: str, order: Order) -> Vec<blast.core.Hit> {
+    let ask = Ask.parse(query)
+    let out: Vec<blast.core.Hit> = []
+    if ask is .Port(_) | .Number(_) {
+        for i in 0..l.all.len() {
+            let score = by_number(l.all[i], ask)
+            if score > 0 { out.push(blast.core.Hit { kind: .Process, at: i.to_u32(), score }) }
+        }
+        // Half a number finds what begins with it, but a whole one finds nothing else.
+        if out.any({ h => h.score >= EXACT }) { out.retain({ h => h.score >= EXACT }) }
+    } else {
+        for at in l.leads(order) {
+            let score = match ask { .Name(text) => by_name(l.all[at.to_u64()], text), _ => 1 }
+            if score > 0 { out.push(blast.core.Hit { kind: .Process, at, score }) }
+        }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out
+}
+
+priv const EXACT: u32 = 3
+
+priv fn by_number(p: Process, ask: Ask) -> u32 {
+    let best: u32 = 0
+    let (typed, pids) = match ask { .Port(n) => (n.clone(), false), .Number(n) => (n.clone(), true), _ => return 0 }
+    for port in p.ports { best = std.num.max(best, like("$port", typed, EXACT + 1)) }
+    if pids { best = std.num.max(best, like("${p.pid}", typed, EXACT)) }
+    best
+}
+
+/// `exact` when `number` is what was typed, 1 when it only begins that way.
+priv fn like(number: str, typed: str, exact: u32) -> u32 { if number == typed { exact } else if number.starts_with(typed) { 1 } else { 0 } }
+
+priv fn by_name(p: Process, text: str) -> u32 {
+    if (try std.text.find_fold_from(p.name, text, 0)).ok() is .Some(at) { return if at == 0 { 3 } else { 2 } }
+    if is_told_by_folder(p) && (try std.text.find_fold_from(std.path.file_name(p.folder) ?? "", text, 0)).ok() is .Some(_) { 1 } else { 0 }
+}
+
+/// Whether the working folder says something about `p`. Apps run in `/` or in their own container.
+priv fn is_told_by_folder(p: Process) -> bool { p.folder.len() > 1 && !p.folder.contains("/Library/Containers/") }
+
+/// The match at `at`, ready to draw: `node`, `port 3000, ~/code/shop` and `84%`.
+pub fn List.row(l: List, at: u32, home: str) -> blast.core.Row {
+    let p = l.all[at.to_u64()]
+    let about: Vec<str> = []
+    if p.helps is .Some(lead) { about.push("part of ${l.all[lead.to_u64()].name}") }
+    if p.whole.count > 1 { about.push("${p.whole.count} processes") }
+    if p.whole.ports.len() == 1 { about.push("port ${p.whole.ports[0]}") }
+    if p.whole.ports.len() > 1 { about.push("ports ${std.text.join(["$n" for n in p.whole.ports], ", ")}") }
+    if is_told_by_folder(p) { about.push(from_home(p.folder, home)) }
+    blast.core.Row {
+        kind: .Process
+        key: blast.core.key_of(.Process, p.target().id())
+        title: p.name.clone()
+        detail: std.text.join(about, ", ")
+        side: match p.whole.cpu { .Some(c) => "${c.round().to_u64()}%", .None => "" }
+    }
+}
+
+priv fn from_home(path: str, home: str) -> str {
+    if home.len() > 1 && path.starts_with(home) && (path.len() == home.len() || path.byte(home.len()) == '/') { "~${path[home.len()..]}" } else { path.clone() }
+}
