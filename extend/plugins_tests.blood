@@ -176,3 +176,24 @@ test "a file in the plugin's folder cannot grant a permission" {
         assert !Grants.load(f, "key").covers("demo", "paste")
     }
 }
+
+test "the helper outlives an idle minute while a command waits, and not after" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        // The command asks for a paste, which blast does not answer yet.
+        let asks = "{\"Stepped\":{\"calls\":[{\"id\":1,\"run\":1,\"service\":\"paste\",\"args\":[\"typed\"]}],\"done\":[],\"logs\":[]}}"
+        let h = started(stand_in(t.path(), [READY, LOADED, asks])?, Grants { given: [Grant { plugin: "demo", permissions: ["paste"] }] })
+        assert go_once(mut h).any({ n => n is .Do { .. } })
+        h.used = 0
+        assert h.tick_in_ms() is .None
+        assert failures(h.tick()).is_empty()
+        assert h.helper_pid() is .Some(_)
+        // Once nothing waits, a minute without use ends it.
+        h.runs = []
+        h.used = 0
+        let _ = h.tick()
+        assert h.helper_pid() is .None
+        h.close()
+    }
+}
