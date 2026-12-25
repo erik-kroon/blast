@@ -1,0 +1,82 @@
+/// The cards of the look, and the icon that blast has in its own window.
+namespace blast
+
+/// The cards of the control `id`, and which of them is chosen.
+priv fn cards_of(b: Blast, id: str) -> (Vec<blast.mac.settings.Card>, u64) {
+    for g in b.settings_view(true).groups { for r in g.rows { for c in r.controls { if c is .Cards { id: own, cards, at, .. } && own == id { return (cards.clone(), at) } } } }
+    ([], 0)
+}
+
+priv fn with_themes(text: str) -> Blast {
+    let b = at_page("general")
+    b.land(.Configured(.Ok(Config { text: .Ok(text.clone()), themes: [("bad", "accent = 1"), ("ember", EMBER)] })))
+    b.jobs = []
+    b
+}
+
+test "every icon has a card, and picking one changes the file" {
+    let b = at_page("general")
+    let (cards, at) = cards_of(b, "set:look.icon")
+    assert [c.name.clone() for c in cards] == ["Red", "Red lit", "Mark", "Core", "Comic", "Glow", "Paper"] && cards[at].name == "Glow"
+    does(mut b, .Chosen { id: "set:look.icon", at: 3 })
+    assert edits(mut b) == ["look/icon=\"core\""]
+    reads(mut b, "[look]\nicon = \"core\"\n")
+    assert cards_of(b, "set:look.icon").1 == 3
+    // The one that blast comes with is no change, so it leaves the file.
+    does(mut b, .Chosen { id: "set:look.icon", at: 5 })
+    assert edits(mut b) == ["look/icon="]
+    // Finder does not follow, and the page says why.
+    assert b.icon_cards().rows[0].detail.contains("signature")
+}
+
+test "themes from files are cards beside blast's own, in their own colors" {
+    let b = with_themes("[look]\ndark = \"ember\"\n")
+    for (side, chosen) in [("dark", 2u64), ("light", 0)] {
+        let (cards, at) = cards_of(b, "set:look.$side")
+        assert [c.name.clone() for c in cards] == ["Blast", "Plain", "ember", "bad"] && at == chosen
+        assert cards[2].shows is .Theme(t) && t.accent == blast.mac.panel.rgb(0xe0885a, 1.0)
+    }
+    assert cards_of(b, "set:look.light").0[0].shows == .Theme(blast.mac.panel.LIGHT) && cards_of(b, "set:look.dark").0[0].shows == .Theme(blast.mac.panel.DARK)
+    does(mut b, .Chosen { id: "set:look.light", at: 1 })
+    assert edits(mut b) == ["look/light=\"blast/plain\""]
+}
+
+test "a theme with a mistake says so, and picking it says what and changes nothing" {
+    let b = with_themes("")
+    assert cards_of(b, "set:look.dark").0[3].shows is .Mistake
+    does(mut b, .Chosen { id: "set:look.dark", at: 3 })
+    assert edits(mut b).is_empty()
+    let said = said_there(b)
+    assert said.len() == 1 && said[0].starts_with("themes/bad.toml, line 1: `accent` is not a color.")
+    // The next one is fine again.
+    does(mut b, .Chosen { id: "set:look.dark", at: 2 })
+    assert said_there(b).is_empty() && edits(mut b) == ["look/dark=\"ember\""]
+}
+
+test "an icon that is not there is a mistake with the nearest right name" {
+    let r = read_settings("settings.toml", "[look]\nicon = \"coer\"\n", [])?
+    assert r.settings.icon == blast.icon.DEFAULT && r.faults.len() == 1
+    assert r.faults[0].code == "bad-value" && r.faults[0].line == 2 && r.faults[0].fix == "Write \"core\""
+    assert read_settings("settings.toml", "[look]\nicon = 3\n", [])?.faults[0].code == "wrong-type"
+    provide { std.sys.Host } { for n in blast.icon.NAMES { assert settings_schema().contains("\"${n.id()}\"") && skill().contains("\"${n.id()}\"") } }
+}
+
+test "blast shows the chosen icon wherever it names itself" {
+    let b = loaded()
+    b.land(.Listed { apps: [blast.mac.apps.App { key: OWN_ID, name: "blast", path: "/Blast.app", id: .Some(OWN_ID) }, blast.mac.apps.App { key: "com.test.Pen", name: "Pen", path: "/Pen.app" }], panes: [] })
+    let own = ["app:$OWN_ID", "cmd:blast.show", "cmd:blast.settings", "cmd:blast.quit"]
+    for key in own { assert b.line_for(key).art == .Of("icon:glow") }
+    reads(mut b, "[look]\nicon = \"paper\"\n")
+    for key in own { assert b.line_for(key).art == .Of("icon:paper") }
+    assert b.line_for("app:com.test.Pen").art == .Of("/Pen.app") && !(b.line_for("cmd:system.lock").art is .Of(_))
+}
+
+test "blast look icon says what is wrong with how it was asked" {
+    provide { blast.mac.panel.Native, std.sys.SystemFs } {
+        let code = [r.error.clone() for r in [look_icon(["coer", "o.png"]), look_icon(["core"]), look_icon(["core", "o.png", "--size", "15"]), look_icon(["core", "o.png", "--size", "big"]), look_icon(["core", "o.png", "--sise"]), look_icon(["core", "/nowhere/at/all/o.png"])]]
+        let codes: Vec<str> = []
+        for e in code { codes.push(match e { .Some(x) => x.code.clone(), .None => "" }) }
+        assert codes == ["not-found", "missing-argument", "unknown-option", "unknown-option", "unknown-option", "failed"]
+        assert code[0] is .Some(e) && e.closest == .Some("core")
+    }
+}

@@ -186,8 +186,9 @@ pub fn faults_reply(faults: [blast.extend.Fault]) -> Reply {
     Reply { text: std.text.join(lines, "\n"), data: std.json.encode(faults.to_vec()), error: .Some(CliError { code: "mistakes", what: if faults.len() == 1 { "There is 1 mistake." } else { "There are ${faults.len()} mistakes." }, closest: first.closest.clone(), fix: first.fix.clone() }) }
 }
 
-/// `settings-probe keyboard FOLDER`: whether Tab reaches every control of every page, and VoiceOver has a name for
-/// each. FOLDER holds the files of a test.
+/// `keyboard-probe FOLDER`: whether Tab reaches every control of every page, VoiceOver has a name for each, and the
+/// keys do on the cards what they should. FOLDER holds the files of a test, and gets a picture of a card that has the
+/// keyboard.
 pub fn check_keyboard(desk: Desk) -> Reply needs { Hands, blast.mac.settings.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let b = Blast.new(Settings.new(), icon_px(.Roomy), std.time.wall_ns())
     b.take_config(read_config(desk.root))
@@ -205,5 +206,19 @@ pub fn check_keyboard(desk: Desk) -> Reply needs { Hands, blast.mac.settings.Nat
         lines.push("${if good { "ok  " } else { "FAIL" }} ${p.name()}: Tab reaches ${met.len()} of ${w.controls()} controls, without a name: ${if mute.is_empty() { "none" } else { std.text.join(mute, ", ") }}")
         if p == .General { for m in met { lines.push("       ${m.1}  ${m.2}") } }
     }
-    if wrong == 0 { Reply { text: std.text.join(lines, "\n") } } else { Reply { text: std.text.join(lines, "\n"), error: .Some(CliError { code: "failed", what: "$wrong pages are not complete." }) } }
+    b.room.page = .General
+    w.draw(b.settings_view(false))
+    // From the chosen card: left, up, up again at the top, right, then the keys that pick.
+    w.focus_on("set:look.icon#5")
+    for (code, to, picks) in [("123", "4", false), ("126", "0", false), ("126", "0", false), ("124", "1", false), ("49", "1", true), ("125", "5", false), ("36", "5", true), ("123", "4", false)] {
+        w.use_control("key", code)
+        let got = w.next(.Some(0.2))
+        let picked = got.any({ i => i is .Chosen { id, at } && id == "set:look.icon" && "$at" == to })
+        let good = w.focused_id() == "set:look.icon#$to" && picked == picks
+        if !good { wrong += 1 }
+        lines.push("${if good { "ok  " } else { "FAIL" }} key $code on the icons: ${w.focused_id()}${if picked { ", picked" } else { "" }}")
+    }
+    w.fit_page()
+    if w.picture() is .Some(png) && (try std.sys.Fs.write("${desk.folder}/focus.png", png)) is .Err(_) { lines.push("the picture was not written") }
+    if wrong == 0 { Reply { text: std.text.join(lines, "\n") } } else { Reply { text: std.text.join(lines, "\n"), error: .Some(CliError { code: "failed", what: "$wrong of these are not as they should be." }) } }
 }

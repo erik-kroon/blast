@@ -45,6 +45,8 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
         let place = rect((i % cut.across).to_f64() * (wide + APART), (i / cut.across).to_f64() * (tall + APART), wide, tall)
         let s = Ui.later(Ui.framed(Run.alloc(class), place))
         Ui.bordered(s, 0)
+        // `NSFocusRingTypeNone`: `mark_focus` draws it, around the picture alone.
+        Ui.ring(s, 1)
         // `NSImageAbove`.
         Ui.image_at(s, 5)
         Ui.hugs(s, 1)
@@ -61,7 +63,7 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
         Ui.says(heard, ns(if c.shows is .Mistake { "${c.name}, has a mistake" } else { c.name.clone() }))
         let part = w.hook(s, "$id#$i")
         b.parts.push(move part)
-        show_card(b, id, i, c.name, i == at)
+        show_card(b, id, i, c.name, i == at, w.marked == "$id#$i")
         Ui.refuse(s, if i == at { 0 } else { 1 })
         Ui.add(all, s)
     }
@@ -77,19 +79,25 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
     if r.say is .Some(s) { w.build_say(mut b, s, dark) }
 }
 
-/// Draws the card at `i` of the group `id` as chosen or not, and tells VoiceOver.
-priv fn show_card(b: Built, id: str, i: u64, name: str, chosen: bool) needs { Native } {
+/// Draws the card at `i` of the group `id` as chosen or not and with the keyboard or not, and tells VoiceOver.
+priv fn show_card(b: Built, id: str, i: u64, name: str, chosen: bool, focused: bool) needs { Native } {
     let own = "$id#$i"
     let .Some(part) = b.parts.find_index({ p => p.id == own }) else { return }
     let ref = b.parts[part].ref
     Ui.worth(spoken(ref), Ui.whole(Ui.c_number(), if chosen { 1 } else { 0 }))
     let .Some(k) = b.pictures.find_index({ p => p.id == own }) else { return }
     let p: view CardPicture = b.pictures[k]
-    style_title(ref, name, 12.0, if chosen { 0.3 } else { 0.0 }, ink(.Text, .Box, p.dark), false, 0.0)
-    if blast.mac.panel.card_picture(p.picture, p.round, if chosen { .Some(tint(.Accent, p.dark)) } else { .None }) is .Some((picture, wide, high)) {
+    style_title(ref, name, 12.0, if chosen { 0.23 } else { 0.0 }, ink(.Text, .Box, p.dark), false, 0.0)
+    if blast.mac.panel.card_picture(p.picture, p.round, if chosen { .Some(chosen_color(p.dark)) } else { .None }, if focused { .Some(tint(.Accent, p.dark)) } else { .None }) is .Some((picture, wide, high)) {
         Run.set_image(ref, Ui.later(Ui.image(Run.alloc(Run.c_image()), picture, Size { w: wide, h: high })))
         blast.mac.base.Cf.release(picture)
     }
+}
+
+/// blast's own quiet red, in which its window frames what has the keyboard.
+priv fn chosen_color(dark: bool) -> blast.mac.panel.Color {
+    let t = if dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT }
+    t.focus ?? t.accent
 }
 
 /// Moves the check to the card at `at`, if it is not there.
@@ -98,10 +106,26 @@ fn Window.choose_card(w: Window, b: Built, id: str, at: u64) needs { Native } {
         for c in r.controls {
             let .Cards { id: own, cards, at: was, .. } = c else { continue }
             if own != id || was == at { continue }
-            if was < cards.len() { show_card(b, id, was, cards[was].name, false) }
-            if at < cards.len() { show_card(b, id, at, cards[at].name, true) }
+            if was < cards.len() { show_card(b, id, was, cards[was].name, false, w.marked == "$id#$was") }
+            if at < cards.len() { show_card(b, id, at, cards[at].name, true, w.marked == "$id#$at") }
             // Whoever comes back with the Tab key comes to the chosen one, unless they are among the cards now.
             if !w.focused_id().starts_with("$id#") { w.stop_at("$id#$at") }
+        }
+    }
+}
+
+/// Has the card with the keyboard show it, and the one before no longer.
+fn Window.mark_focus(mut w: Window) needs { Native } {
+    let now = w.focused_id()
+    if place_in(now) is .None { now = "" }
+    if now == w.marked { return }
+    let was = std.mem.replace(mut w.marked, now.clone())
+    for own in [was, now] {
+        let .Some((id, i)) = place_in(own) else { continue }
+        for b in w.built {
+            for r in b.group.rows {
+                for c in r.controls { if c is .Cards { id: group, cards, at, .. } && group == id && i < cards.len() { show_card(b, id, i, cards[i].name, i == at, own == w.marked) } }
+            }
         }
     }
 }
@@ -112,19 +136,25 @@ fn Window.stop_at(w: Window, id: str) needs { Native } {
     for b in w.built { for p in b.parts { if p.id.starts_with("$group#") { Ui.refuse(p.ref, if p.id == id { 0 } else { 1 }) } } }
 }
 
+/// Where an arrow key leads from the card at `at`, of `count` in rows of `across`. None for any other key. At an end
+/// it stays where it is.
+priv fn card_beside(code: u32, at: u64, count: u64, across: u64) -> Option<u64> {
+    match code {
+        123 => .Some(at - std.num.min(at, 1))
+        124 => .Some(std.num.min(at + 1, count - 1))
+        125 => .Some(if at + across < count { at + across } else { at })
+        126 => .Some(if at >= across { at - across } else { at })
+        _ => .None
+    }
+}
+
 /// A key while a card has the keyboard. False when it means nothing to cards.
 fn Window.takes_for_card(w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
     let .Some((group, at)) = place_in(w.focused_id()) else { return false }
     // Space, Return and Enter.
     if code is 49 | 36 | 76 { out.push(.Chosen { id: group, at }); return true }
     let .Some((count, across)) = w.cards_in(group) else { return false }
-    let to: u64 = match code {
-        123 => at - std.num.min(at, 1)
-        124 => std.num.min(at + 1, count - 1)
-        125 => if at + across < count { at + across } else { at }
-        126 => if at >= across { at - across } else { at }
-        _ => return false
-    }
+    let .Some(to) = card_beside(code, at, count, across) else { return false }
     w.focus_on("$group#$to")
     if w.part("$group#$to") is .Some(ref) { let _ = Ui.reveal(ref, Ui.bounds(ref)) }
     // Focus may have moved within a page that has not been drawn again.
