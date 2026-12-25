@@ -1,0 +1,392 @@
+/// This Mac, with made-up readings. Nothing here looks at the real one.
+namespace blast
+
+priv const TEN: u64 = 10_000_000_000_000
+
+/// A Mac with everything: ten minutes of readings, a battery and a fan.
+priv fn checkup(cpu: f64) -> Checkup {
+    let battery = blast.procs.Battery { percent: 82, plugged: false, charging: false, minutes: .Some(220) }
+    let now = blast.procs.Reading { rates: .Some(blast.procs.Rates { cpu: .Some(cpu), read: 1_200_000.0, written: 0.0, down: 4_100_000.0, up: 300_000.0 }), memory: 20_830_591_386, installed: 34_359_738_368, battery: .Some(battery), heat: .Some(58.2) }
+    let past = blast.procs.Ring.new()
+    for i in 0..blast.procs.BEATS { past.keep(TEN - (blast.procs.BEATS - 1 - i) * blast.procs.BEAT_NS, now) }
+    let counted = blast.procs.Counters { at: TEN, written: 41_000_000_000, down: 12_800_000_000, up: 900_000_000 }
+    let behind = blast.procs.Behind { cores: 10, busiest: .Some(99.0), pressure: .Some(.Fine), counted, link: .Some(blast.procs.Link { name: "Wi-Fi", address: "192.168.1.20" }), graphics: .Some(49.0), fans: .Some([1400]), watts: .Some(9.2), cycles: .Some(210), up: 273_600 }
+    Checkup { now, behind, past, at: TEN }
+}
+
+priv fn tell(mut b: Blast, move c: Checkup) { b.land(.Procs(.Checked(move c))) }
+
+/// blast on This Mac, once the workers have answered.
+priv fn on_mac() -> Blast {
+    let b = ready()
+    open_it(mut b)
+    b.open_this_mac()
+    tell(mut b, checkup(23.0))
+    b.land(.Space(.Some(blast.procs.Space { free: 236_000_000_000, size: 926_000_000_000 })))
+    land_list(mut b, [proc(8, "Editor", .Some(140.0), 3891), proc(9, "Browser", .Some(50.0), 6246), proc(10, "node", .Some(2.0), 90)])
+    b.jobs = []
+    b
+}
+
+priv fn row(b: Blast, title: str) -> blast.core.Row { match b.page.rows().find({ r => r.title == title }) { .Some(r) => r, .None => blast.core.Row { kind: .Command, key: "", title: "" } } }
+
+priv fn facts(b: Blast) -> Vec<str> { match b.view().layout { .Split { preview } => ["${f.name}: ${f.value}" for f in preview.facts], _ => [] } }
+
+priv fn to_vital(mut b: Blast, title: str) { b.pick(row(b, title).key) }
+
+test "each reading has a row with its value and one plain line" {
+    let b = on_mac()
+    assert b.view().crumb == "This Mac" && titles(b) == ["CPU", "Memory", "Disk", "Network", "Battery", "Heat"]
+    assert [r.side.clone() for r in b.page.rows()] == ["23%", "19.4 GB", "75%", "4.1 MB/s", "82%", "58 °C"]
+    assert [r.detail.clone() for r in b.page.rows()] == ["Editor uses most", "Browser uses most", "236 GB free", "Wi-Fi, 192.168.1.20", "3 h 40 min left", "Fan at 1,400 a minute"]
+}
+
+test "a Mac without a battery, a fan or anything to say about heat has no such row" {
+    let b = ready()
+    open_it(mut b)
+    b.open_this_mac()
+    let c = checkup(1.0)
+    c.now.battery = .None
+    c.now.heat = .None
+    c.behind.link = .None
+    tell(mut b, move c)
+    assert titles(b) == ["CPU", "Memory", "Disk", "Network"] && row(b, "Network").detail == "Not connected"
+    assert fans_line([]) == "No fan" && fans_line([0]) == "The fan is off" && fans_line([1200, 1350]) == "Fans at 1,350 a minute"
+}
+
+test "beside the list stand the reading, its ten minutes and three facts" {
+    let b = on_mac()
+    assert b.view().layout is .Split { preview } && preview.body is .Graph { now: "23%", about: "of 10 cores", span: "Last 10 minutes", past, .. } && past.len() == blast.procs.BEATS && past.all({ p => p is .Some(v) && (v - 0.23).abs() < 0.001 })
+    assert facts(b) == ["Editor: 14%", "Browser: 5%", "Busiest core: 99%"]
+    to_vital(mut b, "Memory")
+    assert facts(b) == ["Browser: 6.1 GB", "Editor: 3.8 GB", "Pressure: Fine"]
+    to_vital(mut b, "Disk")
+    assert facts(b) == ["Free: 236 GB of 926 GB", "Written since the last restart: 41 GB"]
+    to_vital(mut b, "Network")
+    assert b.view().layout is .Split { preview } && preview.body is .Graph { now: "4.1 MB/s", about: "down, 300 KB/s up", span: "Up to 4.1 MB/s in 10 min", .. }
+    to_vital(mut b, "Battery")
+    assert facts(b) == ["Uses now: 9.2 W", "Works most: Editor", "Charge cycles: 210"]
+    to_vital(mut b, "Heat")
+    assert facts(b) == ["Graphics: 49 °C", "Fan: 1,400 a minute", "Slowed down by macOS: No"]
+}
+
+test "when macOS itself is what keeps the Mac busy, that is what blast says" {
+    let b = on_mac()
+    tell(mut b, checkup(80.0))
+    assert row(b, "CPU").detail == "macOS itself uses most" && facts(b)[0] == "macOS itself: 61%"
+}
+
+test "what comes from the sensors stands while blast is in a hurry" {
+    let b = on_mac()
+    let quick = checkup(30.0)
+    quick.behind.fans = .None
+    quick.behind.graphics = .None
+    quick.behind.busiest = .None
+    tell(mut b, move quick)
+    assert row(b, "CPU").side == "30%" && row(b, "Heat").detail == "Fan at 1,400 a minute"
+}
+
+test "a large upload is what the network row is about, and `cpu` has one row" {
+    let b = on_mac()
+    let c = checkup(5.0)
+    c.now.rates = .Some(blast.procs.Rates { down: 156_000.0, up: 32_000_000.0 })
+    tell(mut b, move c)
+    to_vital(mut b, "Network")
+    assert row(b, "Network").side == "32 MB/s" && b.view().layout is .Split { preview } && preview.body is .Graph { now: "32 MB/s", about: "up, 156 KB/s down", .. }
+    let d = ready()
+    open_it(mut d)
+    type_text(mut d, "cpu")
+    assert d.page.rows().filter({ r => r.key == "cmd:vital.cpu" || r.key == "cmd:open.this-mac" }).len() == 1
+    type_text(mut d, "this mac")
+    assert d.page.rows()[0].key == "cmd:open.this-mac"
+}
+
+test "an idle network is no storm, and a graph says how high it goes" {
+    let c = checkup(1.0)
+    let quiet = blast.procs.Ring.new()
+    quiet.keep(TEN, blast.procs.Reading { rates: .Some(blast.procs.Rates { down: 2_000.0 }) })
+    c.past = quiet
+    let (past, most) = c.graph(.Network)
+    assert past[119] is .Some(v) && v < 0.01 && most == 2_000.0 && past[0] is .None
+    assert c.span() == "Since a moment ago"
+}
+
+test "Return goes on to the processes in the order of that reading, and Escape comes back to its row" {
+    let b = on_mac()
+    to_vital(mut b, "Memory")
+    let _ = b.hear(.Key(.Return))
+    // The rows are there before the gauge has answered.
+    assert b.on(.Processes) && b.view().groups[0].title == "By memory" && titles(b) == ["Browser", "Editor", "node"]
+    assert b.jobs.any({ j => j is .Procs(.Open) }) && !b.jobs.any({ j => j is .Procs(.Close) })
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().crumb == "This Mac" && b.picked() is .Some(l) && l.row.title == "Memory"
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Key(.Escape))
+    let _ = b.hear(.Key(.Escape))
+    assert b.on(.Search) && b.view().crumb == "" && b.is_open()
+}
+
+test "the disk leads to its own screen once there is one, and to its processes by hand" {
+    let b = on_mac()
+    to_vital(mut b, "Disk")
+    assert b.view().actions[0].title == "Search Files" && b.view().actions[1].title == "See What Uses It"
+    b.commands.push(own_command("open.disk", "Disk Space", ""))
+    assert b.view().actions[0].title == "Open Disk Space"
+}
+
+test "Command C copies the reading, and for the network the address" {
+    for (title, copies) in [("CPU", "23%"), ("Memory", "19.4 GB of 32 GB"), ("Disk", "236 GB free of 926 GB"), ("Network", "192.168.1.20"), ("Heat", "58 °C")] {
+        let b = on_mac()
+        to_vital(mut b, title)
+        let _ = b.hear(.Chord("⌘C"))
+        assert acts(b) == ["copy “$copies”"]
+    }
+    // The address is what one wants of the network, so Return copies it too.
+    let b = on_mac()
+    to_vital(mut b, "Network")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["copy “192.168.1.20”"]
+}
+
+test "typing finds readings and then processes, and a refresh moves none of them" {
+    let b = on_mac()
+    type_text(mut b, "ram")
+    assert titles(b) == ["Memory"]
+    type_text(mut b, "editor")
+    assert titles(b) == ["Editor"]
+    land_list(mut b, [proc(8, "ne one", .Some(140.0), 3891), proc(9, "ne two", .Some(50.0), 6246)])
+    type_text(mut b, "ne")
+    assert titles(b) == ["Network", "ne one", "ne two"]
+    land_list(mut b, [proc(9, "ne two", .Some(900.0), 6246), proc(11, "ne three", .Some(999.0), 5)])
+    assert titles(b) == ["Network", "ne one", "ne two", "ne three"] && row(b, "ne one").side == "Ended"
+    type_text(mut b, "zebra")
+    assert b.view().empty == "No process or reading is called “zebra”"
+}
+
+test "this Mac is read only while it shows, and the free space once" {
+    let b = ready()
+    open_it(mut b)
+    b.open_this_mac()
+    assert b.jobs.any({ j => j is .Procs(.Mac) }) && b.jobs.any({ j => j is .Space }) && b.expects_rows()
+    b.jobs = []
+    let _ = b.hear(.Key(.Escape))
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && b.view().crumb == ""
+    b.open_this_mac()
+    b.jobs = []
+    let _ = b.hear(.Left)
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && !b.is_open() && !b.mac.open
+    // An answer that was on its way changes nothing.
+    tell(mut b, checkup(5.0))
+    assert b.view().crumb == ""
+}
+
+test "its hotkey opens it, and closes it again" {
+    let b = ready()
+    b.settings.hotkeys.push(Hotkey { key: "cmd:open.this-mac", keys: "⌃⌥M" })
+    let id = b.settings.hotkeys.len().to_u32()
+    let _ = b.hear(.Hotkey(id))
+    assert b.is_open() && b.view().crumb == "This Mac"
+    let _ = b.hear(.Hotkey(id))
+    assert !b.is_open()
+}
+
+// ---- the main search
+
+test "a word about this Mac has its answer in one row, first" {
+    for (typed, title, detail) in [
+        ("cpu", "CPU 23%", "of 10 cores"), ("ram", "Memory 19.4 GB", "of 32 GB"), ("Memory", "Memory 19.4 GB", "of 32 GB"), ("battery", "Battery 82%", "3 h 40 min left")
+        ("temperature", "Heat 58 °C", "Fan at 1,400 a minute"), ("network speed", "4.1 MB/s down", "300 KB/s up, Wi-Fi, 192.168.1.20"), ("my ip", "192.168.1.20", "Wi-Fi, on this network"), ("uptime", "3 days 4 h", "since this Mac last started")
+    ] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, typed)
+        // The row is there at once, and the answer in it when the gauge has said.
+        assert b.jobs.filter({ j => j is .Procs(.Ask) }).len() == 1 && b.page.rows()[0].key.starts_with("cmd:vital.")
+        tell(mut b, checkup(23.0))
+        let r = b.page.rows()[0].clone()
+        assert "$typed: ${r.title}, ${r.detail}" == "$typed: $title, $detail"
+    }
+}
+
+test "the free space comes from a worker with time" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "disk space")
+    assert b.page.rows()[0].title == "Disk space" && b.jobs.any({ j => j is .Space })
+    b.land(.Space(.Some(blast.procs.Space { free: 236_000_000_000, size: 926_000_000_000 })))
+    assert b.page.rows()[0].title == "236 GB free" && b.page.rows()[0].detail == "of 926 GB"
+}
+
+test "Return copies an address and leads on to the screen for the others" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "my ip")
+    tell(mut b, checkup(23.0))
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["copy “192.168.1.20”"]
+    let c = ready()
+    open_it(mut c)
+    type_text(mut c, "battery")
+    tell(mut c, checkup(23.0))
+    let _ = c.hear(.Key(.Return))
+    assert c.view().crumb == "This Mac" && c.picked() is .Some(l) && l.row.title == "Battery"
+    let _ = c.hear(.Key(.Escape))
+    assert c.view().query == "battery"
+}
+
+test "nothing is asked for a word that is about something else, or while blast is closed" {
+    let b = ready()
+    open_it(mut b)
+    for typed in ["memory palace", "cp", "my i", "uptimes"] { type_text(mut b, typed) }
+    assert !b.jobs.any({ j => j is .Procs(.Ask) | .Space })
+    let c = ready()
+    let page = c.fill(.Search, "cpu")
+    assert !c.jobs.any({ j => j is .Procs(.Ask) }) && !page.rows().any({ r => r.key.starts_with("cmd:vital.") })
+}
+
+test "none of these rows is learned" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "my ip")
+    tell(mut b, checkup(23.0))
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert saves(b).is_empty()
+}
+
+// ---- the menu bar
+
+test "one reading goes to the menu bar and out again, and its icon comes with it" {
+    let b = on_mac()
+    assert !b.settings.in_bar() && b.view().actions.any({ a => a.title == "Show in the Menu Bar" && a.keys == "⌘M" })
+    let _ = b.hear(.Chord("⌘M"))
+    assert b.jobs.any({ j => j is .ChangeConfig(_) }) && b.view().count == "CPU is in the menu bar now"
+    let s = b.settings.clone()
+    s.bar_shows = .Some(.Cpu)
+    b.jobs = []
+    b.wear(move s)
+    assert b.settings.in_bar() && b.jobs.any({ j => j is .Procs(.Keep(k)) && k.bar == .Some(.Cpu) && k.past })
+    assert b.view().actions.any({ a => a.title == "Take Out of the Menu Bar" })
+    b.land(.Procs(.Bar(.Some(23.4))))
+    assert b.mac.bar == "23%"
+    b.settings.bar_shows = .None
+    b.land(.Procs(.Bar(.None)))
+    assert b.mac.bar == ""
+}
+
+test "whoever wants no past has none kept" {
+    let b = ready()
+    let s = b.settings.clone()
+    s.keep_past = false
+    b.wear(move s)
+    assert b.jobs.any({ j => j is .Procs(.Keep(k)) && !k.past && k.bar is .None })
+}
+
+test "times and heat read as one says them" {
+    assert [minutes_text(n) for n in [0u64, 12, 60, 220, 1440, 4560, 2885]] == ["0 min", "12 min", "1 h", "3 h 40 min", "1 day", "3 days 4 h", "2 days"]
+    assert vital_says(.Heat, 58.2, true) == "58 °C" && vital_says(.Heat, 100.0, false) == "212 °F"
+    assert vital_says(.Network, 999.0, true) == "0 KB/s" && vital_says(.Disk, 1_200_000_000.0, true) == "1.2 GB/s"
+}
+
+// ---- paused
+
+priv fn made_paused(pid: u32, name: str) -> Paused { Paused { targets: [blast.procs.Target { pid, started: pid.to_u64() * 10 }], name: name.clone(), icon: "/usr/bin/true" } }
+
+test "a process is paused with its helpers, and the action becomes the way back" {
+    let helper = proc(9, "helper", .Some(1.0), 1)
+    helper.helps = .Some(0)
+    let b = in_procs([proc(8, "app", .Some(9.0), 10), helper.clone()])
+    assert b.view().actions.any({ a => a.title == "Pause" })
+    let _ = b.hear(.Chord("⌘⇧P"))
+    assert acts(b) == ["pause app, 2 of them"] && b.jobs.any({ j => j is .Paused })
+    let still = proc(8, "app", .Some(0.0), 10)
+    still.paused = true
+    land_list(mut b, [still, helper])
+    assert b.page.rows()[0].detail.starts_with("paused") && b.view().actions.any({ a => a.title == "Go On" })
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘⇧P"))
+    assert acts(b) == ["go on with app, 2 of them"]
+}
+
+test "what blast paused stands first when it opens, and Return has it go on" {
+    let b = ready()
+    b.land(.Paused([made_paused(8, "node, vite")]))
+    let _ = b.hear(.Hotkey(1))
+    assert b.view().groups[0].title == "Paused" && b.page.rows()[0].title == "node, vite" && b.view().actions[0].title == "Go On"
+    assert b.jobs.any({ j => j is .Paused })
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["go on with node, vite, 1 of them"] && b.is_open()
+    b.land(.Paused([]))
+    assert b.view().groups[0].title != "Paused"
+}
+
+test "the list of what is paused survives blast, whatever a name holds" {
+    let two = blast.procs.Target { pid: 9, started: 5 }
+    let all = [made_paused(8, "node, vite"), made_paused(12, "a\tb\nc")]
+    all[0].targets.push(two)
+    let back = paused_in(paused_text(all))
+    assert back.len() == 2 && back[0] == all[0] && back[1].targets == all[1].targets && !back[1].name.contains("\n")
+    assert paused_in("").is_empty() && paused_in("nonsense\n\t\t\n1-2\tx\n").is_empty()
+}
+
+test "a real process is paused and goes on, and one that ended is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.procs.Native } {
+        let folder = std.r#test.TempDir.with_prefix("paused")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let child = std.sys.spawn_io(std.sys.Command { program: "/bin/sleep", args: ["30"], cwd: "/usr", stdout: .Null, stderr: .Null, timeout_ns: 0 }, std.sys.SpawnOptions.piped())?
+        let w = blast.procs.Watch.new()
+        w.open()
+        let pid = child.pid()
+        let targets: Vec<blast.procs.Target> = match w.refresh() { .Some(l) => [p.target() for p in l.all if p.pid == pid], .None => [] }
+        let what = Paused { targets, name: "sleep", icon: "/bin/sleep" }
+        let paused = try pause_or_go_on(folder.path(), what, true)
+        let while_paused = still_paused(folder.path())
+        let gone_on = try pause_or_go_on(folder.path(), what, false)
+        let after = still_paused(folder.path())
+        let again = try pause_or_go_on(folder.path(), what, true)
+        let _ = try blast.procs.force_quit(what.targets)
+        let _ = child.wait()?
+        let ended = still_paused(folder.path())
+        assert paused is .Ok(_) && while_paused == [what] && gone_on is .Ok(_) && after.is_empty()
+        assert again is .Ok(_) && ended.is_empty()
+    }
+}
+
+// ---- who has a file open
+
+test "who has a file open shows among the processes, and Escape leads back to the file" {
+    let b = ready()
+    open_it(mut b)
+    b.ask_who_has("/x/notes.txt")
+    let turn = b.state.turn
+    assert b.jobs.any({ j => j is .WhoHas { path: "/x/notes.txt", .. } }) && b.view().count == "Looking who has it open…"
+    b.land(.Holders { path: "/x/notes.txt", turn, pids: [] })
+    assert b.on(.Search) && b.view().count == "None of your apps has “notes.txt” open"
+    b.land(.Holders { path: "/x/notes.txt", turn, pids: [9] })
+    assert b.on(.Processes) && b.view().crumb == "Has “notes.txt” Open"
+    let helper = proc(9, "helper", .Some(1.0), 1)
+    helper.helps = .Some(0)
+    land_list(mut b, [proc(8, "Reader", .Some(9.0), 10), helper, proc(10, "other", .Some(50.0), 10)])
+    // A helper has it, and its app is what one knows.
+    assert titles(b) == ["Reader"]
+    let _ = b.hear(.Key(.Escape))
+    assert b.on(.Search) && b.is_open()
+    // Whoever went on typing is left where they are.
+    type_text(mut b, "sla")
+    b.land(.Holders { path: "/x/notes.txt", turn, pids: [9] })
+    assert b.on(.Search) && b.view().query == "sla"
+}
+
+test "the disk is an order too" {
+    let (a, z) = (proc(1, "a", .Some(5.0), 10), proc(2, "z", .Some(1.0), 5))
+    a.disk = .Some(0.0)
+    a.whole.disk = .Some(0.0)
+    z.disk = .Some(3_000_000.0)
+    z.whole.disk = .Some(3_000_000.0)
+    let b = in_procs([a, z])
+    let heads: Vec<str> = []
+    for _ in 0..3u64 { heads.push("${b.view().groups[0].title} ${titles(b)[0]}"); let _ = b.hear(.Chord("⌘⇧S")) }
+    assert heads == ["By CPU a", "By memory a", "By disk use z"] && b.view().groups[0].title == "By CPU"
+}

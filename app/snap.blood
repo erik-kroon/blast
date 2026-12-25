@@ -2,7 +2,7 @@
 /// tool screens have made-up rows: see `Blast.answer_with_samples`.
 namespace blast
 
-priv const SNAP_USAGE: str = "usage: blast snap search|ask|files|clipboard|processes|uninstall|emoji|snippets|blanks|editor|notes|note|menus OUT.png [--dark|--light] [--menu] [--compact] [--1x] [--for TEXT]"
+priv const SNAP_USAGE: str = "usage: blast snap search|ask|files|clipboard|processes|uninstall|this-mac|paused|emoji|snippets|blanks|editor|notes|note|menus OUT.png [--dark|--light] [--menu] [--compact] [--1x] [--for TEXT]"
 
 pub fn snap(args: [str], home: str) -> u8 needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let (theme, scale, menu): (blast.mac.panel.Theme, f64, bool) = (blast.mac.panel.DARK, 2.0, false)
@@ -56,6 +56,20 @@ pub fn Blast.pose(mut b: Blast, name: str, query: str) -> bool {
         "snippets" | "blanks" | "editor" => .Snippets
         "notes" | "note" => .Notes
         "menus" => .Menus
+        "this-mac" => {
+            b.open_this_mac()
+            b.answer_with_samples(.Processes)
+            b.tell_samples()
+            // Typed text picks a row here, by the word of its reading.
+            if bar_meant(query) is .Some(v) { b.pick("cmd:vital.${bar_word(.Some(v))}") } else { b.apply(.Typed { text: query.clone() }) }
+            return true
+        }
+        "paused" => {
+            b.apply(.Go { screen: .Processes })
+            b.answer_with_samples(.Processes)
+            b.pose_paused()
+            return true
+        }
         _ => return false
     }
     b.apply(.Go { screen })
@@ -68,12 +82,24 @@ pub fn Blast.pose(mut b: Blast, name: str, query: str) -> bool {
     // The lists are read in here before the question is asked.
     if screen == .Search {
         b.apply(.Typed { text: query.clone() })
+        if fact_asked(query) is .Some(_) { b.tell_samples() }
         if name == "ask" { b.press(b.line_for("cmd:system.empty-trash"), .Run) }
         return true
     }
     if screen == .Files { b.apply(.Typed { text: "readme" }) }
     b.answer_with_samples(screen)
     true
+}
+
+/// Pauses the first process of the samples, as the gauge would tell it.
+pub fn Blast.pose_paused(mut b: Blast) {
+    let .Some(list) = std.mem.take(mut b.procs.list) else { return }
+    list.all[0].paused = true
+    list.all[0].runs = "vite"
+    list.all[0].cpu = .Some(0.0)
+    list.all[0].whole.cpu = .Some(0.0)
+    let home = b.procs.home.clone()
+    b.land(.Procs(.Listed { list, home }))
 }
 
 priv const SAMPLE_MENUS: [str; 9] = ["File/New…  ⌘N", "File/Open…  ⌘O", "File/Export To/PDF…", "File/Export To/Word…", "File/Rename…", "Edit/Undo Typing  ⌘Z", "Edit/Select All  ⌘A", "-Edit/Paste", "Insert/Table"]
@@ -119,7 +145,7 @@ pub fn Blast.do_all(mut b: Blast, mut desk: Desk, samples: str) needs { Hands, b
             // What the person picks is not in a picture that others may see.
             if job.reaches_out() || job is .Recall | .Save(_) | .Settings(_) { continue }
             // The tools have made-up answers already.
-            if job is .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Peek(.File { .. }) | .Rest { continue }
+            if job is .Files(_) | .Clips(_) | .Procs(_) | .Space | .WhoHas { .. } | .Paused | .Remove(_) | .Peek(.File { .. }) | .Rest { continue }
             // Drawing hundreds of icons ahead is no use to one picture.
             if job is .Draw { path, .. } && !b.shows(path) { continue }
             if job is .Snippets(_) | .Notes(_) | .Emoji(_) { b.land(work(move job, mut sample, [])) } else { b.land(work(move job, mut desk, [])) }

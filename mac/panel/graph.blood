@@ -1,0 +1,75 @@
+/// A graph made of the dots of the picked row: one thin bright line, and under it one ink that fades as print does, by dots
+/// that lie further and further apart.
+namespace blast.mac.panel
+
+/// How much ink there is right under the line, and how much is left at the bottom, of 1.
+priv const INK_ABOVE: f64 = 0.78
+priv const INK_BELOW: f64 = 0.03
+
+/// For each of `across` columns, how many rows of `down` the line lies below the top. Nothing where nothing is known: a graph
+/// never draws a line over what nobody saw.
+priv fn graph_tops(past: [Option<f64>], across: u64, down: u64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.with_capacity(across)
+    let n = past.len()
+    if n == 0 || down == 0 { return out }
+    for i in 0..across {
+        let at = if across == 1 { 0.0 } else { i.to_f64() / (across - 1).to_f64() * (n - 1).to_f64() }
+        let from = std.num.min(at.floor().to_u64(), n - 1)
+        let (before, after) = (past[from], past[std.num.min(from + 1, n - 1)])
+        // Beside a gap, each half of the way belongs to the value next to it.
+        let value: Option<f64> = match before {
+            .Some(a) => match after { .Some(b) => .Some(a + (b - a) * (at - from.to_f64())), .None => if at - from.to_f64() < 0.5 { .Some(a) } else { .None } }
+            .None => if at - from.to_f64() >= 0.5 { after } else { .None }
+        }
+        out.push(match value { .Some(v) => .Some(((1.0 - std.f64.clamp(v, 0.0, 1.0)) * (down - 1).to_f64()).round().to_u64()), .None => .None })
+    }
+    out
+}
+
+/// How much ink there is `row` rows from the top, in a column whose line is at `top`.
+priv fn graph_tone(top: Option<u64>, row: u64, down: u64) -> f64 {
+    let .Some(t) = top else { return 0.0 }
+    if row <= t { return 0.0 }
+    INK_ABOVE + (INK_BELOW - INK_ABOVE) * (row - t).to_f64() / (down - t).to_f64()
+}
+
+/// Draws it into `w` by `h` pixels, with dots of `side`.
+priv fn paint_graph(c: blast.mac.base.Ref, past: [Option<f64>], w: f64, h: f64, side: f64, line: Color, under: Color) needs { Native } {
+    let (across, down) = ((w / side).floor().to_u64(), (h / side).floor().to_u64())
+    let tops = graph_tops(past, across, down)
+    if tops.is_empty() { return }
+    fill_with(c, under)
+    paint_dots(c, across.to_f64() * side, down.to_f64() * side, side) { x, y => graph_tone(tops[(x / side).to_u64()], (y / side).to_u64(), down) }
+    fill_with(c, line)
+    let i: u64 = 0
+    while i < across {
+        let .Some(top) = tops[i] else { i += 1; continue }
+        // A step up or down is drawn in the column before it, so that the line has no holes.
+        let next: u64 = if i + 1 < across && tops[i + 1] is .Some(n) { n } else { top }
+        let from = i
+        // Where it is level, one box does for many dots.
+        if next == top { while i + 1 < across && tops[i + 1] == .Some(top) { i += 1 } }
+        let (high, low) = if next == top { (top, top) } else if next > top { (top, next - 1) } else { (next + 1, top) }
+        Mac.fill_rect(c, rect(from.to_f64() * side, (down - 1 - low).to_f64() * side, (i - from + 1).to_f64() * side, (low - high + 1).to_f64() * side))
+        i += 1
+    }
+}
+
+/// The last value large, what it is of beside it, how far back the graph goes at the right, and the graph.
+fn Page.put_graph(mut p: Page, mut s: Setter, now: str, about: str, span: str, past: [Option<f64>], says: str, at: blast.mac.base.Rect) needs { Native } {
+    let base = at.y + FIGURE_TALL / 2.0 + s.drops[slot_of(.Figure)]
+    let figure = fitted(mut s, now, .Figure, at.w)
+    p.marks.push(.Text { line: figure.line, x: at.x, base, tint: .Text })
+    let back = one_line(mut s, span, .SplitDetail)
+    let (left, right) = (at.x + figure.width + FIGURE_GAP, at.x + at.w - back.width)
+    // In a narrow place the graph says by itself how far back it goes, and the words about the value matter more.
+    let words = one_line(mut s, about, .Note)
+    let both = left + words.width + FIGURE_GAP <= right
+    if both { p.marks.push(.Text { line: back.line, x: right, base, tint: .Hint }) }
+    let room = at.x + at.w - left
+    if room >= DETAIL_LEAST { p.marks.push(.Text { line: fitted(mut s, about, .Note, room).line, x: left, base, tint: .Quiet }) }
+    p.read = .Some(Said { at, words: says.clone() })
+    let y = at.y + FIGURE_TALL + FIGURE_UNDER
+    let tall = at.y + at.h - y
+    if tall >= GRAPH_LEAST { p.marks.push(.Graph { at: rect(at.x, y, at.w, tall), past: past.to_vec() }) }
+}

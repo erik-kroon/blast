@@ -23,7 +23,7 @@ test "a disk that is pulled out is no traffic, and macOS repeating itself is no 
     assert r is .Some(r) && r.read == 0.0 && r.cpu is .None && r.down == 0.0
 }
 
-priv fn at_cpu(percent: f64) -> Reading { Reading { rates: Rates { cpu: .Some(percent), down: percent * 1000.0 }, memory: 8 << 30, installed: 32 << 30 } }
+priv fn at_cpu(percent: f64) -> Reading { Reading { rates: .Some(Rates { cpu: .Some(percent), down: percent * 1000.0 }), memory: 8 << 30, installed: 32 << 30 } }
 
 /// A ring with a reading every five seconds up to `now` seconds, whose processor counts them.
 priv fn filled(n: u64, now: u64) -> Ring {
@@ -61,8 +61,8 @@ test "a night is a gap, and a look that macOS moved is none" {
 }
 
 test "each reading is told from the others" {
-    let r = Reading { rates: Rates { cpu: .Some(7.0), read: 1.0, written: 2.0, down: 10.0, up: 20.0 }, memory: 5, installed: 9, battery: .Some(Battery { percent: 81, plugged: false, charging: false }), heat: .Some(58.5) }
-    assert [r.of(v) ?? -1.0 for v in VITALS] == [7.0, 5.0, 3.0, 30.0, 81.0, 58.5]
+    let r = Reading { rates: .Some(Rates { cpu: .Some(7.0), read: 1.0, written: 2.0, down: 10.0, up: 20.0 }), memory: 5, installed: 9, battery: .Some(Battery { percent: 81, plugged: false, charging: false }), heat: .Some(58.5) }
+    assert [r.of(v) ?? -1.0 for v in VITALS] == [7.0, 5.0, 3.0, 20.0, 81.0, 58.5]
     assert (Reading {}).of(.Cpu) is .None && (Reading {}).of(.Memory) is .None && (Reading {}).of(.Battery) is .None && (Reading {}).of(.Heat) is .None
 }
 
@@ -80,14 +80,18 @@ test "this Mac says how it is, and nothing is kept while the display sleeps" {
         assert v.next() == 0
         let awake = v.beat()
         assert v.ring.len() == 0 && v.next() > BEAT_NS / 2
+        // Nothing to compare with yet, and memory is known all the same.
+        if awake { assert v.look().rates is .None && v.look().memory > 0 }
         wait_ms(300)
         if awake {
             let _ = v.beat()
             assert v.ring.len() == 1
-            // Asked again at once it says nothing new, and a moment later it does.
-            assert v.look() is .None
+            // Asked again at once it says what it did, and a moment later something new.
+            let (at_once, before) = (v.look(), v.latest())
+            assert at_once.rates is .Some(_) && before is .Some(b) && b.rates == at_once.rates
             wait_ms(300)
-            assert v.look() is .Some(r) && (r.rates.cpu ?? 0.0) <= 100.0 && r.memory > 0 && r.memory < r.installed
+            let r = v.look()
+            assert r.rates is .Some(t) && (t.cpu ?? 0.0) <= 100.0 && r.memory > 0 && r.memory < r.installed && r.rates != at_once.rates
         }
     }
 }

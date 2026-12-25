@@ -63,7 +63,8 @@ priv fn gained(now: u64, before: u64) -> u64 { now - std.num.min(now, before) }
 /// How the Mac is at one moment.
 @derive(Copy, Eq)
 pub struct Reading {
-    pub rates: Rates = Rates {}
+    /// Nothing until there were two looks.
+    pub rates: Option<Rates> = .None
     /// Bytes in use, as Activity Monitor counts them.
     pub memory: u64 = 0
     pub installed: u64 = 0
@@ -74,13 +75,13 @@ pub struct Reading {
 }
 
 /// `v` as one number, or nothing when it is not known: percent for the processor and the battery, bytes for memory, bytes a
-/// second for the disk and the network, degrees for the heat.
+/// second for the disk, for the network in the direction that has more, and degrees for the heat.
 pub fn Reading.of(r: Reading, v: Vital) -> Option<f64> {
     match v {
-        .Cpu => r.rates.cpu
+        .Cpu => match r.rates { .Some(t) => t.cpu, .None => .None }
         .Memory => if r.memory == 0 { .None } else { .Some(r.memory.to_f64()) }
-        .Disk => .Some(r.rates.read + r.rates.written)
-        .Network => .Some(r.rates.down + r.rates.up)
+        .Disk => match r.rates { .Some(t) => .Some(t.read + t.written), .None => .None }
+        .Network => match r.rates { .Some(t) => .Some(std.f64.max(t.down, t.up)), .None => .None }
         .Battery => match r.battery { .Some(b) => .Some(b.percent.to_f64()), .None => .None }
         .Heat => r.heat
     }
@@ -98,6 +99,8 @@ priv struct Beat { at: u64, of: [f32; 6] }
 
 /// The readings of the last ten minutes. It never grows past `BEATS`, which is 4 KB.
 pub struct Ring { priv all: Vec<Beat> = [], priv next: u64 = 0 }
+
+pub fn Ring.new() -> Ring { Ring {} }
 
 pub fn Ring.len(r: Ring) -> u64 { r.all.len() }
 
@@ -146,10 +149,15 @@ pub struct Vitals {
     /// The counters at the last kept reading, and at the last look of any kind.
     priv kept: Option<Counters> = .None
     priv seen: Option<Counters> = .None
+    /// The last reading, and when it was. The sensors are slow to answer, so the heat is as old as the last kept reading.
+    priv last: Option<Reading> = .None
+    priv last_at: u64 = 0
+    priv heat_at: u64 = 0
     /// When the display was last found asleep.
     priv dark: bool = false
     priv host: u32 = 0
     priv sensors: Sensors = Sensors {}
+    priv disks: Disks = Disks {}
     /// Busy ticks and all ticks of each core, when somebody last looked at them.
     priv cores: Vec<(u64, u64)> = []
 }
@@ -165,8 +173,9 @@ pub fn Vitals.next(v: Vitals) -> u64 needs { Kernel } {
     match v.kept { .Some(k) => { let due = k.at + every; due - std.num.min(Kernel.since_start(CLOCK), due) }, .None => 0 }
 }
 
-/// Keeps a reading. False while the display sleeps: then nothing is read.
-pub fn Vitals.beat(mut v: Vitals) -> bool needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+/// Keeps a reading. False while the display sleeps: then nothing is read. In a `hurry` the heat is the last one known, because
+/// the sensors take some milliseconds to answer, and somebody may be about to ask something.
+pub fn Vitals.beat(mut v: Vitals, hurry: bool = false) -> bool needs { Kernel, Power, Registry, blast.mac.base.Cf } {
     v.dark = Kernel.is_dark(Kernel.display()) == 1
     if v.dark {
         // Only the time, so that what comes after the night is not taken for one long reading.
@@ -177,31 +186,55 @@ pub fn Vitals.beat(mut v: Vitals) -> bool needs { Kernel, Power, Registry, blast
     let rates: Option<Rates> = match v.kept { .Some(k) if k.ticks > 0 => now.since(k), _ => .None }
     v.kept = .Some(now)
     v.seen = .Some(now)
+    if !hurry { v.heat_at = 0 }
+    let reading = v.reading(now.at, rates)
     // The first look has nothing to compare with.
-    if rates is .Some(r) { let reading = v.reading(r); v.ring.keep(now.at, reading) }
+    if rates is .Some(_) { v.ring.keep(now.at, reading) }
     true
 }
 
-/// How the Mac is now, since the last look. `None` when that was a moment ago, or too long: then a second one soon after says.
-pub fn Vitals.look(mut v: Vitals) -> Option<Reading> needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+/// `v` as it was at the last look, if that was not long ago.
+pub fn Vitals.latest(v: Vitals) -> Option<Reading> needs { Kernel } { if Kernel.since_start(CLOCK) < v.last_at + BEAT_NS * 2 { v.last } else { .None } }
+
+/// How the Mac is now. Its rates are those since the last look, or the last ones known when that was only a moment ago. Without
+/// either, a second look a little later has them.
+pub fn Vitals.look(mut v: Vitals) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
     let now = v.count()
-    let from: Option<Counters> = match v.seen { .Some(s) if s.ticks > 0 => .Some(s), _ => .None }
+    let from: Option<Counters> = match v.seen { .Some(s) if s.ticks > 0 && now.at <= s.at + STALE_NS => .Some(s), _ => .None }
     let rates: Option<Rates> = match from { .Some(s) => now.since(s), .None => .None }
     // One that comes too soon leaves the last look where it is, or two in a hurry would never come to a reading.
-    if from is .None || rates is .Some(_) || from is .Some(s) && now.at > s.at + STALE_NS { v.seen = .Some(now) }
-    match rates { .Some(r) => .Some(v.reading(r)), .None => .None }
+    if from is .None || rates is .Some(_) { v.seen = .Some(now) }
+    if rates is .None && v.latest() is .Some(l) { rates = l.rates }
+    v.reading(now.at, rates)
 }
 
 /// Lets go of the ten minutes.
 pub fn Vitals.forget(mut v: Vitals) { v.ring = Ring {} }
+
+/// Whether macOS may wake this thread a little later than asked, together with other work, so that a Mac at rest stays asleep
+/// for longer. That is for the hours in which nobody looks. The thread keeps its rank all the while: on a Mac that has too much
+/// to do, one of a lower rank would be the last to answer, and that is when people ask.
+pub fn may_be_late(on: bool) needs { Kernel } { let _ = Kernel.policy(Kernel.port(Kernel.thread()), LATENCY, [if on { LAX } else { 0 }], 1) }
+
+/// `THREAD_LATENCY_QOS_POLICY` with `LATENCY_QOS_TIER_3`: 75 ms at the most.
+priv const LATENCY: u32 = 7
+priv const LAX: i32 = 0xff0003
 
 pub fn Vitals.now(v: Vitals) -> u64 needs { Kernel } { Kernel.since_start(CLOCK) }
 
 /// `CLOCK_MONOTONIC_RAW`, which goes on while the Mac sleeps.
 priv const CLOCK: u32 = 4
 
-priv fn Vitals.reading(mut v: Vitals, rates: Rates) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
-    Reading { rates, memory: memory_in_use(host_of_mac(mut v)), installed: installed(), battery: battery(), heat: processor_heat(mut v.sensors) }
+/// How long a Mac is about as warm as it was.
+priv const WARM_NS: u64 = 15_000_000_000
+
+priv fn Vitals.reading(mut v: Vitals, at: u64, rates: Option<Rates>) -> Reading needs { Kernel, Power, Registry, blast.mac.base.Cf } {
+    let warm: Option<f64> = match v.last { .Some(l) => l.heat, .None => .None }
+    if v.heat_at == 0 || at > v.heat_at + WARM_NS { warm = processor_heat(mut v.sensors); v.heat_at = at }
+    let r = Reading { rates, memory: memory_in_use(host_of_mac(mut v)), installed: installed(), battery: battery(), heat: warm }
+    v.last = .Some(r)
+    v.last_at = at
+    r
 }
 
 priv fn host_of_mac(mut v: Vitals) -> u32 needs { Kernel } {
@@ -212,7 +245,7 @@ priv fn host_of_mac(mut v: Vitals) -> u32 needs { Kernel } {
 priv fn Vitals.count(mut v: Vitals) -> Counters needs { Kernel, Registry, Power, blast.mac.base.Cf } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    let ((busy, ticks), (read, written), (down, up)) = (core_ticks(host_of_mac(mut v)) ?? (0, 0), disk_bytes(), net_bytes())
+    let ((busy, ticks), (read, written), (down, up)) = (core_ticks(host_of_mac(mut v)) ?? (0, 0), disk_bytes(mut v.disks), net_bytes())
     Counters { at: Kernel.since_start(CLOCK), busy, ticks, read, written, down, up }
 }
 
@@ -271,6 +304,7 @@ pub shareable extern service Registry {
     /// Lets go of `like`.
     fn find(port: u32, like: blast.mac.base.Ref, mut all: u32) -> i32 = "IOServiceGetMatchingServices"
     fn next(all: u32) -> u32 = "IOIteratorNext"
+    fn keep(thing: u32) -> i32 = "IOObjectRetain"
     fn drop(thing: u32) -> i32 = "IOObjectRelease"
     fn property(thing: u32, key: blast.mac.base.Ref, alloc: Option<blast.mac.base.Ref>, options: u32) -> Option<blast.mac.base.Ref> = "IORegistryEntryCreateCFProperty"
     fn property_above(thing: u32, plane: std.ffi.CStr, key: blast.mac.base.Ref, alloc: Option<blast.mac.base.Ref>, options: u32) -> Option<blast.mac.base.Ref> = "IORegistryEntrySearchCFProperty"
@@ -301,15 +335,26 @@ priv fn property_of(thing: u32, name: str) -> Option<blast.mac.base.Ref> needs {
     Registry.property(thing, key, .None, 0)
 }
 
+/// The disks, and how many looks ago they were found.
+priv struct Disks { all: Vec<u32> = [], looks: u64 = 0 }
+
+/// After how many looks they are found again: somebody may have plugged one in. That takes far longer than reading their counts.
+priv const LOOKS: u64 = 12
+
 /// Bytes read from and written to the disks since each of them was there.
-priv fn disk_bytes() -> (u64, u64) needs { Registry, Power, blast.mac.base.Cf } {
+priv fn disk_bytes(mut d: Disks) -> (u64, u64) needs { Registry, Power, blast.mac.base.Cf } {
+    if d.looks == 0 {
+        for old in d.all { let _ = Registry.drop(old) }
+        d.all = []
+        each_thing(c"IOBlockStorageDriver") { disk => if !is_disk_image(disk) && Registry.keep(disk) == 0 { d.all.push(disk) } }
+    }
+    d.looks = (d.looks + 1) % LOOKS
     let (read, written): (u64, u64) = (0, 0)
-    each_thing(c"IOBlockStorageDriver") { disk =>
-        if !is_disk_image(disk) && property_of(disk, "Statistics") is .Some(s) {
-            read += std.num.max(number(s, "Bytes (Read)") ?? 0, 0).to_u64()
-            written += std.num.max(number(s, "Bytes (Write)") ?? 0, 0).to_u64()
-            blast.mac.base.Cf.release(s)
-        }
+    for disk in d.all {
+        let .Some(s) = property_of(disk, "Statistics") else { continue }
+        read += std.num.max(number(s, "Bytes (Read)") ?? 0, 0).to_u64()
+        written += std.num.max(number(s, "Bytes (Write)") ?? 0, 0).to_u64()
+        blast.mac.base.Cf.release(s)
     }
     (read, written)
 }

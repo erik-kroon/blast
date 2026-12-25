@@ -1,34 +1,25 @@
 /// Processes and ports. A worker, the gauge, reads them once a second while the screen is open and not at all
-/// after that.
+/// after that: `gauge.blood`.
 ///
 /// Return ends what it is on, so no refresh may move a row. The order is made when the person asks: when the
 /// screen opens, as they type, and when they sort. Until then each refresh brings the rows up to date where
-/// they stand, marks those that ended, and puts new ones below. CPU can only be told from two readings, so the
-/// first order, by memory, is made again once it is known, unless the person has touched anything by then.
+/// they stand, marks those that ended, and puts new ones below. What goes by the second can only be told from two
+/// readings, so the first order, by memory, is made again once it is known, unless the person has touched anything by then.
 namespace blast
-
-/// For the gauge.
-@derive(Copy)
-pub enum ProcJob {
-    Open, Close
-    /// Read them once, for the main list.
-    Look
-}
-
-pub enum ProcDone {
-    /// `home` is what a row shows as `~`.
-    Listed { list: blast.procs.List, home: str }
-}
 
 /// What the main thread knows of processes.
 pub struct Procs {
     pub list: Option<blast.procs.List> = .None
     /// The main list has asked for them since blast opened.
     pub asked: bool = false
-    priv home: str = ""
-    priv order: blast.procs.Order = .Cpu
-    /// The rows on the screen are in the order of CPU, which was known when they were put in it.
-    priv by_cpu: bool = false
+    pub home: str = ""
+    /// The order the person wants, and the one the rows on the screen are in: by memory until the other is known.
+    pub order: blast.procs.Order = .Cpu
+    priv shown: blast.procs.Order = .Cpu
+    /// Only those that have a file open, and where that was asked.
+    priv only: Option<Holding> = .None
+    /// Where Escape leads.
+    pub from: Option<CameFrom> = .None
     /// The person has done something since the screen opened.
     priv touched: bool = false
     /// When the rows last changed places without anybody asking.
@@ -36,6 +27,19 @@ pub struct Procs {
 }
 
 pub fn Procs.new(order: blast.procs.Order = .Cpu) -> Procs { Procs { order } }
+
+/// Who has a file open.
+priv struct Holding { file: str, pids: Vec<u32> }
+
+/// The place that the screen of the processes was opened from.
+@derive(Eq)
+pub enum CameFrom { ThisMac(blast.procs.Vital), Row { screen: blast.core.Screen, query: str, key: str } }
+
+/// The orders that a person can put them in, one after the other, and what the heading and the action say.
+priv const ORDERS: [(blast.procs.Order, str, str); 3] = [(.Cpu, "By CPU", "Sort by CPU"), (.Memory, "By memory", "Sort by Memory"), (.Disk, "By disk use", "Sort by Disk Use")]
+
+priv fn place_in_orders(o: blast.procs.Order) -> u64 { ORDERS.find_index({ all => all.0 == o }) ?? 0 }
+priv fn order_after(o: blast.procs.Order) -> (blast.procs.Order, str, str) { ORDERS[(place_in_orders(o) + 1) % ORDERS.len()].clone() }
 
 /// A key that was on its way when the rows changed places was meant for the row that was there before. It takes
 /// a person at least this long to see the new order.
@@ -45,27 +49,38 @@ priv const SETTLING: i64 = 500_000_000
 priv const PROGRAM_ICON: str = "/usr/bin/true"
 
 pub fn Blast.fill_procs(mut b: Blast, query: str) -> Page {
-    b.procs.by_cpu = b.procs.order == .Cpu && b.procs.knows_cpu()
+    b.procs.shown = if b.procs.knows(b.procs.order) { b.procs.order } else { .Memory }
     b.procs_page(query)
 }
 
-priv fn Procs.knows_cpu(p: Procs) -> bool { p.list is .Some(l) && l.all.any({ one => one.cpu is .Some(_) }) }
+/// Whether the list says enough to be put in the order `o`.
+priv fn Procs.knows(p: Procs, o: blast.procs.Order) -> bool {
+    match o { .Memory | .Name => true, .Cpu => p.list is .Some(l) && l.all.any({ one => one.cpu is .Some(_) }), .Disk => p.list is .Some(l) && l.all.any({ one => one.disk is .Some(_) }) }
+}
 
 pub fn Blast.procs_page(b: Blast, query: str) -> Page {
     let out = Page { crumb: "Processes", hint: "Name, PID or :port" }
+    if b.procs.only is .Some(o) { out.crumb = "Has “${o.file}” Open" }
     let .Some(list) = b.procs.list else { out.empty = "Looking at what’s running…"; return out }
-    let lines = [b.procs.line(list, h.at) for h in list.find(query, if b.procs.by_cpu { .Cpu } else if b.procs.order == .Cpu { .Memory } else { b.procs.order })]
+    let lines = [b.procs.line(list, h.at) for h in list.find(query, b.procs.shown) if b.procs.belongs(list, h.at)]
     let n = lines.len()
     if n == 0 {
         out.empty = match blast.procs.Ask.parse(query) {
             .Port("") => "Nothing is listening on a port"
             .Port(port) => "Nothing is listening on port $port"
             .Number(number) => "No process or port has the number $number"
+            .All if b.procs.only is .Some(_) => "Nothing has it open any more"
             _ => "No process is called “${query.trim()}”"
         }
-    } else { out.sections.push(Section { title: if b.procs.by_cpu { "By CPU" } else { "By memory" }, lines: move lines }) }
+    } else { out.sections.push(Section { title: ORDERS[place_in_orders(b.procs.shown)].1.clone(), lines: move lines }) }
     out.count = b.procs.count_text(query, n)
     out
+}
+
+/// Whether the row at `at` is wanted: all of them, or those that have the file open, themselves or by a helper.
+priv fn Procs.belongs(p: Procs, list: blast.procs.List, at: u32) -> bool {
+    let .Some(o) = p.only else { return true }
+    list.targets(at).any({ t => o.pids.contains(t.pid) })
 }
 
 /// The totals of the Mac, or how much was found for what was typed.
@@ -82,14 +97,26 @@ priv fn Procs.count_text(p: Procs, query: str, found: u64) -> str {
 pub fn Procs.line(p: Procs, list: blast.procs.List, at: u32) -> Line {
     let one = list.all[at.to_u64()]
     let row = list.row(at, p.home)
-    row.side = if row.side.is_empty() { memory_text(one.whole.memory) } else { "${row.side}  ·  ${memory_text(one.whole.memory)}" }
+    let first: str = if p.shown == .Disk { match one.whole.disk { .Some(n) => rate_text(n), .None => "" } } else { row.side.clone() }
+    row.side = if first.is_empty() { memory_text(one.whole.memory) } else { "$first  ·  ${memory_text(one.whole.memory)}" }
     // A helper has its app's bundle too, and is not that app.
     let art: Art = match one.app { .Some(bundle) => .Of(bundle.clone()), .None => .Of(PROGRAM_ICON) }
-    Line { row, art, learned: false, called: [(blast.core.Verb.Sort, if p.by_cpu { "Sort by Memory" } else { "Sort by CPU" })] }
+    Line { row, art, learned: false, called: [(blast.core.Verb.Sort, order_after(p.shown).2)] }
 }
 
 pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
-    let .Listed { list, home } = move done
+    let (list, home) = match move done {
+        .Listed { list, home } => (list, home)
+        .Checked(told) => { b.land_checkup(move told); return }
+        .Bar(now) => { b.land_bar(now); return }
+    }
+    if b.mac.open {
+        b.procs.list = .Some(list)
+        b.procs.home = home
+        b.note_users()
+        b.renew_this_mac()
+        return
+    }
     if !b.on(.Processes) {
         // For the main list, which may be back by the time it is needed.
         if !b.procs.asked { return }
@@ -105,45 +132,38 @@ pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
     b.procs.list = .Some(list)
     b.procs.home = home
     let query = b.query_now() ?? ""
-    let resort = !b.procs.by_cpu && b.procs.order == .Cpu && !b.procs.touched && b.procs.knows_cpu()
+    let resort = b.procs.shown != b.procs.order && !b.procs.touched && b.procs.knows(b.procs.order)
     if first || resort {
         let before = [r.key.clone() for r in b.page.rows()]
         b.page = b.fill_procs(query)
         if !first && [r.key.clone() for r in b.page.rows()] != before { b.procs.moved_at = b.now }
         // Nobody has picked anything yet, so the pick stays at the top.
         b.state.answered = false
-    } else { b.renew_procs(query) }
+    } else {
+        let fresh = b.procs_page(query)
+        b.renew_rows(move fresh)
+    }
     let turn = b.state.turn
     b.show_rows(turn)
 }
 
-/// Brings the rows up to date without moving any.
-priv fn Blast.renew_procs(mut b: Blast, query: str) {
-    let .Some(list) = std.mem.take(mut b.procs.list) else { return }
-    let shown: Set<str> = []
-    let sections = std.mem.take(mut b.page.sections)
-    for s in mut sections {
+/// Brings the rows up to date by `fresh`, the same question answered again, without moving any. A process that has ended says
+/// so where it stood, and what is new goes below.
+pub fn Blast.renew_rows(mut b: Blast, move fresh: Page) {
+    for s in mut b.page.sections {
         for l in mut s.lines {
-            let _ = shown.insert(l.row.key.clone())
-            let place: Option<u32> = match blast.procs.Target.parse(id_of(l.row.key)) { .Some(t) => list.place(t), .None => .None }
+            if l.row.kind != .Process || fresh.place_of(l.row.key) is .Some(_) { continue }
+            let place: Option<u32> = match b.procs.list { .Some(list) => match blast.procs.Target.parse(id_of(l.row.key)) { .Some(t) => list.place(t), .None => .None }, .None => .None }
             match place {
-                .Some(at) => l.row = b.procs.line(list, at).row
+                .Some(at) => if b.procs.list is .Some(list) { l.row = b.procs.line(list, at).row }
                 .None => { l.row.side = "Ended"; l.row.detail = "" }
             }
         }
     }
-    b.procs.list = .Some(list)
-    let fresh = b.procs_page(query)
-    for s in move fresh.sections {
-        for l in move s.lines {
-            if shown.contains(l.row.key) { continue }
-            if sections.is_empty() { sections.push(Section { title: s.title.clone(), lines: [] }) }
-            sections[0].lines.push(move l)
-        }
-    }
-    b.page.sections = move sections
-    b.page.empty = fresh.empty.clone()
-    b.page.count = fresh.count.clone()
+    let (count, empty) = (fresh.count.clone(), fresh.empty.clone())
+    b.page.add(move fresh)
+    b.page.count = count
+    b.page.empty = empty
 }
 
 /// Notes that the person did something, and holds back what they meant for a row that has just moved away.
@@ -162,10 +182,11 @@ pub fn Blast.take_process_key(mut b: Blast, input: blast.mac.panel.Input) -> boo
 
 pub fn Blast.do_process(mut b: Blast, verb: blast.core.Verb, line: Line) {
     if verb == .Sort {
-        b.procs.order = if b.procs.by_cpu { .Memory } else { .Cpu }
+        b.procs.order = order_after(b.procs.shown).0
         b.apply(.Typed { text: b.query_now() ?? "" })
         return
     }
+    if verb == PAUSE { b.pause_line(line); return }
     let .Some(target) = blast.procs.Target.parse(id_of(line.row.key)) else { return }
     let place: Option<u32> = match b.procs.list { .Some(l) => l.place(target), .None => .None }
     match verb {
@@ -207,28 +228,43 @@ pub fn end_process(name: str, targets: [blast.procs.Target], force: bool) -> str
     "$name is still running. It may be asking you something. ⌘⌫ ends it at once"
 }
 
-/// Reads the processes while the screen is open, and tells the main thread, until its lane closes.
-pub fn serve_procs(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
-    let w = blast.procs.Watch.new()
-    loop {
-        let job: Option<ProcJob> = match w.next() {
-            .None => try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => return }
-            .Some(wait) => match jobs.recv_timeout(std.num.max(wait, 1)) {
-                .Ok(job) => .Some(job)
-                .Err(_) => if jobs.is_closed() { return } else { .None }
-            }
-        }
-        match job {
-            .Some(.Open) => { w.close(); w.open() }
-            .Some(.Close) => w.close()
-            .Some(.Look) => if w.next() is .None { w.open(); tell_processes(mut w, done, home); w.close() }
-            .None => tell_processes(mut w, done, home)
-        }
-    }
+// ---- who has a file open
+
+/// The action on a file that asks for it. As `PAUSE`, it goes by a number that no plugin's action has.
+pub const WHO_HAS: blast.core.Verb = .Act(WHO_HAS_AT)
+pub const WHO_HAS_AT: u64 = 1001
+
+pub fn Blast.ask_who_has(mut b: Blast, path: str) {
+    b.jobs.push(.WhoHas { path: path.clone(), turn: b.state.turn })
+    b.said = "Looking who has it open…"
 }
 
-priv fn tell_processes(mut w: blast.procs.Watch, done: std.sync.Sink<Done>, home: str) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    if w.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
+/// Shows them among the processes, where each can be quit. When there is none, the file's row stays and blast says so.
+pub fn Blast.land_holders(mut b: Blast, path: str, turn: u64, pids: Vec<u32>) {
+    // Whoever has gone on typing is not taken elsewhere.
+    if turn != b.state.turn { return }
+    let .Shown { screen, query, .. } = b.state.phase.clone() else { return }
+    let file = std.path.file_name(path) ?? path.clone()
+    if pids.is_empty() { b.said = "None of your apps has “$file” open"; return }
+    b.said = ""
+    b.apply(.Go { screen: .Processes })
+    b.procs.only = .Some(Holding { file, pids: pids.clone() })
+    b.procs.from = .Some(.Row { screen, query, key: blast.core.key_of(.File, path) })
+    b.apply(.Typed { text: "" })
+}
+
+/// Escape with nothing typed: back to where the screen was opened from, if that was not the main search.
+pub fn Blast.step_back_processes(mut b: Blast) -> bool {
+    match std.mem.take(mut b.procs.from) {
+        .None => return false
+        .Some(.ThisMac(v)) => { b.apply(.Go { screen: .Search }); b.open_this_mac(.Some(v)) }
+        .Some(.Row { screen, query, key }) => {
+            b.apply(.Go { screen })
+            // The rows of a tool come from a worker, and the pick waits for them.
+            if screen != .Search { b.go_back_to(key) }
+            b.apply(.Typed { text: query.clone() })
+            if screen == .Search { b.pick(key) }
+        }
+    }
+    true
 }

@@ -1,0 +1,158 @@
+/// The gauge: the one worker that reads which processes run and how the Mac is doing.
+///
+/// While a screen shows them it reads once a second. Else it keeps one reading every five seconds, for the graphs of This Mac
+/// and the menu bar, and nothing at all when the person wants neither or the display sleeps.
+namespace blast
+
+pub enum ProcJob {
+    /// The screen of the processes shows.
+    Open
+    /// This Mac shows: the processes, and how the Mac is.
+    Mac
+    /// Neither does any more.
+    Close
+    /// Read the processes once, for the main list.
+    Look
+    /// Say how the Mac is, once, for the main list.
+    Ask
+    /// What to keep while nobody looks.
+    Keep(Keeping)
+    /// blast opened, or closed. While it is open somebody may ask at any moment.
+    Awake(bool)
+}
+
+pub enum ProcDone {
+    /// `home` is what a row shows as `~`.
+    Listed { list: blast.procs.List, home: str }
+    Checked(Checkup)
+    /// What the menu bar shows has changed.
+    Bar(Option<f64>)
+}
+
+@derive(Copy, Eq)
+pub struct Keeping {
+    /// The ten minutes.
+    pub past: bool = false
+    /// The reading in the menu bar.
+    pub bar: Option<blast.procs.Vital> = .None
+}
+
+priv struct Gauge {
+    watch: blast.procs.Watch
+    vitals: blast.procs.Vitals
+    keeping: Keeping = Keeping {}
+    /// This Mac shows, and not only the processes.
+    mac: bool = false
+    awake: bool = false
+    /// When the processes are to be read next.
+    due: u64 = 0
+    /// What the menu bar shows now.
+    shown: str = ""
+}
+
+/// How many nanoseconds to wait for the next thing to do, if there is one.
+priv fn Gauge.wait(g: Gauge) -> Option<u64> needs { blast.procs.Kernel } {
+    let list: Option<u64> = if g.watch.next() is .Some(_) { .Some(g.due - std.num.min(g.vitals.now(), g.due)) } else { .None }
+    let beat: Option<u64> = if g.keeping.past || g.keeping.bar is .Some(_) { .Some(g.vitals.next()) } else { .None }
+    match list { .Some(a) => match beat { .Some(b) => .Some(std.num.min(a, b)), .None => list }, .None => beat }
+}
+
+/// Does what it is asked, and what is due, until its lane closes. In a test, which is `apart`, no address is read.
+pub fn serve_gauge(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+    let g = Gauge { watch: blast.procs.Watch.new(), vitals: blast.procs.Vitals.new() }
+    let late = false
+    loop {
+        let wait = g.wait()
+        // Only a wait for nothing but the next kept reading may be a little longer.
+        let may = !g.awake && g.watch.next() is .None && wait is .Some(_)
+        if may != late { blast.procs.may_be_late(may); late = may }
+        let job: Option<ProcJob> = match wait {
+            .None => try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => return }
+            .Some(ns) => match jobs.recv_timeout(std.num.max(ns, 1)) {
+                .Ok(job) => .Some(job)
+                .Err(_) => if jobs.is_closed() { return } else { .None }
+            }
+        }
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        match job {
+            .Some(job) => g.take(job, done, home, apart)
+            .None => g.do_what_is_due(done, home, apart)
+        }
+    }
+}
+
+priv fn Gauge.take(mut g: Gauge, job: ProcJob, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+    match job {
+        .Open => {
+            // From This Mac the reading goes on, and the use of the processor is known already.
+            if !g.mac { g.watch.close() }
+            g.mac = false
+            g.watch.open()
+            g.due = 0
+        }
+        .Mac => {
+            g.watch.close()
+            g.watch.open()
+            g.mac = true
+            g.due = 0
+            // The ten minutes are here, and reading the processes takes a while.
+            let _ = g.tell_checkup(done, true, apart)
+        }
+        .Close => { g.watch.close(); g.mac = false }
+        .Look => if g.watch.next() is .None { g.watch.open(); g.tell_processes(done, home); g.watch.close() }
+        .Ask => if !g.tell_checkup(done, true, apart) {
+            // Nobody has looked for a while, and one look says nothing of a rate.
+            std.sys.Clock.sleep(std.time.millis(SECOND_LOOK_MS))
+            let _ = g.tell_checkup(done, true, apart)
+        }
+        .Keep(keeping) => {
+            if keeping.bar != g.keeping.bar { g.shown = ""; if keeping.bar is .None { hand_back(done, .Procs(.Bar(.None))) } }
+            g.keeping = keeping
+            if !keeping.past { g.vitals.forget() }
+            g.tell_bar(done)
+        }
+        .Awake(on) => g.awake = on
+    }
+}
+
+/// How long after a first look a second one has something to say.
+priv const SECOND_LOOK_MS: i64 = 250
+
+priv fn Gauge.do_what_is_due(mut g: Gauge, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
+    if (g.keeping.past || g.keeping.bar is .Some(_)) && g.vitals.next() == 0 {
+        let _ = g.vitals.beat(g.awake && !g.mac)
+        // For the menu bar alone no past is kept.
+        if !g.keeping.past { g.vitals.forget() }
+        g.tell_bar(done)
+    }
+    if g.watch.next() is .None || g.vitals.now() < g.due { return }
+    g.tell_processes(done, home)
+    if g.mac { let _ = g.tell_checkup(done, false, apart) }
+    g.due = g.vitals.now() + (g.watch.next() ?? 0)
+}
+
+priv fn Gauge.tell_processes(mut g: Gauge, done: std.sync.Sink<Done>, home: str) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
+    if g.watch.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
+}
+
+/// Says how the Mac is. False when nothing is known of its rates yet.
+priv fn Gauge.tell_checkup(mut g: Gauge, done: std.sync.Sink<Done>, hurry: bool, apart: bool) -> bool needs { Hands, blast.mac.panel.Native } {
+    let now = g.vitals.look()
+    let behind = g.vitals.behind(hurry)
+    // Pictures of a test are for others to see.
+    if apart && behind.link is .Some(_) { behind.link = .Some(blast.procs.Link { name: "Wi-Fi", address: "192.168.1.20" }) }
+    let known = now.rates is .Some(_)
+    hand_back(done, .Procs(.Checked(Checkup { now, behind, past: g.vitals.ring.clone(), at: g.vitals.now() })))
+    known
+}
+
+/// Tells the menu bar, and only when it would show something else: each time the main thread wakes for it.
+priv fn Gauge.tell_bar(mut g: Gauge, done: std.sync.Sink<Done>) needs { Hands, blast.mac.panel.Native } {
+    let .Some(v) = g.keeping.bar else { return }
+    let now: Option<f64> = match g.vitals.latest() { .Some(r) => r.of(v), .None => .None }
+    let says: str = match now { .Some(n) => vital_says(v, n, true), .None => "" }
+    if says == g.shown { return }
+    g.shown = says
+    hand_back(done, .Procs(.Bar(now)))
+}
