@@ -115,7 +115,7 @@ Each folder is one Blood package with one owner per wave.
 ```
 Wave 0   U1 -> U2
 Wave 1   U3  U4  U5  U6  U7  U8  U9  U10  U11  U12  U20  U21     (all need U1)
-Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18  U23  U24
+Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18  U23  U24  U25 -> U26  U27 -> U28
 Wave 3   U22 -> U19
 ```
 
@@ -363,6 +363,33 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
 - [ ] Live: one of each, with the keyboard alone, with stand-ins
 - [ ] Perf: no key press waits for a script or a plugin
+
+### U25 Icons and Appearance
+
+- [x] Needs: U16, U21
+- [x] Builds: the seven icons that Erik kept, drawn by blast itself from one set of dots, with Glow as the one it comes with. The app, the menu bar and blast's own rows use them. A page for the look in Settings, with real pictures of every theme, icon and row
+- [x] Unit: every icon at every size has the same dots as the agreed drawing. An open page that changes in place is the same picture as one drawn anew
+- [x] Live: choosing by mouse and keyboard, saved in the settings file. A chosen icon shows inside blast alone, because changing it in Finder breaks the app's signature
+
+### U27 Settings in dots
+
+- [ ] Needs: U25
+- [ ] Edits: `mac/settings/`, `mac/panel/` for shared drawing, the look settings in `app/`
+- [ ] Builds: Settings wears the person's theme, ground to text, and its controls are made of the same dots as the picked row: the open page, switches, choices side by side, sliders. Erik chose "Controls too", without dots in the header
+- [ ] It follows at once when the theme, the shape, the strength or the dots change, so the window is its own preview
+- [ ] The person can have it with dots, without, or in macOS's own look
+- [ ] Quieter: an empty hotkey is a word and not a box, and the shapes of the row take a third of the room they did
+- [ ] Unit: every word can be read and every control told from its ground, in each theme that ships and in odd theme files. With Increase Contrast, no dots. With Reduce Motion, nothing moves
+- [ ] Live: every control by mouse, by keyboard and as VoiceOver hears it, the same as before
+- [ ] Perf: a page change under 16 ms of its main thread, and a slider under 4 ms for each step
+
+### U28 A theme of your own
+
+- [ ] Needs: U27
+- [ ] Edits: `app/`, `mac/settings/`
+- [ ] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
+- [ ] Unit: any three colors give a theme in which every word can be read
+- [ ] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
 
 ### U26 Your own way
 

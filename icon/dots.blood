@@ -1,0 +1,241 @@
+/// The drawing itself, ported from the agreed `icon.js`, step by step and number by number: `dots_tests.blood`
+/// holds it to the dots of that file. The dither follows dithercn (MIT, github.com/opencoredev/dithercn).
+///
+/// A point goes from -1 to 1 across the icon, up and to the right. A small icon is drawn anew with larger dots
+/// and fewer rays, and is never a large one made smaller.
+namespace blast.icon
+
+/// A square grid of dots over an icon. Its corner lies `from` pixels from the icon's, which is 0 or a little
+/// less, so that the grid sits in the middle.
+@derive(Eq)
+pub struct Dots {
+    /// The side of the icon and of a dot, in pixels.
+    pub size: u32
+    pub dot: u32
+    pub from: i64
+    /// How many dots there are to a side.
+    pub across: u64
+    /// `0xRRGGBB`
+    pub inks: Vec<u32>
+    /// Row by row from the top: 0 for none, or the place of its ink in `inks` plus 1.
+    pub cells: Vec<u8>
+}
+
+/// From this size in pixels on: the side of a dot, and how many rays the blast has.
+@derive(Copy)
+priv struct Size { from: u32, dot: u32, rays: u64 }
+
+priv const SIZES: [Size; 9] = [
+    Size { from: 1024, dot: 16, rays: 14 }, Size { from: 512, dot: 8, rays: 14 }, Size { from: 256, dot: 5, rays: 14 }
+    Size { from: 128, dot: 3, rays: 12 }, Size { from: 96, dot: 3, rays: 11 }, Size { from: 64, dot: 2, rays: 10 }
+    Size { from: 48, dot: 2, rays: 8 }, Size { from: 32, dot: 1, rays: 8 }, Size { from: 0, dot: 1, rays: 7 }
+]
+
+/// The icon called `name`, `px` pixels wide.
+pub fn draw(name: Name, px: u32) -> Dots {
+    let Size { dot: usual, rays, .. } = size_for(px)
+    // A large icon is about 64 dots wide, whatever its size, as on the page where it was agreed.
+    let dot = if px >= 300 { (px.to_f64() / 64.0 + 0.5).to_u32() } else { usual }
+    let few = rays < 9
+    let (s, q) = (px.to_f64(), dot.to_f64())
+    let p = Pen {
+        whole: blast_of(some(rays), if few { 0.40 } else { 0.47 })
+        core: blast_of(some(rays), if few { 0.50 } else { 0.60 })
+        cell: 2.0 * q / s
+        late: if px <= 24 { 0.75 } else if px <= 48 { 0.42 } else if px <= 96 { 0.12 } else { 0.0 }
+    }
+    let across = (s / q).ceil().to_u64()
+    // Halves go up, as JavaScript rounds them.
+    let from = std.f64.floor((s - across.to_f64() * q) / 2.0 + 0.5)
+    let out = Dots { size: px, dot, from: from.to_i64(), across, inks: inks_of(name), cells: Vec.with_capacity(across * across) }
+    for j in 0..across {
+        for i in 0..across {
+            let x = (from + (i.to_f64() + 0.5) * q) / s * 2.0 - 1.0
+            let y = 1.0 - (from + (j.to_f64() + 0.5) * q) / s * 2.0
+            // Nothing touches the edge.
+            let rim = eased(0.93, 0.80, std.f64.max(x.abs(), y.abs()))
+            let t = if rim >= 1.0 { ordered(i, j) } else { 1.0 - (1.0 - ordered(i, j)) * rim * 0.999 }
+            out.cells.push(p.ink(name, x, y, t))
+        }
+    }
+    out
+}
+
+/// The blast alone for the menu bar, `px` pixels wide, in one ink that stands for whatever macOS makes of it.
+pub fn draw_bar(px: u32) -> Dots {
+    let dot = std.num.max((px.to_f64() / 36.0 + 0.5).floor().to_u32(), 1)
+    let (s, q) = (px.to_f64(), dot.to_f64())
+    let p = Pen { whole: blast_of(some(8), 0.42), core: [], cell: 2.0 * q / s, late: 0.0 }
+    let across = (s / q).floor().to_u64()
+    let out = Dots { size: px, dot, from: 0, across, inks: [0], cells: Vec.with_capacity(across * across) }
+    for j in 0..across {
+        for i in 0..across {
+            let x = (i.to_f64() + 0.5) * q / s * 2.0 - 1.0
+            let y = 1.0 - (j.to_f64() + 0.5) * q / s * 2.0
+            let (e, _) = p.edge(p.whole, x + 0.03, y + 0.03, 1.0, 0.0)
+            let left = (1.0 - eased(0.12, 1.05, x * 0.72 + y * 0.70)) * 1.1 + 0.04
+            out.cells.push(if e < 1.0 && left > ordered(i, j) { 1 } else { 0 })
+        }
+    }
+    out
+}
+
+priv fn size_for(px: u32) -> Size {
+    for s in SIZES { if px >= s.from { return s } }
+    SIZES[8]
+}
+
+// ---- the inks
+
+priv const HOT: u32 = 0xfff1ea
+priv const RED: u32 = 0xf0263f
+
+/// Those that `Pen.ink` counts from 1.
+priv fn inks_of(name: Name) -> Vec<u32> {
+    match name {
+        .Red => [HOT]
+        .RedLit => [HOT, 0x6f0818]
+        .Mark => [RED]
+        .Core | .Glow => [HOT, RED]
+        .Comic => [HOT, 0xff7d78, RED, 0x6d0d1c]
+        .Paper => [0xd5152f]
+    }
+}
+
+priv struct Pen {
+    /// The blast, and the smaller one in its middle.
+    whole: Vec<Tip>
+    core: Vec<Tip>
+    /// The side of a dot, as points are counted.
+    cell: f64
+    /// How much later a small icon comes apart, which has few dots to do it in.
+    late: f64
+}
+
+/// The ink at a point, or 0. `t` is how much of it there has to be here for a dot.
+priv fn Pen.ink(p: Pen, name: Name, x: f64, y: f64, t: f64) -> u8 {
+    match name {
+        .Red | .Mark | .Paper => p.flying(x, y, t, 1)
+        .RedLit => {
+            let (e, _) = p.edge(p.whole, x + 0.05, y + 0.04, 0.82, 0.0)
+            let w = p.left(x, y, -0.15, 0.86)
+            if e < 1.0 { return if w * 1.1 + 0.05 > t { 1 } else { 0 } }
+            let (g, h) = p.edge(p.whole, x - 0.045, y + 0.125, 0.82, 0.0)
+            let k = if g < 1.0 { 0.80 } else { 0.62 * std.f64.exp(-h / 0.09) }
+            if flat(k * (0.35 + 0.65 * w), t) { 2 } else { 0 }
+        }
+        .Core => {
+            let (c, _) = p.edge(p.core, x + 0.07, y + 0.07, 0.46, 0.12)
+            if c < 1.0 { 1 } else { p.flying(x, y, t, 2) }
+        }
+        .Comic => {
+            let (e, _) = p.edge(p.whole, x, y, 0.88, 0.0)
+            let (c, _) = p.edge(p.core, x + 0.01, y + 0.01, 0.52, 0.12)
+            let light = eased(-0.62, 0.72, -x * 0.62 + y * 0.78)
+            if c < 1.0 { if 0.30 + light * 1.0 > t { 1 } else { 2 } } else if e < 1.0 { if 0.16 + light * 1.15 > t { 3 } else { 4 } } else { 0 }
+        }
+        .Glow => {
+            let (e, d) = p.edge(p.whole, x, y, 0.82, 0.0)
+            let (c, _) = p.edge(p.core, x, y, 0.47, 0.12)
+            if c < 1.0 { return 1 }
+            let k = if e < 0.62 { 1.0 } else if e < 1.0 { between(1.0, 0.52, (e - 0.62) / 0.38) } else { 0.50 * std.f64.exp(-d / 0.13) }
+            if flat(k, t) { 2 } else { 0 }
+        }
+    }
+}
+
+/// The blast that comes apart, in the ink `ink`.
+priv fn Pen.flying(p: Pen, x: f64, y: f64, t: f64, ink: u8) -> u8 {
+    let (e, d) = p.edge(p.whole, x + 0.035, y + 0.035, 0.86, 0.0)
+    let w = p.left(x, y, -0.22, 0.74)
+    let dotted = if e < 1.0 { w * 1.1 + 0.03 > t } else { flat((0.80 * std.f64.exp(-d / 0.085) + 0.20 * std.f64.exp(-d / 0.26)) * eased(0.80, 0.05, w), t) }
+    if dotted { ink } else { 0 }
+}
+
+/// How whole the blast still is at a point: 1 at its lower left, 0 where it has flown apart.
+priv fn Pen.left(p: Pen, x: f64, y: f64, a: f64, b: f64) -> f64 { 1.0 - eased(a + p.late, b + p.late * 1.5, x * 0.72 + y * 0.70) }
+
+/// Whether an ink that is there by the share `k` has a dot.
+priv fn flat(k: f64, t: f64) -> bool { k >= 1.0 / 16.0 * 0.9 && k > t }
+
+priv fn eased(a: f64, b: f64, x: f64) -> f64 {
+    let t = std.f64.max(0.0, std.f64.min(1.0, (x - a) / (b - a)))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn between(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// How much ink it takes to have a dot at `i`, `j`: Bayer's matrix of 4 by 4, from 0 to 1.
+priv fn ordered(i: u64, j: u64) -> f64 {
+    let r: u64 = 0
+    for bit in 0..2u64 {
+        let (p, q) = (i >> bit & 1, j >> bit & 1)
+        r = r * 4 + 2 * ((p + q) % 2) + q
+    }
+    (r.to_f64() + 0.5) / 16.0
+}
+
+// ---- the blast
+
+/// A corner of the blast's outline, and the angle at which it lies.
+@derive(Copy)
+priv struct Tip { x: f64, y: f64, at: f64 }
+
+/// The rays, tuned by hand: degrees counted from the right, and how far each one goes. A long streak up and to the
+/// right, one that answers it down to the left, and the rest uneven enough to look like an accident.
+priv const RAYS: [(f64, f64); 11] = [(43.0, 1.02), (12.0, 0.70), (-17.0, 0.86), (-48.0, 0.68), (-78.0, 0.90), (-112.0, 0.66), (-146.0, 0.98), (176.0, 0.68), (149.0, 0.88), (118.0, 0.70), (84.0, 0.90)]
+priv const FEW: [(f64, f64); 8] = [(43.0, 1.04), (-10.0, 0.80), (-62.0, 0.84), (-146.0, 1.0), (164.0, 0.76), (104.0, 0.86), (-104.0, 0.70), (70.0, 0.62)]
+
+priv fn some(k: u64) -> Vec<(f64, f64)> { if k >= RAYS.len() { RAYS.to_vec() } else if k >= 8 { FEW.to_vec() } else { FEW[..6].to_vec() } }
+
+/// `a` as an angle from 0 to a whole turn.
+priv fn turned(a: f64) -> f64 { (a % std.f64.TAU + std.f64.TAU) % std.f64.TAU }
+
+/// The outline of a blast with these rays, by angle. Between two of them it goes back to `dip` of the shorter one.
+priv fn blast_of(rays: [(f64, f64)], dip: f64) -> Vec<Tip> {
+    let all: Vec<(f64, f64)> = [(turned(r.0 * std.f64.PI / 180.0), r.1) for r in rays]
+    all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<Tip> = []
+    for i in 0..all.len() {
+        let (a, far) = all[i]
+        let (next, other) = all[(i + 1) % all.len()]
+        let b = if i + 1 == all.len() { next + std.f64.TAU } else { next }
+        out.push(tip_at(a, far))
+        out.push(tip_at((a + b) / 2.0, std.f64.min(far, other) * dip))
+    }
+    out.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    out
+}
+
+priv fn tip_at(a: f64, far: f64) -> Tip { Tip { x: std.f64.cos(a) * far, y: std.f64.sin(a) * far, at: turned(a) } }
+
+/// How far a point is from the middle of the blast `v`, `size` large and turned by `turn`: as a share of the way to
+/// its outline, and past that outline. A dot counts as inside when its middle or a point near a corner is.
+priv fn Pen.edge(p: Pen, v: [Tip], x: f64, y: f64, size: f64, turn: f64) -> (f64, f64) {
+    let best = edge_at(v, x, y, size, turn)
+    for (u, w) in [(0.3f64, 0.3f64), (-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3)] {
+        let e = edge_at(v, x + u * p.cell, y + w * p.cell, size, turn)
+        if e.0 < best.0 { best = e }
+    }
+    best
+}
+
+priv fn edge_at(v: [Tip], x0: f64, y0: f64, size: f64, turn: f64) -> (f64, f64) {
+    let (sx, sy) = (x0 / size, y0 / size)
+    let (sin, cos) = (std.f64.sin(turn), std.f64.cos(turn))
+    let (x, y) = (sx * cos - sy * sin, sx * sin + sy * cos)
+    let far = std.f64.hypot(x, y)
+    let out = outline(v, x, y)
+    (far / std.f64.max(out, 0.02), (far - out) * size)
+}
+
+/// How far the outline is from the middle in the direction of a point.
+priv fn outline(v: [Tip], x: f64, y: f64) -> f64 {
+    let a = turned(std.f64.atan2(y, x))
+    let i = v.len() - 1
+    for k in 0..v.len() { if v[k].at <= a { i = k } else { break } }
+    let (p, q) = (v[i], v[(i + 1) % v.len()])
+    let (ca, cb) = (p.x * y - p.y * x, q.x * y - q.y * x)
+    let t = ca / (if ca - cb == 0.0 { 1e-9 } else { ca - cb })
+    std.f64.hypot(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t)
+}

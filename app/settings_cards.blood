@@ -1,0 +1,87 @@
+/// The page of the look. What one can see has cards: the themes for dark and for light, blast's icons, and the shapes
+/// of the picked row. What is chosen is a setting of the file like any other. The window draws the pictures.
+namespace blast
+
+/// Why Finder does not follow. A custom icon puts a file and a mark beside what the signature covers, and `codesign
+/// --verify --strict` then refuses the app, whoever signed it. macOS goes by the signature for its permissions.
+pub fn icon_says() -> str { "Finder and the lists of permissions keep ${blast.icon.DEFAULT.title()}, because an app that swaps its own icon there breaks its signature." }
+
+/// `mode` is what blast is drawn in now.
+pub fn Blast.appearance_settings(b: Blast, mode: blast.mac.panel.Mode) -> Vec<blast.mac.settings.Group> {
+    let shapes = b.row_cards(mode)
+    shapes.rows.push(b.choice("look", "row_strength", "Strength", "", true))
+    shapes.rows.push(b.choice("look", "dots", "Dots", "", true))
+    [
+        b.theme_cards("dark", "Dark theme")
+        b.theme_cards("light", "Light theme")
+        b.icon_cards()
+        move shapes
+        group("Window", [
+            b.choice("look", "appearance", "Dark or light", "", true)
+            b.choice("look", "rows", "Rows", "Compact fits more results.", true)
+            b.choice("look", "tiles", "Tiles", "The small pictures of blast’s own commands.", true)
+            b.choice("look", "glass", "See the desktop through it", "", false)
+        ])
+    ]
+}
+
+/// The shapes of the picked row, each on the theme that shows now, as strong and with such dots as they are now.
+priv fn Blast.row_cards(b: Blast, mode: blast.mac.panel.Mode) -> blast.mac.settings.Group {
+    let plain = Settings { taste: Taste {}, ..b.settings.clone() }.theme(b.config.themes, mode)
+    let cards: Vec<blast.mac.settings.Card> = []
+    for (value, name) in b.choices("look", "row") {
+        let row: RowLook = if value is .Text(t) { meant(ROWS, t) } else { .Theme }
+        cards.push(blast.mac.settings.Card { name: name.clone(), shows: .Row((Taste { row, ..b.settings.taste.clone() }).on(plain)) })
+    }
+    // The shapes differ at the right, so nothing long stands there: the shortest name, and no hotkey.
+    let all = b.sample().rows
+    all.sort_by { x, y => std.text.grapheme_count(x.title).cmp(std.text.grapheme_count(y.title)) }
+    let one = [blast.mac.settings.SampleRow { keys: "", ..r.clone() } for r in all[..std.num.min(all.len(), 1)]]
+    b.cards("row", "The picked row", "", move cards, blast.mac.settings.Sample { rows: one })
+}
+
+/// The themes to choose from for one side of the look, `dark` or `light`. A file with a mistake is there too, and
+/// says so.
+priv fn Blast.theme_cards(b: Blast, side: str, title: str) -> blast.mac.settings.Group {
+    let mode: blast.mac.panel.Mode = if side == "dark" { .Dark } else { .Light }
+    let cards: Vec<blast.mac.settings.Card> = []
+    for (value, name) in b.choices("look", side) {
+        let theme: Option<blast.mac.panel.Theme> = if value is .Text(t) { theme_named(b.config.themes, t, mode) } else { .None }
+        cards.push(blast.mac.settings.Card { name: name.clone(), shows: match theme { .Some(t) => .Theme(b.settings.taste.on(t)), .None => .Mistake } })
+    }
+    b.cards(side, title, "", move cards, b.sample())
+}
+
+pub fn Blast.icon_cards(b: Blast) -> blast.mac.settings.Group {
+    let cards = [blast.mac.settings.Card { name: n.title(), shows: .Icon(n.id()) } for n in blast.icon.NAMES]
+    b.cards("icon", "App icon", icon_says(), move cards, blast.mac.settings.Sample {})
+}
+
+priv fn Blast.cards(b: Blast, name: str, title: str, detail: str, move cards: Vec<blast.mac.settings.Card>, move sample: blast.mac.settings.Sample) -> blast.mac.settings.Group {
+    let now = b.settings.get("look", name)
+    let at = b.choices("look", name).find_index({ o => o.0 == now }) ?? 0
+    group(title, [row_of("", detail, [.Cards { id: "set:look.$name", cards: move cards, at, says: title.clone(), sample: move sample }])])
+}
+
+/// Rows for the small pictures of blast's window: what it shows before anything is typed, of blast's own commands.
+priv fn Blast.sample(b: Blast) -> blast.mac.settings.Sample {
+    let rows: Vec<blast.mac.settings.SampleRow> = []
+    let keys = [h.key.clone() for h in b.settings.hotkeys if h.key != OPEN]
+    for id in ["system.keep-awake", "open.files", "system.lock", "system.dark-mode", "open.notes", "system.empty-trash", "open.emoji"] { keys.push(blast.core.key_of(.Command, id)) }
+    for key in keys {
+        if rows.len() == 8 { break }
+        let l = b.line_for(key)
+        let twice = rows.any({ r => r.title == l.row.title })
+        if !twice && !b.settings.hides(key) && l.art is .Drawn(.Tile { shape, color }) { rows.push(blast.mac.settings.SampleRow { title: l.row.title.clone(), keys: if l.keys { l.row.side.clone() } else { "" }, lines: shape.lines.clone(), solid: shape.solid.clone(), color }) }
+    }
+    blast.mac.settings.Sample { hint: "Search", title: "Suggestions", rows: move rows }
+}
+
+/// What is wrong with the theme called `name`, if its file has a mistake.
+pub fn Configured.mistake_in(c: Configured, name: str) -> Option<str> {
+    let file = "themes/$name.toml"
+    if c.themes.any({ t => t.name == name }) { return .None }
+    let .Some(i) = c.faults.find_index({ f => f.file == file }) else { return .None }
+    let f: view blast.extend.Fault = c.faults[i]
+    .Some("${if f.line > 0 { "$file, line ${f.line}" } else { file }}: ${f.what}. ${f.fix}.")
+}

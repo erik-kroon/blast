@@ -1,0 +1,91 @@
+/// blast's own icon, drawn with CoreGraphics from the dots of `blast.icon`. Every place that shows it draws it here:
+/// the app, blast's window, the settings and the menu bar.
+namespace blast.mac.panel
+
+/// The app icon called `name` in a picture of `px` by `px` pixels, with the margin that macOS leaves around its own.
+/// The caller releases it.
+pub fn app_icon(name: blast.icon.Name, px: u32) -> Option<blast.mac.base.Ref> needs { Native } {
+    let body = blast.icon.body_in(px)
+    icon_in(name, px, body, ((px - body) / 2).to_f64())
+}
+
+/// The same without the margin, for a place that has one of its own.
+pub fn bare_icon(name: blast.icon.Name, px: u32) -> Option<blast.mac.base.Ref> needs { Native } { icon_in(name, px, px, 0.0) }
+
+/// `app_icon` as a PNG.
+pub fn app_icon_png(name: blast.icon.Name, px: u32) -> Option<Vec<u8>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(picture) = app_icon(name, px) else { return .None }
+    defer blast.mac.base.Cf.release(picture)
+    png(picture)
+}
+
+/// The blast of the menu bar, `px` pixels wide, in black. macOS gives it the color that the bar needs. The caller
+/// releases it.
+pub fn bar_icon(px: u32) -> Option<blast.mac.base.Ref> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(c) = new_canvas(.None, px.to_u64(), px.to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    fill_dots(c, blast.icon.draw_bar(px))
+    Mac.picture_of(c)
+}
+
+priv fn icon_in(name: blast.icon.Name, px: u32, body: u32, margin: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    if body == 0 { return .None }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(c) = new_canvas(.None, px.to_u64(), px.to_u64(), 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    Mac.shift(c, margin, margin)
+    let side = body.to_f64()
+    Mac.save(c)
+    add_squircle(c, side, blast.icon.outline_of(body))
+    Mac.clip(c)
+    let (top, bottom) = name.ground()
+    fill_down(c, side, rgb(top, 1.0), rgb(bottom, 1.0))
+    fill_dots(c, blast.icon.draw(name, body))
+    Mac.restore(c)
+    if body >= 48 {
+        // A thin light edge, as if lit from above.
+        Mac.line_width(c, std.f64.max(1.0, side * 0.004))
+        add_squircle(c, side, 0.981)
+        Mac.outline(c)
+        Mac.clip(c)
+        fill_down(c, side, rgb(0xffffff, 0.24), rgb(0xffffff, 0.05))
+    }
+    Mac.picture_of(c)
+}
+
+/// The dots, each on whole pixels. A canvas counts up from the bottom, and the grid down from the top.
+priv fn fill_dots(c: blast.mac.base.Ref, d: blast.icon.Dots) needs { Native } {
+    let (from, side) = (d.from.to_f64(), d.dot.to_f64())
+    for ink in 0..d.inks.len() {
+        fill_with(c, rgb(d.inks[ink], 1.0))
+        for j in 0..d.across {
+            for i in 0..d.across {
+                if d.cells[j * d.across + i].to_u64() == ink + 1 { Mac.fill_rect(c, rect(from + i.to_f64() * side, d.size.to_f64() - from - (j + 1).to_f64() * side, side, side)) }
+            }
+        }
+    }
+}
+
+/// Fills what is not clipped away, from the top color to the bottom one.
+priv fn fill_down(c: blast.mac.base.Ref, side: f64, top: Color, bottom: Color) needs { Native } {
+    Mac.draw_linear(c, pooled(Mac.gradient(srgb(), [top.r, top.g, top.b, top.a, bottom.r, bottom.g, bottom.b, bottom.a], [0.0, 1.0], 2)), point(0.0, side), point(0.0, 0.0), 0)
+}
+
+/// The outline of an app icon `side` wide: a square whose sides bend into its corners. `part` is how much of the
+/// width it takes.
+priv fn add_squircle(c: blast.mac.base.Ref, side: f64, part: f64) needs { Native } {
+    let (middle, r) = (side / 2.0, side / 2.0 * part)
+    for i in 0..120u64 {
+        let (sin, cos) = std.f64.sin_cos(i.to_f64() / 120.0 * std.f64.TAU)
+        let (x, y) = (middle + bent(cos) * r, middle + bent(sin) * r)
+        if i == 0 { Mac.move_to(c, x, y) } else { Mac.line_to(c, x, y) }
+    }
+    Mac.close_path(c)
+}
+
+priv fn bent(n: f64) -> f64 { std.f64.copysign(std.f64.pow(n.abs(), 0.4), n) }

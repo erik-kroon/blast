@@ -27,10 +27,12 @@ pub struct Window {
     priv heads: Vec<blast.mac.base.Ref> = []
     priv built: Vec<Built> = []
     priv tag: i64 = 0
+    /// The card that is drawn as having the keyboard.
+    priv marked: str = ""
 }
 
 /// A group as it was built.
-priv struct Built { group: Group, title: Option<blast.mac.base.Ref>, box: blast.mac.base.Ref, tall: f64, parts: Vec<Part> }
+priv struct Built { group: Group, title: Option<blast.mac.base.Ref>, box: blast.mac.base.Ref, tall: f64, parts: Vec<Part>, pictures: Vec<CardPicture> = [] }
 
 /// A control that the person can use.
 priv struct Part { tag: i64, id: str, ref: blast.mac.base.Ref }
@@ -152,6 +154,9 @@ pub fn Window.open(stage: Stage) -> Window needs { Native } {
     Ui.insets_itself(scroll, 0)
     let sheet = Ui.framed(Run.alloc(flipped), rect(0.0, 0.0, WIDE - SIDE, TALL))
     Ui.document(scroll, sheet)
+    let card = made_class(Ui.c_button(), c"BlastCard")
+    let _ = Ui.class_yes(card, Run.selector(c"canBecomeKeyView"), Ui.stop_work(), c"B@:")
+    Run.class_ready(card)
     Ui.add(all, scroll)
     Ui.add(all, side)
     if stage == .Desktop { Ui.main_menu(app, new_menu()) }
@@ -213,6 +218,7 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     w.stack(moved)
     Ui.key_loop(w.window)
     if !moved && !focus.is_empty() && w.focused_id() != focus { w.focus_on(focus) }
+    w.mark_focus()
 }
 
 priv fn Window.dress(w: Window, dark: bool) needs { Native } {
@@ -298,7 +304,7 @@ priv fn style_title(b: blast.mac.base.Ref, title: str, size: f64, weight: f64, c
 }
 
 /// Has a control tell when it is used.
-priv fn Window.hook(mut w: Window, ref: blast.mac.base.Ref, id: str) -> Part needs { Native } {
+fn Window.hook(mut w: Window, ref: blast.mac.base.Ref, id: str) -> Part needs { Native } {
     w.tag += 1
     Run.set_tag(ref, w.tag)
     Run.target(ref, w.hand)
@@ -313,6 +319,7 @@ priv fn Window.clear(mut w: Window) needs { Native } {
 }
 
 priv fn Built.remove(b: Built) needs { Native } {
+    for p in b.pictures { blast.mac.base.Cf.release(p.picture) }
     if b.title is .Some(t) { Ui.remove(t) }
     Ui.remove(b.box)
 }
@@ -386,6 +393,7 @@ priv const LOOSE: f64 = 2.0
 
 priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, view: View) needs { Native } {
     let dark = view.dark
+    if r.controls.len() == 1 && r.controls[0] is .Cards { .. } { w.build_cards(mut b, r, dark); return }
     let pad: f64 = if b.group.bare { 0.0 } else { 12.0 }
     let (above, least): (f64, f64) = if b.group.bare { (0.0, 0.0) } else if b.group.tight { (5.0, 36.0) } else { (9.0, 44.0) }
     let made: Vec<(blast.mac.base.Ref, Size)> = []
@@ -431,7 +439,7 @@ priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, view: View) needs 
 }
 
 /// The line under a row, at the right.
-priv fn Window.build_say(mut w: Window, mut b: Built, s: Say, dark: bool) needs { Native } {
+fn Window.build_say(mut w: Window, mut b: Built, s: Say, dark: bool) needs { Native } {
     let x = PAGE - 12.0
     let tall: f64 = 0.0
     if s.button is .Some(does) {
@@ -524,6 +532,8 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, view: View
             Run.delegate(s, w.hand)
             (s, says.clone())
         }
+        // `build_cards` makes these.
+        .Cards { .. } => (slab(none, shade(.Box, dark), 0.0), "")
     }
     let part = w.hook(ref, c.id())
     b.parts.push(move part)
@@ -585,6 +595,7 @@ priv fn chip(t: str, dark: bool) -> (blast.mac.base.Ref, Size) needs { Native } 
 priv fn Window.bring_up_to_date(w: Window, mut b: Built, g: Group) needs { Native } {
     for r in g.rows {
         for c in r.controls {
+            if c is .Cards { .. } { w.bring_cards_up_to_date(mut b, c); continue }
             let .Some(i) = b.parts.find_index({ p => p.id == c.id() }) else { continue }
             let ref = b.parts[i].ref
             match c {
@@ -615,8 +626,9 @@ pub fn Window.part(w: Window, id: str) -> Option<blast.mac.base.Ref> {
     .None
 }
 
-priv fn Window.focus_on(w: Window, id: str) needs { Native } {
+fn Window.focus_on(w: Window, id: str) needs { Native } {
     let .Some(ref) = w.part(id) else { return }
+    w.stop_at(id)
     let _ = Ui.focus(w.window, .Some(ref))
     // Text that comes back is not to be typed over.
     if Ui.editor(ref) is .Some(e) { Ui.to_end(e, .None) }
@@ -640,6 +652,7 @@ pub fn Window.next(mut w: Window, seconds: Option<f64>) -> Vec<Input> needs { Na
     let out: Vec<Input> = []
     if Ui.next(w.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1) is .Some(e) { if !w.takes(e, mut out) { Ui.send(w.app, e) } }
     for note in w.notes() { if w.input_of(note) is .Some(i) { out.push(move i) } }
+    w.mark_focus()
     out
 }
 
@@ -659,6 +672,7 @@ priv fn Window.takes(w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> b
         out.push(.Recorded { id: view.recording.clone(), code, control: mods & CONTROL != 0, option: mods & OPTION != 0, shift: mods & SHIFT != 0, command: mods & COMMAND != 0 })
         return true
     }
+    if mods & (COMMAND | OPTION | CONTROL) == 0 && w.takes_for_card(code, mut out) { return true }
     // ⌘1 to ⌘9 are the pages, and the arrows go through them.
     if mods & COMMAND != 0 && mods & (OPTION | CONTROL | SHIFT) == 0 {
         for i in 0..NUMBERS.len() { if NUMBERS[i] == code && i + 1 < view.tabs.len() { out.push(.Tab(i)); return true } }
@@ -684,6 +698,7 @@ priv fn Window.input_of(w: Window, note: (u64, i64)) -> Option<Input> needs { Na
     for b in w.built {
         let .Some(i) = b.parts.find_index({ p => p.tag == tag }) else { continue }
         let (id, ref) = (b.parts[i].id.clone(), b.parts[i].ref)
+        if place_in(id) is .Some((cards, at)) { return .Some(.Chosen { id: cards, at }) }
         for r in b.group.rows {
             for c in r.controls {
                 if c.id() != id { continue }
