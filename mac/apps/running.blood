@@ -1,0 +1,113 @@
+/// Running apps, and asking them to quit. Adapted from Blood Type's `libs/os/mac_running.blood` (MIT).
+namespace blast.mac.apps
+
+@derive(Eq, Show)
+pub struct Running {
+    pub pid: i32
+    pub name: str
+    pub id: Option<str> = .None
+    /// Its bundle, or its program when it has none.
+    pub path: str
+    /// Whether it has a Dock icon. The others live in the menu bar or show no window.
+    pub docked: bool = true
+    /// Whether it has the menu bar, blast aside.
+    pub front: bool = false
+    pub hidden: bool = false
+    /// blast itself.
+    pub own: bool = false
+}
+
+@target(os: "macos")
+pub shareable extern service AppSys {
+    @objc("frontmostApplication") fn front(workspace: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("menuBarOwningApplication") fn menu_owner(workspace: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("runningApplications") fn running(workspace: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc_class("NSRunningApplication") fn app_class() -> blast.mac.base.Ref
+    @objc("runningApplicationWithProcessIdentifier:") fn with_pid(class: blast.mac.base.Ref, pid: i32) -> Option<blast.mac.base.Ref>
+    @objc("processIdentifier") fn pid(app: blast.mac.base.Ref) -> i32
+    @objc("localizedName") fn name(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("bundleIdentifier") fn id(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("bundleURL") fn bundle(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("executableURL") fn program(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("activationPolicy") fn policy(app: blast.mac.base.Ref) -> i64
+    @objc("isHidden") fn is_hidden(app: blast.mac.base.Ref) -> u8
+    @objc("hide") fn hide(app: blast.mac.base.Ref) -> u8
+    @objc("terminate") fn terminate(app: blast.mac.base.Ref) -> u8
+    @objc("forceTerminate") fn force(app: blast.mac.base.Ref) -> u8
+    fn own_pid() -> i32 = "getpid"
+}
+
+/// Every app with a Dock icon or a menu bar item.
+pub fn running() -> Vec<Running> needs { Machine } { Machine.running() }
+
+/// The processes of `app` that run now, usually one or none.
+pub fn running_of(app: App) -> Vec<Running> needs { Machine } { copies_of(app, Machine.running()) }
+
+/// By id, as macOS may know an app by another path than its folder's. By path when a second copy has the
+/// same id.
+priv fn copies_of(app: App, all: [Running]) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for r in all { if r.path == app.path || (app.apart is .None && app.id is .Some(_) && r.id == app.id) { out.push(r.clone()) } }
+    out
+}
+
+/// Asks `app` to quit, and it may save, ask or refuse. With `force` it ends at once and loses what
+/// isn't saved.
+pub fn quit(app: Running, force: bool) needs { Machine } fails { Refused } {
+    let _ = Machine.make(.Quit { pid: app.pid, path: app.path.clone(), force })?
+}
+
+priv fn list_running() -> Vec<Running> needs { blast.mac.base.Cf, PlistSys, IconSys, OpenSys, AppSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let workspace = IconSys.workspace(IconSys.workspace_class())
+    let own = AppSys.own_pid()
+    // With its panel open blast may be in front itself, and then the menu bar is still the other app's.
+    let front: i32 = -1
+    for found in [AppSys.menu_owner(workspace), AppSys.front(workspace)] { if found is .Some(app) { if AppSys.pid(app) != own { front = AppSys.pid(app) } } }
+    let out: Vec<Running> = []
+    for app in as_list(.Some(AppSys.running(workspace))) {
+        // `NSApplicationActivationPolicyProhibited`: helpers nobody sees.
+        if AppSys.policy(app) == 2 { continue }
+        let one = read_running(app)
+        one.own = one.pid == own
+        one.front = one.pid == front
+        out.push(one)
+    }
+    out
+}
+
+priv fn read_running(app: blast.mac.base.Ref) -> Running needs { blast.mac.base.Cf, PlistSys, OpenSys, AppSys } {
+    let path = running_path(app)
+    Running {
+        pid: AppSys.pid(app)
+        name: as_text(AppSys.name(app)) ?? std.path.file_name(path) ?? path.clone()
+        id: as_text(AppSys.id(app))
+        path
+        docked: AppSys.policy(app) == 0
+        hidden: AppSys.is_hidden(app) != 0
+    }
+}
+
+priv fn running_path(app: blast.mac.base.Ref) -> str needs { blast.mac.base.Cf, PlistSys, OpenSys, AppSys } {
+    for url in [AppSys.bundle(app), AppSys.program(app)] { if url is .Some(u) { if as_text(OpenSys.path(u)) is .Some(path) { return path.clone() } } }
+    ""
+}
+
+priv fn quit_now(pid: i32, path: str, force: bool) needs { blast.mac.base.Cf, PlistSys, OpenSys, AppSys } fails { Refused } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let name: str = std.path.file_name(path) ?? path.clone()
+    // macOS hands a number to a new process once the old one has ended.
+    let .Some(app) = AppSys.with_pid(AppSys.app_class(), pid) else { fail Refused { why: "$name isn't running any more" } }
+    if running_path(app) != path { fail Refused { why: "$name isn't running any more" } }
+    let sent = if force { AppSys.force(app) } else { AppSys.terminate(app) }
+    if sent == 0 { fail Refused { why: "$name couldn't be asked to quit" } }
+}
+
+/// An app that has quit meanwhile, or won't hide, is no failure: the others still hide.
+priv fn hide_now(pid: i32) needs { blast.mac.base.Cf, AppSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if AppSys.with_pid(AppSys.app_class(), pid) is .Some(app) { let _ = AppSys.hide(app) }
+}

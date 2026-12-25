@@ -1,0 +1,195 @@
+/// System Settings pages, and the places inside them that System Settings itself can find.
+namespace blast.mac.apps
+
+/// A page, or a place inside one.
+@derive(Eq, Show)
+pub struct Pane {
+    /// What follows `pane:` in a `Row.key`: `com.apple.Sound-Settings.extension`, or
+    /// `com.apple.Sound-Settings.extension?volume` for a place, or the file of a page an app added.
+    pub key: str
+    pub name: str
+    /// The page a place is in. Empty for a page.
+    pub within: str = ""
+    /// Other words that find it.
+    pub words: str = ""
+    /// The page's own file, for its icon.
+    pub path: str
+}
+
+/// What `open` takes to show it.
+pub fn Pane.address(p: Pane) -> str { if p.key.starts_with("/") { p.key.clone() } else { "x-apple.systempreferences:${p.key}" } }
+
+priv const EXTENSIONS: str = "/System/Library/ExtensionKit/Extensions"
+priv const POINT: str = "com.apple.Settings.extension.ui"
+
+/// Pages that System Settings lists only beside certain hardware, a school account or a notice, and
+/// decides on in code of its own.
+priv const SELDOM: [str; 4] = [
+    "com.apple.HeadphoneSettings", "com.apple.FollowUpSettings.FollowUpSettingsExtension"
+    "com.apple.Classroom-Settings.extension", "com.apple.Touch-Settings.extension"
+]
+
+priv fn is_seldom(id: str) -> bool {
+    for s in SELDOM { if s == id { return true } }
+    false
+}
+
+/// What decides whether this Mac has a page, and what it is called here.
+@target(os: "macos")
+pub shareable extern service FactSys {
+    fn setting(key: blast.mac.base.Ref, domain: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CFPreferencesCopyAppValue"
+    fn power() -> Option<blast.mac.base.Ref> = "IOPSCopyPowerSourcesInfo"
+    fn sources(power: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "IOPSCopyPowerSourcesList"
+    fn about(power: blast.mac.base.Ref, source: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "IOPSGetPowerSourceDescription"
+    fn matching(class: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "IOServiceMatching"
+    /// Takes over `matching`.
+    fn device(port: u32, matching: blast.mac.base.Ref) -> u32 = "IOServiceGetMatchingService"
+    fn let_go(device: u32) -> i32 = "IOObjectRelease"
+}
+
+/// Every page this Mac has, and the places inside them. Reads files: call it on a worker.
+pub fn panes(home: str) -> Vec<Pane> needs { blast.mac.base.Cf, PlistSys, FactSys, std.sys.Fs } {
+    panes_in(EXTENSIONS, ["/Library/PreferencePanes", "$home/Library/PreferencePanes"], languages(), { name, domain => is_so(name, domain) })
+}
+
+/// The pages in `extensions`, and those that apps put in `added`, for someone who prefers `wanted`.
+/// `so` answers a page's conditions: a name, and the settings file it is in or nothing.
+priv fn panes_in(extensions: str, added: [str], wanted: [str], so: (str, str) -> bool from { so }) -> Vec<Pane> needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+    let out: Vec<Pane> = []
+    let bytes = std.bytes.Bytes.new()
+    for e in std.sys.Fs.list(extensions) ?? [] {
+        if !e.name.ends_with(".appex") { continue }
+        let path: str = "$extensions/${e.name}"
+        // One in five is a page, and looking for the word is far quicker than reading the list.
+        bytes.clear()
+        let there = try { std.sys.Fs.read_into("$path/Contents/Info.plist", mut bytes)?; true } catch { std.sys.IoError { .. } => false }
+        if !there || !has(bytes.view_of(), POINT) { continue }
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        read_page(path, wanted, so, mut out)
+    }
+    for folder in added {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if !e.name.ends_with(".prefPane") { continue }
+            let pool = blast.mac.base.Cf.push()
+            defer blast.mac.base.Cf.pop(pool)
+            if read_added("$folder/${e.name}", wanted) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+priv fn has(bytes: [u8], word: [u8]) -> bool { std.bytes.find(bytes, 0, bytes.len(), word) < bytes.len() }
+
+priv fn read_page(path: str, wanted: [str], so: (str, str) -> bool from { so }, mut out: Vec<Pane>) needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+    let .Some(info) = read_dict("$path/Contents/Info.plist") else { return }
+    let .Some(id) = dict_text(info, "CFBundleIdentifier") else { return }
+    let .Some(kind) = as_dict(dict_value(info, "EXAppExtensionAttributes")) else { return }
+    let .Some(about) = as_dict(dict_value(kind, "SettingsExtensionAttributes")) else { return }
+    if dict_text(kind, "EXExtensionPointIdentifier") != .Some(POINT.clone()) { return }
+    if !as_yes(dict_value(about, "allowsXAppleSystemPreferencesURLScheme")) || is_seldom(id) { return }
+    let resources: str = "$path/Contents/Resources"
+    let words = read_words(resources, dict_text(info, "CFBundleDevelopmentRegion"), wanted)
+    let name = word(words, "CFBundleDisplayName")
+    for one in as_list(dict_value(about, "representations")) {
+        let .Some(r) = as_dict(.Some(one)) else { continue }
+        if !holds(r, so) { continue }
+        if as_yes(dict_value(r, "hidden")) { return }
+        if name is .None && dict_text(r, "sidebar-name") is .Some(key) { name = .Some(page_word(resources, words, key) ?? key.clone()) }
+    }
+    let title: str = either(either(name, dict_text(info, "CFBundleDisplayName")), dict_text(info, "CFBundleName")) ?? id.clone()
+    out.push(Pane { key: id.clone(), name: title.clone(), words: dict_text(about, "alt_name") ?? "", path: path.clone() })
+    let .Some(file) = dict_text(about, "searchTermsFileName") else { return }
+    for language in words.languages {
+        let .Some(places) = read_dict("$resources/$language.lproj/$file.searchTerms") else { continue }
+        let keys = texts(PlistSys.keys(places.ref))
+        keys.sort()
+        for key in keys { if as_dict(dict_value(places, key)) is .Some(place) { read_place(place, "$id?$key", title, path, mut out) } }
+        return
+    }
+}
+
+/// A page's own table of words, which only a page without a proper name needs.
+priv fn page_word(resources: str, words: Words, key: str) -> Option<str> needs { blast.mac.base.Cf, PlistSys } {
+    let .Some(all) = read_dict("$resources/Localizable.loctable") else { return .None }
+    for language in words.languages {
+        if as_dict(dict_value(all, language)) is .Some(t) { if dict_text(t, key) is .Some(s) { return .Some(s.clone()) } }
+    }
+    .None
+}
+
+/// Whether a page's condition is met: `NAME == YES` or `NAME != YES`. Any other form is not.
+priv fn holds(r: Dict, so: (str, str) -> bool from { so }) -> bool needs { blast.mac.base.Cf, PlistSys } {
+    let parts = (dict_text(r, "predicate") ?? "").split_whitespace()
+    if parts.len() != 3 || parts[2] != "YES" || !(parts[1] == "==" || parts[1] == "!=") { return false }
+    let domain = ""
+    for one in as_list(dict_value(r, "values_from_preferences")) {
+        if as_dict(.Some(one)) is .Some(d) { if dict_text(d, "key") == .Some(parts[0].clone()) { domain = dict_text(d, "domain") ?? "" } }
+    }
+    so(parts[0], domain) == (parts[1] == "==")
+}
+
+priv fn read_place(place: Dict, key: str, within: str, path: str, mut out: Vec<Pane>) needs { blast.mac.base.Cf, PlistSys } {
+    let (name, words) = ("", "")
+    for one in as_list(dict_value(place, "localizableStrings")) {
+        let .Some(d) = as_dict(.Some(one)) else { continue }
+        if dict_text(d, "title") is .Some(title) { if name.is_empty() { name = title.clone() } else { more(mut words, title) } }
+        if dict_text(d, "index") is .Some(index) { more(mut words, index) }
+    }
+    if !name.is_empty() { out.push(Pane { key: key.clone(), name, within: within.clone(), words, path: path.clone() }) }
+}
+
+priv fn more(mut words: str, next: str) {
+    if !words.is_empty() { words.push(", ") }
+    words.push(next)
+}
+
+/// A page that an app put in a `PreferencePanes` folder.
+priv fn read_added(path: str, wanted: [str]) -> Option<Pane> needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+    let .Some(info) = read_dict("$path/Contents/Info.plist") else { return .None }
+    let words = read_words("$path/Contents/Resources", dict_text(info, "CFBundleDevelopmentRegion"), wanted)
+    let label = either(word(words, "NSPrefPaneIconLabel"), dict_text(info, "NSPrefPaneIconLabel"))
+    let file: str = std.path.file_name(path) ?? path.clone()
+    let name: str = either(either(label, word(words, "CFBundleName")), dict_text(info, "CFBundleName")) ?? file[0..file.len() - 9].clone()
+    .Some(Pane { key: path.clone(), name, path: path.clone() })
+}
+
+/// The answer on this Mac. A mouse, trackpad or Touch ID counts as there, since one may be
+/// connected at any time.
+priv fn is_so(name: str, domain: str) -> bool needs { blast.mac.base.Cf, PlistSys, FactSys } {
+    if !domain.is_empty() { return setting_is_on(name, domain) }
+    match name {
+        "powersource.battery" => has_battery()
+        "device.cddvd" => has_disc_drive()
+        "user.isguest" => false
+        _ => true
+    }
+}
+
+priv fn setting_is_on(name: str, domain: str) -> bool needs { blast.mac.base.Cf, PlistSys, FactSys } {
+    let (.Some(key), .Some(file)) = (blast.mac.base.string(name), blast.mac.base.string(domain)) else { return false }
+    defer blast.mac.base.Cf.release(key)
+    defer blast.mac.base.Cf.release(file)
+    let .Some(value) = FactSys.setting(key, file) else { return false }
+    defer blast.mac.base.Cf.release(value)
+    as_yes(.Some(value))
+}
+
+priv fn has_battery() -> bool needs { blast.mac.base.Cf, PlistSys, FactSys } {
+    let .Some(power) = FactSys.power() else { return false }
+    defer blast.mac.base.Cf.release(power)
+    let .Some(list) = FactSys.sources(power) else { return false }
+    defer blast.mac.base.Cf.release(list)
+    for source in as_list(.Some(list)) {
+        if as_dict(FactSys.about(power, source)) is .Some(d) { if dict_text(d, "Type") == .Some("InternalBattery") { return true } }
+    }
+    false
+}
+
+priv fn has_disc_drive() -> bool needs { FactSys } {
+    let .Some(matching) = FactSys.matching(c"IOCDBlockStorageDevice") else { return false }
+    let device = FactSys.device(0, matching)
+    if device == 0 { return false }
+    let _ = FactSys.let_go(device)
+    true
+}

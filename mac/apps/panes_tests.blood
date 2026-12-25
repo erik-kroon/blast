@@ -1,0 +1,63 @@
+/// Settings pages made up in a temporary folder.
+namespace blast.mac.apps
+
+priv fn write_page(root: str, file: str, id: str, more: str, about: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = "<key>SettingsExtensionAttributes</key><dict><key>allowsXAppleSystemPreferencesURLScheme</key><true/>$about</dict>"
+    write_app("$root/$file.appex", "${entry("CFBundleIdentifier", id)}$more<key>EXAppExtensionAttributes</key><dict>${entry("EXExtensionPointIdentifier", POINT)}$settings</dict>")?
+}
+
+/// A page's rule: when `predicate` holds, `more`.
+priv fn rule(predicate: str, more: str) -> str { "<dict>${entry("predicate", predicate)}$more</dict>" }
+
+test "a page has its name in the person's language, and its places have addresses of their own" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-panes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_page(root, "Sound", "a.Sound", entry("CFBundleDisplayName", "Sound"), entry("searchTermsFileName", "Sound"))?
+        write_file("$root/Sound.appex/Contents/Resources/InfoPlist.loctable", plist_of("<key>sv</key><dict>${entry("CFBundleDisplayName", "Ljud")}</dict>"))?
+        let place = "<key>volume</key><dict><key>localizableStrings</key><array><dict>${entry("title", "Volym")}${entry("index", "högre, lägre")}</dict><dict>${entry("title", "Balans")}</dict></array></dict>"
+        write_file("$root/Sound.appex/Contents/Resources/sv.lproj/Sound.searchTerms", plist_of(place))?
+        // Not a page, and one that has no address.
+        write_app("$root/Other.appex", described("a.other", "Other", "1"))?
+        write_app("$root/Closed.appex", "${entry("CFBundleIdentifier", "a.closed")}<key>EXAppExtensionAttributes</key><dict>${entry("EXExtensionPointIdentifier", POINT)}<key>SettingsExtensionAttributes</key><dict/></dict>")?
+        let sv = panes_in(root, [], ["sv"], { _, _ => true })
+        let file: str = "$root/Sound.appex"
+        assert sv == [
+            Pane { key: "a.Sound", name: "Ljud", path: file.clone() }
+            Pane { key: "a.Sound?volume", name: "Volym", within: "Ljud", words: "högre, lägre, Balans", path: file.clone() }
+        ]
+        assert sv[1].address() == "x-apple.systempreferences:a.Sound?volume"
+        assert [p.name.clone() for p in panes_in(root, [], ["en"], { _, _ => true })] == ["Sound"]
+    }
+}
+
+test "a page this Mac doesn't have is left out" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-panes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        let hidden = "<key>hidden</key><true/>"
+        write_page(root, "Discs", "a.Discs", entry("CFBundleDisplayName", "Discs"), "<key>representations</key><array>${rule("device.cddvd != YES", hidden)}</array>")?
+        let from_file = "<key>values_from_preferences</key><array><dict>${entry("key", "shows")}${entry("domain", "a.games")}</dict></array>"
+        write_page(root, "Games", "a.Games", entry("CFBundleDisplayName", "Games"), "<key>representations</key><array>${rule("shows != YES", "$hidden$from_file")}</array>")?
+        let power = "<key>representations</key><array>${rule("powersource.battery != YES", entry("sidebar-name", "ENERGY"))}${rule("powersource.battery == YES", entry("sidebar-name", "BATTERY"))}</array>"
+        write_page(root, "Power", "a.Power", entry("CFBundleDisplayName", "PowerPreferences"), power)?
+        write_file("$root/Power.appex/Contents/Resources/Localizable.loctable", plist_of("<key>en</key><dict>${entry("BATTERY", "Battery")}${entry("ENERGY", "Energy")}</dict>"))?
+        write_file("$root/Power.appex/Contents/Resources/en.lproj/x", [])?
+        assert [p.name.clone() for p in panes_in(root, [], ["en"], { name, domain => name != "powersource.battery" && (name != "shows" || domain == "a.games") })] == ["Discs", "Games", "Energy"]
+        assert [p.name.clone() for p in panes_in(root, [], ["en"], { name, _ => name == "powersource.battery" })] == ["Battery"]
+    }
+}
+
+test "a page that an app added opens by its file" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys } {
+        let t = std.r#test.TempDir.with_prefix("blast-panes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        write_app("$root/Tablet.prefPane", "${described("a.tablet", "TabletPane", "1")}${entry("NSPrefPaneIconLabel", "Drawing\nTablet")}")?
+        let found = panes_in("$root/none", [root.clone()], ["en"], { _, _ => true })
+        assert found == [Pane { key: "$root/Tablet.prefPane", name: "Drawing Tablet", path: "$root/Tablet.prefPane" }]
+        assert found[0].address() == found[0].path
+    }
+}

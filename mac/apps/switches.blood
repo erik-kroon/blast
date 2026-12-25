@@ -1,0 +1,137 @@
+/// Sound, Wi-Fi, Bluetooth, and disks that can be ejected.
+namespace blast.mac.apps
+
+/// Which value of an audio device: what, for input or output, and of which channel.
+@derive(Copy) @repr(C)
+priv struct Address { what: u32, scope: u32, element: u32 = 0 }
+
+@target(os: "macos")
+pub shareable extern service SoundSys {
+    fn has(device: u32, at: Address) -> u8 = "AudioObjectHasProperty"
+    fn get_u32(device: u32, at: Address, extra: u32, with: Option<blast.mac.base.Ref>, mut size: u32, mut out: u32) -> i32 = "AudioObjectGetPropertyData"
+    fn get_f32(device: u32, at: Address, extra: u32, with: Option<blast.mac.base.Ref>, mut size: u32, mut out: f32) -> i32 = "AudioObjectGetPropertyData"
+    fn set_u32(device: u32, at: Address, extra: u32, with: Option<blast.mac.base.Ref>, size: u32, @ptr value: [u32]) -> i32 = "AudioObjectSetPropertyData"
+    fn set_f32(device: u32, at: Address, extra: u32, with: Option<blast.mac.base.Ref>, size: u32, @ptr value: [f32]) -> i32 = "AudioObjectSetPropertyData"
+}
+
+/// `dOut` on the system's own object, then `vmvc` and `mute` on the output, `outp`.
+priv const DEVICE: Address = Address { what: 0x644F_7574, scope: 0x676C_6F62 }
+priv const LEVEL: Address = Address { what: 0x766D_7663, scope: 0x6F75_7470 }
+priv const MUTED: Address = Address { what: 0x6D75_7465, scope: 0x6F75_7470 }
+
+/// The device that sound comes out of, or 0.
+priv fn output() -> u32 needs { SoundSys } {
+    let (size, device): (u32, u32) = (4, 0)
+    if SoundSys.get_u32(1, DEVICE, 0, .None, mut size, mut device) == 0 { device } else { 0 }
+}
+
+priv fn read_sound() -> Sound needs { SoundSys } {
+    let device = output()
+    if device == 0 { return Sound {} }
+    let out = Sound {}
+    let (size, level, muted): (u32, f32, u32) = (4, 0.0, 0)
+    if SoundSys.has(device, LEVEL) != 0 && SoundSys.get_f32(device, LEVEL, 0, .None, mut size, mut level) == 0 { out.level = .Some(level.to_f64()) }
+    size = 4
+    if SoundSys.has(device, MUTED) != 0 && SoundSys.get_u32(device, MUTED, 0, .None, mut size, mut muted) == 0 { out.muted = .Some(muted != 0) }
+    out
+}
+
+priv fn set_volume(level: f64) needs { SoundSys } fails { Refused } {
+    let device = output()
+    if device == 0 || SoundSys.set_f32(device, LEVEL, 0, .None, 4, [level.to_f32()]) != 0 { fail Refused { why: "macOS didn't change the volume" } }
+}
+
+priv fn set_mute(yes: bool) needs { SoundSys } fails { Refused } {
+    let device = output()
+    let value: u32 = if yes { 1 } else { 0 }
+    if device == 0 || SoundSys.set_u32(device, MUTED, 0, .None, 4, [value]) != 0 { fail Refused { why: "macOS didn't change the sound" } }
+}
+
+@target(os: "macos")
+pub shareable extern service RadioSys {
+    @objc("sharedWiFiClient") fn client(class: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("interface") fn interface(client: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("powerOn") fn is_on(interface: blast.mac.base.Ref) -> u8
+    @objc("setPower:error:") fn set_power(interface: blast.mac.base.Ref, on: u8, mut error: Option<blast.mac.base.Ref>) -> u8
+    @objc("localizedDescription") fn why(error: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+}
+
+/// This Mac's Wi-Fi, through CoreWLAN, which is loaded only when it is first asked for.
+priv fn wifi_interface() -> Option<blast.mac.base.Ref> needs { RadioSys, LookupSys } {
+    if LookupSys.load(c"/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN", LAZY) is .None { return .None }
+    let .Some(class) = LookupSys.class(c"CWWiFiClient") else { return .None }
+    let .Some(client) = RadioSys.client(class) else { return .None }
+    RadioSys.interface(client)
+}
+
+priv fn read_wifi() -> Option<bool> needs { blast.mac.base.Cf, RadioSys, LookupSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    match wifi_interface() { .Some(i) => .Some(RadioSys.is_on(i) != 0), .None => .None }
+}
+
+priv fn set_wifi(on: bool) needs { blast.mac.base.Cf, PlistSys, RadioSys, LookupSys } fails { Refused } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(interface) = wifi_interface() else { fail Refused { why: "This Mac has no Wi-Fi" } }
+    let error: Option<blast.mac.base.Ref> = .None
+    if RadioSys.set_power(interface, if on { 1 } else { 0 }, mut error) == 0 { fail Refused { why: said(error) ?? "macOS didn't switch Wi-Fi" } }
+}
+
+priv fn said(error: Option<blast.mac.base.Ref>) -> Option<str> needs { blast.mac.base.Cf, PlistSys, RadioSys } { match error { .Some(e) => as_text(RadioSys.why(e)), .None => .None } }
+
+priv fn bluetooth(name: std.ffi.CStr) -> Option<u64> needs { LookupSys } { look_up(c"/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", name) }
+
+priv fn read_bluetooth() -> Option<bool> needs { LookupSys } {
+    match bluetooth(c"IOBluetoothPreferenceGetControllerPowerState") { .Some(work) => .Some(call_found(work, 0) != 0), .None => .None }
+}
+
+/// The switch returns before the radio has followed, so this looks for up to 5 seconds.
+priv fn set_bluetooth(on: bool) needs { LookupSys, std.sys.Clock } fails { Refused } {
+    let .Some(work) = bluetooth(c"IOBluetoothPreferenceSetControllerPowerState") else { fail Refused { why: "This version of macOS has no way for blast to switch Bluetooth" } }
+    let _ = call_found(work, if on { 1 } else { 0 })
+    for _ in 0..50u64 {
+        if read_bluetooth() == .Some(on) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail Refused { why: "Bluetooth didn't switch" }
+}
+
+@target(os: "macos")
+pub shareable extern service DiskSys {
+    @objc_class("NSFileManager") fn files_class() -> blast.mac.base.Ref
+    @objc("defaultManager") fn files(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("mountedVolumeURLsIncludingResourceValuesForKeys:options:") fn mounted(files: blast.mac.base.Ref, keys: Option<blast.mac.base.Ref>, options: u64) -> Option<blast.mac.base.Ref>
+    @objc("resourceValuesForKeys:error:") fn facts(url: blast.mac.base.Ref, keys: blast.mac.base.Ref, error: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref>
+    @objc("unmountAndEjectDeviceAtURL:error:") fn eject(workspace: blast.mac.base.Ref, url: blast.mac.base.Ref, mut error: Option<blast.mac.base.Ref>) -> u8
+}
+
+/// What macOS says about a disk.
+@derive(Copy)
+priv struct Disk { root: bool, ejectable: bool, removable: bool, internal: bool, local: bool }
+
+/// Whether Finder shows an eject button beside it: anything but the Mac's own disks.
+priv fn can_go(d: Disk) -> bool { !d.root && (d.ejectable || d.removable || !d.internal || !d.local) }
+
+priv fn list_disks() -> Vec<str> needs { blast.mac.base.Cf, PlistSys, OpenSys, DiskSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let names = ["NSURLVolumeIsRootFileSystemKey", "NSURLVolumeIsEjectableKey", "NSURLVolumeIsRemovableKey", "NSURLVolumeIsInternalKey", "NSURLVolumeIsLocalKey"]
+    let keys = text_array(names)
+    let out: Vec<str> = []
+    // `NSVolumeEnumerationSkipHiddenVolumes`
+    for url in as_list(DiskSys.mounted(DiskSys.files(DiskSys.files_class()), .None, 2)) {
+        let .Some(facts) = as_dict(DiskSys.facts(url, keys, .None)) else { continue }
+        let disk = Disk { root: as_yes(dict_value(facts, names[0])), ejectable: as_yes(dict_value(facts, names[1])), removable: as_yes(dict_value(facts, names[2])), internal: as_yes(dict_value(facts, names[3])), local: as_yes(dict_value(facts, names[4])) }
+        if can_go(disk) { if as_text(OpenSys.path(url)) is .Some(path) { out.push(path.clone()) } }
+    }
+    out
+}
+
+priv fn eject_now(path: str) needs { blast.mac.base.Cf, PlistSys, IconSys, OpenSys, RadioSys, DiskSys } fails { Refused } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(url) = url_of(path) else { return }
+    let error: Option<blast.mac.base.Ref> = .None
+    if DiskSys.eject(IconSys.workspace(IconSys.workspace_class()), url, mut error) == 0 { fail Refused { why: said(error) ?? "$path couldn't be ejected" } }
+}

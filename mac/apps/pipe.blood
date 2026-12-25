@@ -1,0 +1,35 @@
+/// Eight bytes at a time from a macOS callback to the worker that waits for them. A callback can hold
+/// a number but no Blood value, and a worker can wait on one without polling. After Blood Type's
+/// `libs/os/pipe.blood` (MIT).
+namespace blast.mac.apps
+
+@derive(Copy)
+priv struct Pipe { read: i32, write: i32 }
+
+priv fn open_pipe() -> Pipe needs { std.os.Libc } fails { Refused } {
+    let (read, write) = try { std.os.unix_pair()? } catch { std.os.Errno { .. } => fail Refused { why: "blast has too many files open" } }
+    Pipe { read: std.os.into_raw(move read), write: std.os.into_raw(move write) }
+}
+
+/// One write, so messages from two threads never mix. False when nobody reads any more.
+priv fn send(write: i32, kind: u32, value: u32) -> bool needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(kind)
+    out.push_u32_le(value)
+    try { std.os.Libc.write(write, out.view_of())? == 8 } catch { std.os.Errno { .. } => false }
+}
+
+/// The next message, or nothing once the other end is closed. Waits.
+priv fn receive(read: i32) -> Option<(u32, u32)> needs { std.os.Libc } {
+    let (bytes, have): ([u8; 8], u64) = ([0u8; 8], 0)
+    while have < 8 {
+        let got = try { std.os.Libc.read(read, mut bytes[have..8])? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got <= 0 { return .None }
+        have += got.to_u64()
+    }
+    .Some((word_at(bytes, 0), word_at(bytes, 4)))
+}
+
+priv fn word_at(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24 }
+
+priv fn close_end(raw: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(raw)) }

@@ -1,0 +1,79 @@
+/// Opening apps, files, folders and addresses, and showing things in Finder.
+namespace blast.mac.apps
+
+@target(os: "macos")
+pub shareable extern service OpenSys {
+    @objc_class("NSURL") fn url_class() -> blast.mac.base.Ref
+    @objc("fileURLWithPath:") fn file_url(class: blast.mac.base.Ref, path: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("URLWithString:") fn url(class: blast.mac.base.Ref, text: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("path") fn path(url: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    fn open(what: Launch, launched: Option<blast.mac.base.Ref>) -> i32 = "LSOpenFromURLSpec"
+    @objc("selectFile:inFileViewerRootedAtPath:") fn select(workspace: blast.mac.base.Ref, path: blast.mac.base.Ref, root: blast.mac.base.Ref) -> u8
+    @objc("URLsForApplicationsToOpenURL:") fn openers(workspace: blast.mac.base.Ref, url: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+}
+
+/// `LSLaunchURLSpec`. Its last field sits 4 bytes earlier than here in C, and both are always 0.
+@derive(Copy) @repr(C)
+priv struct Launch { app: u64, items: u64, more: u64 = 0, flags: u32 = 1, gap: u32 = 0, last: u64 = 0 }
+
+/// Opens an app, file, folder or address with what macOS would choose. An app that runs already comes
+/// forward. Call it on a worker.
+pub fn open(target: str) needs { Machine } fails { Refused } { let _ = Machine.make(.Open { target: target.clone(), with: .None })? }
+
+/// Opens `target` with the app at `app`.
+pub fn open_with(app: str, target: str) needs { Machine } fails { Refused } { let _ = Machine.make(.Open { target: target.clone(), with: .Some(app.clone()) })? }
+
+/// Shows the file, folder or app at `path` selected in Finder.
+pub fn reveal(path: str) needs { Machine } fails { Refused } { let _ = Machine.make(.Reveal(path.clone()))? }
+
+/// The apps that say they can open `target`, as paths, the usual one first.
+pub fn openers(target: str) -> Vec<str> needs { blast.mac.base.Cf, PlistSys, IconSys, OpenSys } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(url) = url_of(target) else { return [] }
+    let out: Vec<str> = []
+    for app in as_list(OpenSys.openers(IconSys.workspace(IconSys.workspace_class()), url)) { if as_text(OpenSys.path(app)) is .Some(path) { out.push(path.clone()) } }
+    out
+}
+
+/// A path that starts with `/`, or an address with its scheme.
+priv fn url_of(target: str) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, OpenSys } {
+    let .Some(text) = blast.mac.base.string(target) else { return .None }
+    defer blast.mac.base.Cf.release(text)
+    if target.starts_with("/") { return .Some(OpenSys.file_url(OpenSys.url_class(), text)) }
+    if target.contains(":") { OpenSys.url(OpenSys.url_class(), text) } else { .None }
+}
+
+priv fn open_now(target: str, with: Option<str>) needs { blast.mac.base.Cf, PlistSys, OpenSys } fails { Refused } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(url) = url_of(target) else { fail Refused { why: "$target is not an address" } }
+    let items = PlistSys.array(PlistSys.array_class())
+    PlistSys.add(items, url)
+    let what = Launch { app: 0, items: items.raw }
+    if with is .Some(path) {
+        let .Some(app) = url_of(path) else { fail Refused { why: "$path is not an app" } }
+        what.app = app.raw
+    } else if target.starts_with("/") && target.ends_with(".app") { what = Launch { app: url.raw, items: 0 } }
+    let status = OpenSys.open(what, .None)
+    if status != 0 { fail Refused { why: open_error(status, target) } }
+}
+
+priv fn open_error(status: i32, target: str) -> str {
+    match status {
+        -43 | -10811 => "There is nothing to open at $target"
+        -10814 => "No app on this Mac opens $target"
+        -10661 | -10669 | -10825 | -10827 => "$target doesn't run on this Mac"
+        -128 => "Opening $target was cancelled"
+        _ => "macOS couldn't open $target (error $status)"
+    }
+}
+
+priv fn reveal_now(path: str) needs { blast.mac.base.Cf, IconSys, OpenSys } fails { Refused } {
+    let (.Some(file), .Some(root)) = (blast.mac.base.string(path), blast.mac.base.string("")) else { fail Refused { why: "$path is not a path" } }
+    defer blast.mac.base.Cf.release(file)
+    defer blast.mac.base.Cf.release(root)
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if OpenSys.select(IconSys.workspace(IconSys.workspace_class()), file, root) == 0 { fail Refused { why: "Finder couldn't show $path" } }
+}
