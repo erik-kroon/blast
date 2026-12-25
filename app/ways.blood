@@ -1,0 +1,143 @@
+/// The person's own way with actions: which of them Return does, and the keys of the rest. Both are settings of the
+/// file like any other. Wherever hotkeys are looked up, recorded and changed, `act:copy` stands for an action.
+namespace blast
+
+/// What the key of an action begins with, where a row has `cmd:` or `app:`.
+pub const ACT: str = "act:"
+
+/// Every action whose keys can change: its word in the file, and what Settings calls it.
+pub const ACTIONS: [(str, blast.core.Verb, str); 26] = [
+    ("open", .Open, "Open"), ("reveal", .Reveal, "Show in Finder"), ("run", .Run, "Run"), ("paste", .Paste, "Paste"), ("copy", .Copy, "Copy")
+    ("pin", .Pin, "Pin"), ("edit", .Edit, "Edit"), ("new", .New, "New note or snippet"), ("quick_look", .QuickLook, "Quick Look")
+    ("copy_path", .CopyPath, "Copy path"), ("paste_path", .PastePath, "Paste path"), ("open_with", .OpenWith, "Open with…"), ("trash", .Trash, "Move to Trash")
+    ("move_window", .Place, "Move an app’s window"), ("search_menus", .SearchMenus, "Search an app’s menus"), ("quit", .Quit, "Quit"), ("force_quit", .ForceQuit, "Force quit")
+    ("uninstall", .Uninstall, "Uninstall"), ("trash_ticked", .TrashTicked, "Move what is ticked to the Trash"), ("tick_all", .TickAll, "Tick all"), ("copy_pid", .CopyId, "Copy PID")
+    ("sort", .Sort, "Sort processes"), ("format", .Format, "Change format"), ("save_snippet", .SaveSnippet, "Save as snippet"), ("delete", .Delete, "Delete a clip"), ("close", .Close, "Close a tab")
+]
+
+/// What Return can do with one kind, the usual first. Nothing here takes anything away.
+pub struct Returns {
+    /// In the file, `return.clip`.
+    pub word: str
+    pub kind: blast.core.Kind
+    /// What the row in Settings is called.
+    pub title: str
+    pub does: Vec<(blast.core.Verb, str)>
+}
+
+pub fn returns() -> Vec<Returns> {
+    [
+        Returns { word: "clip", kind: .Clip, title: "Something you copied", does: [(.Paste, "Pastes it"), (.Copy, "Only copies it")] }
+        Returns { word: "file", kind: .File, title: "A file", does: [(.Open, "Opens it"), (.Reveal, "Shows it in Finder"), (.PastePath, "Pastes its path"), (.CopyPath, "Copies its path"), (.QuickLook, "Shows a Quick Look")] }
+        Returns { word: "app", kind: .App, title: "An app", does: [(.Open, "Opens it"), (.Reveal, "Shows it in Finder"), (.Place, "Moves its window"), (.SearchMenus, "Searches its menus")] }
+        Returns { word: "snippet", kind: .Snippet, title: "A snippet", does: [(.Paste, "Pastes it"), (.Copy, "Only copies it")] }
+        Returns { word: "emoji", kind: .Emoji, title: "An emoji", does: [(.Paste, "Pastes it"), (.Copy, "Only copies it")] }
+        Returns { word: "answer", kind: .Answer, title: "The answer to a sum", does: [(.Copy, "Copies it"), (.Paste, "Pastes it")] }
+        Returns { word: "note", kind: .Note, title: "A note", does: [(.Open, "Opens it in its app"), (.Edit, "Edits it here"), (.Copy, "Copies it")] }
+        Returns { word: "tab", kind: .Tab, title: "An open tab", does: [(.Open, "Goes to it"), (.Copy, "Copies its address")] }
+        Returns { word: "process", kind: .Process, title: "A process", does: [(.Quit, "Quits it"), (.Reveal, "Shows it in Finder"), (.CopyId, "Copies its PID")] }
+    ]
+}
+
+pub fn returns_for(word: str) -> Option<Returns> { returns().find { r => r.word == word } }
+
+pub fn verb_word(verb: blast.core.Verb) -> str { match ACTIONS.find_index({ a => a.1 == verb }) { .Some(i) => ACTIONS[i].0.clone(), .None => "" } }
+
+pub fn verb_called(word: str) -> Option<blast.core.Verb> { match ACTIONS.find_index({ a => a.0 == word }) { .Some(i) => .Some(ACTIONS[i].1), .None => .None } }
+
+/// The action that `act:WORD` stands for.
+priv fn act_of(key: str) -> Option<blast.core.Verb> {
+    if !key.starts_with(ACT) { return .None }
+    let word: str = key[ACT.len()..].clone()
+    verb_called(word)
+}
+
+// ---- keys
+
+/// `⇧⌘C`, as hotkeys are spelled, in the window's own spelling: `⌘⇧C`.
+priv fn as_chord(keys: str) -> str {
+    let (held, key) = parts_of(keys)
+    let out = ""
+    for sign in ["⌃", "⌥", "⌘", "⇧"] { if held.contains(sign) { out.push(sign) } }
+    out.push(key)
+    out
+}
+
+/// The keys that blast comes with for `verb`, spelled as hotkeys are.
+pub fn usual_key(verb: blast.core.Verb) -> str { match keys_of(wording(verb).1) { .Ok(keys) => keys, .Err(_) => "" } }
+
+/// The keys that the settings give `verb`, spelled as hotkeys are. Nothing for none.
+pub fn Settings.act_keys(s: Settings, verb: blast.core.Verb) -> str {
+    match s.acts.find_index({ a => a.0 == verb }) { .Some(i) => s.acts[i].1.clone(), .None => usual_key(verb) }
+}
+
+/// The keys of `verb` in the actions menu, as `Input.Chord` spells them. A hotkey with the same keys gets them first,
+/// and then this action has none.
+pub fn Settings.key_for(s: Settings, verb: blast.core.Verb) -> str {
+    let (usual, own): (str, Option<u64>) = (wording(verb).1, s.acts.find_index({ a => a.0 == verb }))
+    let chord: str = match own { .Some(i) => as_chord(s.acts[i].1), .None => usual }
+    if !chord.contains("⌘") { return chord }
+    for h in s.hotkeys { if h.keys.contains("⌘") && as_chord(h.keys) == chord { return "" } }
+    chord
+}
+
+/// Which action of a `kind` the keys `chord` do. One that the person moved to Return keeps its own keys as well.
+pub fn Settings.action_for(s: Settings, kind: blast.core.Kind, chord: str) -> Option<u64> {
+    if actions(kind, s).find_index({ a => a.keys == chord }) is .Some(at) { return .Some(at) }
+    let first = s.ways.verbs(kind)[0]
+    if first != blast.core.verbs(kind)[0] && s.key_for(first) == chord { .Some(0) } else { .None }
+}
+
+/// What can be done with a row of `kind`, with what `own.blood` adds to it.
+priv fn used_on(kind: blast.core.Kind) -> Vec<blast.core.Verb> {
+    let out = blast.core.verbs(kind)
+    match kind {
+        .Link | .Script => { out.push(.Copy); out.push(.Edit) }
+        .Plugin => { out.push(.Copy); out.push(.Edit); out.push(.Trash) }
+        _ => {}
+    }
+    out
+}
+
+/// Whether some row has both actions, so that they cannot share their keys.
+pub fn share_a_row(a: blast.core.Verb, b: blast.core.Verb) -> bool { blast.core.KINDS.any({ k => used_on(k).contains(a) && used_on(k).contains(b) }) }
+
+/// What blast's window needs for itself: the menu, the first nine rows, the text box, forgetting and stopping.
+priv const KEPT: [str; 17] = ["⌘K", "⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9", "⌘A", "⌘V", "⌘X", "⌘Z", "⇧⌘Z", "⇧⌘⌫", "⌘."]
+
+/// Why `keys` cannot be those of `verb`.
+pub fn unfit_act(verb: blast.core.Verb, keys: str) -> Option<str> {
+    if keys == usual_key(verb) { return .None }
+    let (held, key) = parts_of(keys)
+    if !held.contains("⌘") { return .Some("Hold ⌘ too. Without it, blast takes the key for something you type.") }
+    if is_function_key(key) { return .Some("Use a letter, a digit or a sign with ⌘.") }
+    // With ⇧ held, macOS says what the key would type, and that is another sign on every keyboard.
+    if held.contains("⇧") && std.text.lower(key) == std.text.upper(key) && !NAMED.any({ n => n.1 == key }) { return .Some("With ⇧, use a letter.") }
+    if KEPT.any({ k => k == keys }) { return .Some("blast’s window needs $keys for something else.") }
+    .None
+}
+
+// ---- in Settings
+
+/// What the row or the action with `key` is called.
+pub fn Blast.title_for(b: Blast, key: str) -> str {
+    match ACTIONS.find_index({ a => key == "$ACT${a.0}" }) { .Some(i) => "“${ACTIONS[i].2}” in blast", .None => b.line_for(key).row.title }
+}
+
+/// The keys of all that has `keys` and would have to give them up for the row or the action with `key`.
+pub fn Settings.holders(s: Settings, keys: str, key: str) -> Vec<str> {
+    let out: Vec<str> = [h.key.clone() for h in s.hotkeys if h.keys == keys && h.key != key]
+    let mine = act_of(key)
+    for a in ACTIONS {
+        if s.act_keys(a.1) != keys || mine == .Some(a.1) { continue }
+        if mine is .Some(verb) && !share_a_row(verb, a.1) { continue }
+        out.push("$ACT${a.0}")
+    }
+    out
+}
+
+/// A row for what Return does with one kind.
+pub fn Blast.return_row(b: Blast, word: str, title: str) -> blast.mac.settings.Row {
+    let few = match returns_for(word) { .Some(r) => r.does.len() < 3, .None => false }
+    b.choice("return", word, title, "", few)
+}

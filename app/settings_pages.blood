@@ -93,6 +93,7 @@ priv fn Blast.flag(b: Blast, table: str, name: str, title: str, detail: str) -> 
 
 /// What the choices for a setting are called, in the order in which they are offered.
 pub fn Blast.choices(b: Blast, table: str, name: str) -> Vec<(blast.toml.Value, str)> {
+    if table == "return" && returns_for(name) is .Some(r) { return [(blast.toml.Value.Text(verb_word(d.0)), d.1.clone()) for d in r.does] }
     let out: Vec<(blast.toml.Value, str)> = match "$table.$name" {
         "look.appearance" => [(.Text("mac"), "Match Mac"), (.Text("dark"), "Dark"), (.Text("light"), "Light")]
         "look.rows" => [(.Text("roomy"), "Roomy"), (.Text("compact"), "Compact")]
@@ -172,6 +173,13 @@ priv fn Blast.form_or(b: Blast, kind: FormKind, move row: blast.mac.settings.Row
 
 // ---- pages
 
+/// `groups`, and at their end what few people change, once they ask for it.
+priv fn Blast.with_more(b: Blast, move groups: Vec<blast.mac.settings.Group>, move more: Vec<blast.mac.settings.Group>) -> Vec<blast.mac.settings.Group> {
+    if b.room.more { groups.append_move(move more) }
+    groups.push(group("", [adds(if b.room.more { "" } else { "More" }, press("more", if b.room.more { "Show Less" } else { "Show…" }))]))
+    groups
+}
+
 priv fn Blast.general_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let login = b.room.facts.login
     let detail: str = if login is .NeedsPerson | .NeedsApp { "${login.says()}." } else { "" }
@@ -204,10 +212,10 @@ priv fn Blast.hotkeys_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     }
     first.append_move(move rest)
     if first.is_empty() { first.push(blast.mac.settings.Row { title: "Nothing is called “${b.room.filter}”", quiet: true }) }
-    [
+    b.with_more([
         blast.mac.settings.Group { bare: true, rows: [row_of("", "", [.Field { id: "filter", text: b.room.filter.clone(), hint: "Filter", says: "Filter", wide: true, tall: false }])] }
         tight("", move first)
-    ]
+    ], [tight("While blast is open", [b.keys_row("$ACT${a.0}", a.2, "", true) for a in ACTIONS])])
 }
 
 /// Everything that can have a hotkey or an alias, by key and title: the commands, and with `all` the apps and
@@ -227,7 +235,7 @@ priv fn Blast.search_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let aliases: Vec<blast.mac.settings.Row> = []
     for a in b.settings.aliases { aliases.push(row_of(b.line_for(a.key).row.title, "", [quiet("alias-drop:${a.key}", "Remove", "Remove the alias ${a.typed}"), .Chip(a.typed.clone())])) }
     aliases.append_move(b.form_or(.Alias, adds("Add an alias", press("form:Alias", "Add…"))))
-    [
+    b.with_more([
         group("", [
             b.flag("search", "apps", "Apps", "")
             b.flag("search", "settings", "System Settings pages", "")
@@ -240,7 +248,9 @@ priv fn Blast.search_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
             row_of("Forget everything learned", "", [press("forget", "Forget…")])
         ])
         tight("Aliases", move aliases)
-    ]
+    ], [
+        group("Return", [b.return_row(r.word, r.title) for r in returns() if !(r.word is "clip" | "file" | "snippet")])
+    ])
 }
 
 /// A folder as a person calls it.
@@ -260,7 +270,7 @@ priv fn Blast.files_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         }
         .None => ("Not built yet", "blast builds it when you first search for files.")
     }
-    [tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])])]
+    [group("", [b.return_row("file", "Return")]), tight("Folders to search", move folders), group("Skip", move skip), group("Index", [row_of(name, detail, [press("index", "Rebuild")])])]
 }
 
 priv fn written_ago(now: u64, at: u64) -> str {
@@ -277,6 +287,7 @@ priv fn Blast.clipboard_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
         group("", [
             b.flag("clipboard", "keep", "Keep clipboard history", "Passwords that apps mark as private are never kept.")
             b.keys_row("cmd:open.clipboard", "Open it with", "", false)
+            b.return_row("clip", "Return")
         ])
         group("Keep", [
             b.choice("clipboard", "days", "Items for", "Pinned items stay.", false)
@@ -335,7 +346,7 @@ priv fn Blast.snippets_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let on = b.permits.allowed.expand
     let r = row_of("Expand keywords as you type", EXPAND_SAYS, [.Switch { id: "expand", on, says: "Expand keywords as you type" }])
     if on && !b.room.facts.accessibility { r.say = .Some(blast.mac.settings.Say { text: "It waits for the Accessibility permission.", button: .Some(blast.mac.settings.Button { id: "open:Accessibility", title: "Allow…" }) }) }
-    [group("", [move r]), tight("Your snippets", move own)]
+    [group("", [b.return_row("snippet", "Return"), move r]), tight("Your snippets", move own)]
 }
 
 priv fn Blast.extensions_settings(b: Blast) -> Vec<blast.mac.settings.Group> {

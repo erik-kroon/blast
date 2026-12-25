@@ -29,12 +29,21 @@ pub enum Holds {
     Texts
     /// The name of a theme.
     Theme
+    /// The keys of an action inside blast, or none.
+    Keys(blast.core.Verb)
 }
 
 priv fn row(table: str, name: str, move kind: Holds, says: str) -> Setting { Setting { table: table.clone(), name: name.clone(), kind: move kind, says: says.clone() } }
 
 /// Every setting but those of single items.
 pub fn settings_table() -> Vec<Setting> {
+    let out = plain_settings()
+    for r in returns() { out.push(row("return", r.word, .One([verb_word(d.0) for d in r.does]), "What Return does with ${r.title.lower()}. Every other action keeps its keys.")) }
+    for a in ACTIONS { out.push(row("keys", a.0, .Keys(a.1), "${a.2}, in blast's list of actions.")) }
+    out
+}
+
+priv fn plain_settings() -> Vec<Setting> {
     [
         row("general", "menu_bar", .Flag, "Show blast in the menu bar.")
         row("general", "opens_on", .One(["pointer", "main", "front"]), "The display that blast opens on: the one with the pointer, the main one, or the one with the front window.")
@@ -78,6 +87,8 @@ pub const ITEM_FIELDS: [(str, str); 5] = [
 ]
 
 pub fn Settings.get(s: Settings, table: str, name: str) -> blast.toml.Value {
+    if table == "return" && returns_for(name) is .Some(r) { return .Text(verb_word(s.ways.verbs(r.kind)[0])) }
+    if table == "keys" && verb_called(name) is .Some(verb) { let keys = s.act_keys(verb); return .Text(if keys.is_empty() { "none" } else { keys_in_words(keys) }) }
     match "$table.$name" {
         "general.menu_bar" => .Flag(s.menu_bar)
         "general.opens_on" => .Text(match s.opens_on { .Pointer => "pointer", .Main => "main", .Front => "front" })
@@ -129,6 +140,11 @@ priv fn Settings.put(mut s: Settings, table: str, name: str, v: blast.toml.Value
     let yes = v is .Flag(true)
     let word: str = if v is .Text(t) { t.clone() } else { "" }
     let n: i64 = if v is .Whole(w) { w } else { 0 }
+    if table == "return" && returns_for(name) is .Some(r) && verb_called(word) is .Some(verb) {
+        s.ways.firsts.retain { f => f.0 != r.kind }
+        if verb != blast.core.verbs(r.kind)[0] { s.ways.firsts.push((r.kind, verb)) }
+        return
+    }
     match "$table.$name" {
         "general.menu_bar" => s.menu_bar = yes
         "general.opens_on" => s.opens_on = match word { "main" => .Main, "front" => .Front, _ => .Pointer }
@@ -197,6 +213,14 @@ priv fn Holds.refuses(k: Holds, v: blast.toml.Value, themes: [str]) -> Option<(s
             let .List(all) = v else { return .Some(("wrong-type", "must be a list", "Write it as [\"one\", \"two\"]")) }
             if all.any({ one => !(one is .Text(t) && !t.trim_view().is_empty()) }) { .Some(("wrong-type", "must hold only text", "Put each entry in quotes")) } else { .None }
         }
+        .Keys(verb) => {
+            let .Text(t) = v else { return .Some(("wrong-type", "must be a hotkey", "Write it in quotes, such as \"command+shift+c\", or \"none\"")) }
+            if t.trim_view() == "none" { return .None }
+            match keys_of(t) {
+                .Ok(keys) => match unfit_act(verb, keys) { .Some(why) => .Some(("bad-hotkey", "cannot be ${keys_in_words(keys)}", why)), .None => .None }
+                .Err(why) => .Some(("bad-hotkey", "is not understood: $why", "Write it as in \"command+shift+c\""))
+            }
+        }
         .Theme => {
             let .Text(t) = v else { return .Some(("wrong-type", "must be the name of a theme", "Write it in quotes")) }
             if themes.any({ n => n == t }) { return .None }
@@ -213,7 +237,7 @@ pub fn read_settings(file: str, text: str, themes: [str]) -> ReadSettings fails 
     let doc = try { blast.toml.read(text)? } catch { blast.toml.Bad { line, why } => fail mistake("not-toml", file, line, why, "Correct this line. Until then the last good settings stay") }
     let out = ReadSettings { settings: Settings.new(), faults: [] }
     let table = settings_table()
-    let wanted: Vec<Wanted> = []
+    let (wanted, acts): (Vec<Wanted>, Vec<Wanted>) = ([], [])
     for e in doc.entries {
         let name = std.text.join(e.path, ".")
         // What a table holds is looked at one by one.
@@ -232,9 +256,11 @@ pub fn read_settings(file: str, text: str, themes: [str]) -> ReadSettings fails 
             out.faults.push(mistake(why.0, file, e.line, "`$name` ${why.1}", why.2))
             continue
         }
+        if table[i].kind is .Keys(_) && e.value is .Text(t) { acts.push(Wanted { key: "$ACT${table[i].name}", keys: if t.trim_view() == "none" { "" } else { match keys_of(t) { .Ok(keys) => keys, .Err(_) => "" } }, line: e.line }); continue }
         out.settings.put(e.path[0], e.path[1], e.value)
     }
     out.bind(file, wanted)
+    out.bind_acts(file, acts)
     out.faults.sort_by { a, b => a.line.cmp(b.line) }
     out
 }
@@ -338,6 +364,25 @@ priv fn ReadSettings.bind(mut r: ReadSettings, file: str, wanted: Vec<Wanted>) {
     r.settings.hotkeys.append_move(move given)
 }
 
+/// Settles which action has which keys. What the file says goes before what blast came with, and of two lines the first
+/// one wins.
+priv fn ReadSettings.bind_acts(mut r: ReadSettings, file: str, wanted: [Wanted]) {
+    let given: Vec<(blast.core.Verb, str)> = []
+    for w in wanted {
+        let .Some(verb) = act_of(w.key) else { continue }
+        if !w.keys.is_empty() && given.find_index({ g => g.1 == w.keys && share_a_row(g.0, verb) }) is .Some(i) {
+            r.faults.push(mistake("hotkey-taken", file, w.line, "${keys_in_words(w.keys)} is what keys.${verb_word(given[i].0)} has already", "Use other keys here"))
+            continue
+        }
+        given.push((verb, w.keys.clone()))
+    }
+    for a in ACTIONS {
+        let (verb, keys) = (a.1, usual_key(a.1))
+        if !given.any({ g => g.0 == verb }) && given.any({ g => g.1 == keys && share_a_row(g.0, verb) }) { given.push((verb, "")) }
+    }
+    r.settings.acts = [g.clone() for g in given if g.1 != usual_key(g.0)]
+}
+
 // ---- changing the file
 
 /// One change to the file: a new value, or none to go back to what blast came with.
@@ -354,10 +399,12 @@ pub fn edit_item(key: str, field: str, value: Option<str>) -> Edit {
     Edit { path: ["items", item_name(key), field.clone()], value: match value { .Some(t) => .Some(.Text(t.clone())), .None => .None } }
 }
 
-/// Gives the row with `key` the hotkey `keys`, or none when that is empty.
+/// Gives the row or the action with `key` the keys `keys`, or none when that is empty.
 pub fn edit_hotkey(key: str, keys: str) -> Edit {
     let usual = Settings.new().keys_of(key)
-    edit_item(key, "hotkey", if keys == usual { .None } else if keys.is_empty() { .Some("none") } else { .Some(keys_in_words(keys)) })
+    let words: Option<str> = if keys == usual { .None } else if keys.is_empty() { .Some("none") } else { .Some(keys_in_words(keys)) }
+    if !key.starts_with(ACT) { return edit_item(key, "hotkey", words) }
+    Edit { path: ["keys", key[ACT.len()..].clone()], value: match words { .Some(t) => .Some(.Text(t)), .None => .None } }
 }
 
 /// The first lines of a new file.

@@ -1,0 +1,104 @@
+/// What Return does, and the keys of actions: from a line in the settings file to the key that is pressed.
+namespace blast
+
+priv fn with_settings(text: str) -> Blast {
+    let b = loaded()
+    b.wear(settings_from(text))
+    b.jobs = []
+    b
+}
+
+/// The verb that `input` leads to for a row of `kind`.
+priv fn verb_with(s: Settings, kind: blast.core.Kind, input: blast.mac.panel.Input) -> Option<blast.core.Verb> {
+    let state = with_row(kind, "x")
+    state.ways = s.ways.clone()
+    for event in move events_for(input, state, s) { for e in blast.core.update(mut state, move event) { if e is .Do { verb, .. } { return .Some(verb) } } }
+    if state.phase is .Asking { verb, .. } { .Some(verb) } else { .None }
+}
+
+test "Return does what the settings say, for each kind and each choice, and nothing else changes" {
+    for r in returns() {
+        for (verb, _) in r.does {
+            let s = settings_from("[return]\n${r.word} = \"${verb_word(verb)}\"\n")
+            assert verb_with(s, r.kind, .Key(.Return)) == .Some(verb)
+            // Every action is still there, once, and answers to its own key.
+            let (own, usual) = (s.ways.verbs(r.kind), blast.core.verbs(r.kind))
+            assert own.len() == usual.len() && usual.all({ v => own.contains(v) })
+            for v in usual { if v != verb || verb != usual[0] { assert v == .Tick || verb_with(s, r.kind, .Chord(s.key_for(v))) == .Some(v) } }
+            for k in blast.core.KINDS { if k != r.kind { assert s.ways.verbs(k) == blast.core.verbs(k) } }
+        }
+        // The first is what blast comes with, and nothing on the list takes anything away.
+        assert r.does[0].0 == blast.core.verbs(r.kind)[0]
+        for (verb, _) in r.does { assert !wording(verb).2 && !blast.core.asks_first(r.kind, verb, "x:x") }
+    }
+}
+
+test "the action that Return had stays in the list with its key" {
+    let b = with_settings("[return]\nfile = \"reveal\"\n")
+    let all = b.usual_actions(Line { row: blast.core.Row { kind: .File, key: "file:/a/b.txt", title: "b.txt" }, art: .Of(".txt") })
+    assert all[0].title == "Show in Finder" && all[0].keys == "↵" && all[1].title == "Open" && all[1].keys == "⌘O"
+}
+
+test "a hotkey and the command line do the usual, whatever Return does" {
+    let b = with_settings("[return]\napp = \"reveal\"\n[items.\"app:com.test.Pen\"]\nhotkey = \"option+p\"\n")
+    let at = b.settings.hotkeys.find_index({ h => h.key == "app:com.test.Pen" }) ?? 99
+    let _ = b.hear(.Hotkey(at.to_u32() + 1))
+    assert b.jobs.any({ j => j is .Do { act: .Open(path), .. } && path.ends_with("Pen.app") })
+}
+
+test "a key of an action changes in the menu and when pressed, and only for that action" {
+    let s = settings_from("[keys]\nreveal = \"command+shift+f\"\nquick_look = \"none\"\n")
+    assert verb_with(s, .File, .Chord("⌘⇧F")) == .Some(blast.core.Verb.Reveal) && verb_with(s, .File, .Chord("⌘↵")) is .None && verb_with(s, .File, .Chord("⌘Y")) is .None
+    assert actions(.File, s).any({ a => a.title == "Show in Finder" && a.keys == "⌘⇧F" })
+    for a in ACTIONS { if !(a.1 is .Reveal | .QuickLook) { assert s.act_keys(a.1) == usual_key(a.1) } }
+}
+
+test "two actions of one row never share a key, and those of different rows may" {
+    // Deleting a clip and quitting by force have one key as blast comes.
+    assert faults_of("[keys]\nforce_quit = \"command+shift+x\"\ndelete = \"command+shift+x\"\n").is_empty()
+    let (s, faults) = settings_of("[keys]\nreveal = \"command+j\"\ntrash = \"command+j\"\n")
+    assert faults == ["hotkey-taken:3"] && s.act_keys(.Reveal) == "⌘J" && s.act_keys(.Trash) == "⌘⌫"
+    // What the person says goes before what blast came with.
+    let t = settings_from("[keys]\nreveal = \"command+o\"\n")
+    assert t.act_keys(.Reveal) == "⌘O" && t.act_keys(.Open) == ""
+    // A hotkey that works everywhere gets the press first, so the menu does not name it.
+    assert settings_from("[items.\"window.top-half\"]\nhotkey = \"command+shift+c\"\n").key_for(.CopyPath) == ""
+}
+
+test "a key that the window needs, or that types something, is refused with its line" {
+    for bad in ["command+k", "command+1", "command+v", "command+shift+z", "command+shift+delete", "option+k", "k", "command+f5", "command+shift+comma", "command+shift+1"] {
+        assert faults_of("[keys]\ncopy_path = \"$bad\"\nopen = \"command+j\"\n") == ["bad-hotkey:2"]
+        assert settings_from("[keys]\ncopy_path = \"$bad\"\nopen = \"command+j\"\n").act_keys(.Open) == "⌘J"
+    }
+    for a in ACTIONS { assert unfit_act(a.1, usual_key(a.1)) is .None && !usual_key(a.1).is_empty() }
+    assert faults_of("[return]\nclip = \"delete\"\nfile = \"trash\"\napp = 3\n") == ["bad-value:2", "bad-value:3", "wrong-type:4"]
+}
+
+/// Records ⌘ and the key at `code`.
+priv fn press_command(mut b: Blast, id: str, code: u32, option: bool) {
+    does(mut b, .Pressed(id.clone()))
+    does(mut b, .Recorded { id: id.clone(), code, control: false, option, shift: false, command: true })
+}
+
+test "an action's key is recorded like every other hotkey, with the same words about a clash" {
+    let b = at_page("hotkeys")
+    b.config.keys = [(0u32, "A"), (9, "V"), (40, "K"), (31, "O"), (3, "F")]
+    // Behind More, where few people look.
+    assert !page_ids(b).contains("keys:act:reveal")
+    does(mut b, .Pressed("more"))
+    assert page_ids(b).contains("keys:act:reveal")
+    press_command(mut b, "keys:act:reveal", 31, false)
+    assert said_there(b) == ["⌘ O is used by “Open” in blast. [Use it here]"] && edits(mut b).is_empty()
+    does(mut b, .Pressed("take"))
+    assert edits(mut b) == ["keys/open=\"none\"", "keys/reveal=\"command+o\""]
+    press_command(mut b, "keys:act:reveal", 40, false)
+    assert said_there(b) == ["blast’s window needs ⌘K for something else."]
+    press_command(mut b, "keys:act:reveal", 3, true)
+    assert edits(mut b) == ["keys/reveal=\"option+command+f\""]
+}
+
+priv fn page_ids(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in b.settings_view(false).groups { for r in g.rows { for c in r.controls { if !c.id().is_empty() { out.push(c.id()) } } } }
+    out
+}
