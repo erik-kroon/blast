@@ -81,7 +81,9 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌘</kbd> <kbd>1</kbd> to <kbd>9</kbd> | do the main thing with that row. Hold <kbd>⌘</kbd> to see the numbers |
 | <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd>, <kbd>⌥</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | go to the last or the first row, and to the next group or the one before |
 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | read on in a long text beside the list, or go back. The wheel does it too |
-| <kbd>Esc</kbd> | go one step back |
+| <kbd>→</kbd> | go in: into a tool or a folder, and at any other row to its actions |
+| <kbd>←</kbd> | go back to where you were, with the same words and the same row |
+| <kbd>Esc</kbd> | the same, one thing at a time: a question, the menu, what you typed, and then the way you came. It closes blast at the end, and leads from Settings back into it |
 | <kbd>⌘</kbd> <kbd>W</kbd> | close blast |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
 | <kbd>Tab</kbd> | look for files instead |

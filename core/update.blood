@@ -27,8 +27,19 @@ pub enum Phase {
     Asking { screen: Screen, query: str, picked: u64, verb: Verb, key: str }
 }
 
+/// A place in the window that the person can come back to: the screen, what was typed there, and the row they left from.
+@derive(Eq)
+pub struct Spot { pub screen: Screen, pub query: str = "", pub key: str = "" }
+
 pub struct State {
     pub phase: Phase = .Hidden
+    /// Where the person came from, the last one at the end. Every way in leaves a spot here and every way back takes one, so
+    /// back is always where they were. It is empty where they came from outside, and from there back is out.
+    pub trail: Vec<Spot> = []
+    /// What stands in the text box came along from another spot, and nothing was typed since.
+    pub carried: bool = false
+    /// The row to pick as soon as it is there: the one that the person left from.
+    pub wanted: str = ""
     pub rows: Vec<Row> = []
     /// Counts questions asked. An answer that carries an older number is dropped.
     pub turn: u64 = 0
@@ -45,15 +56,25 @@ pub struct State {
 pub enum Event {
     Hotkey
     /// In the text box. It finds an action while their menu is open, and rows otherwise.
-    Typed { text: str }
+    Typed {
+        text: str
+        /// The key of the row to pick in what is found.
+        pick: str = ""
+    }
     /// Up and down, in the menu when it is open. A step past an end goes round to the other, unless a key is held down.
     Move { by: i64, round: bool = true }
     Menu
     Return
     /// Does `verb` to the picked row, whether or not the menu is open.
     Do { verb: Verb }
+    /// Takes back one thing: a question, the words in the menu, the menu, what was typed, and then the way here.
     Escape
-    Go { screen: Screen }
+    /// Takes back the way here, whatever is typed. Where there is none it does nothing: only `Escape` closes the window.
+    Back
+    /// Another screen. `.Search` is where every way begins, so it leaves nothing to go back to.
+    Go { screen: Screen, query: str = "" }
+    /// Opens the window at the last of these, with the others to go back to.
+    Resume { trail: Vec<Spot> }
     Landed { turn: u64, rows: Vec<Row> }
 }
 
@@ -71,17 +92,31 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
     match move event {
         .Hotkey => if s.phase is .Hidden {
             let out: Vec<Effect> = [.Show]
-            out.append_move(s.ask(.Search, ""))
+            out.append_move(s.ask(.Search, "", ""))
             out
         } else { s.hide() }
-        .Go { screen } => {
+        .Go { screen, query } => {
             let out: Vec<Effect> = if s.phase is .Hidden { [.Show] } else { [] }
-            out.append_move(s.ask(screen, ""))
+            if screen == .Search { s.trail = [] } else if s.spot() is .Some(from) { s.trail.push(from) }
+            out.append_move(s.ask(screen, query, ""))
+            s.carried = !query.is_empty()
             out
         }
-        .Typed { text } => match s.phase.clone() {
+        .Resume { trail } => {
+            if !(s.phase is .Hidden) || trail.is_empty() { return [] }
+            let out: Vec<Effect> = [.Show]
+            s.trail = trail
+            out.append_move(s.leave())
+            out
+        }
+        .Back => match s.phase.clone() {
+            .Shown { screen, query, picked, menu: .Some(_) } => { s.phase = .Shown { screen, query, picked, menu: .None }; [] }
+            .Shown { .. } if !s.trail.is_empty() => s.leave()
+            _ => []
+        }
+        .Typed { text, pick } => match s.phase.clone() {
             .Shown { screen, query, picked, menu: .Some(_) } => { s.phase = .Shown { screen, query, picked, menu: .Some(Menu { typed: text }) }; [] }
-            .Shown { screen, .. } | .Asking { screen, .. } => s.ask(screen, text)
+            .Shown { screen, .. } | .Asking { screen, .. } => s.ask(screen, text, pick)
             .Hidden => []
         }
         .Move { by, round } => { s.move_by(by, round); [] }
@@ -102,6 +137,11 @@ priv fn State.take_rows(mut s: State, move rows: Vec<Row>) {
     let old = std.mem.replace(mut s.rows, move rows)
     let first = !std.mem.replace(mut s.answered, true)
     let (.Shown { picked: at, .. } | .Asking { picked: at, .. }) = s.phase.clone() else { return }
+    if !s.wanted.is_empty() && s.rows.find_index({ r => r.key == s.wanted }) is .Some(to) && s.phase.clone() is .Shown { screen, query, menu, .. } {
+        s.wanted = ""
+        s.phase = .Shown { screen, query, picked: to, menu }
+        return
+    }
     if first { return }
     let same: Option<u64> = match old.get_view(at) { .Some(r) => s.rows.find_index({ n => n.key == r.key }), .None => .None }
     let to = same ?? std.num.min(at, s.rows.len() - std.num.min(s.rows.len(), 1))
@@ -115,9 +155,17 @@ priv fn State.take_rows(mut s: State, move rows: Vec<Row>) {
     }
 }
 
-priv fn State.ask(mut s: State, screen: Screen, query: str) -> Vec<Effect> {
+/// Where the person is now.
+pub fn State.spot(s: State) -> Option<Spot> {
+    let .Shown { screen, query, picked, .. } | .Asking { screen, query, picked, .. } = s.phase else { return .None }
+    .Some(Spot { screen, query: query.clone(), key: match s.rows.get_view(picked) { .Some(r) => r.key.clone(), .None => "" } })
+}
+
+priv fn State.ask(mut s: State, screen: Screen, query: str, pick: str) -> Vec<Effect> {
     s.turn += 1
     s.answered = false
+    s.carried = false
+    s.wanted = pick.clone()
     s.phase = .Shown { screen, query: query.clone(), picked: 0, menu: .None }
     [.Load { screen, query: query.clone(), turn: s.turn }]
 }
@@ -126,11 +174,20 @@ priv fn State.hide(mut s: State) -> Vec<Effect> {
     s.turn += 1
     s.phase = .Hidden
     s.rows = []
+    s.trail = []
     [.Hide]
 }
 
-/// One step back: the question, then the words in the menu and the menu, then what was typed, then the tool's screen, then
-/// the window.
+/// Back to the spot that led here, as it was, or out of the window when the person came from outside.
+priv fn State.leave(mut s: State) -> Vec<Effect> {
+    let .Some(from) = s.trail.try_pop() else { return s.hide() }
+    let out = s.ask(from.screen, from.query, from.key)
+    s.carried = !from.query.is_empty()
+    out
+}
+
+/// One step back: the question, then the words in the menu and the menu, then what was typed here, then the way here. What
+/// came along from the spot before was not typed here.
 priv fn State.back(mut s: State) -> Vec<Effect> {
     if s.phase.clone() is .Asking { screen, query, picked, .. } {
         s.phase = .Shown { screen, query, picked, menu: .None }
@@ -141,8 +198,8 @@ priv fn State.back(mut s: State) -> Vec<Effect> {
         s.phase = .Shown { screen, query, picked, menu: if m.typed.is_empty() { .None } else { .Some(Menu {}) } }
         return []
     }
-    if query.len() > 0 { return s.ask(screen, "") }
-    if screen == .Search { s.hide() } else { s.ask(.Search, "") }
+    if query.len() > 0 && !(s.carried && !s.trail.is_empty()) { return s.ask(screen, "", "") }
+    s.leave()
 }
 
 /// Where `by` leads from `at`. With `round`, one step past either end comes to the other one, so that the last row is as
@@ -156,6 +213,7 @@ priv fn stepped(at: u64, by: i64, count: u64, round: bool) -> u64 {
 }
 
 priv fn State.move_by(mut s: State, by: i64, round: bool) {
+    s.wanted = ""
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
     s.phase = match menu {
         .Some(m) => .Shown { screen, query, picked, menu: .Some(Menu { at: stepped(m.at, by, s.can.len(), round), ..m }) }
@@ -164,6 +222,7 @@ priv fn State.move_by(mut s: State, by: i64, round: bool) {
 }
 
 priv fn State.toggle_menu(mut s: State) {
+    s.wanted = ""
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
     let open = menu is .None && picked < s.rows.len() && !s.can.is_empty()
     s.phase = .Shown { screen, query, picked, menu: if open { .Some(Menu {}) } else { .None } }

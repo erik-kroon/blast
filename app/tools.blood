@@ -29,7 +29,6 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
     if screen == b.visited { return }
     let left = std.mem.replace(mut b.visited, screen)
     b.later = []
-    b.back_to = .None
     b.browsing = false
     b.drop_peek()
     match left {
@@ -74,12 +73,13 @@ pub fn Blast.answered(mut b: Blast) {
         .None => { if screen != .Search || !waited { return }; b.page = b.fill(screen, query) }
     }
     let turn = b.state.turn
-    let asking = b.state.phase is .Asking { .. }
+    let (asking, back) = (b.state.phase is .Asking { .. }, !b.state.wanted.is_empty())
     b.show_rows(turn)
     // The row it was about went away, and the question with it.
     if asking && !(b.state.phase is .Asking { .. }) { b.said = "That isn’t there any more" }
     if waited {
-        if std.mem.replace(mut b.back_to, .None) is .Some(key) && b.page.rows().find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() }) } else if screen == .Clipboard && query.is_empty() { b.apply(.Move { by: b.clips.first().to_i64() }) }
+        // What was copied last is below what is pinned. Whoever comes back is on their own row by now.
+        if screen == .Clipboard && query.is_empty() && !(back && b.state.wanted.is_empty()) { b.apply(.Move { by: b.clips.first().to_i64() }) }
         for input in move std.mem.replace(mut b.later, []) { let _ = b.hear(input) }
     }
     b.settle()
@@ -102,8 +102,10 @@ pub fn Blast.settle(mut b: Blast) {
 pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
     if b.awaits is .None { return false }
     match input {
-        .Key(key) => key != .Escape
-        .Click { .. } | .RightClick(_) => true
+        // The way back needs no rows either.
+        .Key(key) => key != .Escape && key != .Left
+        .Click { on, .. } => on != .Back
+        .RightClick(_) => true
         // The text box needs no rows for these, and neither does a new note.
         .Chord(name) if b.whose(name, false) is .Window(.New) | .Row(.New) => false
         .Chord(name) => match kept(name) { .Some(k) if k.by.is_everywhere() => k.lent && b.is_rows(name, false), _ => true }
@@ -120,7 +122,7 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     // What is pressed in the menu is about the menu, and what is typed there is not the query.
     let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
     match input {
-        .Key(.Escape) if query.is_empty() => return b.step_back()
+        .Key(.Escape) if query.is_empty() => return b.step_within()
         .Key(.Tab) => if b.complete_path() { return true }
         .Key(.Up | .Down | .PageUp | .PageDown) => b.browsing = true
         .Typed(text) => {
@@ -157,8 +159,19 @@ pub fn Blast.is_on_space(b: Blast, verb: blast.core.Verb) -> bool { verb is .Tic
 /// Whether ⌘Z puts something back now: files from the Trash, or the inbox as it was.
 pub fn Blast.can_put_back(b: Blast) -> bool { b.just_binned() || b.can_undo_item() }
 
-/// Escape with nothing typed: out of a step within the tool, before out of the tool.
-priv fn Blast.step_back(mut b: Blast) -> bool {
+/// Whether the person has gone a step into the tool, which `step_within` takes back.
+pub fn Blast.is_within(b: Blast) -> bool {
+    match b.visited {
+        .Files => b.files.last() is .Some(_)
+        .Clipboard => b.clips.formatting is .Some(_) || !(b.clips.only is .None)
+        .Uninstall => b.removal.app is .Some(_) && !b.removal.direct
+        .Inbox => b.inbox.moving is .Some(_)
+        _ => false
+    }
+}
+
+/// Out of a step within the tool, before out of the tool.
+pub fn Blast.step_within(mut b: Blast) -> bool {
     match b.visited {
         .Files => b.step_back_files()
         .Clipboard => b.step_back_clips()
