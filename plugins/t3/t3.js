@@ -17,7 +17,8 @@ const kindOf = (text) => (KINDS.find((k) => k[1].test(text)) || ["other"])[0];
 
 // ---- what this version can do
 
-const NEW = ["thread settle"]; // not in every version that blast has met
+const NEW = ["thread settle", "project add"]; // not in every version that blast has met
+const LEARNT = 2; // what is asked of a version now; with an older number it is asked again
 
 // The names that a help text lists.
 const listed = (help) => Array.from((visible(help).split(/^SUBCOMMANDS\s*$/m)[1] || "").matchAll(/^ {2}([a-z][a-z-]*) {2,}\S/gm), (m) => m[1]);
@@ -27,9 +28,10 @@ exports.learn = async (blast) => {
   const ask = async (...args) => (await blast.run("t3", args)).text;
   const kept = await blast.storage.get("t3");
   const version = line(await ask("--version"), 200);
-  if (kept && kept.version === version) return;
+  if (kept && kept.version === version && kept.learnt === LEARNT) return;
   const [all, threads] = [listed(await ask("--help")), listed(await ask("thread", "--help"))];
-  await blast.storage.set("t3", { version, can: all.length && threads.length ? [...all, ...threads.map((n) => "thread " + n)] : null });
+  const projects = all.includes("project") ? listed(await ask("project", "--help")) : [];
+  await blast.storage.set("t3", { version, learnt: LEARNT, can: all.length && threads.length ? [...all, ...threads.map((n) => "thread " + n), ...projects.map((n) => "project " + n)] : null });
 };
 
 // Whether this t3 has a command, such as `can("thread settle")`. When its help cannot be read, it is taken to have
@@ -48,11 +50,13 @@ const reason = (errors) => {
   return line(named ? named[1] : lines.pop() || "t3 failed and did not say why", 1000);
 };
 
+// With the data folder of the app, if the person named one.
+const whole = (blast, args) => { const folder = (blast.preferences.folder || "").trim(); return folder ? [...args, "--base-dir", folder] : args; };
+
 const run = async (blast, args, input) => {
-  const folder = (blast.preferences.folder || "").trim();
   let answer;
   try {
-    answer = await blast.run("t3", folder ? [...args, "--base-dir", folder] : args, input === undefined ? {} : { input });
+    answer = await blast.run("t3", whole(blast, args), input === undefined ? {} : { input });
   } catch (e) {
     if (/no program called t3/.test(e.message)) throw trouble("other", "There is no t3 command on this Mac's path. T3 Code's installation guide says how to add it, or choose it for T3 Code in blast's settings.");
     throw trouble(kindOf(e.message), e.message);
@@ -135,4 +139,8 @@ exports.settle = async (blast, id) => {
 };
 
 exports.app = (blast, folder) => run(blast, ["app", folder]);
+exports.add = (blast, folder) => run(blast, ["project", "add", folder]);
+// The same as one would type it, for the person to read first. No shell ever sees it.
+const typed = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : "'" + word.replace(/'/g, "'\\''") + "'");
+exports.adding = (blast, folder) => ["t3", ...whole(blast, ["project", "add", folder])].map(typed).join(" ");
 exports.limits = async (blast) => json(await run(blast, ["usage", "limits"]));

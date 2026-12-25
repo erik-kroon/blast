@@ -36,6 +36,8 @@ pub enum Input {
     Left
     /// macOS went light or dark.
     Mode(Mode)
+    /// The app with this ID is in front now. Only after `Panel.hear_front`.
+    Front(str)
     /// Another thread called `wake`.
     Woken
 }
@@ -75,6 +77,8 @@ pub struct Panel {
     priv kept: Pictures
     priv voice: Voice
     priv hotkeys: Vec<blast.mac.base.Ref>
+    /// Which app is in front is being watched.
+    priv watches: bool = false
     /// A key has been typed since the last frame.
     priv typed: bool
     /// The event behind the last `Chord`.
@@ -405,6 +409,21 @@ priv fn Panel.find_screen(mut p: Panel) needs { Native } {
     p.stale = true
 }
 
+/// Tells from now on which app is in front, beginning with the one that is, or stops doing so.
+pub fn Panel.hear_front(mut p: Panel, on: bool) needs { Native } {
+    if on == p.watches { return }
+    p.watches = on
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (space, path) = (Mac.workspace(Mac.c_workspace()), ns("frontmostApplication"))
+    if on { Mac.watch(space, p.ear, path, 0, .None); leave_and_wake(p.box, .Front) } else { Mac.unwatch(space, p.ear, path) }
+}
+
+/// The ID of the app in front, or nothing.
+priv fn front_id() -> str needs { Native } {
+    match Mac.frontmost(Mac.workspace(Mac.c_workspace())) { .Some(app) => blast.mac.base.text_of(Mac.app_id(app)) ?? "", .None => "" }
+}
+
 /// Hides the window. The app that was in front gets the keyboard back.
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
@@ -492,6 +511,7 @@ priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
             .Key(key) => .Key(key)
             .Left => .Left
             .Theme => .Mode(system_mode())
+            .Front => .Front(front_id())
             .Hotkey(id) => .Hotkey(id)
         })
     }

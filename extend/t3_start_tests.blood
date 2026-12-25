@@ -114,6 +114,55 @@ test "the project is the one that holds the folder, or the one the person names"
     }
 }
 
+test "a folder in no project can be made one, after the person has read what that runs" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            is_version(d, "t3 v0.0.3", ["list", "start", "send", "show", "configure"])
+            let odd = "/w/my garden"
+            fails_with(d, "thread start $odd - --json", "No T3 Code project matches '$odd'. Pass a project id or a path inside a project.")
+            let form = go(mut d, "start", Input { query: "Dig" }, odd)
+            let page = detail_in(submit(mut d, form, []))
+            // Exactly what will run, as one would type it.
+            assert page.markdown.contains("```\nt3 project add '$odd'\n```") && page.markdown.contains("```\nDig\n```")
+            // Return and the second key do what they did.
+            assert titles_of(page.actions) == "Change It, Open the Folder in T3 Code, Add the Folder to T3 Code"
+            assert calls(d) == ["thread start $odd - --json < Dig"]
+            says(d, "project add $odd", "Added.\n")
+            // It goes on with the form as it was written, and starts nothing by itself.
+            let again = pick(mut d, page.actions, "Add the Folder to T3 Code")
+            assert calls(d) == ["project add $odd"] && value_in(again, "task") == "Dig" && value_in(again, "project") == odd
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
+test "no folder is added that t3 would look for elsewhere, or for another failure" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = desk_at(root)?
+        scope {
+            let engine = fork { run_engine(root) }
+            is_version(d, "t3 v0.0.3", ["list", "start", "send", "show"])
+            for (place, why, offered) in [("/w/a", "No T3 Code project matches '/w/a'.", true), ("~/a", "No T3 Code project matches '~/a'.", false), ("/w/a", "No running T3 Code server was found.", false)] {
+                fails_with(d, "thread start $place - --json", why)
+                let form = go(mut d, "start", Input { query: "Dig" })
+                let page = detail_in(submit(mut d, form, [("place", place.clone())]))
+                assert titles_of(page.actions).contains("Add the Folder") == offered && page.markdown.contains("project add") == offered
+            }
+            leave(move d)
+            engine.join_ok()
+        }
+    }
+}
+
 test "a worktree starts from the branch in the form, and nothing incomplete is sent" {
     provide { Real, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("blast")?
