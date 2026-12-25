@@ -1,0 +1,54 @@
+/// Files that are dragged out of a row into another app. macOS moves the picture and gives the file: blast only says
+/// which one, once the pointer has gone a little way with the button down.
+namespace blast.mac.panel
+
+/// The button went down on an item that can be dragged. The event is what macOS begins with.
+@derive(Copy)
+priv struct Grip { item: u64, x: f64, y: f64, event: blast.mac.base.Ref, told: bool = false }
+
+/// How far the pointer goes before a click is a drag, in points.
+priv const DRAG_FROM: f64 = 4.0
+
+/// Notes where the button went down. `at` counts from the top left.
+fn Panel.grip_item(mut p: Panel, item: u64, at: blast.mac.base.Point, event: blast.mac.base.Ref) needs { Native } {
+    p.let_go()
+    if p.view.item(item) is .Some(i) && i.drags { p.grip = .Some(Grip { item, x: at.x, y: at.y, event: blast.mac.base.Cf.retain(event) }) }
+}
+
+/// The pointer moved with the button down. True when that is a drag of an item, which is told once.
+fn Panel.drag_on(mut p: Panel, at: blast.mac.base.Point, mut out: Vec<Input>) -> bool {
+    let .Some(g) = p.grip else { return false }
+    let far = (at.x - g.x).abs() > DRAG_FROM || (at.y - g.y).abs() > DRAG_FROM
+    if far && !g.told {
+        p.grip = .Some(Grip { told: true, ..g })
+        out.push(.Dragged(g.item))
+    }
+    true
+}
+
+fn Panel.let_go(mut p: Panel) needs { Native } { if std.mem.take(mut p.grip) is .Some(g) { blast.mac.base.Cf.release(g.event) } }
+
+/// Lets the person go on dragging with the files at `paths`, after `Input.Dragged`. Each app that takes them gets a copy.
+/// Nothing when the button is up by now. Off every display nothing is dragged, and the answer says that it could be.
+pub fn Panel.drag_out(mut p: Panel, paths: [str]) -> bool needs { Native } {
+    let .Some(g) = p.grip else { return false }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let picture: Option<blast.mac.base.Ref> = match p.view.item(g.item) { .Some(i) => if i.icon is .Picture(own) { .Some(own) } else { .None }, .None => .None }
+    let side = COLUMN_ROWS.icon
+    let items = pooled(Mac.init(Mac.alloc(Mac.c_array())))
+    for path in paths {
+        let item = pooled(Mac.drag_item(Mac.alloc(Mac.c_drag()), Mac.file_url(Mac.c_url(), ns(path))))
+        let image: Option<blast.mac.base.Ref> = picture.map({ move own => pooled(Mac.image(Mac.alloc(Mac.c_image()), own, point(side, side))) })
+        Mac.drag_frame(item, rect(g.x - side / 2.0, p.pool.tall - g.y - side / 2.0, side, side), image)
+        Mac.add(items, item)
+    }
+    let good = Mac.count(items) == paths.len() && !paths.is_empty()
+    if good && p.stage == .Desktop { let _ = Mac.drag(p.sheet, items, g.event, p.ear) }
+    p.let_go()
+    good
+}
+
+/// `NSDragOperationCopy`: what is dragged stays where it is, inside blast and outside.
+@c_fn("blast_panel_drags")
+pub fn on_drags(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _session: Option<blast.mac.base.Ref>, _where: i64) -> u64 { 1 }

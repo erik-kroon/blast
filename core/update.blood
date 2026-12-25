@@ -4,6 +4,15 @@ namespace blast.core
 @derive(Copy, Eq)
 pub enum Screen { Search, Files, Clipboard, Processes, Uninstall, Menus, Emoji, Snippets, Notes }
 
+/// The open menu of what can be done with the picked row.
+@derive(Eq)
+pub struct Menu {
+    /// What was typed to find an action. The query stays as it is meanwhile.
+    pub typed: str = ""
+    /// The picked one of those that are left.
+    pub at: u64 = 0
+}
+
 /// A menu can only be open over a shown screen, so no flag has to agree with another.
 @derive(Eq)
 pub enum Phase {
@@ -12,8 +21,7 @@ pub enum Phase {
         screen: Screen
         query: str
         picked: u64
-        /// The picked line of the actions menu while it is open.
-        menu: Option<u64>
+        menu: Option<Menu>
     }
     /// A question over the rows: Return does `verb` to `key`, and Escape goes back to the rows.
     Asking { screen: Screen, query: str, picked: u64, verb: Verb, key: str }
@@ -27,17 +35,23 @@ pub struct State {
     /// The question has rows of its own by now. Later ones for it bring them up to date.
     pub answered: bool = false
     pub ways: Ways = Ways {}
+    /// What can be done with the picked row, best first, and while the menu is open only what it still shows. The app says
+    /// it before each event that looks at it, since it knows the row.
+    pub can: Vec<Verb> = []
     /// What can be done to the rows also ends something that runs, such as the app whose files go to the Trash.
     pub ends_work: bool = false
 }
 
 pub enum Event {
     Hotkey
+    /// In the text box. It finds an action while their menu is open, and rows otherwise.
     Typed { text: str }
-    /// Up and down, in the menu when it is open.
-    Move { by: i64 }
+    /// Up and down, in the menu when it is open. A step past an end goes round to the other, unless a key is held down.
+    Move { by: i64, round: bool = true }
     Menu
     Return
+    /// Does `verb` to the picked row, whether or not the menu is open.
+    Do { verb: Verb }
     Escape
     Go { screen: Screen }
     Landed { turn: u64, rows: Vec<Row> }
@@ -66,13 +80,14 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
             out
         }
         .Typed { text } => match s.phase.clone() {
-            .Shown { screen, .. } => s.ask(screen, text)
-            .Asking { screen, .. } => s.ask(screen, text)
+            .Shown { screen, query, picked, menu: .Some(_) } => { s.phase = .Shown { screen, query, picked, menu: .Some(Menu { typed: text }) }; [] }
+            .Shown { screen, .. } | .Asking { screen, .. } => s.ask(screen, text)
             .Hidden => []
         }
-        .Move { by } => { s.move_by(by); [] }
+        .Move { by, round } => { s.move_by(by, round); [] }
         .Menu => { s.toggle_menu(); [] }
         .Return => if s.phase is .Asking { .. } { s.agree() } else { s.choose() }
+        .Do { verb } => s.act(verb)
         .Escape => s.back()
         .Landed { turn, rows } => {
             if turn == s.turn && !(s.phase is .Hidden) { s.take_rows(move rows) }
@@ -91,7 +106,8 @@ priv fn State.take_rows(mut s: State, move rows: Vec<Row>) {
     let same: Option<u64> = match old.get_view(at) { .Some(r) => s.rows.find_index({ n => n.key == r.key }), .None => .None }
     let to = same ?? std.num.min(at, s.rows.len() - std.num.min(s.rows.len(), 1))
     s.phase = match s.phase.clone() {
-        .Shown { screen, query, menu, .. } => .Shown { screen, query, picked: to, menu }
+        // The menu goes with its row: Return in it must not be about another one.
+        .Shown { screen, query, menu, .. } => .Shown { screen, query, picked: to, menu: if same is .Some(_) { menu } else { .None } }
         // What it asks about has gone, and the question must not go on to name the row that took its place.
         .Asking { screen, query, key, .. } if same is .None && old.get_view(at) is .Some(r) && r.key == key => .Shown { screen, query, picked: to, menu: .None }
         .Asking { screen, query, verb, key, .. } => .Asking { screen, query, picked: to, verb, key }
@@ -113,56 +129,62 @@ priv fn State.hide(mut s: State) -> Vec<Effect> {
     [.Hide]
 }
 
-/// One step back: the question or the menu, then what was typed, then the tool's screen, then the window.
+/// One step back: the question, then the words in the menu and the menu, then what was typed, then the tool's screen, then
+/// the window.
 priv fn State.back(mut s: State) -> Vec<Effect> {
     if s.phase.clone() is .Asking { screen, query, picked, .. } {
         s.phase = .Shown { screen, query, picked, menu: .None }
         return []
     }
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return [] }
-    if menu is .Some(_) {
-        s.phase = .Shown { screen, query, picked, menu: .None }
+    if menu is .Some(m) {
+        s.phase = .Shown { screen, query, picked, menu: if m.typed.is_empty() { .None } else { .Some(Menu {}) } }
         return []
     }
     if query.len() > 0 { return s.ask(screen, "") }
     if screen == .Search { s.hide() } else { s.ask(.Search, "") }
 }
 
-/// One step past either end comes to the other one, so that the last row is as near as the second. A page stops there.
-pub fn stepped(at: u64, by: i64, count: u64) -> u64 {
+/// Where `by` leads from `at`. With `round`, one step past either end comes to the other one, so that the last row is as
+/// near as the second. A page stops there, and so does a key that is held down.
+priv fn stepped(at: u64, by: i64, count: u64, round: bool) -> u64 {
     if count == 0 { return 0 }
     let (to, last) = (at.to_i64() + by, count.to_i64() - 1)
-    if to == -1 && by == -1 { return last.to_u64() }
-    if to > last && by == 1 { return 0 }
+    if round && to == -1 && by == -1 { return last.to_u64() }
+    if round && to > last && by == 1 { return 0 }
     std.num.clamp(to, 0, last).to_u64()
 }
 
-priv fn State.menu_len(s: State, picked: u64) -> u64 {
-    match s.rows.get_view(picked) { .Some(r) => s.ways.verbs(r.kind).len(), .None => 0 }
-}
-
-priv fn State.move_by(mut s: State, by: i64) {
+priv fn State.move_by(mut s: State, by: i64, round: bool) {
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
     s.phase = match menu {
-        .Some(at) => .Shown { screen, query, picked, menu: .Some(stepped(at, by, s.menu_len(picked))) }
-        .None => .Shown { screen, query, picked: stepped(picked, by, s.rows.len()), menu: .None }
+        .Some(m) => .Shown { screen, query, picked, menu: .Some(Menu { at: stepped(m.at, by, s.can.len(), round), ..m }) }
+        .None => .Shown { screen, query, picked: stepped(picked, by, s.rows.len(), round), menu: .None }
     }
 }
 
 priv fn State.toggle_menu(mut s: State) {
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
-    let open = menu is .None && s.menu_len(picked) > 0
-    s.phase = .Shown { screen, query, picked, menu: if open { .Some(0) } else { .None } }
+    let open = menu is .None && picked < s.rows.len() && !s.can.is_empty()
+    s.phase = .Shown { screen, query, picked, menu: if open { .Some(Menu {}) } else { .None } }
 }
 
+/// What the menu points at, or the first thing that can be done.
 priv fn State.choose(mut s: State) -> Vec<Effect> {
-    let .Shown { screen, query, picked, menu } = s.phase.clone() else { return [] }
+    let .Shown { menu, .. } = s.phase else { return [] }
+    let at = match menu { .Some(m) => m.at, .None => 0 }
+    match s.can.get_cloned(at) { .Some(verb) => s.act(verb), .None => [] }
+}
+
+/// Does `verb` to the picked row, or asks first. The menu it was chosen from has done its work.
+priv fn State.act(mut s: State, verb: Verb) -> Vec<Effect> {
+    let .Shown { screen, query, picked, .. } = s.phase.clone() else { return [] }
     let (key, kind) = match s.rows.get_view(picked) { .Some(r) => (r.key.clone(), r.kind), .None => return [] }
-    let verb = s.ways.verbs(kind)[menu ?? 0]
     if asks_first(kind, verb, key, s.ways, s.ends_work) {
         s.phase = .Asking { screen, query, picked, verb, key }
         return []
     }
+    s.phase = .Shown { screen, query: query.clone(), picked, menu: .None }
     [.Learn { query, key: key.clone() }, .Do { verb, key }]
 }
 
@@ -172,7 +194,7 @@ priv fn State.choose(mut s: State) -> Vec<Effect> {
 /// A person can do without a question whose answer blast can take back. All others are always asked, whatever `ways`
 /// says, and so is every one that also ends something that runs.
 pub fn asks_first(kind: Kind, verb: Verb, key: str, ways: Ways, ends_work: bool) -> bool {
-    if kind == .Command { return match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false } }
+    if kind == .Command && verb == .Run { return match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false } }
     match loss(kind, verb) { .Nothing => false, .UntilUndone => ends_work || !ways.unasked.contains((kind, verb)), .ForGood => true }
 }
 
@@ -196,10 +218,16 @@ pub fn loss(kind: Kind, verb: Verb) -> Loss {
         .Delete => .ForGood
         // Whatever the app had not saved. With `Quit` it asks about that itself.
         .ForceQuit => .ForGood
+        // What someone wrote, or an answer that they have not read.
+        .ThrowAway => .ForGood
         // It only shows what an app leaves behind, and moving that away asks.
         .Uninstall => .Nothing
         .Open | .Reveal | .CopyPath | .Paste | .Copy | .Pin | .Format | .SaveSnippet | .Quit | .Place | .SearchMenus | .Run | .Edit | .Close => .Nothing
         .New | .Tone | .OpenWith | .QuickLook | .CopyId | .Sort | .Choose | .Tick | .TickAll | .PastePath => .Nothing
+        // The command and its output stay in the list, and it can run again.
+        .Stop | .Again | .Forget | .Permits | .TurnOff => .Nothing
+        // What a plugin may do was asked when it was allowed.
+        .Act(_) | .Offer(_) => .Nothing
     }
 }
 

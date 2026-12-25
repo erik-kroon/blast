@@ -1,115 +1,98 @@
-/// Actions that a row has of its own. `blast.core.verbs` lists what can be done with each kind, and that list is
-/// closed. A plugin names its actions itself, offers some for things that blast finds, and a running command has
-/// others than a saved one. Their menu is kept here, and every one of them still goes through `Effect.Do`.
+/// What can be done with each row, in one list: what `blast.core.verbs` has for its kind, under the names that fit it, and
+/// what a plugin brings. Each of them is a `Verb` that goes through `Effect.Do` under its own name, so `blast.core.loss`
+/// sees what it is, and the menu, the bar at the bottom, the keys and the pointer all read this list.
 namespace blast
 
-/// What one of them does.
-@derive(Eq)
-pub enum Own {
-    /// What `verbs` has at this place.
-    Verb(u64)
-    /// The plugin's own action at this place.
-    Act(u64)
-    /// What a plugin offers for the row.
-    Offer { plugin: str, run: str }
-    Do(Deed)
-}
-
-@derive(Copy, Eq)
-pub enum Deed {
-    CopyAddress, CopyCommand, Edit, ToTheBox, Forget
-    ShowOutput, CopyOutput, Stop, RunAgain
-    Permits, TryAgain, CopyText, Close
-    GoOn, ThrowAway, TurnOff, OpenFile
-    /// Pins the row to what shows when blast opens, or takes it off.
-    Pin
-}
-
-pub const RUN_AGAIN: str = "Run Again"
 /// The keys that end a running command.
 pub const STOP: str = "⌘."
 
-pub struct OwnAction { pub action: blast.mac.panel.Action, pub does: Own }
-
-priv fn own(title: str, keys: str, move does: Own) -> OwnAction { OwnAction { action: blast.mac.panel.Action { title: title.clone(), keys: keys.clone() }, does: move does } }
-
-priv fn deed(title: str, keys: str, does: Deed) -> OwnAction { own(title, keys, .Do(does)) }
-
-/// The actions of `line`, when `verbs` alone does not have them.
-pub fn Blast.own_of(b: Blast, line: Line) -> Option<Vec<OwnAction>> {
-    let key = line.row.key
-    match line.row.kind {
-        .Link => if key == SELECTED_LINK { .None } else { .Some([own("Open", "↵", .Verb(0)), deed("Copy Link", b.settings.key_for(.Copy), .CopyAddress), deed("Edit Your Links", b.settings.key_for(.Edit), .Edit), b.pin_action(line)]) }
-        .Script => {
-            let saved = key.starts_with("script:saved/")
-            let out: Vec<OwnAction> = [own("Run", "↵", .Verb(0)), deed(if saved { "Edit Your Commands" } else { "Edit" }, b.settings.key_for(.Edit), .Edit)]
-            if saved { out.push(deed("Copy Command", b.settings.key_for(.Copy), .CopyCommand)) }
-            out.push(b.pin_action(line))
-            .Some(move out)
-        }
-        .Plugin => .Some(b.own_of_plugin(line))
-        _ => {
-            let (offers, stays) = (b.offers_for(line), lasts(line.row))
-            if offers.is_empty() && !stays { return .None }
-            let (usual, verbs) = (b.usual_actions(line), b.settings.ways.verbs(line.row.kind))
-            let out: Vec<OwnAction> = []
-            for i in 0..usual.len() {
-                // Before whatever ends the thing or takes it away.
-                if stays && i > 0 && verbs[i] is .Quit | .ForceQuit | .Uninstall | .Trash { out.push(b.pin_action(line)); stays = false }
-                out.push(OwnAction { action: usual[i].clone(), does: .Verb(i) })
-            }
-            if stays { out.push(b.pin_action(line)) }
-            out.append_move(move offers)
-            .Some(move out)
-        }
+/// All that can be done with `line`, best first. Return does the first.
+pub fn Blast.can_do(b: Blast, line: Line) -> Vec<CanDo> {
+    let out: Vec<CanDo> = []
+    for (verb, name) in b.verbs_for(line) {
+        let c = act_line(verb, line.row.kind, out.is_empty(), b.settings)
+        if !name.is_empty() { c.action.title = name.clone() }
+        for (about, called) in line.called { if about == verb { c.action.title = called.clone() } }
+        // A key shows only where it does what it says.
+        if !b.is_rows(c.action.keys, false) { c.action.keys = "" }
+        if verb == .QuickLook && !out.is_empty() && b.keys_act() { c.action.keys = SPACE.clone() }
+        out.push(move c)
     }
+    out
 }
 
-priv fn Blast.pin_action(b: Blast, line: Line) -> OwnAction { deed(if b.pinned_as(line.row.key) is .Some(_) { "Unpin" } else { "Pin to the Top" }, b.settings.key_for(.Pin), .Pin) }
+/// Every verb that fits `line`, and its name where the usual one says too little.
+priv fn Blast.verbs_for(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> {
+    let (kind, key) = (line.row.kind, line.row.key.clone())
+    if kind == .Plugin { return b.verbs_added(line) }
+    if key == SELECTED_LINK { return [(.Open, "")] }
+    // Return on the row for a new one does what ⌘N does.
+    if makes_new(line.row) { return [(.New, "")] }
+    let out: Vec<(blast.core.Verb, str)> = []
+    for verb in b.settings.ways.verbs(kind) {
+        match verb {
+            .Pin if kind != .Clip => if lasts(line.row) { out.push((verb, if b.pinned_as(key) is .Some(_) { "Unpin" } else { "Pin to the Top" })) }
+            // A script is a file, and a saved command a line among others in one.
+            .Edit if kind == .Script && is_saved(key) => out.push((verb, "Edit Your Commands"))
+            .Copy if kind == .Script => if is_saved(key) { out.push((verb, "Copy Command")) }
+            _ => out.push((verb, ""))
+        }
+    }
+    let offers = b.offers_for(line)
+    for i in 0..offers.len() { out.push((.Offer(i), offers[i].title.clone())) }
+    out
+}
 
-priv fn Blast.own_of_plugin(b: Blast, line: Line) -> Vec<OwnAction> {
+priv fn is_saved(key: str) -> bool { key.starts_with("script:saved/") }
+
+/// Whether it is the row that makes a new snippet or note.
+priv fn makes_new(r: blast.core.Row) -> bool { r.kind == .Command && (id_of(r.key) == NEW_SNIPPET || id_of(r.key) == NEW_NOTE) }
+
+/// The same for rows of plugins and of what the person runs. Their keys say what they are.
+priv fn Blast.verbs_added(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> {
     let key = line.row.key
-    let (copy, edit, run, drop) = (b.settings.key_for(.Copy), b.settings.key_for(.Edit), b.settings.key_for(.Run), b.settings.key_for(.Trash))
-    if key == TYPED { return [deed("Run", "↵", .RunAgain), deed("Copy Command", copy, .CopyCommand)] }
-    if key.starts_with(PAST) { return [deed("Run", "↵", .RunAgain), deed("Change It First", edit, .ToTheBox), deed("Copy Command", copy, .CopyCommand), deed("Forget It", FORGET, .Forget)] }
+    if key == TYPED { return [(.Run, ""), (.Copy, "Copy Command")] }
+    if key.starts_with(PAST) { return [(.Run, ""), (.Edit, "Change It First"), (.Copy, "Copy Command"), (.Forget, "")] }
     if key.starts_with(RUN) {
-        let out: Vec<OwnAction> = []
-        // Return is the key that started it. Pressed twice by mistake, it must not run it twice or stop it.
-        if b.layer() is .None { out.push(deed("Show Output", "↵", .ShowOutput)) }
-        out.push(deed("Copy Output", if out.is_empty() { "↵" } else { copy }, .CopyOutput))
         let over = match b.run_at(number_in(key)) { .Some(i) => b.extras.runs[i].now.is_over(), .None => true }
-        out.push(if over { deed(RUN_AGAIN, run, .RunAgain) } else { deed("Stop", STOP, .Stop) })
-        return out
+        let last: (blast.core.Verb, str) = if over { (.Run, RUN_AGAIN) } else { (.Stop, "") }
+        // Return is the key that started it. Pressed twice by mistake, it must not run it twice or stop it.
+        return if b.layer() is .None { [(.Open, "Show Output"), (.Copy, "Copy Output"), last] } else { [(.Copy, "Copy Output"), last] }
     }
-    if key.starts_with(DRAFT) { return [deed("Go On", "↵", .GoOn), OwnAction { action: blast.mac.panel.Action { title: "Throw It Away", keys: drop, harms: true }, does: .Do(.ThrowAway) }] }
-    if key.starts_with(SWITCH) { return [deed("Turn Off", "↵", .TurnOff)] }
-    if key.starts_with(FAULT) { return [deed("Open the File", "↵", .OpenFile), deed("Copy the Mistake", copy, .CopyText)] }
-    if key.starts_with(KEPT_PAGE) { return [deed("Show", "↵", .GoOn), deed("Throw It Away", drop, .ThrowAway)] }
-    if key == SUBJECT { return b.own_of_subject() }
-    if key.starts_with(OFFERED) { return [deed("Run", "↵", .GoOn)] }
-    if b.actions_in(key) is .Some(all) { return plugin_actions(all) }
-    [own("Run", "↵", .Verb(0)), deed("What It May Do…", "", .Permits), b.pin_action(line)]
+    if key.starts_with(DRAFT) { return [(.Open, "Go On"), (.ThrowAway, "")] }
+    if key.starts_with(SWITCH) { return [(.TurnOff, "")] }
+    if key.starts_with(FAULT) { return [(.Open, "Open the File"), (.Copy, "Copy the Mistake")] }
+    if key.starts_with(KEPT_PAGE) { return [(.Open, "Show"), (.ThrowAway, "")] }
+    if key == SUBJECT { return b.verbs_of_subject() }
+    if key.starts_with(OFFERED) { return [(.Open, "Run")] }
+    if b.actions_in(key) is .Some(all) { return verbs_given(all) }
+    let out: Vec<(blast.core.Verb, str)> = [(.Run, ""), (.Permits, "")]
+    if lasts(line.row) { out.push((.Pin, if b.pinned_as(key) is .Some(_) { "Unpin" } else { "Pin to the Top" })) }
+    out
 }
+
+pub const RUN_AGAIN: str = "Run Again"
 
 /// A plugin's actions, by the names it gave them.
-priv fn plugin_actions(all: Vec<blast.extend.PluginAction>) -> Vec<OwnAction> {
-    [own(all[i].title, if i == 0 { "↵" } else if i == 1 { "⌘↵" } else { "" }, .Act(i)) for i in 0..all.len()]
-}
+priv fn verbs_given(all: Vec<blast.extend.PluginAction>) -> Vec<(blast.core.Verb, str)> { [(blast.core.Verb.Act(i), all[i].title.clone()) for i in 0..all.len()] }
 
-priv fn Blast.own_of_subject(b: Blast) -> Vec<OwnAction> {
+priv fn Blast.verbs_of_subject(b: Blast) -> Vec<(blast.core.Verb, str)> {
     let .Some(l) = b.layer() else { return [] }
     match l.over {
-        .Said { .. } => [deed("Close", "↵", .Close), deed("Copy", b.settings.key_for(.Copy), .CopyText)]
+        .Said { .. } => [(.Close, ""), (.Copy, "")]
         .Page(p) => {
-            let out = plugin_actions(p.actions)
-            if p.again is .Some(_) { out.push(deed("Try Again", "↵", .TryAgain)) }
-            out.push(deed("Copy the Text", if out.is_empty() { "↵" } else { b.settings.key_for(.Copy) }, .CopyText))
-            if p.failed { out.push(deed("What It May Do…", "", .Permits)) }
+            let out = verbs_given(p.actions)
+            if p.again is .Some(_) { out.push((.Again, "")) }
+            out.push((.Copy, "Copy the Text"))
+            if p.failed { out.push((.Permits, "")) }
             out
         }
         _ => []
     }
 }
+
+/// What a hotkey and the command line do with `line`, whatever the person has Return do.
+pub fn Blast.usual(b: Blast, line: Line) -> blast.core.Verb { if line.row.kind == .Plugin { match b.verbs_added(line).get_view(0) { .Some(v) => v.0, .None => .Run } } else { blast.core.verbs(line.row.kind)[0] } }
 
 /// The number at the end of one of blast's own keys.
 pub fn number_in(key: str) -> u64 { match (try key.rsplit_once("/")) { .Ok(p) => std.num.parse_u64(p.after) ?? 0, .Err(_) => 0 } }
@@ -132,12 +115,15 @@ pub fn Blast.thing_of(b: Blast, line: Line) -> Option<blast.extend.Item> {
     }
 }
 
+/// One thing that a plugin offers for something blast found.
+priv struct Offer { plugin: str, title: str, run: str }
+
 /// What plugins offer for `line`, and only what fits it.
-priv fn Blast.offers_for(b: Blast, line: Line) -> Vec<OwnAction> {
+priv fn Blast.offers_for(b: Blast, line: Line) -> Vec<Offer> {
     if !(line.row.kind is .File | .Process | .Clip) || b.extras.plugins.all.is_empty() { return [] }
     let .Some(thing) = b.thing_of(line) else { return [] }
-    let out: Vec<OwnAction> = []
-    for p in b.extras.plugins.all { for o in p.actions { if o.fits(thing) { out.push(own(on_one_line(o.title, 120), "", .Offer { plugin: p.id.clone(), run: o.run.clone() })) } } }
+    let out: Vec<Offer> = []
+    for p in b.extras.plugins.all { for o in p.actions { if o.fits(thing) { out.push(Offer { plugin: p.id.clone(), title: on_one_line(o.title, 120), run: o.run.clone() }) } } }
     out
 }
 
@@ -150,74 +136,26 @@ pub fn Blast.selection_offers(b: Blast) -> Vec<Line> {
     out
 }
 
-// ---- keys
+// ---- doing them
 
-/// Hears the keys that lead to one of the picked row's own actions. False when it is not for them.
-pub fn Blast.hear_own(mut b: Blast, input: blast.mac.panel.Input) -> bool {
-    let .Shown { menu: .None, .. } = b.state.phase else { return false }
-    // Most keys are letters, and those need no look at the row.
-    if input is .Typed(_) | .Woken | .Held(_) | .Left | .Mode(_) | .Hotkey(_) | .Filled { .. } | .Scrolled(_) { b.extras.menu = .None; return false }
-    let .Some(line) = b.picked() else { return false }
-    let .Some(all) = b.own_of(line.to_owned()) else { b.extras.menu = .None; return false }
-    let n = all.len()
-    let open = b.extras.menu
-    if open is .Some(at) {
-        let by: i64 = match input { .Key(.Up) => -1, .Key(.Down) => 1, .Key(.PageUp) => -8, .Key(.PageDown) => 8, _ => 0 }
-        if by != 0 { b.extras.menu = .Some(blast.core.stepped(at, by, n)); return true }
-        if input is .Key(.Escape) | .Chord("⌘K") | .Click { on: .Menu, .. } { b.extras.menu = .None; return true }
-        if input is .Key(.Return) { b.do_own_at(all, std.num.min(at, n - 1)); return true }
-    } else if input is .Chord("⌘K") | .Click { on: .Menu, .. } {
-        if n > 0 { b.extras.menu = .Some(0) }
-        return true
-    }
-    match input {
-        // A row that nothing can be done with leaves Return alone.
-        .Key(.Return) => { if n > 0 { b.do_own_at(all, 0) }; true }
-        .Click { on: .Action(at), .. } => { if at < n { b.do_own_at(all, at) }; true }
-        .Chord(name) => match all.find_index({ a => a.answers_to(name, b.settings.key_for(.Copy)) }) { .Some(at) => { b.do_own_at(all, at); true }, .None => { b.extras.menu = .None; false } }
-        .Click { .. } => { b.extras.menu = .None; false }
-        _ => false
-    }
+/// Does what a plugin offers for `line`, the one at `at`.
+pub fn Blast.do_offer(mut b: Blast, line: Line, at: u64) {
+    let all = b.offers_for(line)
+    if at < all.len() { b.offer_for(line, all[at].plugin, all[at].run, all[at].title) }
 }
 
-/// The keys for copying, `copy`, work even where Return copies too and is the key that the action names.
-priv fn OwnAction.answers_to(a: OwnAction, chord: str, copy: str) -> bool { a.action.keys == chord || chord == copy && a.does is .Do(.CopyOutput | .CopyText) }
-
-/// Does the action at `at`. It goes the way of every pick: through `blast.core.update`, and from there to
-/// `carry_out`.
-priv fn Blast.do_own_at(mut b: Blast, all: Vec<OwnAction>, at: u64) {
-    b.extras.menu = .None
-    b.said = ""
-    if all[at].does is .Verb(n) { for event in move do_action(n, .None) { b.apply(move event) }; return }
-    b.extras.chosen = .Some(at)
-    b.apply(.Return)
-    b.extras.chosen = .None
-}
-
-/// Does what was chosen for `line`, or its first action.
-pub fn Blast.do_own(mut b: Blast, verb: blast.core.Verb, line: Line) {
-    let at = std.mem.replace(mut b.extras.chosen, .None) ?? 0
-    let .Some(all) = b.own_of(line) else { return }
-    if at >= all.len() { return }
-    match all[at].does {
-        .Verb(_) => b.do_plugin_command(verb, line)
-        .Act(n) => b.do_plugin_action(line, n)
-        .Offer { plugin, run } => b.offer_for(line, plugin, run, all[at].action.title)
-        .Do(d) => b.do_deed(d, verb, line)
-    }
-}
-
-priv fn Blast.do_deed(mut b: Blast, d: Deed, verb: blast.core.Verb, line: Line) {
+/// Does `verb` to a row of a plugin or of what the person runs.
+pub fn Blast.do_added(mut b: Blast, verb: blast.core.Verb, line: Line) {
     let key = line.row.key.clone()
-    match d {
-        .CopyAddress => if b.link_of(key) is .Some(l) { b.copy_here(match l.open(line.gives, b.extras.folders.home) { .Address(a) => a, .Path(p) => p }, line) } else { b.gone(verb, line) }
-        .CopyCommand => b.copy_here(match b.saved_of(key) { .Some(s) => s.command.clone(), .None => line.gives.clone() }, line)
-        .Edit => {
-            let folders = b.extras.folders.clone()
-            let file: str = if line.row.kind == .Link { folders.links() } else if key.starts_with("script:saved/") { folders.commands() } else { match b.script_of(key) { .Some(s) => s.path.clone(), .None => { b.gone(verb, line); return } } }
-            b.start(.EditText(file), verb, line)
-        }
-        .ToTheBox => b.apply(.Typed { text: "> ${line.gives}" })
+    match verb {
+        .Act(n) => b.do_plugin_action(line, n)
+        .Permits => b.show_permits(line)
+        .Again => b.try_again()
+        .Stop => b.stop_run(number_in(key))
+        .ThrowAway => b.throw_away_draft(line)
+        .TurnOff => b.jobs.push(.Extra(.Ask(.TurnOff { plugin: key[SWITCH.len()..].clone() })))
+        .Close => if b.is_open() { b.apply(.Hotkey) }
+        .Edit => b.apply(.Typed { text: "> ${line.gives}" })
         .Forget => {
             let gone = line.gives.clone()
             b.extras.history.retain { c => c != gone }
@@ -225,27 +163,37 @@ priv fn Blast.do_deed(mut b: Blast, d: Deed, verb: blast.core.Verb, line: Line) 
             b.answer_again()
             b.said = "Forgotten"
         }
-        .ShowOutput => if b.run_at(number_in(key)) is .Some(i) { let id = b.extras.runs[i].id; b.put_over(.Output(id)) } else { b.gone(verb, line) }
-        .CopyOutput => if b.run_at(number_in(key)) is .Some(i) { let text = b.extras.runs[i].text.whole(); if text.is_empty() { b.said = "There is nothing to copy yet" } else { b.copy_here(text, line) } } else { b.gone(verb, line) }
-        .Stop => b.stop_run(number_in(key))
-        .RunAgain => {
-            if key == TYPED || key.starts_with(PAST) { b.do_typed(line.gives); return }
-            let .Some(i) = b.run_at(number_in(key)) else { b.gone(verb, line); return }
-            let what = b.extras.runs[i].what.clone()
-            // The new one takes the old one's place.
-            if b.layer() is .Some(l) && l.over is .Output(_) { b.step_back_over() } else { let id = b.extras.runs[i].id; b.extras.runs.retain { r => r.id != id } }
-            b.start_run(what)
-        }
-        .Permits => b.show_permits(line)
-        .Pin => b.pin_or_not(line)
-        .TryAgain => b.try_again()
-        .CopyText => b.copy_text_of(line)
-        .Close => if b.is_open() { b.apply(.Hotkey) }
-        .GoOn => b.go_on_with(line)
-        .ThrowAway => b.throw_away_draft(line)
-        .TurnOff => b.jobs.push(.Extra(.Ask(.TurnOff { plugin: key[SWITCH.len()..].clone() })))
-        .OpenFile => { let (all, n) = (b.all_faults(), number_in(key)); if n < all.len() { b.start(.EditText(all[n].file.clone()), verb, line) } }
+        .Copy => if key == TYPED || key.starts_with(PAST) { b.copy_here(line.gives, line) } else if key.starts_with(RUN) { b.copy_output(verb, line) } else { b.copy_text_of(line) }
+        .Open => if key.starts_with(RUN) {
+            if b.run_at(number_in(key)) is .Some(i) { let id = b.extras.runs[i].id; b.put_over(.Output(id)) } else { b.gone(verb, line) }
+        } else if key.starts_with(FAULT) {
+            let (all, n) = (b.all_faults(), number_in(key))
+            if n < all.len() { b.start(.EditText(all[n].file.clone()), verb, line) }
+        } else { b.go_on_with(line) }
+        .Run => if key == TYPED || key.starts_with(PAST) { b.do_typed(line.gives) } else if key.starts_with(RUN) { b.run_again(verb, line) } else { b.do_plugin_command(verb, line) }
+        _ => {}
     }
+}
+
+/// Runs the command of `line` once more. The new one takes the old one's place.
+priv fn Blast.run_again(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let .Some(i) = b.run_at(number_in(line.row.key)) else { b.gone(verb, line); return }
+    let (what, id) = (b.extras.runs[i].what.clone(), b.extras.runs[i].id)
+    if b.layer() is .Some(l) && l.over is .Output(_) { b.step_back_over() } else { b.extras.runs.retain { r => r.id != id } }
+    b.start_run(what)
+}
+
+priv fn Blast.copy_output(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let .Some(i) = b.run_at(number_in(line.row.key)) else { b.gone(verb, line); return }
+    let text = b.extras.runs[i].text.whole()
+    if text.is_empty() { b.said = "There is nothing to copy yet" } else { b.copy_here(text, line) }
+}
+
+/// Opens the file of the person's that the link or the script of `line` is in.
+pub fn Blast.edit_added(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let (folders, key) = (b.extras.folders.clone(), line.row.key.clone())
+    let file: str = if line.row.kind == .Link { folders.links() } else if is_saved(key) { folders.commands() } else { match b.script_of(key) { .Some(s) => s.path.clone(), .None => { b.gone(verb, line); return } } }
+    b.start(.EditText(file), verb, line)
 }
 
 /// Copies `text` and stays open to say so: it was a look at something, and there may be more to do with it.

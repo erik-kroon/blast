@@ -1,0 +1,77 @@
+/// The keys that edit text, as they work in every Mac app. One table says what each of them leaves behind, and
+/// `bench replay` presses them all for real wherever blast has a text box: macOS moves the caret and blast only has to
+/// stay out of the way, which it stops doing the day some key gets a meaning in a list and nobody thinks of the text.
+///
+/// ⌘C, ⌘X and ⌘V are not here, since they would go to the clipboard of whoever uses this Mac.
+namespace blast
+
+/// What is pressed, or typed after a `=`, then the text, where the caret is, and how much is selected from there. A chord
+/// is only pressed where there is text: with none, some of them are the row's.
+pub const TEXT_STEPS: [(str, str, u64, u64); 40] = [
+    ("=safari big world", "safari big world", 16, 0), ("⌥delete", "safari big ", 11, 0), ("⌘delete", "", 0, 0)
+    ("=safari big world", "safari big world", 16, 0), ("⌥left", "safari big world", 11, 0), ("⌥left", "safari big world", 7, 0), ("⌥right", "safari big world", 10, 0)
+    ("⌘left", "safari big world", 0, 0), ("⌘right", "safari big world", 16, 0), ("⌥⇧left", "safari big world", 11, 5), ("delete", "safari big ", 11, 0)
+    ("⌘left", "safari big ", 0, 0), ("⌥⇧right", "safari big ", 0, 6), ("right", "safari big ", 6, 0), ("⌘⇧left", "safari big ", 0, 6)
+    ("⌘right", "safari big ", 11, 0), ("⌥left", "safari big ", 7, 0), ("⌘delete", "big ", 0, 0), ("⌘Z", "safari big ", 7, 0), ("⌘⇧Z", "big ", 0, 0)
+    ("⌘⇧right", "big ", 0, 4), ("left", "big ", 0, 0), ("⇧right", "big ", 0, 1), ("fdelete", "ig ", 0, 0), ("⌘A", "ig ", 0, 3), ("=one two three", "one two three", 13, 0)
+    ("⌃a", "one two three", 0, 0), ("⌃f", "one two three", 1, 0), ("⌃e", "one two three", 13, 0), ("⌃b", "one two three", 12, 0), ("⌃h", "one two thre", 11, 0)
+    ("⌥left", "one two thre", 8, 0), ("⌃k", "one two ", 8, 0), ("⌃y", "one two thre", 12, 0), ("⌘left", "one two thre", 0, 0), ("⌥fdelete", " two thre", 0, 0), ("⌃d", "two thre", 0, 0)
+    ("⇧end", "two thre", 0, 8), ("⌘A", "two thre", 0, 8), ("=x", "x", 1, 0)
+]
+
+/// What is wrong after `press`, if anything is.
+pub fn text_step_wrong(at: u64, got: Option<blast.mac.panel.Caret>) -> Option<str> {
+    let (press, text, place, marked) = TEXT_STEPS[at]
+    let .Some(c) = got else { return .Some("$press, step ${at + 1}: no text box has the keyboard") }
+    if c.text == text && c.at == place && c.marked == marked { return .None }
+    .Some("$press, step ${at + 1}: “${c.text}” at ${c.at}, ${c.marked} selected, and not “$text” at $place, $marked selected")
+}
+
+/// Presses all of it in the text box that has the keyboard. Everything that goes wrong is told, with where that was.
+priv fn press_text(mut r: Running, lanes: Lanes, place: str) -> Vec<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let out: Vec<str> = []
+    for i in 0..TEXT_STEPS.len() {
+        let press = TEXT_STEPS[i].0
+        if press.starts_with("=") { for c in press[1..].chars() { let text = ""; text.push_char(c); let _ = r.panel.replay(.Key { text }) } } else { let _ = r.press_key(press) }
+        settle(mut r, lanes)
+        if text_step_wrong(i, r.panel.caret()) is .Some(why) { out.push("$place: $why") }
+    }
+    out
+}
+
+/// The keys that edit text, everywhere blast has a text box of macOS's: what goes wrong.
+pub fn press_text_everywhere(mut r: Running, lanes: Lanes) -> Vec<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let out: Vec<str> = []
+    let _ = r.panel.replay(.Hotkey(1))
+    settle(mut r, lanes)
+    out.append_move(press_text(mut r, lanes, "the search box"))
+    for (screen, name) in [(blast.core.Screen.Files, "file search"), (.Snippets, "the snippets")] {
+        r.blast.apply(.Go { screen })
+        settle(mut r, lanes)
+        out.append_move(press_text(mut r, lanes, name))
+    }
+    // The menu needs a row to be about.
+    r.blast.apply(.Go { screen: .Search })
+    r.blast.apply(.Typed { text: "sleep" })
+    settle(mut r, lanes)
+    let _ = r.press_key("⌘K")
+    settle(mut r, lanes)
+    out.append_move(press_text(mut r, lanes, "the open menu"))
+    if query_of(r) != "sleep" { out.push("the open menu: what was typed there changed the query") }
+    for _ in 0..2u64 { let _ = r.press_key("escape") }
+    settle(mut r, lanes)
+    // Whatever another check wrote there would come back.
+    r.blast.drafts = []
+    r.blast.new_note("")
+    r.redraw()
+    out.append_move(press_text(mut r, lanes, "a line in a form"))
+    let _ = r.press_key("tab")
+    settle(mut r, lanes)
+    out.append_move(press_text(mut r, lanes, "a long text in a form"))
+    // Nothing of it is anybody's note.
+    r.blast.form = .None
+    r.blast.drafts = []
+    let _ = r.panel.replay(.Hotkey(1))
+    settle(mut r, lanes)
+    out
+}

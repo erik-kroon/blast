@@ -12,7 +12,14 @@ priv fn with_settings(text: str) -> Blast {
 priv fn verb_with(s: Settings, kind: blast.core.Kind, input: blast.mac.panel.Input) -> Option<blast.core.Verb> {
     let state = with_row(kind, "x")
     state.ways = s.ways.clone()
-    for event in move events_for(input, state, s) { for e in blast.core.update(mut state, move event) { if e is .Do { verb, .. } { return .Some(verb) } } }
+    let can = lines_of(kind, s)
+    state.can = [c.verb for c in can]
+    // By its keys, an action is found as `Blast.whose` finds it.
+    let events: Vec<blast.core.Event> = if input is .Chord(name) {
+        let first = can[0].verb
+        match can.find_index({ c => c.action.keys == name }) { .Some(i) => [.Do { verb: can[i].verb }], .None => if s.ways.firsts.contains((kind, first)) && s.key_for(first) == name { [.Do { verb: first }] } else { [] } }
+    } else { events_for(input, state, can) }
+    for event in move events { for e in blast.core.update(mut state, move event) { if e is .Do { verb, .. } { return .Some(verb) } } }
     if state.phase is .Asking { verb, .. } { .Some(verb) } else { .None }
 }
 
@@ -35,8 +42,8 @@ test "Return does what the settings say, for each kind and each choice, and noth
 
 test "the action that Return had stays in the list with its key" {
     let b = with_settings("[return]\nfile = \"reveal\"\n")
-    let all = b.usual_actions(Line { row: blast.core.Row { kind: .File, key: "file:/a/b.txt", title: "b.txt" }, art: .Of(".txt") })
-    assert all[0].title == "Show in Finder" && all[0].keys == "↵" && all[1].title == "Open" && all[1].keys == "⌘O"
+    let all = b.can_do(Line { row: blast.core.Row { kind: .File, key: "file:/a/b.txt", title: "b.txt" }, art: .Of(".txt") })
+    assert all[0].action.title == "Show in Finder" && all[0].action.keys == "↵" && all[1].action.title == "Open" && all[1].action.keys == "⌘O"
 }
 
 test "a hotkey and the command line do the usual, whatever Return does" {
@@ -49,7 +56,7 @@ test "a hotkey and the command line do the usual, whatever Return does" {
 test "a key of an action changes in the menu and when pressed, and only for that action" {
     let s = settings_from("[keys]\nreveal = \"command+shift+f\"\nquick_look = \"none\"\n")
     assert verb_with(s, .File, .Chord("⌘⇧F")) == .Some(blast.core.Verb.Reveal) && verb_with(s, .File, .Chord("⌘↵")) is .None && verb_with(s, .File, .Chord("⌘Y")) is .None
-    assert actions(.File, s).any({ a => a.title == "Show in Finder" && a.keys == "⌘⇧F" })
+    assert lines_of(.File, s).any({ c => c.action.title == "Show in Finder" && c.action.keys == "⌘⇧F" })
     for a in ACTIONS { if !(a.1 is .Reveal | .QuickLook) { assert s.act_keys(a.1) == usual_key(a.1) } }
 }
 
@@ -95,6 +102,15 @@ test "an action's key is recorded like every other hotkey, with the same words a
     assert said_there(b) == ["blast’s window needs ⌘K for something else."]
     press_command(mut b, "keys:act:reveal", 3, true)
     assert edits(mut b) == ["keys/reveal=\"option+command+f\""]
+}
+
+test "a key that is recorded for an action is named as blast's window hears it" {
+    let b = at_page("hotkeys")
+    // Russian, and the first digit in France.
+    b.config.keys = [(8u32, "С"), (18, "&"), (123, "←")]
+    for (code, shift, want) in [(8u32, false, "⌘C"), (8, true, "⇧⌘C"), (18, false, "⌘1"), (123, false, "⌘←")] { assert b.name_here(blast.mac.panel.Chord { code, command: true, shift }) == want }
+    // A hotkey is bound by the place anyway, and shows what is on the key.
+    assert b.name_of(blast.mac.panel.Chord { code: 8, command: true }) == "⌘С"
 }
 
 priv fn page_ids(b: Blast) -> Vec<str> {
