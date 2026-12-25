@@ -15,7 +15,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">
-  <img src="docs/images/search-light.png" width="728" alt="blast with the word window typed in, listing Center, Restore, Maximize and other window positions with their hotkeys">
+  <img src="docs/images/search-light.png" width="728" alt="blast with the word window typed in, listing Window Positions, Center, Restore, Maximize and the halves with their hotkeys">
 </picture>
 
 </div>
@@ -76,6 +76,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌥</kbd> <kbd>V</kbd> | open the clipboard history |
 | <kbd>↵</kbd> | do the main thing |
 | <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do |
+| <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
 | <kbd>Tab</kbd> | look for files instead |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>←</kbd> or <kbd>→</kbd> | put the window on that half. Again makes it two thirds, then one third |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>↵</kbd> | maximize |
@@ -94,9 +95,9 @@ blast has limits that every feature has to fit in. These are the latest measurem
 | From the hotkey reaching blast to the window being there, median | **4.4 ms** | 10 ms |
 | Finding a file among 898,000, median | **under 0.5 ms** | 2 ms, 99th percentile |
 | CPU while hidden | **0.04%** of one core | 0.1% |
-| Memory while hidden | **36 MB** | 40 MB |
+| Memory while hidden | **32 MB** | 40 MB |
 
-Memory is the one still being worked on: after you have used every tool it settles at 49 MB, which is over the limit.
+Right after you have used every tool it holds about 40 MB, and half a minute later about 35.
 
 How it gets there:
 
@@ -144,7 +145,13 @@ alias blast=/Applications/Blast.app/Contents/MacOS/blast
 
 ## Make it yours
 
-Everything has a good default, and most of it can change: the theme, the icon, the shape of the picked row, how much of the desktop shows through, how close the rows are.
+Everything has a good default, and most of it can change:
+
+- **How it looks:** the theme, the icon, the shape of the picked row, how much of the desktop shows through, how close the rows are.
+- **What it does:** what Return does with each kind of result, the keys of every action, what shows when blast opens, what search finds, and what comes when it finds nothing.
+- **What asks first:** questions whose answer blast can take back can go. What cannot be undone always asks.
+
+Pin what you need every day with <kbd>⌘</kbd> <kbd>P</kbd>. <kbd>⌘</kbd> <kbd>,</kbd> opens Settings from anywhere in blast.
 
 <details>
 <summary><b>See the Appearance settings</b></summary>
@@ -152,7 +159,7 @@ Everything has a good default, and most of it can change: the theme, the icon, t
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
-  <img src="docs/images/appearance-light.png" width="560" alt="The Appearance page in Settings, with themes, seven app icons and eight choices for the picked row">
+  <img src="docs/images/appearance-light.png" width="560" alt="The Appearance page in Settings, with themes, seven app icons and the shapes of the picked row">
 </picture>
 </div>
 </details>
@@ -173,6 +180,8 @@ hotkey = "control+option+up"
 [items."app:com.apple.Safari"]
 alias = "web"
 ```
+
+**Make a theme of your own** in Settings › Appearance. Pick three colors, and blast works out the rest so that everything can be read. Settings wears it while you choose, and the light or dark side is made with it. `blast theme moss 0d130f e8f2e6 5fc27a --other` does the same in the terminal.
 
 A theme is a small file of colors in `~/.config/blast/themes/`:
 
