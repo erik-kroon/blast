@@ -117,10 +117,11 @@ You need macOS 15 or later and [Blood](https://blood-lang.org). It takes Blood 0
 ```sh
 git clone https://github.com/erik-kroon/blast.git
 cd blast
-scripts/bundle
-ditto build/Blast.app /Applications/Blast.app
+scripts/bundle --install
 open /Applications/Blast.app
 ```
+
+Run `scripts/bundle --install` again for a newer version. A blast that is running starts the new one by itself, as soon as its window is closed and nothing in it is unsaved.
 
 `scripts/bundle --dmg` packs it into `build/Blast-0.1.0.dmg` as well. It runs on Macs with Apple silicon. blast is not signed with a certificate from Apple yet, so on a Mac that downloads it, macOS stops it the first time: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 

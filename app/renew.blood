@@ -1,0 +1,51 @@
+/// A new blast put where the running one was started from. The one that runs hears that its folder changed, waits until
+/// nobody needs it, and ends with a word for the process beside it, which then has macOS open the new one. So an
+/// install is only a change of files, and nobody has to quit or open anything.
+namespace blast
+
+/// What tells two programs at one path apart.
+@derive(Copy, Eq)
+pub struct Build { inode: u64, modified: i64, len: u64 }
+
+pub fn build_at(exe: str) -> Option<Build> needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe)) else { return .None }
+    .Some(Build { inode: s.inode, modified: s.modified.ns, len: s.len })
+}
+
+/// The program that runs, and its build when it began.
+@derive(Eq)
+pub struct Program { pub exe: str, pub build: Build }
+
+pub fn own_program() -> Option<Program> needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? ""
+    match build_at(exe) { .Some(build) => .Some(Program { exe, build }), .None => .None }
+}
+
+/// Whether another build stands in the place of `own`, whole and able to run. Finder copies a file bit by bit, so one
+/// that still changes is not there yet, and the next change of the folder asks again.
+pub fn was_replaced(own: Program) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(now) = build_at(own.exe) else { return false }
+    if now == own.build { return false }
+    std.sys.Clock.sleep(std.time.millis(RESTS_MS))
+    if build_at(own.exe) != .Some(now) { return false }
+    let cmd = std.sys.command(own.exe)
+    std.sys.arg(mut cmd, "version")
+    (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code(0)
+}
+
+/// How long a file has to stay the same before it counts as whole.
+priv const RESTS_MS: i64 = 1000
+
+/// Whether blast can end just now and start again without anyone noticing. What lives only in this process would be
+/// lost: a window, something half written, a command that runs, and whatever is under way.
+pub fn Blast.can_rest(b: Blast) -> bool {
+    !b.is_open() && !b.room.open && b.form is .None && b.drafts.is_empty() && b.pasting is .None
+        && b.doing.is_empty() && b.jobs.is_empty() && b.saving == 0 && !b.any_run()
+}
+
+/// The last thing in the file of errors when a new blast is to begin. macOS writes there too, so it is a whole line.
+priv const NEXT: str = "blast: the new one begins"
+
+pub fn say_next() needs { std.sys.Stdio } { std.sys.Stdio.eprintln(NEXT) }
+
+pub fn tells_of_next(errors: str) -> bool { errors.lines().any({ l => l == NEXT }) }
