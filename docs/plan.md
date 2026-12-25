@@ -355,6 +355,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Edits: `app/`
 - [ ] Builds: quicklinks, saved commands, `>` commands, scripts, snippets, and plugins in the main list. The output of a command as it arrives, with a way to stop it. The lists, details, and forms of plugins. The plugins that ship with blast
 - [ ] Result: `g blood language` searches the web, `> ls` shows its output, and "Start an Agent" shows its form
+- [ ] The settings window lists `Plugin.asks` with `permission_text` and passes exactly what it showed to `Grants.allow`. Actions appear only when `PluginOffer.fits` says so, and a form's text scrolls above its fields
 - [ ] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
 - [ ] Live: one of each, with the keyboard alone, with stand-ins
 - [ ] Perf: no key press waits for a script or a plugin
