@@ -117,7 +117,7 @@ Wave 2   U13 (U2 U3 U6 U20) -> U14  U15  U16  U17  U18  U23  U24
 Wave 3   U22 -> U19
 ```
 
-Units in one wave edit different folders, so they can run at the same time. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
+Units in one wave edit different folders, so they can run at the same time. The screens of wave 2 share `app/`: each has files of its own, and adds one arm at a time to `Blast.fill`, `Blast.carry_out`, `Job`, `Done` and `Blast.land`. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
 
 Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on screen before they count as finished, because each changes how blast feels.
 
@@ -269,14 +269,14 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U13 Main search
 
-- [ ] Needs: U2, U3, U6, U20
-- [ ] Edits: `app/`. Remove `app/samples/` and `app/samples.blood`, which hold other companies' icons, once no screen needs them
-- [ ] Give `find` each settings place with the page it is `within`, and put tabs in as `.Private`
-- [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
+- [x] Needs: U2, U3, U6, U20
+- [x] Edits: `app/`. Remove `app/samples/` and `app/samples.blood`, which hold other companies' icons, once no screen needs them
+- [x] Give `find` each settings place with the page it is `within`, and put tabs in as `.Private`
+- [x] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
 - [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
-- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result. While a modifier is held, the picked row names the action that Return would do
-- [ ] Live: run the U3 cases by typing them in the real window
-- [ ] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
+- [x] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result. While a modifier is held, the picked row names the action that Return would do
+- [x] Live: run the U3 cases by typing them in the real window
+- [x] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
 
 ### U14 Tool screens
 
@@ -315,6 +315,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [ ] Needs: U13
 - [ ] Edits: `app/cli.blood`, `app/socket.blood`
+- [ ] Builds: `scripts/bundle`, which makes a `Blast.app` with its helpers inside, signed with the certificate it is given or for this Mac only
 - [ ] Builds: every command from the table over a socket that only the user can open, with `--json`. Both ends check that the other runs as the same user
 - [ ] Hooks: a script in `hooks/EVENT/` runs after that event, such as a theme change, a saved layout, or keep awake. It gets names, never contents. A hook that fails or hangs is reported and does not hold up blast
 - [ ] For agents: `blast look SCREEN|PLUGIN|THEME out.png` draws what the user would see without showing it. `blast config check` reports mistakes. `blast skill` prints a guide that says what to edit, what not to touch, and how to check the result
