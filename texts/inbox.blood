@@ -1,0 +1,422 @@
+/// The inbox: a Markdown task list in the notes folder, which Obsidian and any editor show right.
+///
+///     - [ ] something to do
+///       and more lines of it
+///     - [x] something done
+///     ## A section
+///
+/// A plain line is something to do as well, as `note buy milk` wrote them once. What is read here keeps its place in
+/// the file, and a change replaces exactly the bytes it is about, so everything else stays as somebody wrote it.
+/// Nothing here reads a disk: `change_inbox` does, and asks these functions again when the file has changed meanwhile.
+namespace blast.texts
+
+/// One thing in the inbox.
+@derive(Eq)
+pub struct Entry {
+    /// All its lines, without the marks and the indent of the file.
+    pub text: str
+    /// The page it came from.
+    pub link: str = ""
+    pub done: bool = false
+    /// The name of its section, or nothing above the first.
+    pub section: str = ""
+    /// How many others before it say the same in the same place.
+    pub nth: u64 = 0
+    /// Its bytes in the file, with the line break after them.
+    priv from: u64 = 0
+    priv to: u64 = 0
+}
+
+/// The inbox as a file has it. Entries and sections are in the order of the file, so the newest of a section is last.
+pub struct Inbox {
+    pub file: str
+    pub entries: Vec<Entry> = []
+    pub sections: Vec<str> = []
+}
+
+/// What the file is asked to do. Whatever it is about is found by what it says, since other programs write there too.
+@derive(Eq)
+pub enum InboxEdit {
+    Add { text: str, link: str, section: str }
+    /// Marks them done, or not done.
+    Finish { which: Vec<Entry>, on: bool }
+    Drop(Vec<Entry>)
+    Change { which: Entry, text: str }
+    /// Moves them to the end of a section, where the newest are.
+    Move { which: Vec<Entry>, section: str }
+    /// Makes one of several, in the place of the first.
+    Merge(Vec<Entry>)
+    /// Makes a section, if there is none of that name.
+    Section(str)
+    /// Takes an earlier edit back.
+    Undo(Vec<Was>)
+}
+
+/// How something was before an edit, to take that back.
+@derive(Eq)
+pub struct Was {
+    /// Its bytes in the file.
+    pub raw: str
+    pub section: str
+    /// What stands there now, or nothing when it was taken out.
+    pub now: Option<Entry> = .None
+    /// What came after it.
+    pub before: Option<Entry> = .None
+}
+
+/// The file after an edit, how to take it back, and how much of what it was about was still there.
+pub struct Edited { pub file: str, pub was: Vec<Was> = [], pub found: u64 = 0 }
+
+/// The indent of every line after the first, which is where the text of a `- ` list begins.
+priv const INDENT: str = "  "
+
+@derive(Copy, Eq)
+priv enum Mark {
+    Nothing
+    /// Nothing that anyone has to do: a line across, a title, what Obsidian keeps at the top.
+    Other
+    Section
+    /// `text` begins after so many bytes.
+    Task { at: u64, done: bool }
+    Plain { at: u64 }
+}
+
+/// What the line `l` begins.
+priv fn mark_of(l: str) -> Mark {
+    if l.trim_view().is_empty() { return .Nothing }
+    if l.starts_with("## ") { return .Section }
+    if l.starts_with("#") {
+        let n = std.text.skip_bytes(l, 0, { b => b == '#' })
+        if n <= 6 && (n == l.len() || l.byte(n) == ' ') { return .Other }
+    }
+    let rule = l.trim_view()
+    if rule.len() >= 3 && (rule.byte(0) is '-' | '*' | '_') && std.text.skip_bytes(rule, 0, { b => b == rule.byte(0) }) == rule.len() { return .Other }
+    // Someone else's list can be indented.
+    let at = std.text.skip_bytes(l, 0, { b => b == ' ' || b == '\t' })
+    if at + 1 < l.len() && (l.byte(at) is '-' | '*' | '+') && l.byte(at + 1) == ' ' {
+        let rest: view str = l[at + 2..]
+        let open = rest.starts_with("[ ]")
+        if (open || rest.starts_with("[x]") || rest.starts_with("[X]")) && (rest.len() == 3 || rest.byte(3) == ' ') { return .Task { at: std.num.min(at + 6, l.len()), done: !open } }
+        return .Plain { at: at + 2 }
+    }
+    .Plain { at }
+}
+
+/// Where the line at `from` ends, without its line break, and where the next begins.
+priv fn line_end(file: str, from: u64) -> (u64, u64) {
+    let end = file.find_from("\n", from) ?? return (file.len(), file.len())
+    (if end > from && file.byte(end - 1) == '\r' { end - 1 } else { end }, end + 1)
+}
+
+/// `l` without the indent of a list.
+priv fn unindented(l: str) -> str {
+    if l.starts_with(INDENT) { return l[INDENT.len()..].clone() }
+    if l.starts_with("\t") || l.starts_with(" ") { l[1..].clone() } else { l.clone() }
+}
+
+/// `<https://example.com>` as a last line of its own is where the text came from.
+priv fn link_in(line: str) -> Option<str> {
+    if !(line.starts_with("<http://") || line.starts_with("<https://")) || !line.ends_with(">") { return .None }
+    let link: str = line[1..line.len() - 1].clone()
+    if link.contains(" ") || link.contains("<") || link.contains(">") { .None } else { .Some(link) }
+}
+
+/// Reads what a file holds.
+pub fn Inbox.read(file: str) -> Inbox {
+    let out = Inbox { file: file.clone() }
+    let (at, section): (u64, str) = (after_properties(file), "")
+    // What was read, and how often.
+    let seen: Map<str, u64> = Map.new()
+    while at < file.len() {
+        let (end, next) = line_end(file, at)
+        let line: str = file[at..end].clone()
+        let (from, mark) = (at, mark_of(line))
+        at = next
+        if mark is .Section {
+            section = line[3..].clone().trim()
+            if !out.sections.contains(section) { out.sections.push(section.clone()) }
+            continue
+        }
+        let (text, done, task): (str, bool, bool) = match mark {
+            .Task { at: begins, done } => (line[begins..].clone(), done, true)
+            .Plain { at: begins } => (line[begins..].clone(), false, false)
+            _ => continue
+        }
+        let lines: Vec<str> = [text.clone()]
+        let to = next
+        // Lines that are indented belong to it, and so do empty ones between them.
+        let waiting: Vec<str> = []
+        while task && at < file.len() {
+            let (e, n) = line_end(file, at)
+            let l: str = file[at..e].clone()
+            at = n
+            if l.trim_view().is_empty() { waiting.push(unindented(l)); continue }
+            if !(l.starts_with(" ") || l.starts_with("\t")) { break }
+            lines.append_move(std.mem.take(mut waiting))
+            lines.push(unindented(l))
+            to = n
+        }
+        at = to
+        let link = ""
+        if lines.len() > 1 && link_in(lines[lines.len() - 1]) is .Some(l) { link = l.clone(); lines.truncate(lines.len() - 1) }
+        let entry = Entry { text: std.text.join(lines, "\n"), link, done, section: section.clone(), from, to }
+        let same = "${if done { "x" } else { "" }}\n${entry.section}\n${entry.text}"
+        entry.nth = seen.lookup(same) ?? 0
+        seen.insert(same, entry.nth + 1)
+        out.entries.push(move entry)
+    }
+    out
+}
+
+/// Where the text begins, after the properties that Obsidian and others keep between two lines of `---`.
+priv fn after_properties(file: str) -> u64 {
+    let (end, next) = line_end(file, 0)
+    if file[0..end] != "---" { return 0 }
+    let at = next
+    while at < file.len() {
+        let (e, n) = line_end(file, at)
+        if file[at..e] == "---" { return n }
+        at = n
+    }
+    0
+}
+
+/// `text` as it goes into the inbox: without empty lines around it, and without the indent that all its lines share.
+pub fn tidy(text: str) -> str {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let (first, last): (Option<u64>, u64) = (.None, 0)
+    let shared: u64 = std.u64.MAX
+    for i in 0..lines.len() {
+        if lines[i].trim_view().is_empty() { continue }
+        if first is .None { first = .Some(i) }
+        last = i
+        shared = std.num.min(shared, std.text.skip_bytes(lines[i], 0, { b => b == ' ' || b == '\t' }))
+    }
+    let .Some(from) = first else { return "" }
+    let out = [if l.len() >= shared { l[shared..].clone().trim_end() } else { "" } for l in lines[from..last + 1]]
+    out[0] = out[0].trim_start()
+    std.text.join(out, "\n")
+}
+
+/// How the file has an entry, with `nl` after each line.
+priv fn task_of(text: str, link: str, done: bool, nl: str) -> str {
+    hung(if done { "- [x] " } else { "- [ ] " }, if link.is_empty() { text } else { "$text\n<$link>" }, nl)
+}
+
+/// `text` as one item of a list that begins with `mark`.
+priv fn hung(mark: str, text: str, nl: str) -> str {
+    let (out, lines) = (mark.clone(), text.split("\n"))
+    for i in 0..lines.len() {
+        if i > 0 && !lines[i].is_empty() { out.push(INDENT) }
+        out.push(lines[i])
+        out.push(nl)
+    }
+    out
+}
+
+/// The line break that the file has.
+priv fn break_of(file: str) -> str { let (end, next) = line_end(file, 0); if next - end == 2 { "\r\n" } else { "\n" } }
+
+/// What stands in the file for `e` now: the very same, else the same text in another place or state.
+pub fn Inbox.find(i: Inbox, e: Entry) -> Option<u64> {
+    let same = i.entries.find_index({ x => x.text == e.text && x.section == e.section && x.done == e.done && x.nth == e.nth })
+    if same is .Some(at) { return .Some(at) }
+    if i.entries.find_index({ x => x.text == e.text && x.section == e.section && x.done == e.done }) is .Some(at) { return .Some(at) }
+    if i.entries.find_index({ x => x.text == e.text && x.done == e.done }) is .Some(at) { return .Some(at) }
+    i.entries.find_index({ x => x.text == e.text })
+}
+
+/// Where each of `which` is, each place once, in the order of `which`.
+priv fn Inbox.places(i: Inbox, which: [Entry]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in which { if i.find(e) is .Some(at) { if !out.contains(at) { out.push(at) } } }
+    out
+}
+
+/// The entry at `at` written anew. Where the file ends without a line break, it still does.
+priv fn Inbox.anew(i: Inbox, at: u64, text: str, link: str, done: bool) -> Splice {
+    let e: view Entry = i.entries[at]
+    let nl = break_of(i.file)
+    let with = task_of(text, link, done, nl)
+    if e.to == i.file.len() && !i.file.ends_with("\n") { with = with[..with.len() - nl.len()].clone() }
+    Splice { from: e.from, to: e.to, with }
+}
+
+priv fn Inbox.raw(i: Inbox, at: u64) -> str { i.file[i.entries[at].from..i.entries[at].to].clone() }
+
+/// A replacement of the bytes from `from` to `to`.
+priv struct Splice { from: u64, to: u64, with: str }
+
+/// `file` with every splice done. None of them overlap.
+priv fn spliced(file: str, move all: Vec<Splice>) -> str {
+    all.sort_by { a, b => a.from.cmp(b.from) }
+    let (out, at): (str, u64) = ("", 0)
+    for s in all {
+        out.push(file[at..s.from])
+        // The last line of the file may have no line break yet.
+        if !s.with.is_empty() && !out.is_empty() && !out.ends_with("\n") { out.push(break_of(file)) }
+        out.push(s.with)
+        at = s.to
+    }
+    out.push(file[at..])
+    out
+}
+
+/// Where something new goes in a section: after its last line that says anything. None when there is no such section.
+priv fn Inbox.end_of(i: Inbox, section: str) -> Option<u64> {
+    let (at, now): (u64, str) = (after_properties(i.file), "")
+    let end: Option<u64> = if section.is_empty() { .Some(at) } else { .None }
+    while at < i.file.len() {
+        let (e, n) = line_end(i.file, at)
+        let line: str = i.file[at..e].clone()
+        if line.starts_with("## ") { now = line[3..].clone().trim() }
+        if now == section && !line.trim_view().is_empty() { end = .Some(n) }
+        at = n
+    }
+    end
+}
+
+/// A splice that puts `raw` at the end of a section, which is made if it is missing.
+priv fn Inbox.put_in(i: Inbox, section: str, raw: str) -> Splice {
+    if i.end_of(section) is .Some(at) { return Splice { from: at, to: at, with: raw.clone() } }
+    let (nl, n) = (break_of(i.file), i.file.len())
+    let gap: str = if n == 0 || i.file.ends_with("$nl$nl") { "" } else { nl }
+    Splice { from: n, to: n, with: "$gap## $section$nl$raw" }
+}
+
+/// Does `edit` to the file, as it is now.
+pub fn Inbox.edit(i: Inbox, edit: InboxEdit) -> Edited {
+    let nl = break_of(i.file)
+    match edit {
+        .Add { text, link, section } => {
+            let clean = tidy(text)
+            if clean.is_empty() { return Edited { file: i.file.clone() } }
+            Edited { file: spliced(i.file, [i.put_in(section, task_of(clean, link, false, nl))]), found: 1 }
+        }
+        .Section(name) => Edited { file: if i.end_of(name) is .Some(_) { i.file.clone() } else { spliced(i.file, [i.put_in(name, "")]) }, found: 1 }
+        .Finish { which, on } => {
+            let (all, was): (Vec<Splice>, Vec<Was>) = ([], [])
+            for at in i.places(which) {
+                let e = i.entries[at].clone()
+                if e.done == on { continue }
+                all.push(i.anew(at, e.text, e.link, on))
+                was.push(Was { raw: i.raw(at), section: e.section.clone(), now: .Some(Entry { done: on, ..e }) })
+            }
+            let found = all.len()
+            Edited { file: spliced(i.file, move all), was, found }
+        }
+        .Drop(which) => {
+            let (gone, was) = (i.places(which), i.taken(which))
+            Edited { file: spliced(i.file, [Splice { from: i.entries[at].from, to: i.entries[at].to, with: "" } for at in gone]), was, found: gone.len() }
+        }
+        .Change { which, text } => {
+            let clean = tidy(text)
+            if clean.is_empty() { return Edited { file: i.file.clone() } }
+            // Another program changed it or took it away. Neither version is lost.
+            let .Some(at) = i.find(which) else { return Edited { file: spliced(i.file, [i.put_in(which.section, task_of(clean, which.link, which.done, nl))]) } }
+            Edited { file: spliced(i.file, [i.anew(at, clean, i.entries[at].link, i.entries[at].done)]), found: 1 }
+        }
+        .Move { which, section } => {
+            let places = [at for at in i.places(which) if i.entries[at].section != section]
+            // The order of the file is the order in which they came, whichever was ticked first.
+            places.sort()
+            let raw = ""
+            let all: Vec<Splice> = []
+            for at in places {
+                let e: view Entry = i.entries[at]
+                raw.push(i.raw(at))
+                if !raw.ends_with("\n") { raw.push(nl) }
+                all.push(Splice { from: e.from, to: e.to, with: "" })
+            }
+            let found = all.len()
+            if found == 0 { return Edited { file: i.file.clone() } }
+            let without = Inbox.read(spliced(i.file, move all))
+            Edited { file: spliced(without.file, [without.put_in(section, raw)]), found }
+        }
+        .Merge(which) => {
+            let places = i.places(which)
+            if places.len() < 2 { return Edited { file: i.file.clone(), found: places.len() } }
+            let texts: Vec<str> = []
+            for k in 0..places.len() {
+                let e: view Entry = i.entries[places[k]]
+                // The last link is the one's own, and the others stay with their texts.
+                texts.push(if e.link.is_empty() || k + 1 == places.len() { e.text.clone() } else { "${e.text}\n<${e.link}>" })
+            }
+            let one = Entry { text: std.text.join(texts, "\n\n"), link: i.entries[places[places.len() - 1]].link.clone(), section: i.entries[places[0]].section.clone() }
+            let all: Vec<Splice> = []
+            for at in places { all.push(if at == places[0] { i.anew(at, one.text, one.link, false) } else { Splice { from: i.entries[at].from, to: i.entries[at].to, with: "" } }) }
+            let was = i.taken(which[1..])
+            was.push(Was { raw: i.raw(places[0]), section: one.section.clone(), now: .Some(one) })
+            Edited { file: spliced(i.file, move all), was, found: places.len() }
+        }
+        .Undo(was) => i.undone(was)
+    }
+}
+
+/// How each of `which` stands in the file, for when it is taken out.
+priv fn Inbox.taken(i: Inbox, which: [Entry]) -> Vec<Was> {
+    let gone = i.places(which)
+    gone.sort()
+    let out: Vec<Was> = []
+    for at in gone {
+        let e: view Entry = i.entries[at]
+        // What follows it and stays. They go back from the last to the first, so another that goes too will be there.
+        let next: Option<Entry> = if at + 1 < i.entries.len() && i.entries[at + 1].from == e.to && i.entries[at + 1].section == e.section { .Some(i.entries[at + 1].clone()) } else { .None }
+        out.push(Was { raw: i.raw(at), section: e.section.clone(), before: next })
+    }
+    out
+}
+
+/// Puts everything back as it was, as far as its place is still there.
+priv fn Inbox.undone(i: Inbox, was: [Was]) -> Edited {
+    let (now, found): (Inbox, u64) = (Inbox.read(i.file), 0)
+    for k in 0..was.len() {
+        let w: view Was = was[was.len() - 1 - k]
+        let splice: Option<Splice> = match w.now {
+            .Some(e) => match now.find(e) { .Some(at) => .Some(Splice { from: now.entries[at].from, to: now.entries[at].to, with: w.raw.clone() }), .None => .None }
+            .None => {
+                let next: Option<u64> = match w.before { .Some(e) => now.find(e), .None => .None }
+                // What came after it may be in another section by now.
+                match next { .Some(at) if now.entries[at].section == w.section => .Some(Splice { from: now.entries[at].from, to: now.entries[at].from, with: w.raw.clone() }), _ => .Some(now.put_in(w.section, w.raw)) }
+            }
+        }
+        if splice is .Some(s) {
+            let ended = s.with.ends_with("\n") || s.to == now.file.len()
+            now = Inbox.read(spliced(now.file, [if ended { s.clone() } else { Splice { with: "${s.with}${break_of(now.file)}", ..s.clone() } }]))
+            found += 1
+        }
+    }
+    Edited { file: now.file.clone(), found }
+}
+
+/// Several texts as one Markdown list, and one as it is.
+pub fn as_list(texts: [str]) -> str {
+    if texts.len() == 1 { return texts[0].clone() }
+    let out = ""
+    for t in texts { out.push(hung("- ", t, "\n")) }
+    out.trim_end()
+}
+
+// ---- on the disk
+
+/// The note that the inbox is.
+pub const INBOX: str = "Inbox"
+
+/// Where the inbox is in the folder of the notes, whether or not it is there yet.
+pub fn inbox_path(folder: str) -> str needs { std.sys.Fs } {
+    let there = note_files(folder).find { f => std.text.eq_fold(note_name(f), INBOX) }
+    std.path.join(folder, there ?? "$INBOX.md")
+}
+
+/// The inbox in the folder of the notes. One that isn't there yet is empty.
+pub fn read_inbox(folder: str) -> Inbox needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Inbox.read(std.text.from_utf8(bytes_at(inbox_path(folder))? ?? [])?)
+}
+
+/// Does `edit` to the inbox as the disk has it at that moment, however often another program writes there meanwhile.
+pub fn change_inbox(folder: str, edit: InboxEdit) -> Edited needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(folder)?
+    let (old, new) = change_text(inbox_path(folder)) { text => Inbox.read(text).edit(edit).file }?
+    // The same edit of the same text comes to the same, and says what it was before.
+    Edited { file: new, ..Inbox.read(old).edit(edit) }
+}
