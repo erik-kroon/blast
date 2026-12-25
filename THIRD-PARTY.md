@@ -7,6 +7,7 @@ When you adapt code from another project, add its name, link, license text, and 
 <https://github.com/ryanmiville/bloodtype>, MIT. The files here that hold code adapted from it:
 
 - `calc/`: its calculator (`libs/calc`) and the tables of its units, dates, percent, currency, spoken-math and finance plugins
+- `extend/work.blood`, `extend/helper/runtime.blood` and `extend/helper/sandbox.blood`: parts of its plugin host
 - `find/`: `places.blood` and `match.blood` (`libs/search/query.blood`), `text.blood` (`fold.blood`), and `history.blood` (`usage.blood`)
 - `mac/apps/`: `apps.blood`, `icons.blood`, `running.blood`, `watch.blood`, `pipe.blood`, and the script and block parts of `system.blood` and `color.blood`
 - `mac/access/access.blood` and `mac/access/live.blood`: calls to Accessibility
@@ -38,6 +39,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Psychoscript
+
+<https://github.com/anomalyco/psychoscript>, MIT, Copyright (c) 2026 Anomaly. An unchanged copy of its engine is in `extend/helper/engine/`, with its license.
 
 ## Unicode emoji data and CLDR
 

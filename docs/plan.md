@@ -227,13 +227,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U11 Scripts and plugins
 
-- [ ] Needs: U1
-- [ ] Edits: `extend/`
-- [ ] Builds: quicklinks, shell commands, scripts in Raycast's open script command format, and `blast-plugins`
-- [ ] Result: a script in the scripts folder appears as a command with no restart
-- [ ] Unit: arguments are passed without a shell, a plugin without a permission is refused, and an endless loop is stopped
-- [ ] Live: run 10 of Raycast's public scripts and one plugin that shows a list. Kill `blast-plugins` during a call, and blast stays usable
-- [ ] Perf: open a plugin's list. Fails over 50 ms cold or 5 ms warm, or if `blast-plugins` is alive after 90 idle seconds
+- [x] Needs: U1
+- [x] Edits: `extend/`
+- [x] Builds: quicklinks, shell commands, scripts in Raycast's open script command format, and `blast-plugins`
+- [x] Result: a script in the scripts folder appears as a command with no restart
+- [x] Unit: arguments are passed without a shell, a plugin without a permission is refused, and an endless loop is stopped
+- [x] Live: run 10 of Raycast's public scripts and one plugin that shows a list. Kill `blast-plugins` during a call, and blast stays usable
+- [x] Perf: open a plugin's list. Fails over 50 ms cold or 5 ms warm, or if `blast-plugins` is alive after 90 idle seconds
 
 ### U12 Snippets, emoji, and notes
 
@@ -306,7 +306,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] The file: holds only what the user changed. An entry with a built-in command's name changes only the fields it gives, such as its title, words, or hotkey. blast writes a schema beside the file, and its own edits keep the user's comments and order
 - [ ] Themes: one small color file each. blast also reads Omarchy's `colors.toml`
 - [ ] Result: an edit in the window appears in the file, and the reverse
-- [ ] Unit: one bad entry is reported with its line and skipped, and the rest apply. A file that cannot be read keeps the last good settings. A setting that grants access is refused in the file
+- [ ] Unit: one bad entry is reported with its line and skipped, and the rest apply. A file that cannot be read keeps the last good settings. A setting that grants access is refused in the file. Plugin permissions are sealed with a key in the keychain, and only this window calls `Grants.allow`
 - [ ] Live: change every setting in the window, restart, and compare
 - [ ] Perf: hidden memory after the settings window closes. Fails if it stays over 2 MB above the figure before it opened
 
@@ -335,7 +335,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U23 T3 Code
 
-- [ ] Needs: U11, U13, U9, U12
+- [ ] Needs: U11. Showing it in blast needs U13
 - [ ] Edits: `plugins/t3/`
 - [ ] Builds: a JavaScript plugin that ships with blast and talks to T3 Code through its `t3` command, for T3 Code and for apps built from it
 - [ ] Start: type a task and press Return. The project is the one that holds the front window's folder, and the person can pick another. Selected text or a copied error can be added, and the form shows exactly what will be sent
