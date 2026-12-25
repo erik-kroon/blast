@@ -1,0 +1,127 @@
+/// What each format tool gives, and what it says when it refuses.
+namespace blast.clips
+
+/// The result, or the reason with a mark before it.
+priv fn result(id: str, text: str) -> str needs { std.sys.Random } { try { format(id, text)? } catch { Refused { why } => "✗ $why" } }
+priv fn json(text: str) -> str { try { json_compact(text)? } catch { Refused { why } => "✗ $why" } }
+priv fn unbase(text: str) -> str { try { base64_decode(text)? } catch { Refused { why } => "✗ $why" } }
+
+test "every format command in the table has a tool" {
+    provide { std.sys.Random.Live } {
+        let n: u64 = 0
+        for c in blast.core.commands() {
+            if c.does != blast.core.Does.Format { continue }
+            n += 1
+            assert !result(c.id, "e30=").contains("no format tool")
+        }
+        assert n == 14
+        assert result("format.nothing", "") == "✗ blast has no format tool called format.nothing."
+    }
+}
+
+test "JSON keeps its key order, its numbers and its spelling" {
+    let text = r#"{"b":1e400,"a":12345678901234567890.10,"a":-0.0,"":[ ],"é\u00e9":"a b\\\" , c","n":{ }}"#
+    assert json_pretty(text)? == r#"{
+  "b": 1e400,
+  "a": 12345678901234567890.10,
+  "a": -0.0,
+  "": [],
+  "é\u00e9": "a b\\\" , c",
+  "n": {}
+}"#
+    assert json_compact(json_pretty(text)?)? == text.replace("[ ]", "[]").replace("{ }", "{}")
+    assert json("\u{feff} [1, 2]\n") == "[1,2]"
+}
+
+test "a JSON error says where it is and what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("", "There is no JSON here, only empty text.")
+        ("{\n  \"a\": 1,\n  \"b\": tru\n}", "Line 3, column 8: “tru” isn't a JSON value.")
+        ("{\n  \"å\": 1,\n}", "Line 2, column 9: a comma comes before “}” with nothing after it.")
+        ("[1,2", "Line 1, column 5: the text ends before the JSON is complete.")
+        ("{'a':1}", "Line 1, column 2: text needs double quotes, not single ones.")
+        ("[“a”]", "Line 1, column 2: text needs straight quotes, not curly ones.")
+        ("[1] // one", "Line 1, column 5: JSON can't hold comments.")
+        ("{a: 1}", "Line 1, column 2: a key in double quotes should be here, not “a”.")
+        ("{\"a\" 1}", "Line 1, column 6: a colon should be here, not “1”.")
+        ("{\"a\":1 \"b\":2}", "Line 1, column 8: a comma or a closing bracket should be here, not “\"”.")
+        ("[1 2]", "Line 1, column 4: a comma or a closing bracket should be here, not “2”.")
+        ("{\"a\":}", "Line 1, column 6: a value should be here, not “}”.")
+        ("[1]\n[2]", "Line 2, column 1: the JSON is already complete, but “[” follows it.")
+        ("[\"a\nb\"]", "Line 1, column 2: the text that starts here has no closing quote on its line.")
+        ("[\"a", "Line 1, column 2: the text that starts here has no closing quote.")
+        ("[\"a\tb\"]", "Line 1, column 4: a tab or control character inside text has to be written as an escape, such as \\t.")
+        ("[\"C:\\dir\"]", "Line 1, column 5: a backslash can't come before “dir” in JSON text.")
+        ("[\"\\u12\"]", "Line 1, column 3: \\u needs four hex digits after it.")
+        ("[01]", "Line 1, column 2: “01” isn't a JSON value.")
+    ]
+    for (text, why) in cases { assert json(text) == "✗ $why" }
+}
+
+test "JSON nested too deep is refused, not a crash" {
+    let deep = ""
+    for _ in 0..100_000u64 { deep.push("[") }
+    assert json(deep) == "✗ Line 1, column 129: the JSON should have at most 128 levels of nesting here."
+}
+
+test "case tools" {
+    for (text, c, p, s, k) in [
+        ("hello big world", "helloBigWorld", "HelloBigWorld", "hello_big_world", "hello-big-world")
+        ("HTTPServer2 fooBar", "httpServer2FooBar", "HttpServer2FooBar", "http_server2_foo_bar", "http-server2-foo-bar")
+        ("don't STOP_now", "dontStopNow", "DontStopNow", "dont_stop_now", "dont-stop-now")
+        ("Källa Älg", "källaÄlg", "KällaÄlg", "källa_älg", "källa-älg")
+        ("  indented line\n\n--\nnext one", "  indentedLine\n\n--\nnextOne", "  IndentedLine\n\n--\nNextOne", "  indented_line\n\n--\nnext_one", "  indented-line\n\n--\nnext-one")
+    ] {
+        assert camel(text) == c
+        assert pascal(text) == p
+        assert snake(text) == s
+        assert kebab(text) == k
+        // Any of them leads to any other.
+        assert snake(p) == s && kebab(s) == k && camel(k) == c && pascal(c) == p
+    }
+    assert upper("straße é") == "STRAßE É"
+    assert lower("ÅÄÖ Σ") == "åäö σ"
+    // An accent written as its own character stays on its letter.
+    assert snake("e\u{301}te\u{301} Two") == "e\u{301}te\u{301}_two"
+}
+
+test "title case keeps names that have their own capitals" {
+    assert title("the NASA report on iPhone sales") == "The NASA Report On iPhone Sales"
+    assert title("HELLO WORLD") == "Hello World"
+    assert title("\nit's a well-known “fact”\n") == "\nIt's A Well-Known “Fact”\n"
+}
+
+test "Base64 goes both ways, in either alphabet" {
+    for text in ["", "a", "ab", "abc", "Källa ✓ 日本\n", "?>?>~~"] { if !text.is_empty() { assert unbase(base64_encode(text)) == text } }
+    assert base64_encode("ab") == "YWI="
+    assert unbase("YWI") == "ab"
+    assert unbase("Pz4_\nPn5-") == "?>?>~~"
+    assert unbase("") == "✗ There is no Base64 here, only empty text."
+    assert unbase("YW\nI%") == "✗ Line 2, column 2: “%” is never part of Base64."
+    assert unbase("YWIé") == "✗ Line 1, column 4: “é” is never part of Base64."
+    assert unbase("YWI=YWI=") == "✗ Line 1, column 5: Base64 can't go on after its closing “=”."
+    assert unbase("YWIjK") == "✗ This Base64 is cut short: its last character stands alone."
+    assert unbase("a+b-") == "✗ This mixes the two Base64 alphabets: “+” and “/” with “-” and “_”."
+    assert unbase("iVBORw0KGgo=") == "✗ This is Base64, but the 8 bytes in it aren't text."
+}
+
+test "an address goes both ways" {
+    let text = "a b&c=d/é?100%+1"
+    assert url_encode(text) == "a%20b%26c%3Dd%2F%C3%A9%3F100%25%2B1"
+    assert url_decode(url_encode(text))? == text
+    assert url_decode("a+b")? == "a+b"
+    provide { std.sys.Random.Live } {
+        assert result("format.url-decode", "50% off") == "✗ Line 1, column 3: “%” needs two hex digits after it."
+        assert result("format.url-decode", "%41\n%2") == "✗ Line 2, column 1: “%” needs two hex digits after it."
+        assert result("format.url-decode", "%ff") == "✗ The escapes in this don't spell text."
+    }
+}
+
+test "a UUID has its version and variant, and no two are alike" {
+    assert uuid([255u8; 16]) == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    assert uuid([0u8; 16]) == "00000000-0000-4000-8000-000000000000"
+    provide { std.sys.Random.Live } {
+        let seen: Set<str> = []
+        for _ in 0..1000u64 { assert seen.insert(result("format.uuid", "")) }
+    }
+}

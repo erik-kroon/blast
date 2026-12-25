@@ -1,0 +1,257 @@
+/// The history on a disk in memory, and once on the real one for its permissions.
+namespace blast.clips
+
+priv const DAY: i64 = 86_400_000
+
+priv fn image(seed: u8, len: u64) -> Copied {
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { bytes.push((i % 251).to_u8() ^ seed) }
+    Copied {
+        app: App { id: "com.apple.Preview", name: "Preview" }, pieces: [[Part { form: .Png, bytes }]]
+        picture: .Some(Picture { w: 640, h: 480, thumb: .Some(Thumb { w: 2, h: 1, bgra: [seed, 1, 2, 3, 4, 5, 6, 7] }) })
+    }
+}
+
+priv fn from(app: str, text: str) -> Copied { Copied { app: App { id: "com.$app", name: app.clone() }, pieces: Copied.of(text).pieces } }
+
+priv fn put(mut s: Store, move c: Copied, now: i64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let .Some(fresh) = stow(s.folder, move c, now)? else { return 0 }
+    s.add(move fresh)? ?? 0
+}
+
+/// Every item's title, the newest first, with a star when it is pinned.
+priv fn titles(s: Store) -> str {
+    let out: Vec<str> = []
+    for i in s.items { out.push(if i.pinned { "${i.title}*" } else { i.title.clone() }) }
+    out.reverse()
+    std.text.join(out, " | ")
+}
+
+priv fn big_files(s: Store) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(big_folder(s.folder))?.len() }
+
+priv fn logged(text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(log_path("/h"))?
+    std.bytes.find(raw, 0, raw.len(), text) < raw.len()
+}
+
+test "copies are found again after a restart, byte for byte" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h/clips", Limits {}, 0)?
+        let rich = Copied { pieces: [[Part { form: .Text, bytes: b"a\x00b\r\n" }, Part { form: .Html, bytes: b"<b>a</b>\xff\xfe" }]] }
+        let two = Copied { pieces: [[Part { form: .File, bytes: address_of("/tmp/a b") }, Part { form: .Text, bytes: b"a b" }], [Part { form: .File, bytes: address_of("/tmp/c") }]] }
+        let shot = image(7, 100_000)
+        let _ = put(mut s, rich.clone(), 1)?
+        let _ = put(mut s, two.clone(), 2)?
+        let _ = put(mut s, shot.clone(), 3)?
+        let back = open("/h/clips", Limits {}, 4)?
+        assert titles(back) == "Image 640 × 480 | a b and 1 more | a b"
+        assert back.load(0)? == rich.pieces
+        assert back.load(1)? == two.pieces
+        assert back.load(2)? == shot.pieces
+        assert back.items == s.items
+        assert back.items[2].app.name == "Preview"
+        assert back.items[2].shape == (640, 480)
+        assert back.thumb(2)? is .Some(t) && t.bgra == [7, 1, 2, 3, 4, 5, 6, 7]
+        assert back.thumb(0)? is .None
+        assert back.text(1)? == "/tmp/a b\n/tmp/c"
+    }
+}
+
+test "copying something again moves it to the top and keeps its id and its pin" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let one = put(mut s, Copied.of("one"), 1)?
+        let _ = put(mut s, image(1, 50_000), 2)?
+        let _ = put(mut s, Copied.of("two"), 3)?
+        s.pin(one, true)?
+        assert put(mut s, from("Mail", "one"), 4)? == one
+        assert put(mut s, image(1, 50_000), 5)? == 2
+        assert titles(s) == "Image 640 × 480 | one* | two"
+        // The first copy's file went with it.
+        assert big_files(s)? == 1
+        s.raise(3, 6)?
+        assert titles(s) == "two | Image 640 × 480 | one*"
+        assert titles(open("/h", Limits {}, 7)?) == titles(s)
+    }
+}
+
+test "an id is never used twice" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let last = put(mut s, Copied.of("one"), 1)?
+        s.forget(last)?
+        s = open("/h", Limits {}, 2)?
+        assert put(mut s, Copied.of("two"), 3)? > last
+        s.clear()?
+        compact(mut s)?
+        s = open("/h", Limits {}, 4)?
+        assert put(mut s, Copied.of("three"), 5)? > last + 1
+    }
+}
+
+test "old items go first, and pinned ones stay" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits { days: 10, items: 3, bytes: 100_000 }, 0)?
+        let kept = put(mut s, Copied.of("pinned"), 0)?
+        s.pin(kept, true)?
+        for n in 1..=5i64 { let _ = put(mut s, Copied.of("n$n"), n * DAY)? }
+        assert titles(s) == "n5 | n4 | n3 | pinned*"
+        assert s.expire(DAY * 14)? == 1
+        assert titles(s) == "n5 | n4 | pinned*"
+        let _ = put(mut s, image(1, 60_000), DAY * 14)?
+        let _ = put(mut s, image(2, 60_000), DAY * 14)?
+        assert titles(s) == "Image 640 × 480 | pinned*"
+        assert big_files(s)? == 1
+        // Too big to ever keep, so it pushes nothing else out.
+        assert put(mut s, image(3, 200_000), DAY * 14)? == 0
+        assert titles(s) == "Image 640 × 480 | pinned*"
+        assert big_files(s)? == 1
+        assert titles(open("/h", s.limits, DAY * 40)?) == "pinned*"
+    }
+}
+
+test "a big pinned item doesn't stop new copies from being kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits { bytes: 100_000 }, 0)?
+        s.pin(put(mut s, image(1, 90_000), 1)?, true)?
+        let _ = put(mut s, image(2, 80_000), 2)?
+        assert s.items.len() == 2
+    }
+}
+
+test "a removed item leaves none of its text on disk" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let secret = put(mut s, Copied.of("swordfish"), 1)?
+        let _ = put(mut s, Copied.of("other"), 2)?
+        s.pin(secret, true)?
+        s.raise(secret, 3)?
+        assert logged("swordfish")?
+        s.forget(secret)?
+        assert !logged("swordfish")?
+        assert titles(open("/h", Limits {}, 4)?) == "other"
+    }
+}
+
+test "damage in the middle of the log costs only the item it hits" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        for n in 0..5i64 { let _ = put(mut s, Copied.of("n$n"), n)? }
+        let whole_log = std.sys.Fs.read(log_path("/h"))?
+        let (from, to) = (s.items[2].spot.from, s.items[3].spot.from)
+        for at in from..to {
+            let hurt = whole_log.clone()
+            hurt[at] = hurt[at] ^ 255
+            std.sys.Fs.write(log_path("/h"), hurt)?
+            let back = open("/h", Limits {}, 5)?
+            // The four spare bytes after the head's checksum hold nothing.
+            let spare = at >= from + 36 && at < from + HEAD
+            assert titles(back) == if spare { "n4 | n3 | n2 | n1 | n0" } else { "n4 | n3 | n1 | n0" }
+        }
+    }
+}
+
+test "a file that isn't a log is set aside" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/log", b"something else entirely, and long enough")?
+        let s = open("/h", Limits {}, 0)?
+        assert s.items.is_empty()
+        assert std.sys.Fs.exists("/h/log.damaged")?
+        assert put(mut s, Copied.of("one"), 1)? == 1
+        assert titles(open("/h", Limits {}, 2)?) == "one"
+    }
+}
+
+test "an image whose file was changed or removed is reported, never shown as something else" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let _ = put(mut s, image(1, 50_000), 1)?
+        let file = big_path("/h", s.items[0].big[0])
+        std.sys.Fs.write(file, b"short")?
+        assert (try { let _ = s.load(0)?; "read" } catch { Damaged { .. } => "damaged", e => fail e }) == "damaged"
+        std.sys.Fs.remove(file)?
+        assert open("/h", Limits {}, 2)?.items.is_empty()
+    }
+}
+
+test "an image that came with a temporary file outlives the file" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.write("/shot.png", b"x")?
+        let s = open("/h", Limits {}, 0)?
+        let _ = put(mut s, Copied { pieces: [[Part { form: .File, bytes: address_of("/shot.png") }, Part { form: .Png, bytes: b"png" }]] }, 1)?
+        assert s.items[0].title == "shot.png"
+        assert s.load(0)?[0].len() == 2
+        std.sys.Fs.remove("/shot.png")?
+        assert s.load(0)? == [[Part { form: .Png, bytes: b"png" }]]
+    }
+}
+
+test "only thumbnails stay in memory, and only the latest of them" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        for n in 0..80u64 { let _ = put(mut s, image(n.to_u8(), 20_000 + n), n.to_i64())? }
+        for i in 0..80u64 { assert s.thumb(i)? is .Some(t) && t.bgra[0] == i.to_u8() }
+        assert s.thumbs.len() == THUMBS
+        assert s.thumb(79)? is .Some(t) && t.bgra[0] == 79
+        // A removed image leaves nothing behind.
+        s.clear()?
+        assert s.thumbs.is_empty()
+    }
+}
+
+test "the history can be read only by its owner" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("clips")?
+        defer std.test.TempDir.close_quiet(move t)
+        let folder = t.join("a/clips")?
+        let s = open(folder, Limits {}, 0)?
+        let _ = put(mut s, image(1, 50_000), 1)?
+        let file = big_path(folder, s.items[0].big[0])
+        assert std.sys.Fs.stat(folder)?.mode & 511 == 448
+        assert std.sys.Fs.stat(big_folder(folder))?.mode & 511 == 448
+        assert std.sys.Fs.stat(log_path(folder))?.mode & 511 == 384
+        assert std.sys.Fs.stat(file)?.mode & 511 == 384
+        // A log that others can read, as after a restore from a backup, is written again.
+        let raw = std.sys.Fs.read(log_path(folder))?
+        std.sys.Fs.remove(log_path(folder))?
+        std.sys.Fs.write_atomic(log_path(folder), raw)?
+        assert std.sys.Fs.stat(log_path(folder))?.mode & 63 != 0
+        assert open(folder, Limits {}, 2)?.items.len() == 1
+        assert std.sys.Fs.stat(log_path(folder))?.mode & 511 == 384
+    }
+}
+
+test "a copy of very many parts is read back whole" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        let c = Copied {}
+        for n in 0..1100u64 { c.pieces.push([Part { form: .Text, bytes: std.bytes.Bytes.zeroed(16_000 + n % 7).into_vec() }]) }
+        c.pieces[0][0].bytes[0] = 'x'
+        let _ = put(mut s, c.clone(), 1)?
+        let back = open("/h", Limits {}, 2)?
+        assert back.items.len() == 1
+        assert back.load(0)? == c.pieces
+        // What didn't fit in the record has files, and no more of them than that.
+        assert back.items[0].big.len() > 500 && back.items[0].big.len() < 700
+    }
+}
+
+/// What a worker does with a copy. The store stays with its owner.
+priv fn stowed(folder: str, move c: Copied) -> Option<Fresh> needs { std.sys.Fs, std.sys.Random } { stow(folder, move c, 1) ?? .None }
+
+test "a worker saves a copy while the store stays on its own thread" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("clips")?
+        defer std.test.TempDir.close_quiet(move t)
+        let folder = t.join("clips")?
+        let s = open(folder, Limits {}, 0)?
+        let shot = image(1, 50_000)
+        scope {
+            let job = fork { stowed(folder, image(1, 50_000)) }
+            let made = job.join_ok()
+            if move made is .Some(fresh) { let _ = s.add(move fresh)? }
+        }
+        assert s.load(0)? == shot.pieces
+    }
+}

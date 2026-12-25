@@ -1,0 +1,448 @@
+/// The clipboard history. The app's main thread owns one `Store`. A worker calls `stow`, which does the
+/// slow part of saving a copy, and the main thread adds the result.
+///
+/// Memory holds what a list and a search need. Whole texts and images stay on disk until `load`.
+namespace blast.clips
+
+/// When old items go. Pinned items stay, and don't count towards the limits.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub days: u32 = 90
+    pub bytes: u64 = 500_000_000
+    pub items: u64 = 10_000
+}
+
+/// One item in the list.
+@derive(Eq)
+pub struct Item {
+    /// Stays the same while the item is moved, pinned or copied again. Never given to another item.
+    pub id: u64
+    /// When it was last copied, in milliseconds since 1970.
+    pub at: i64
+    pub kind: Kind
+    pub pinned: bool
+    pub app: App
+    pub title: str
+    /// Everything it holds, in bytes.
+    pub size: u64
+    /// Red, green, blue and alpha.
+    pub color: Option<u32>
+    /// An image's width and height in pixels.
+    pub shape: (u32, u32)
+    priv spot: Spot
+    priv same: (u64, u64)
+    /// The files of its own that hold its big parts.
+    priv big: Vec<str>
+}
+
+pub struct Store {
+    pub folder: str
+    pub limits: Limits
+    /// The oldest first, so the newest is at the end.
+    pub items: Vec<Item> = []
+    priv next: u64 = 1
+    /// Bytes in the log that no item needs.
+    priv waste: u64 = 0
+    /// The thumbnails used last, the latest at the end.
+    priv thumbs: Vec<(u64, Thumb)> = []
+    priv index: Index = no_index()
+}
+
+/// What the log keeps of an item.
+@derive(Eq, bind.Pack)
+priv struct Saved {
+    kind: Kind
+    app: App
+    title: str
+    text: str
+    size: u64
+    same: (u64, u64)
+    color: Option<u32>
+    shape: (u32, u32)
+    parts: Vec<SavedPart>
+    thumb: Option<SavedThumb>
+}
+@derive(Eq, bind.Pack)
+priv struct SavedPart { piece: u32, form: Form, bytes: Held }
+@derive(Eq, bind.Pack)
+priv struct SavedThumb { w: u32, h: u32, bytes: Held }
+/// Small bytes sit in the record. Big ones have a file.
+@derive(Eq, bind.Pack)
+priv enum Held { Here(Vec<u8>), InFile { name: str, len: u64, sum: u32 } }
+
+/// A copy whose big parts are on disk, on its way from a worker to the store.
+pub struct Fresh { priv at: i64, priv saved: Saved }
+
+/// Up to this many bytes, a part sits in the record, while the record has room.
+priv const SMALL: u64 = 16_384
+/// How many bytes of parts one record takes. `bind` reads back 16 MiB at most.
+priv const ROOM: u64 = 8_000_000
+/// How much of a long text a search looks through.
+pub const SEARCHED: u64 = 2048
+/// How many thumbnails stay in memory: at 64 by 64 pixels, 1 MB at most.
+priv const THUMBS: u64 = 64
+
+/// What can't be read back: a file that is gone or was changed.
+pub struct Damaged { pub what: str }
+
+/// Opens the history in `folder`, making it when it is missing. `now` is in milliseconds since 1970.
+/// One process at a time may have a history open.
+pub fn open(folder: str, limits: Limits, now: i64) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private(folder)?
+    make_private(big_folder(folder))?
+    let path = log_path(folder)
+    if !std.sys.Fs.exists(path)? { replace_log(folder, 1, [])? }
+    let loose = std.sys.Fs.stat(path)?.mode & 63 != 0
+    let there: Set<str> = []
+    for e in std.sys.Fs.list(big_folder(folder))? { let _ = there.insert(e.name.clone()) }
+    let s = Store { folder: folder.clone(), limits }
+    // Mapped, so a long log is never in memory as a whole.
+    let raw = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let size = raw.len()
+    let found = s.take_log(raw.view_of(), there)
+    raw.close() ?? ()
+    let .Some((gone, end)) = found else {
+        std.sys.Fs.rename(path, std.path.join(folder, "log.damaged"))?
+        replace_log(folder, 1, [])?
+        s.tidy_files()?
+        return s
+    }
+    if end < size { cut_log(folder, end)? }
+    scrub(folder, gone)?
+    let _ = s.expire(now)?
+    if loose || s.waste > std.num.max(COMPACT_OVER, end - s.waste) { compact(mut s)? }
+    s.tidy_files()?
+    s
+}
+
+/// Fills an empty store from a log. Answers the records to clear and where the log ends, or nothing when
+/// this isn't a log. `there` names the files that big parts can be in.
+priv fn Store.take_log(mut s: Store, raw: [u8], there: Set<str>) -> Option<(Vec<Spot>, u64)> {
+    let .Some(promised) = promised_id(raw) else { return .None }
+    s.next = promised
+    let (records, end) = scan(raw)
+    s.items = Vec.with_capacity(records.len())
+    // Where each id is. A later record replaces an earlier one with the same id.
+    let places: Map<u64, u64> = Map.new()
+    let (gone, old): (Vec<Spot>, Vec<u64>) = ([], [])
+    let ordered = true
+    for r in records {
+        s.next = std.num.max(s.next, r.head.id + 1)
+        let spot = Spot { from: r.from, len: r.head.len, sum: r.head.sum }
+        s.waste += whole(spot)
+        if !r.sound { continue }
+        let saved = try { unpacked(raw[r.from + HEAD..r.from + whole(spot)])? } catch { std.Malformed { .. } => { gone.push(spot); continue } }
+        let item = saved.item(r.head.id, r.head.at, r.head.pinned, spot)
+        let complete = true
+        for name in item.big { if !there.contains(name) { complete = false } }
+        if !complete { gone.push(spot); continue }
+        s.waste -= whole(spot)
+        if places.lookup(item.id) is .Some(i) {
+            gone.push(s.items[i].spot)
+            s.waste += whole(s.items[i].spot)
+            old.push(i)
+        }
+        places.insert(item.id, s.items.len())
+        if s.items.len() > 0 && older(item, s.items[s.items.len() - 1]) { ordered = false }
+        index_item(mut s.index, item, saved.text)
+        s.items.push(move item)
+    }
+    old.sort()
+    s.leave_out(old)
+    // Pinning writes an old item at the end of the log.
+    if !ordered { s.put_in_order() }
+    .Some((gone, end))
+}
+
+priv fn older(a: Item, b: Item) -> bool { a.at < b.at || (a.at == b.at && a.id < b.id) }
+
+priv fn Store.put_in_order(mut s: Store) {
+    let lines: Map<u64, u64> = Map.new()
+    for i in 0..s.items.len() { lines.insert(s.items[i].id, i) }
+    s.items.sort_by { a, b => if older(a, b) { .Less } else if older(b, a) { .Greater } else { .Equal } }
+    let from = std.mem.replace(mut s.index, no_index())
+    for item in s.items { copy_line(mut s.index, from, lines.lookup(item.id) ?? 0) }
+}
+
+/// Takes the items at `which`, which counts up, out of memory.
+priv fn Store.leave_out(mut s: Store, which: Vec<u64>) {
+    if which.is_empty() { return }
+    let kept: Vec<Item> = Vec.with_capacity(s.items.len() - which.len())
+    let (at, next): (u64, u64) = (0, 0)
+    for item in move std.mem.take(mut s.items) {
+        if next < which.len() && which[next] == at { next += 1 } else { kept.push(move item) }
+        at += 1
+    }
+    s.items = move kept
+    unindex(mut s.index, which)
+}
+
+priv const COMPACT_OVER: u64 = 1_000_000
+
+/// Saves a copy's big parts, for `Store.add` to take. Nothing for a copy with nothing in it. This is the
+/// slow part, so call it on a worker. What is never added is cleared away at the next `open`.
+pub fn stow(folder: str, move copied: Copied, now: i64) -> Option<Fresh> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let .Some(a) = about(copied) else { return .None }
+    let size: u64 = 0
+    let parts: Vec<SavedPart> = []
+    let thumb: Option<SavedThumb> = .None
+    let shape: (u32, u32) = (0, 0)
+    let room = ROOM
+    if copied.picture is .Some(p) {
+        shape = (p.w, p.h)
+        if p.thumb is .Some(t) { thumb = .Some(SavedThumb { w: t.w, h: t.h, bytes: hold(folder, t.bgra, mut room)? }) }
+    }
+    for i in 0..copied.pieces.len() {
+        for p in copied.pieces[i] {
+            size += p.bytes.len()
+            parts.push(SavedPart { piece: i.to_u32(), form: p.form, bytes: hold(folder, p.bytes, mut room)? })
+        }
+    }
+    let text = a.text[..a.text.floor_char_boundary(std.num.min(SEARCHED, a.text.len()))].clone()
+    .Some(Fresh { at: now, saved: Saved { kind: a.kind, app: copied.app.clone(), title: a.title.clone(), text, size, same: a.same, color: a.color, shape, parts, thumb } })
+}
+
+priv fn hold(folder: str, bytes: Vec<u8>, mut room: u64) -> Held needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    // A part takes a few bytes besides its own.
+    let cost = bytes.len() + 32
+    if bytes.len() <= SMALL && cost <= room {
+        room -= cost
+        return .Here(bytes.clone())
+    }
+    let name = try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, folder) }
+    write_private(big_path(folder, name), [bytes.view_of()], .Ordered)?
+    .InFile { name, len: bytes.len(), sum: std.hash.crc32c(bytes) }
+}
+
+/// Adds a copy at the top and answers its id, or nothing when it is over the size limit by itself. The same
+/// thing copied before moves up instead: it keeps its id and its pin, and takes the new copy's formatting.
+pub fn Store.add(mut s: Store, move fresh: Fresh) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if fresh.saved.size > s.limits.bytes {
+        for name in fresh.saved.files() { std.sys.Fs.remove(big_path(s.folder, name))? }
+        return .None
+    }
+    let before = s.items.find_index { i => i.same == fresh.saved.same }
+    let (id, pinned) = match before { .Some(i) => (s.items[i].id, s.items[i].pinned), .None => (s.next, false) }
+    let spot = s.write(id, fresh.at, pinned, packed(fresh.saved).view_of())?
+    if before is .Some(i) { s.drop([i])? } else { s.next += 1 }
+    let item = fresh.saved.item(id, fresh.at, pinned, spot)
+    index_item(mut s.index, item, fresh.saved.text)
+    s.items.push(move item)
+    let _ = s.expire(fresh.at)?
+    .Some(id)
+}
+
+/// Moves an item to the top, as when it is used again.
+pub fn Store.raise(mut s: Store, id: u64, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let .Some(i) = s.find(id) else { return }
+    let pinned = s.items[i].pinned
+    s.rewrite(i, now, pinned)?
+    // Its line in the index moves with it.
+    let from = no_index()
+    copy_line(mut from, s.index, i)
+    unindex(mut s.index, [i])
+    copy_line(mut s.index, from, 0)
+    let item = s.items.remove(i) ?? return
+    s.items.push(move item)
+}
+
+pub fn Store.pin(mut s: Store, id: u64, on: bool) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let .Some(i) = s.find(id) else { return }
+    let at = s.items[i].at
+    if s.items[i].pinned != on { s.rewrite(i, at, on)? }
+}
+
+/// Removes an item for good.
+pub fn Store.forget(mut s: Store, id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.find(id) is .Some(i) { s.drop([i])? }
+}
+
+/// Removes every item that isn't pinned.
+pub fn Store.clear(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<u64> = []
+    for i in 0..s.items.len() { if !s.items[i].pinned { all.push(i) } }
+    s.drop(all)?
+}
+
+/// Removes what is too old, then the oldest while there are too many items or bytes. Answers how many went.
+/// `add` and `open` do this too, so call it now and then only for age.
+pub fn Store.expire(mut s: Store, now: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oldest = now - s.limits.days.to_i64() * 86_400_000
+    let (count, bytes): (u64, u64) = (0, 0)
+    for i in s.items { if !i.pinned { count += 1; bytes += i.size } }
+    let out: Vec<u64> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if item.pinned { continue }
+        if item.at >= oldest && count <= s.limits.items && bytes <= s.limits.bytes { continue }
+        count -= 1
+        bytes -= item.size
+        out.push(i)
+    }
+    let n = out.len()
+    s.drop(out)?
+    n
+}
+
+/// Everything the items hold, in bytes.
+pub fn Store.bytes(s: Store) -> u64 {
+    let n: u64 = 0
+    for i in s.items { n += i.size }
+    n
+}
+
+/// Where the item with `id` is in `items`.
+pub fn Store.find(s: Store, id: u64) -> Option<u64> { s.items.find_index { i => i.id == id } }
+
+/// Everything an item holds, as it was copied. An image that came with a file leaves the file out once
+/// that file is gone.
+pub fn Store.load(s: Store, i: u64) -> Vec<Vec<Part>> needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let item = s.items[i]
+    let saved = s.saved(item)?
+    let out: Vec<Vec<Part>> = []
+    for p in saved.parts {
+        while out.len() <= p.piece.to_u64() { out.push([]) }
+        let bytes = s.held(p.bytes)?
+        if item.kind == .Image && p.form == .File && !(std.sys.Fs.exists(path_of(bytes) ?? "")?) { continue }
+        out[p.piece.to_u64()].push(Part { form: p.form, bytes })
+    }
+    out
+}
+
+/// An item's whole plain text, for a preview or a format tool. Files give their paths.
+pub fn Store.text(s: Store, i: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let c = Copied { pieces: s.load(i)?, color: s.items[i].color }
+    if s.items[i].kind == .Files { return std.text.join(c.paths(), "\n") }
+    let words = plain(c)
+    if !words.is_empty() { return words }
+    // A color or an address that came with no text of its own.
+    match about(c) { .Some(a) => a.text.clone(), .None => "" }
+}
+
+/// An image's thumbnail, from memory when it was used lately.
+pub fn Store.thumb(mut s: Store, i: u64) -> Option<Thumb> needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let id = s.items[i].id
+    if s.thumbs.find_index({ t => t.0 == id }) is .Some(at) {
+        let hit = s.thumbs.remove(at) ?? return .None
+        let out = hit.1.clone()
+        s.thumbs.push(move hit)
+        return .Some(out)
+    }
+    if s.items[i].kind != .Image { return .None }
+    let .Some(t) = s.saved(s.items[i])?.thumb else { return .None }
+    let made = Thumb { w: t.w, h: t.h, bgra: s.held(t.bytes)? }
+    if s.thumbs.len() == THUMBS { s.thumbs.reverse(); s.thumbs.truncate(THUMBS - 1); s.thumbs.reverse() }
+    s.thumbs.push((id, made.clone()))
+    .Some(made)
+}
+
+/// The apps that items came from, the latest first.
+pub fn Store.apps(s: Store) -> Vec<App> {
+    let out: Vec<App> = []
+    let seen: Set<str> = []
+    for back in 0..s.items.len() {
+        let a = s.items[s.items.len() - 1 - back].app
+        if !(a.id.is_empty() && a.name.is_empty()) && seen.insert("${a.id}\n${a.name}") { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn Store.write(mut s: Store, id: u64, at: i64, pinned: bool, body: [u8]) -> Spot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let record = std.bytes.Bytes.with_capacity(HEAD + body.len())
+    push_record(mut record, id, at, pinned, body)
+    Spot { from: append(s.folder, record)?, len: body.len().to_u32(), sum: std.hash.crc32c(body) }
+}
+
+/// Writes the item again with a new time and pin, then clears the old record.
+priv fn Store.rewrite(mut s: Store, i: u64, at: i64, pinned: bool) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let old = s.items[i].spot
+    let body = try { read_body(s.folder, old)? } catch { std.Malformed { .. } => fail Damaged { what: s.items[i].title.clone() }, e => fail e }
+    let id = s.items[i].id
+    s.items[i].spot = s.write(id, at, pinned, body)?
+    s.items[i].at = at
+    s.items[i].pinned = pinned
+    s.index.lines[i].pinned = pinned
+    s.waste += whole(old)
+    scrub(s.folder, [old])?
+}
+
+/// Removes the items at `which`, which counts up, from the disk and then from memory.
+priv fn Store.drop(mut s: Store, which: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if which.is_empty() { return }
+    scrub(s.folder, [s.items[i].spot for i in which])?
+    for i in which {
+        let id = s.items[i].id
+        s.thumbs.retain { t => t.0 != id }
+        for name in s.items[i].big { std.sys.Fs.remove_tree(big_path(s.folder, name))? }
+        s.waste += whole(s.items[i].spot)
+    }
+    s.leave_out(which)
+}
+
+/// Writes the log again with only what the items need.
+priv fn compact(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let kept: Vec<u64> = []
+    let spots: Vec<Spot> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        let body = try { read_body(s.folder, item.spot)? } catch { std.Malformed { .. } => continue, e => fail e }
+        spots.push(Spot { from: FILE_HEAD + out.len(), len: item.spot.len, sum: item.spot.sum })
+        kept.push(i)
+        push_record(mut out, item.id, item.at, item.pinned, body)
+    }
+    replace_log(s.folder, s.next, out)?
+    for k in 0..kept.len() { s.items[kept[k]].spot = spots[k] }
+    s.waste = 0
+}
+
+/// Removes files that no item has: a crash can leave them behind.
+priv fn Store.tidy_files(s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let used: Set<str> = []
+    for i in s.items { for name in i.big { let _ = used.insert(name.clone()) } }
+    for e in std.sys.Fs.list(big_folder(s.folder))? {
+        if !used.contains(e.name) { std.sys.Fs.remove_tree(big_path(s.folder, e.name))? }
+    }
+}
+
+priv fn Store.saved(s: Store, item: Item) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    try { unpacked(read_body(s.folder, item.spot)?)? } catch { std.Malformed { .. } => fail Damaged { what: item.title.clone() }, e => fail e }
+}
+
+priv fn Store.held(s: Store, h: Held) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    match h {
+        .Here(bytes) => bytes.clone()
+        .InFile { name, len, sum } => {
+            let bytes = std.sys.Fs.read(big_path(s.folder, name))?
+            if bytes.len() != len || std.hash.crc32c(bytes) != sum { fail Damaged { what: name.clone() } }
+            bytes
+        }
+    }
+}
+
+priv fn packed(saved: Saved) -> buf<u8> {
+    let out: buf<u8> = std.buf.new()
+    saved.pack(mut out)
+    out
+}
+
+priv fn unpacked(body: [u8]) -> Saved fails { std.Malformed } {
+    let r = bind.reader(body) ?? fail std.Malformed { at: 0 }
+    let out: Saved = bind.Pack.unpack(body, mut r)?
+    bind.finished(body, r)?
+    out
+}
+
+priv fn Saved.files(d: Saved) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.parts { if p.bytes is .InFile { name, .. } { out.push(name.clone()) } }
+    if d.thumb is .Some(t) { if t.bytes is .InFile { name, .. } { out.push(name.clone()) } }
+    out
+}
+
+priv fn Saved.item(d: Saved, id: u64, at: i64, pinned: bool, spot: Spot) -> Item {
+    Item {
+        id, at, pinned, spot, kind: d.kind, app: d.app.clone(), title: d.title.clone(), size: d.size
+        color: d.color, shape: d.shape, same: d.same, big: d.files()
+    }
+}

@@ -1,0 +1,92 @@
+/// Pasting into the front app: ⌘V, pressed for the person. It needs the Accessibility permission.
+namespace blast.mac.clipboard
+
+@target(os: "macos")
+pub shareable extern service KeySys {
+    fn trusted() -> u8 = "AXIsProcessTrusted"
+    fn event(source: Option<blast.mac.base.Ref>, code: u16, down: u8) -> Option<blast.mac.base.Ref> = "CGEventCreateKeyboardEvent"
+    fn set_flags(event: blast.mac.base.Ref, flags: u64) = "CGEventSetFlags"
+    fn post(tap: u32, event: blast.mac.base.Ref) = "CGEventPost"
+    fn kind_of(event: blast.mac.base.Ref) -> u32 = "CGEventGetType"
+    fn flags_of(event: blast.mac.base.Ref) -> u64 = "CGEventGetFlags"
+    fn field(event: blast.mac.base.Ref, name: u32) -> i64 = "CGEventGetIntegerValueField"
+    fn layout() -> Option<blast.mac.base.Ref> = "TISCopyCurrentKeyboardLayoutInputSource"
+    fn property(source: blast.mac.base.Ref, name: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "TISGetInputSourceProperty"
+    @c_symbol("kTISPropertyUnicodeKeyLayoutData") fn layout_name() -> std.ffi.Ptr<u8>
+    fn follow(mut to: Option<blast.mac.base.Ref>, from: std.ffi.Ptr<u8>, n: u64) -> blast.mac.base.Ref = "memcpy"
+    fn data_bytes(data: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CFDataGetBytePtr"
+    fn keyboard() -> u8 = "LMGetKbdType"
+    fn translate(layout: blast.mac.base.Ref, code: u16, action: u16, held: u32, keyboard: u32, options: u32, mut dead: u32, room: u64, mut count: u64, @ptr mut out: [u16]) -> i32 = "UCKeyTranslate"
+}
+
+/// One key going down or up.
+@derive(Copy, Eq, Show)
+pub struct Press { pub code: u16, pub down: bool, pub flags: u64 }
+
+/// ⌘ held, and the bit for the left ⌘ key, which some apps look for.
+priv const COMMAND: u64 = 0x10_0000 | 0x8
+/// The V key on most keyboards.
+priv const USUAL_V: u16 = 9
+
+/// Everything a paste presses. `v` is the key that types a v while ⌘ is held.
+pub fn paste_presses(v: u16) -> Vec<Press> { [Press { code: v, down: true, flags: COMMAND }, Press { code: v, down: false, flags: COMMAND }] }
+
+pub shareable service Keys {
+    /// Whether macOS lets blast press keys.
+    fn allowed() -> bool
+    /// The key that types `letter` while ⌘ is held, in the person's keyboard layout.
+    fn code_of(letter: u8) -> Option<u16>
+    fn press(p: Press) fails { Trouble }
+}
+
+/// The real keyboard. macOS answers `code_of` on the main thread only.
+pub layer Keys.Mac: Keys needs { blast.mac.base.Cf, KeySys } {
+    fn allowed() -> bool { KeySys.trusted() != 0 }
+    fn code_of(letter: u8) -> Option<u16> { code_typing(letter) }
+    fn press(p: Press) fails { Trouble } {
+        let event = event_for(p)?
+        // `kCGSessionEventTap`
+        KeySys.post(1, event)
+        blast.mac.base.Cf.release(event)
+    }
+}
+
+/// Pastes the clipboard into the front app. blast's own window has to be gone first.
+pub fn paste() needs { Keys } fails { Trouble } {
+    if !Keys.allowed() { fail Trouble.NoAccess }
+    for p in paste_presses(Keys.code_of('v') ?? USUAL_V) { Keys.press(p)? }
+}
+
+/// The event that `press` posts. The caller releases it.
+priv fn event_for(p: Press) -> blast.mac.base.Ref needs { KeySys } fails { Trouble } {
+    let .Some(event) = KeySys.event(.None, p.code, if p.down { 1 } else { 0 }) else { fail Trouble.Refused { why: "macOS wouldn't make a key press." } }
+    KeySys.set_flags(event, p.flags)
+    event
+}
+
+priv fn code_typing(letter: u8) -> Option<u16> needs { blast.mac.base.Cf, KeySys } {
+    let .Some(source) = KeySys.layout() else { return .None }
+    defer blast.mac.base.Cf.release(source)
+    let .Some(key) = pointed_at(KeySys.layout_name()) else { return .None }
+    let .Some(data) = KeySys.property(source, key) else { return .None }
+    let .Some(layout) = KeySys.data_bytes(data) else { return .None }
+    let code: u16 = 0
+    while code < 128 && typed(layout, code) != letter.to_u16() { code += 1 }
+    if code < 128 { .Some(code) } else { .None }
+}
+
+/// The character that a key types while ⌘ is held, or 0 when it types none.
+priv fn typed(layout: blast.mac.base.Ref, code: u16) -> u16 needs { KeySys } {
+    let (dead, count): (u32, u64) = (0, 0)
+    let out: Vec<u16> = [0, 0, 0, 0]
+    // `kUCKeyActionDisplay`, ⌘ as the held key, and `kUCKeyTranslateNoDeadKeysMask`.
+    let status = KeySys.translate(layout, code, 3, 1, KeySys.keyboard().to_u32(), 1, mut dead, 4, mut count, mut out.items.slice_mut(0, 4))
+    if status == 0 && count == 1 { out[0] } else { 0 }
+}
+
+/// The object that a C variable holds.
+priv fn pointed_at(variable: std.ffi.Ptr<u8>) -> Option<blast.mac.base.Ref> needs { KeySys } {
+    let out: Option<blast.mac.base.Ref> = .None
+    let _ = KeySys.follow(mut out, variable, 8)
+    out
+}

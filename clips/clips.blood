@@ -1,4 +1,272 @@
+/// What one copy holds, and what blast calls it. Nothing here reads a disk, a clock or macOS.
 namespace blast.clips
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U8"
+/// The forms of a copy that blast keeps. An app offers several at once, and the app that pastes picks one.
+/// The log stores a form by its place in this list, so a new one goes at the end.
+@derive(Copy, Eq, bind.Pack)
+pub enum Form { Text, Rtf, Rtfd, Html, Url, UrlName, File, Color, Png, Tiff, Jpeg, Heic, Gif, Pdf }
+
+pub const FORMS: [Form; 14] = [.Text, .Rtf, .Rtfd, .Html, .Url, .UrlName, .File, .Color, .Png, .Tiff, .Jpeg, .Heic, .Gif, .Pdf]
+
+/// What macOS calls a form.
+pub fn Form.uti(f: Form) -> str {
+    match f {
+        .Text => "public.utf8-plain-text"
+        .Rtf => "public.rtf"
+        .Rtfd => "com.apple.flat-rtfd"
+        .Html => "public.html"
+        .Url => "public.url"
+        .UrlName => "public.url-name"
+        .File => "public.file-url"
+        .Color => "com.apple.cocoa.pasteboard.color"
+        .Png => "public.png"
+        .Tiff => "public.tiff"
+        .Jpeg => "public.jpeg"
+        .Heic => "public.heic"
+        .Gif => "com.compuserve.gif"
+        .Pdf => "com.adobe.pdf"
+    }
+}
+
+pub fn form_of(uti: str) -> Option<Form> {
+    for f in FORMS { if f.uti() == uti { return .Some(f) } }
+    .None
+}
+
+pub fn Form.is_image(f: Form) -> bool { f is .Png | .Tiff | .Jpeg | .Heic | .Gif | .Pdf }
+
+/// One form of one copied thing, byte for byte as its app gave it.
+@derive(Eq)
+pub struct Part { pub form: Form, pub bytes: Vec<u8> }
+
+/// Where a copy came from. Both are empty when nobody knows.
+@derive(Eq, bind.Pack)
+pub struct App { pub id: str = "", pub name: str = "" }
+
+/// A small picture ready to draw: blue, green, red and alpha bytes, multiplied by alpha.
+@derive(Eq)
+pub struct Thumb { pub w: u32, pub h: u32, pub bgra: Vec<u8> }
+
+/// A copied image's size in pixels, and its thumbnail when macOS could make one.
+@derive(Eq)
+pub struct Picture { pub w: u32, pub h: u32, pub thumb: Option<Thumb> = .None }
+
+/// One copy.
+@derive(Eq)
+pub struct Copied {
+    pub app: App = App {}
+    /// One entry for each thing copied. Finder gives one for each file; most apps give one in all.
+    pub pieces: Vec<Vec<Part>> = []
+    /// Red, green, blue and alpha, for a copied color.
+    pub color: Option<u32> = .None
+    pub picture: Option<Picture> = .None
+}
+
+/// Plain text as a copy.
+pub fn Copied.of(text: str) -> Copied { Copied { pieces: [[Part { form: .Text, bytes: std.bytes.of_str(text) }]] } }
+
+/// The log stores a kind by its place in this list, so a new one goes at the end.
+@derive(Copy, Eq, bind.Pack)
+pub enum Kind { Text, Rich, Link, Color, Image, Files }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Text => "text", .Rich => "rich text", .Link => "link", .Color => "color", .Image => "image", .Files => "files" }
+}
+
+/// Which of the offered forms are worth reading. `text` is the copy's plain text, or nothing.
+///
+/// Files come before text and text before an image, because apps add the lesser forms for programs that
+/// can't take the better one: a spreadsheet offers a picture of its cells. An image counts when its text is
+/// empty or only its address, and when it comes with one file, which is often a temporary one.
+pub fn wanted(offered: Vec<Form>, text: str, pieces: u64) -> Vec<Form> {
+    let pictured = pieces == 1 && any_image(offered) && (is_blank(text) || is_link(text) || offered.contains(.File))
+    let out: Vec<Form> = []
+    for f in offered {
+        let take = if pictured { !(f is .Color) && !(f is .Tiff && offered.contains(.Png)) }
+            else if offered.contains(.File) { f is .File | .Text }
+            else if offered.contains(.Color) { f is .Color | .Text }
+            else { f is .Text | .Rtf | .Rtfd | .Html | .Url | .UrlName }
+        if take && !out.contains(f) { out.push(f) }
+    }
+    out
+}
+
+priv fn any_image(forms: Vec<Form>) -> bool {
+    for f in forms { if f.is_image() { return true } }
+    false
+}
+
+/// What a list shows for a copy, and what finds it.
+@derive(Eq)
+pub struct About {
+    pub kind: Kind
+    /// One line.
+    pub title: str
+    /// Everything that can be searched.
+    pub text: str
+    pub color: Option<u32>
+    /// Equal for two copies that a person would call the same.
+    pub same: (u64, u64)
+}
+
+/// Nothing for a copy that is empty or only spaces.
+pub fn about(c: Copied) -> Option<About> {
+    let text = plain(c)
+    let paths = c.paths()
+    if c.image_at() is .Some((i, j)) {
+        let name = if !paths.is_empty() { file_name(paths[0]) } else if c.picture is .Some(p) { "Image ${p.w} × ${p.h}" } else { "Image" }
+        let found = if !paths.is_empty() { paths[0].clone() } else { text.trim() }
+        return .Some(About { kind: .Image, title: name, text: found, color: .None, same: sameness('i', c.pieces[i][j].bytes) })
+    }
+    if !paths.is_empty() {
+        let all = std.text.join(paths, "\n")
+        let more = paths.len() - 1
+        let title = if more == 0 { file_name(paths[0]) } else { "${file_name(paths[0])} and $more more" }
+        return .Some(About { kind: .Files, title, same: sameness('f', all), text: all, color: .None })
+    }
+    if c.color is .Some(rgba) {
+        let hex = hex_of(rgba)
+        return .Some(About { kind: .Color, title: hex.clone(), same: sameness('c', hex), text: hex, color: .Some(rgba) })
+    }
+    let address = c.first_text(.Url)
+    if is_blank(text) {
+        if !address.is_empty() { return .Some(link(c, address)) }
+        // Formatted text whose app gave no plain form.
+        for f in STYLED {
+            if c.first(f) is .Some(bytes) { return .Some(About { kind: .Rich, title: "Formatted text", text: "", color: .None, same: sameness('r', bytes) }) }
+        }
+        return .None
+    }
+    if color_in(text) is .Some(rgba) { return .Some(About { kind: .Color, title: text.trim(), same: sameness('t', text), text, color: .Some(rgba) }) }
+    if is_link(text) { return .Some(link(c, text)) }
+    let kind: Kind = .Text
+    for f in STYLED { if c.first(f) is .Some(_) { kind = .Rich } }
+    .Some(About { kind, title: first_line(text), same: sameness('t', text), text, color: .None })
+}
+
+priv const STYLED: [Form; 3] = [.Rtf, .Html, .Rtfd]
+
+priv fn link(c: Copied, address: str) -> About {
+    let name = first_line(c.first_text(.UrlName))
+    let to = address.trim()
+    let named = !name.is_empty() && name != to
+    About { kind: .Link, title: if named { name.clone() } else { to.clone() }, text: if named { "$name\n$to" } else { to }, color: .None, same: sameness('t', address) }
+}
+
+/// The plain text of a copy. Several pieces are joined by line breaks, as macOS joins them.
+pub fn plain(c: Copied) -> str {
+    let out: Vec<str> = []
+    for piece in c.pieces { for p in piece { if p.form == .Text { out.push(std.text.from_utf8_lossy(p.bytes)) } } }
+    std.text.join(out, "\n")
+}
+
+/// The copied files' paths.
+pub fn Copied.paths(c: Copied) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in c.pieces { for p in piece { if p.form == .File { if path_of(p.bytes) is .Some(path) { out.push(path.clone()) } } } }
+    out
+}
+
+priv fn Copied.first(c: Copied, form: Form) -> Option<Vec<u8>> {
+    for piece in c.pieces { for p in piece { if p.form == form { return .Some(p.bytes.clone()) } } }
+    .None
+}
+
+priv fn Copied.first_text(c: Copied, form: Form) -> str {
+    match c.first(form) { .Some(bytes) => std.text.from_utf8_lossy(bytes), .None => "" }
+}
+
+/// Where the first image is: which piece, and which part of it.
+priv fn Copied.image_at(c: Copied) -> Option<(u64, u64)> {
+    for i in 0..c.pieces.len() { for j in 0..c.pieces[i].len() { if c.pieces[i][j].form.is_image() { return .Some((i, j)) } } }
+    .None
+}
+
+/// The path in a `file:` address, or nothing for any other.
+pub fn path_of(address: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(address)
+    if !text.starts_with("file://") { return .None }
+    // `file://localhost/path` names this Mac as well.
+    let from = text.find_from("/", 7) ?? return .None
+    let raw = std.enc.percent_decode_bytes(std.bytes.of_str(text[from..])) ?? return .None
+    .Some(std.text.from_utf8(raw) ?? return .None)
+}
+
+/// A path as the `file:` address that macOS writes for it.
+pub fn address_of(path: str) -> Vec<u8> {
+    let out = "file://"
+    std.enc.push_percent(mut out, path, .Path)
+    std.bytes.of_str(out)
+}
+
+pub fn file_name(path: str) -> str {
+    let whole = if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+    let at = std.bytes.rfind_byte(whole, '/')
+    match at { .Some(i) if i + 1 < whole.len() => whole[i + 1..].clone(), _ => whole }
+}
+
+/// The first line with anything on it, short enough for a list.
+pub fn first_line(text: str) -> str {
+    let at: u64 = 0
+    let bytes: [u8] = text
+    while at < bytes.len() && (std.text.is_ascii_space(bytes[at])) { at += 1 }
+    let end = std.num.min(std.bytes.find_byte2(bytes, at, bytes.len(), '\n', '\r'), text.floor_char_boundary(std.num.min(at + TITLE, text.len())))
+    let out = ""
+    for c in text[at..end].chars() { if c < 32 || c == 127 { out.push(" ") } else { out.push_char(c) } }
+    out.trim()
+}
+priv const TITLE: u64 = 200
+
+/// Spaces, or the mark that stands for a picture inside formatted text.
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() { if c != 0xfffc && !std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// One address and nothing else.
+pub fn is_link(text: str) -> bool {
+    let t = text.trim()
+    if t.len() > 4096 { return false }
+    for i in 0..t.len() { if t.byte(i) <= ' ' { return false } }
+    if t.starts_with("mailto:") || t.starts_with("tel:") { return t.len() > 7 }
+    let at = t.find("://") ?? return false
+    if at < 2 || at + 3 == t.len() { return false }
+    for i in 0..at {
+        let c = t.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    std.text.is_ascii_alpha(t.byte(0))
+}
+
+/// `#RRGGBB`, `#RRGGBBAA`, or `#RGB`. Three digits alone are more often an issue number, so `#123` is not one.
+pub fn color_in(text: str) -> Option<u32> {
+    let t = text.trim()
+    if !t.starts_with("#") || !(t.len() is 4 | 7 | 9) { return .None }
+    let digits = std.bytes.of_str(t[1..])
+    let n: u32 = 0
+    let lettered = digits[0] == '0'
+    for d in digits {
+        let v = std.enc.hex_nibble(d) ?? return .None
+        if v > 9 { lettered = true }
+        n = n << 4 | v.to_u32()
+        if t.len() == 4 { n = n << 4 | v.to_u32() }
+    }
+    if t.len() == 4 && !lettered { return .None }
+    .Some(if t.len() == 9 { n } else { n << 8 | 255 })
+}
+
+pub fn hex_of(rgba: u32) -> str {
+    let out = "#"
+    if rgba & 255 == 255 { std.text.push_hex_u64_upper(mut out, (rgba >> 8).to_u64(), 6) } else { std.text.push_hex_u64_upper(mut out, rgba.to_u64(), 8) }
+    out
+}
+
+priv fn sameness(group: u8, bytes: [u8]) -> (u64, u64) {
+    let h = std.hash.Blake3.new()
+    h.update([group])
+    h.update(bytes)
+    let sum = h.finish()
+    let (a, b): (u64, u64) = (0, 0)
+    for i in 0..8u64 { a = a << 8 | sum[i].to_u64(); b = b << 8 | sum[i + 8].to_u64() }
+    (a, b)
+}

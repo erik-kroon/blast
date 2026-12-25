@@ -1,0 +1,99 @@
+/// What a copy is called, and which of its forms are kept.
+namespace blast.clips
+
+priv fn part(form: Form, text: str) -> Part { Part { form, bytes: std.bytes.of_str(text) } }
+priv fn one(move parts: Vec<Part>) -> Copied { Copied { pieces: [move parts] } }
+priv fn kind_of(c: Copied) -> Option<Kind> { match about(c) { .Some(a) => .Some(a.kind), .None => .None } }
+priv fn files(paths: Vec<str>) -> Copied { Copied { pieces: [[Part { form: .File, bytes: address_of(p) }] for p in paths] } }
+
+test "every form has its own name, and the name leads back to it" {
+    let seen: Set<str> = []
+    for f in FORMS {
+        assert seen.insert(f.uti())
+        assert form_of(f.uti()) == .Some(f)
+    }
+    assert form_of("com.example.other") is .None
+}
+
+test "a copy is named for what a person would call it" {
+    assert kind_of(Copied.of("hello")) == .Some(Kind.Text)
+    assert kind_of(one([part(.Text, "hello"), part(.Html, "<b>hello</b>")])) == .Some(Kind.Rich)
+    assert kind_of(Copied.of(" https://example.com/a?b=1 \n")) == .Some(Kind.Link)
+    assert kind_of(one([part(.Url, "https://example.com")])) == .Some(Kind.Link)
+    assert kind_of(files(["/tmp/a.txt"])) == .Some(Kind.Files)
+    assert kind_of(one([part(.Png, "png")])) == .Some(Kind.Image)
+    assert kind_of(Copied.of("#1A2b3C")) == .Some(Kind.Color)
+}
+
+test "a copy with nothing in it is not kept" {
+    assert about(Copied {}) is .None
+    assert about(Copied.of("")) is .None
+    assert about(Copied.of(" \n\t\u{a0}")) is .None
+}
+
+test "formatted text with no plain form is still kept" {
+    assert about(one([part(.Rtf, "{\\rtf1 x}")])) is .Some(a) && a.kind == .Rich && a.title == "Formatted text"
+}
+
+test "an address is a link only when it stands alone" {
+    for yes in ["https://a.b", "slack://channel?id=1", "mailto:a@b.co", "file:///tmp/a"] { assert is_link(yes) }
+    for no in ["see https://a.b", "https://", "a://b c", "://x", "1a://b", "example.com", "std::vec"] { assert !is_link(no) }
+}
+
+test "an issue number is not a color" {
+    assert color_in("#123") is .None
+    assert color_in("#1234") is .None
+    assert color_in("#12345g") is .None
+    assert color_in("#fff") == .Some(0xffffffffu32)
+    assert color_in("#000") == .Some(0x000000ffu32)
+    assert color_in("#0a141E") == .Some(0x0a141effu32)
+    assert color_in("#0a141E80") == .Some(0x0a141e80u32)
+    assert hex_of(0x0a141effu32) == "#0A141E"
+    assert hex_of(0x0a141e80u32) == "#0A141E80"
+}
+
+test "files are named by the first one, and found by every path" {
+    let c = files(["/tmp/År & more/a b.txt", "/tmp/100%/", "/tmp/c"])
+    assert c.paths() == ["/tmp/År & more/a b.txt", "/tmp/100%/", "/tmp/c"]
+    let a = about(c) ?? About { kind: .Text, title: "", text: "", color: .None, same: (0, 0) }
+    assert a.title == "a b.txt and 2 more"
+    assert a.text.contains("/tmp/100%/")
+    assert file_name("/tmp/100%/") == "100%"
+    assert file_name("/") == "/"
+    assert path_of(std.bytes.of_str("file://localhost/tmp/x")) == .Some("/tmp/x")
+    assert path_of(std.bytes.of_str("https://example.com/x")) is .None
+}
+
+test "a title is one short line" {
+    assert first_line("\n\n  one\ttwo  \nthree") == "one two"
+    let long = ""
+    for _ in 0..300u64 { long.push("é") }
+    let cut = first_line(long)
+    assert cut.len() == 200
+    assert cut.ends_with("é")
+}
+
+test "a link shows its page's name and is found by both" {
+    let a = about(one([part(.Url, "https://a.b/c"), part(.UrlName, "A page"), part(.Text, "https://a.b/c")]))
+    assert a is .Some(x) && x.title == "A page" && x.text == "A page\nhttps://a.b/c"
+}
+
+test "a spreadsheet's picture of its cells is left out, and a copied picture's address is kept" {
+    assert wanted([.Text, .Html, .Tiff, .Pdf], "1\t2", 1) == [Form.Text, Form.Html]
+    assert wanted([.Tiff, .Url, .Text], "https://a.b/c.png", 1) == [Form.Tiff, Form.Url, Form.Text]
+    assert wanted([.Rtfd, .Tiff], "\u{fffc}", 1) == [Form.Rtfd, Form.Tiff]
+    // macOS makes the TIFF again from the PNG.
+    assert wanted([.Png, .Tiff], "", 1) == [Form.Png]
+    assert wanted([.File, .Text, .Rtf], "a.txt", 3) == [Form.File, Form.Text]
+    // One file with its picture is often a screenshot in a temporary place.
+    assert wanted([.File, .Png], "", 1) == [Form.File, Form.Png]
+    assert wanted([.Color, .Text, .Rtf], "", 1) == [Form.Color, Form.Text]
+}
+
+test "the same words are the same copy, whatever their formatting" {
+    let plain_one = about(Copied.of("hello"))
+    let rich = about(one([part(.Text, "hello"), part(.Html, "<b>hello</b>")]))
+    let other = about(Copied.of("hello "))
+    assert plain_one is .Some(a) && rich is .Some(b) && a.same == b.same
+    assert plain_one is .Some(a) && other is .Some(b) && a.same != b.same
+}

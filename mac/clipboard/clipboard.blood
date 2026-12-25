@@ -1,4 +1,288 @@
+/// The clipboard: reading a copy in every form blast keeps, and writing one back byte for byte.
+///
+/// Any thread may make these calls. Reading can wait for the app that made the copy, so read on a worker.
+/// Tests and measurements use `Board.unique`, never the person's own clipboard.
+///
+/// Adapted in part from Blood Type (MIT): see THIRD-PARTY.md.
 namespace blast.mac.clipboard
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U8"
+@target(os: "macos")
+pub shareable extern service Pb {
+    @objc_class("NSPasteboard") fn boards() -> blast.mac.base.Ref
+    @objc("generalPasteboard") fn general(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("pasteboardWithUniqueName") fn unique(c: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("releaseGlobally") fn release_globally(b: blast.mac.base.Ref)
+    @objc("changeCount") fn change_count(b: blast.mac.base.Ref) -> i64
+    @objc("clearContents") fn clear(b: blast.mac.base.Ref) -> i64
+    @objc("pasteboardItems") fn items(b: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("writeObjects:") fn write(b: blast.mac.base.Ref, items: blast.mac.base.Ref) -> u8
+    @objc("accessBehavior") fn access(b: blast.mac.base.Ref) -> i64
+    @objc("types") fn types(o: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("dataForType:") fn data(o: blast.mac.base.Ref, kind: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("setData:forType:") fn set_data(o: blast.mac.base.Ref, data: blast.mac.base.Ref, kind: blast.mac.base.Ref) -> u8
+    @objc_class("NSPasteboardItem") fn item_class() -> blast.mac.base.Ref
+    @objc("new") fn new(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc_class("NSMutableArray") fn array_class() -> blast.mac.base.Ref
+    @objc("array") fn array(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("addObject:") fn add(list: blast.mac.base.Ref, o: blast.mac.base.Ref)
+    @objc("count") fn count(list: blast.mac.base.Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
+    fn new_data(alloc: Option<blast.mac.base.Ref>, bytes: [u8]) -> blast.mac.base.Ref = "CFDataCreate"
+    @objc("length") fn length(data: blast.mac.base.Ref) -> u64
+    @objc("bytes") fn bytes(data: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("NSURL") fn url_class() -> blast.mac.base.Ref
+    @objc("URLWithString:") fn url(c: blast.mac.base.Ref, text: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("filePathURL") fn file_path_url(u: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("absoluteString") fn address(u: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("NSColor") fn color_class() -> blast.mac.base.Ref
+    @objc("colorFromPasteboard:") fn color(c: blast.mac.base.Ref, b: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("colorUsingColorSpace:") fn in_space(color: blast.mac.base.Ref, space: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc_class("NSColorSpace") fn space_class() -> blast.mac.base.Ref
+    @objc("sRGBColorSpace") fn srgb(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("redComponent") fn red(c: blast.mac.base.Ref) -> f64
+    @objc("greenComponent") fn green(c: blast.mac.base.Ref) -> f64
+    @objc("blueComponent") fn blue(c: blast.mac.base.Ref) -> f64
+    @objc("alphaComponent") fn alpha(c: blast.mac.base.Ref) -> f64
+    @objc_class("NSWorkspace") fn workspace_class() -> blast.mac.base.Ref
+    @objc("sharedWorkspace") fn workspace(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("frontmostApplication") fn front(w: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("bundleIdentifier") fn app_id(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("localizedName") fn app_name(app: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    fn selector(name: std.ffi.CStr) -> blast.mac.base.Ref = "sel_registerName"
+    @objc("respondsToSelector:") fn responds(o: blast.mac.base.Ref, s: blast.mac.base.Ref) -> u8
+}
+
+/// Why something couldn't be done, in words for the person.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// blast may not press keys for the person.
+    NoAccess
+    Refused { why: str }
+}
+
+pub fn Trouble.why(t: Trouble) -> str {
+    match t {
+        .NoAccess => "blast can't paste for you yet. Turn it on in System Settings > Privacy & Security > Accessibility. The item is on the clipboard, so ⌘V works."
+        .Refused { why } => why.clone()
+    }
+}
+
+/// One clipboard: the person's own, or one made for a test.
+@derive(Copy, Eq)
+pub struct Board { priv ref: blast.mac.base.Ref }
+
+pub fn Board.general() -> Board needs { Pb } { Board { ref: Pb.general(Pb.boards()) } }
+
+/// A new clipboard that no app looks at, or nothing when a sandbox hides the clipboard service. Give it
+/// back with `discard`.
+pub fn Board.unique() -> Option<Board> needs { Pb } {
+    let .Some(ref) = Pb.unique(Pb.boards()) else { return .None }
+    .Some(Board { ref })
+}
+
+pub fn Board.discard(b: Board) needs { Pb } { Pb.release_globally(b.ref) }
+
+/// Moves whenever anything is copied. Reading it shows nothing of what was copied.
+pub fn Board.count(b: Board) -> i64 needs { Pb } { Pb.change_count(b.ref) }
+
+/// Whether macOS lets blast read what other apps copied.
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Allowed
+    /// The first read makes macOS ask the person.
+    NotAsked
+    /// macOS asks at every read. The person can choose to always allow it in System Settings.
+    Asks
+    Denied
+}
+
+pub fn Board.access(b: Board) -> Access needs { Pb } {
+    // Before macOS 15.4 every app may read.
+    if Pb.responds(b.ref, Pb.selector(c"accessBehavior")) == 0 { return .Allowed }
+    match Pb.access(b.ref) { 0 => .NotAsked, 1 => .Asks, 3 => .Denied, _ => .Allowed }
+}
+
+/// Why a copy isn't kept.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// Its app marked it as a secret, such as a password.
+    Concealed
+    /// Its app put it there for a moment only.
+    Transient
+    /// No person copied it.
+    Generated
+    /// It comes from an app that the person excluded.
+    Excluded
+    /// blast wrote it.
+    Own
+    Empty
+    TooBig
+    /// It changed again while it was read. The next look reads the new one.
+    Changed
+    /// macOS doesn't let blast read it.
+    NoAccess
+}
+
+/// What blast writes beside its own copies.
+priv const OWN: str = "blast.own-copy"
+/// The app that a copy says it is from, by nspasteboard.org's convention.
+priv const SOURCE: str = "org.nspasteboard.source"
+/// A copy made on the person's other device.
+priv const REMOTE: str = "com.apple.is-remote-clipboard"
+
+/// What the types beside a copy ask for: the marks of nspasteboard.org, and those that apps used before it.
+pub fn mark_of(uti: str) -> Option<Why> {
+    match uti {
+        "org.nspasteboard.ConcealedType" | "com.agilebits.onepassword" => .Some(.Concealed)
+        "org.nspasteboard.TransientType" | "de.petermaurer.TransientPasteboardType" | "com.typeit4me.clipping" => .Some(.Transient)
+        "org.nspasteboard.AutoGeneratedType" | "Pasteboard generator type" => .Some(.Generated)
+        _ => if uti == OWN { .Some(.Own) } else { .None }
+    }
+}
+
+/// Reads what is on the clipboard. The marks are looked at before anything else, and a marked copy is never
+/// read. `app` is where it seems to come from, and `most` is the size it may have in bytes.
+pub fn Board.read(b: Board, app: blast.clips.App, most: u64) -> Result<blast.clips.Copied, Why> needs { blast.mac.base.Cf, Pb, Pics } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let count = Pb.change_count(b.ref)
+    let found = b.take(app, most)
+    // Two copies in a row could otherwise be mixed.
+    if Pb.change_count(b.ref) != count { .Err(.Changed) } else { found }
+}
+
+priv fn Board.take(b: Board, app: blast.clips.App, most: u64) -> Result<blast.clips.Copied, Why> needs { blast.mac.base.Cf, Pb, Pics } {
+    let .Some(items) = Pb.items(b.ref) else { return .Err(.Empty) }
+    let pieces: Vec<blast.mac.base.Ref> = []
+    let offered: Vec<blast.clips.Form> = []
+    let from = app.clone()
+    // The clipboard's own list can hold marks that no single item has.
+    let marked = types_of(b.ref)
+    if Pb.count(items) > MOST_PIECES { return .Err(.TooBig) }
+    for i in 0..Pb.count(items) {
+        let item = Pb.at(items, i)
+        pieces.push(item)
+        for t in types_of(item) {
+            if blast.clips.form_of(t) is .Some(f) { offered.push(f) }
+            marked.push(t.clone())
+        }
+    }
+    for t in marked {
+        if mark_of(t) is .Some(why) { return .Err(why) }
+        if t == REMOTE { from = blast.clips.App { id: "", name: "Another device" } }
+    }
+    let text = ""
+    for item in pieces {
+        if !text.is_empty() { text.push("\n") }
+        if data_of(item, .Text) is .Some(d) {
+            if Pb.length(d) > most { return .Err(.TooBig) }
+            text.push(std.text.from_utf8_lossy(bytes_of(d)))
+        }
+    }
+    let forms = blast.clips.wanted(offered, text, pieces.len())
+    let out = blast.clips.Copied { app: from }
+    let size: u64 = 0
+    for item in pieces {
+        let parts: Vec<blast.clips.Part> = []
+        for f in forms {
+            let .Some(d) = data_of(item, f) else { continue }
+            size += Pb.length(d)
+            if size > most { return .Err(.TooBig) }
+            if f.is_image() && out.picture is .None { out.picture = picture_in(d, THUMB) }
+            let bytes = bytes_of(d)
+            parts.push(blast.clips.Part { form: f, bytes: if f is .File { real_address(bytes) } else { bytes } })
+        }
+        if !parts.is_empty() { out.pieces.push(move parts) }
+    }
+    if forms.contains(.Color) { out.color = color_on(b.ref) }
+    if blast.clips.about(out) is .None { .Err(.Empty) } else { .Ok(out) }
+}
+/// Files copied at once. More than this is a move or a backup, not something to paste again.
+priv const MOST_PIECES: u64 = 5000
+/// A list row's picture, in pixels.
+priv const THUMB: u64 = 64
+
+/// The plain text on the clipboard now, blast's own included: for a format tool that the person asked for.
+/// It isn't for keeping, so it doesn't look at the marks.
+pub fn Board.text(b: Board) -> Option<str> needs { blast.mac.base.Cf, Pb } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    match data_of(b.ref, .Text) { .Some(d) => .Some(std.text.from_utf8_lossy(bytes_of(d))), .None => .None }
+}
+
+priv fn types_of(o: blast.mac.base.Ref) -> Vec<str> needs { blast.mac.base.Cf, Pb } {
+    let out: Vec<str> = []
+    if Pb.types(o) is .Some(list) { for i in 0..Pb.count(list) { if blast.mac.base.text_of(.Some(Pb.at(list, i))) is .Some(t) { out.push(t.clone()) } } }
+    out
+}
+
+priv fn data_of(item: blast.mac.base.Ref, f: blast.clips.Form) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, Pb } {
+    let .Some(kind) = blast.mac.base.string(f.uti()) else { return .None }
+    defer blast.mac.base.Cf.release(kind)
+    Pb.data(item, kind)
+}
+
+priv fn bytes_of(d: blast.mac.base.Ref) -> Vec<u8> needs { blast.mac.base.Cf, Pb } {
+    let n = Pb.length(d)
+    let .Some(from) = Pb.bytes(d) else { return [] }
+    let out = std.bytes.Bytes.zeroed(n)
+    let _ = blast.mac.base.Cf.get(mut out.slice_mut(0, n), from, n)
+    out.into_vec()
+}
+
+/// Finder names a file by number, which stops working when the Mac restarts. This gives its path.
+priv fn real_address(bytes: Vec<u8>) -> Vec<u8> needs { blast.mac.base.Cf, Pb } {
+    let .Some(text) = blast.mac.base.string(std.text.from_utf8_lossy(bytes)) else { return bytes.clone() }
+    defer blast.mac.base.Cf.release(text)
+    let .Some(url) = Pb.url(Pb.url_class(), text) else { return bytes.clone() }
+    let .Some(real) = Pb.file_path_url(url) else { return bytes.clone() }
+    match blast.mac.base.text_of(Pb.address(real)) { .Some(a) => std.bytes.of_str(a), .None => bytes.clone() }
+}
+
+priv fn color_on(b: blast.mac.base.Ref) -> Option<u32> needs { Pb } {
+    let .Some(any) = Pb.color(Pb.color_class(), b) else { return .None }
+    let .Some(c) = Pb.in_space(any, Pb.srgb(Pb.space_class())) else { return .None }
+    let out: u32 = 0
+    for part in [Pb.red(c), Pb.green(c), Pb.blue(c), Pb.alpha(c)] { out = out << 8 | (std.num.clamp(part, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+    .Some(out)
+}
+
+/// Puts a copy on the clipboard in every form it holds, marked as blast's own so the watcher passes it over.
+pub fn Board.write(b: Board, pieces: Vec<Vec<blast.clips.Part>>) needs { blast.mac.base.Cf, Pb } fails { Trouble } { put_on(b, pieces, [OWN])? }
+
+pub fn Board.write_text(b: Board, text: str) needs { blast.mac.base.Cf, Pb } fails { Trouble } { b.write(blast.clips.Copied.of(text).pieces)? }
+
+/// Writes with these marks beside the first piece.
+priv fn put_on(b: Board, pieces: Vec<Vec<blast.clips.Part>>, marks: Vec<str>) needs { blast.mac.base.Cf, Pb } fails { Trouble } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let list = Pb.array(Pb.array_class())
+    for i in 0..pieces.len() {
+        let item = Pb.new(Pb.item_class())
+        defer blast.mac.base.Cf.release(item)
+        for p in pieces[i] { set(item, p.form.uti(), p.bytes)? }
+        if i == 0 { for m in marks { set(item, m, [])? } }
+        Pb.add(list, item)
+    }
+    if pieces.is_empty() { fail Trouble.Refused { why: "There is nothing to copy." } }
+    let _ = Pb.clear(b.ref)
+    if Pb.write(b.ref, list) == 0 { fail Trouble.Refused { why: "macOS didn't take the copy." } }
+}
+
+priv fn set(item: blast.mac.base.Ref, uti: str, bytes: [u8]) needs { blast.mac.base.Cf, Pb } fails { Trouble } {
+    let .Some(kind) = blast.mac.base.string(uti) else { fail Trouble.Refused { why: "macOS has no type called $uti." } }
+    defer blast.mac.base.Cf.release(kind)
+    let data = Pb.new_data(.None, bytes)
+    defer blast.mac.base.Cf.release(data)
+    if Pb.set_data(item, data, kind) == 0 { fail Trouble.Refused { why: "macOS didn't take the copy's $uti form." } }
+}
+
+/// The app in front. macOS keeps this current while the main thread's run loop runs.
+pub fn front_app() -> blast.clips.App needs { blast.mac.base.Cf, Pb } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(app) = Pb.front(Pb.workspace(Pb.workspace_class())) else { return blast.clips.App {} }
+    blast.clips.App { id: own(blast.mac.base.text_of(Pb.app_id(app))), name: own(blast.mac.base.text_of(Pb.app_name(app))) }
+}
+
+priv fn own(s: Option<str>) -> str { match s { .Some(t) => t.clone(), .None => "" } }

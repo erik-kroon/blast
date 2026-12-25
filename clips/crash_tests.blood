@@ -1,0 +1,102 @@
+/// A disk that stops working at one moment, to see what is left of the history.
+namespace blast.clips
+
+priv shareable service Fuse {
+    fn blow() -> u64
+    /// How much of `len` bytes the last write got onto the disk.
+    fn kept(len: u64) -> u64
+}
+
+/// Counts down to the crash. The write it falls on gets `halves` of its two halves onto the disk, and
+/// nothing after it happens.
+priv layer Fuse.At(moment: i64, halves: u64): Fuse {
+    let left: std.sync.Atomic<i64> = std.sync.Atomic.new(moment)
+    /// 0 while the disk works, 1 for the write that is cut, and 2 after it.
+    fn blow() -> u64 {
+        let n = left.fetch_add(-1, .SeqCst)
+        if n > 1 { 0 } else if n == 1 { 1 } else { 2 }
+    }
+    fn kept(len: u64) -> u64 { len * halves / 2 }
+}
+
+priv layer FailingDisk: std.sys.Fs needs { std.sys.Fs, Fuse } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let state = Fuse.blow()
+        if state == 0 { return std.sys.Fs.write_at(fd, at, bytes)? }
+        if state == 1 { let _ = std.sys.Fs.write_at(fd, at, bytes[..Fuse.kept(bytes.len())])? }
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let state = Fuse.blow()
+        if state == 0 { std.sys.Fs.write_all(fd, bytes)?; return }
+        if state == 1 { std.sys.Fs.write_all(fd, bytes[..Fuse.kept(bytes.len())])? }
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { if Fuse.blow() > 0 { fail std.sys.io_of(std.os.EIO, "") }; std.sys.Fs.truncate(fd, len)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if Fuse.blow() > 0 { fail std.sys.io_of(std.os.EIO, "") }; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { if Fuse.blow() > 0 { fail std.sys.io_of(std.os.EIO, "") }; std.sys.Fs.remove(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { if Fuse.blow() > 0 { fail std.sys.io_of(std.os.EIO, "") }; std.sys.Fs.remove_tree(path)? }
+    ..
+}
+
+priv const STEPS: u64 = 10
+
+/// One step of a session that touches every way the store writes.
+priv fn step(mut s: Store, n: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    let now = n.to_i64() + 1
+    match n {
+        0 => { let _ = put(mut s, Copied.of("one"), now)? }
+        1 => { let _ = put(mut s, image(1, 40_000), now)? }
+        2 => { let _ = put(mut s, from("Mail", "one"), now)? }
+        3 => { let _ = put(mut s, image(1, 40_000), now)? }
+        4 => s.pin(1, true)?
+        5 => { let _ = put(mut s, Copied.of("two"), now)? }
+        6 => s.raise(2, now)?
+        7 => compact(mut s)?
+        8 => s.forget(2)?
+        _ => s.clear()?
+    }
+}
+
+/// Runs the session and answers how many steps finished.
+priv fn session() -> u64 needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let s = open("/h", Limits {}, 0)?
+        for n in 0..STEPS { step(mut s, n) ?? return n }
+        STEPS
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+test "a crash at any write loses only the step it was in" {
+    // What the history says after each step when nothing goes wrong.
+    let after: Vec<str> = [""]
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = open("/h", Limits {}, 0)?
+        for n in 0..STEPS { step(mut s, n)?; after.push(titles(s)) }
+    }
+    let crashes: u64 = 0
+    for turn in 0..600i64 {
+        let (moment, halves) = (turn / 3 + 1, (turn % 3).to_u64())
+        let done: u64 = 0
+        provide { std.sys.MemFs, std.sys.Random.Live } {
+            provide { Fuse.At(moment, halves), FailingDisk } { done = session() }
+            let s = open("/h", Limits {}, 20)?
+            let now = titles(s)
+            assert now == after[done] || (done < STEPS && now == after[done + 1])
+            for i in 0..s.items.len() { assert s.load(i)?.len() == 1 }
+            // Nothing is left over, no removed text among it, and the history still works.
+            let readable: u64 = 0
+            let (records, _) = scan(std.sys.Fs.read(log_path("/h"))?)
+            for r in records { if r.sound { readable += 1 } }
+            assert readable == s.items.len()
+            let files: u64 = 0
+            for i in s.items { files += i.big.len() }
+            assert big_files(s)? == files
+            let _ = put(mut s, Copied.of("later"), 30)?
+            assert titles(open("/h", Limits {}, 31)?) == titles(s)
+        }
+        if done == STEPS { break }
+        crashes += 1
+    }
+    assert crashes > 60 && crashes < 599
+}
