@@ -37,6 +37,22 @@ pub enum Job {
     /// Find a window of `app`, to move it.
     WindowOf { app: blast.mac.apps.App, key: str }
     Tabs(blast.mac.browser.Job)
+    Emoji(EmojiJob)
+    Snippets(SnippetJob)
+    Notes(NoteJob)
+    Menus(MenuJob)
+    /// For the finder: `serve_finder`.
+    Files(FileJob)
+    /// For the keeper: `serve_clips`.
+    Clips(ClipJob)
+    /// For the gauge: `serve_procs`.
+    Procs(ProcJob)
+    Remove(RemoveJob)
+    /// Which apps can open the file at a path.
+    Openers(str)
+    Peek(PeekJob)
+    /// The window went: give memory back.
+    Rest
     /// The one that changes something. It only ever comes from an `Effect.Do`. `key` is the row it was for.
     Do { act: Act, key: str }
 }
@@ -62,6 +78,15 @@ pub enum Act {
     Paste(str)
     /// Has macOS ask about Accessibility.
     AllowWindows
+    OpenWith { app: str, path: str }
+    /// Shows a file as Finder does for Space.
+    QuickLook(str)
+    Trash(Vec<str>)
+    PutBack(Vec<blast.mac.trash.Moved>)
+    /// The process that was picked, and with `force` its helpers after it.
+    /// Has the app quit first when it `quits`.
+    Uninstall { app: blast.mac.apps.App, paths: Vec<str>, quits: bool }
+    End { name: str, targets: Vec<blast.procs.Target>, force: bool }
 }
 
 pub enum Done {
@@ -80,6 +105,10 @@ pub enum Done {
     Front { opening: u64, window: Option<blast.windows.WindowId> }
     WindowOf { key: str, app: str, window: Result<blast.windows.WindowId, Trouble> }
     Tabs(blast.mac.browser.Done)
+    Emoji(EmojiDone)
+    Snippets(SnippetDone)
+    Notes(NoteDone)
+    Menus(MenuDone)
     /// What there is to say of it, or why it did not happen.
     Did { key: str, said: Result<str, Trouble> }
     /// The text is on the clipboard, and ⌘V can be pressed.
@@ -95,6 +124,15 @@ pub enum Done {
     Hooked(blast.extend.HookNews)
     /// A command got its answer.
     Answered
+    Peeked(Peeked)
+    Rested
+    /// What came of `Act.Trash` for the row with `key`, and of `Act.PutBack`.
+    Binned { key: str, out: blast.mac.trash.Outcome }
+    Restored(blast.mac.trash.Outcome)
+    Files(FileDone)
+    Clips(ClipDone)
+    Procs(ProcDone)
+    Remove(RemoveDone)
 }
 
 /// Why something did not happen, in one plain sentence, and what the person can do.
@@ -102,7 +140,11 @@ pub enum Done {
 pub struct Trouble { pub text: str, pub fix: Fix = .Again }
 
 @derive(Copy, Eq, Show)
-pub enum Fix { Again, AllowWindows, Automation, Clipboard }
+pub enum Fix {
+    Again, AllowWindows, Automation, Clipboard
+    /// It went well, only not where the person expects it. This shows them.
+    Open
+}
 
 /// Which worker does a job. Jobs of one lane are done in order, so each has the company it can wait behind.
 @derive(Copy, Eq)
@@ -114,14 +156,18 @@ pub enum Lane {
     Eyes
     /// One window command at a time: each needs what the last one remembers.
     Windows
+    /// Other apps' menus. An app that hangs costs seconds, so nobody waits behind it.
+    Menus
     /// Several workers. Emptying a full Trash takes minutes, and the color picker waits for the person.
     Hands
     Net
+    /// Previews. A slow one holds up only the next.
+    Peek
 }
 
 pub fn Job.lane(j: Job) -> Lane {
     match j {
-        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) => .Files
+        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) | .Notes(_) => .Files
         .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
         // The keychain and macOS's own questions can wait for the person.
         .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
@@ -129,11 +175,16 @@ pub fn Job.lane(j: Job) -> Lane {
         .ReadCopied => .Hands
         // Whoever asked may read slowly, and nothing else waits in this lane for long.
         .Reply { .. } => .Net
+        .Emoji(what) => if what is .Draw { .. } { .Icons } else { .Files }
+        // One that reads the clipboard waits for the app that made the copy.
+        .Snippets(what) => if what is .Write { .. } | .Wait { .. } { .Hands } else { .Files }
+        .Menus(what) => if what is .Press { .. } { .Hands } else { .Menus }
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) => .Hands
+        .Do { .. } | .Tabs(_) | .Openers(_) | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) => .Hands
         .Fetch => .Net
+        .Peek(_) | .Rest => .Peek
     }
 }
 
@@ -149,22 +200,27 @@ pub struct Desk {
     /// This blast is a test, and asks macOS nothing about the person's Mac.
     pub apart: bool = false
     pub gap: f64
+    /// blast itself, for the one place that must not remove it.
+    pub program: str = ""
     pub memory: blast.windows.Memory
+    /// Where things go in place of the person's Trash. Only blast's real folder has none.
+    pub bin: Option<str>
 }
 
-pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new() } }
+pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
 
 /// The same places, with nothing remembered.
-pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, memory: blast.windows.Memory.new() } }
+pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), bin: d.bin.clone() } }
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
-    blast.mac.login.Login.Live, blast.mac.login.Mac, blast.mac.typing.Permit.Live, blast.mac.typing.Mac, blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc
+    blast.mac.login.Login.Live, blast.mac.login.Mac, blast.mac.typing.Permit.Live, blast.mac.typing.Mac, blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Naps, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc,
+    blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, blast.procs.Kernel, blast.procs.Power, blast.procs.Apps, blast.files.Mac
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
-pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.base.Cf, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     match move job {
         .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home) }
         .Recall => .Recalled(recall(desk.folder))
@@ -187,7 +243,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             .Reckoned { calculator, at }
         }
         .Draw { path, px } => {
-            let drawn = blast.mac.apps.draw_icon(.File(path.clone()), px)
+            let drawn = blast.mac.apps.draw_icon(icon_of(path), px)
             .Drawn { path, picture: match drawn { .Some(icon) => picture_of(icon), .None => .None } }
         }
         .Look { opening } => {
@@ -200,8 +256,28 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             .Front { opening, window }
         }
         .WindowOf { app, key } => .WindowOf { key, app: app.name.clone(), window: try window_of(app) }
+        .Openers(path) => .Files(.Openers { lines: openers_of(path), path })
+        .Rest => {
+            // The other workers let go of theirs meanwhile.
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = std.mem.trim_heap()
+            .Rested
+        }
+        .Peek(what) => .Peeked(peek(move what, desk.home))
+        .Do { act: .Trash(paths), key } => .Binned { key, out: blast.mac.trash.trash(paths) }
+        .Do { act: .PutBack(moved), .. } => .Restored(blast.mac.trash.put_back(moved))
+        .Do { act: .Uninstall { app, paths, quits }, .. } => .Remove(.Moved(try quit_and_trash(app, paths, quits, LEAVE_NS)))
+        .Remove(what) => .Remove(look_through(move what, desk.home, desk.program))
+        .Do { act: .End { name, targets, force }, key } => .Did { key, said: try end_process(name, targets, force) }
+        // Workers with lanes of their own do these.
+        .Files(_) => .Files(.Changed)
+        .Clips(_) | .Procs(_) => .Clips(.Changed)
         // `blast.mac.browser.work` does these, on a worker of its own.
         .Tabs(_) => .Tabs(.Permission(blast.mac.browser.permission()))
+        .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
+        .Snippets(what) => .Snippets(work_snippets(what, desk))
+        .Notes(what) => .Notes(work_notes(what, desk))
+        .Menus(what) => .Menus(work_menus(move what))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
             if act is .Paste(_) && said is .Ok(_) {
@@ -218,7 +294,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
 pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displays: [blast.windows.Display]) -> str
     needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
     match act {
-        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) => {
+        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) | .OpenWith { .. } | .QuickLook(_) => {
             let said = try { ask_machine(act)? } catch {
                 blast.mac.apps.Refused { why } => fail Trouble { text: sentence(why), fix: if why.ends_with("Automation") { .Automation } else { .Again } }
                 Trouble { text, fix } => fail Trouble { text, fix }
@@ -251,7 +327,14 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
             let page: Act = .Open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
             do_act(page, board, mut desk, displays)?
         }
+        // `work` does these, as more than a sentence comes of them.
+        .Trash(_) | .PutBack(_) | .End { .. } | .Uninstall { .. } => ""
     }
+}
+
+/// What a page asks the icon worker for: see `Art.Of`.
+priv fn icon_of(place: str) -> blast.mac.apps.IconOf {
+    if place.starts_with("/") { .File(place.clone()) } else if place == FOLDER_ICON { .Folder } else { .Ending(place[1..].clone()) }
 }
 
 /// The part of `do_act` that `blast.mac.apps` does.
@@ -265,6 +348,9 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
             for one in copies { blast.mac.apps.quit(one, force)? }
         }
         .System(id) => return blast.mac.apps.run(id)?
+        .OpenWith { app, path } => blast.mac.apps.open_with(app, path)?
+        // Its window stays up for as long as the person likes, and nobody here waits for that.
+        .QuickLook(path) => { let _ = blast.mac.apps.Machine.make(.Run { program: "/bin/sh", args: ["-c", "/usr/bin/qlmanage -p \"$$1\" >/dev/null 2>&1 &", "sh", path.clone()] })? }
         _ => {}
     }
     ""
@@ -272,7 +358,7 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
 
 priv fn window_trouble(why: blast.mac.access.Refused) -> Trouble { if why is .NotAllowed { NOT_ALLOWED } else { Trouble { text: sentence(why.says()) } } }
 
-priv fn put(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
+pub fn put(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
     try { board.write_text(text)? } catch { why => fail Trouble { text: sentence(why.why()) } }
 }
 
@@ -280,7 +366,7 @@ priv fn put(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipb
 pub const NOT_ALLOWED: Trouble = Trouble { text: "blast can’t move windows until you allow it under Accessibility.", fix: .AllowWindows }
 
 /// The text on the clipboard now.
-priv fn copied(board: blast.mac.clipboard.Board) -> str needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
+pub fn copied(board: blast.mac.clipboard.Board) -> str needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
     if board.access() is .Denied { fail Trouble { text: "macOS doesn’t let blast read the clipboard until you allow it.", fix: .Clipboard } }
     match board.text() { .Some(text) if !text.is_empty() => text, _ => fail Trouble { text: "There is no text on the clipboard. Copy some first." } }
 }

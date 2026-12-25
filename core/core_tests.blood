@@ -66,6 +66,31 @@ test "an answer after hiding brings nothing back" {
     assert s.phase == Phase.Hidden
 }
 
+test "rows that change under the pick leave it on its row, or on the next one when that goes" {
+    let s = shown(.Search, [row(.App, "one"), row(.App, "two"), row(.App, "three")])
+    let turn = s.turn
+    let _ = update(mut s, .Move { by: 1 })
+    let _ = update(mut s, .Menu)
+    let _ = update(mut s, .Move { by: 1 })
+    let _ = update(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "two"), row(.App, "three")] })
+    // The menu is still that row's.
+    assert s.phase is .Shown { picked: 2, menu: .Some(1), .. }
+    let _ = update(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "three")] })
+    assert picked(s) == 2
+    let _ = update(mut s, .Landed { turn, rows: [row(.App, "new")] })
+    assert picked(s) == 0
+    let _ = update(mut s, .Landed { turn, rows: [] })
+    assert picked(s) == 0
+}
+
+test "the first rows of a new question start at the top" {
+    let s = shown(.Search, [row(.App, "one"), row(.App, "two")])
+    let _ = update(mut s, .Typed { text: "t" })
+    let turn = s.turn
+    let _ = update(mut s, .Landed { turn, rows: [row(.App, "two"), row(.App, "one")] })
+    assert picked(s) == 0
+}
+
 test "the pick stops at both ends" {
     let s = shown(.Search, [row(.App, "one"), row(.App, "two")])
     let _ = update(mut s, .Move { by: -1 })
@@ -136,8 +161,36 @@ test "Escape, typing or the hotkey takes the question back" {
     }
 }
 
-test "removing an app or a file asks first" {
-    assert asks_first(.App, .Uninstall, "app:x")
-    assert asks_first(.File, .Trash, "file:/x")
-    assert !asks_first(.App, .Open, "app:x")
+test "whatever takes something away asks first, on every kind that has it" {
+    for k in KINDS {
+        for v in verbs(k) {
+            if k == .Command { continue }
+            assert asks_first(k, v, key_of(k, "x")) == (v is .Trash | .TrashTicked | .Delete)
+        }
+    }
+    assert verbs(.File).contains(.Trash) && verbs(.Clip).contains(.Delete) && verbs(.Leftover)[0] == .TrashTicked
+}
+
+test "no kind has the same action twice" {
+    for k in KINDS {
+        let all = verbs(k)
+        for i in 0..all.len() { for j in 0..i { assert all[i] != all[j] } }
+    }
+}
+
+test "a question goes away with the row it is about, and follows that row while it is there" {
+    let trash = verbs(.File).find_index({ v => v == .Trash }) ?? 0
+    for gone in [false, true] {
+        let s = shown(.Files, [row(.File, "a"), row(.File, "b"), row(.File, "c")])
+        let steps: Vec<Event> = [.Move { by: 1 }, .Menu, .Move { by: trash.to_i64() }, .Return]
+        for event in move steps { assert update(mut s, move event).is_empty() }
+        assert s.phase is .Asking { key: "file:b", picked: 1, .. }
+        let turn = s.turn
+        let rows: Vec<Row> = if gone { [row(.File, "a"), row(.File, "c")] } else { [row(.File, "new"), row(.File, "a"), row(.File, "b"), row(.File, "c")] }
+        let _ = update(mut s, .Landed { turn, rows })
+        if !gone { assert s.phase is .Asking { key: "file:b", picked: 2, .. }; continue }
+        // Return now is about the row that shows as picked, and trashes nothing.
+        assert picked(s) == 1
+        assert !update(mut s, .Return).any({ e => e is .Do { verb: .Trash, .. } })
+    }
 }

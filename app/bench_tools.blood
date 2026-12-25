@@ -1,0 +1,191 @@
+/// `blast bench tools`: how long the tool screens take, with a made-up index as large as a real home folder's,
+/// 10,000 made-up clipboard items and the processes of this Mac. None of the person's files is looked at.
+namespace blast
+
+/// About what a home folder with many checkouts holds.
+priv const FILE_NAMES: u64 = 160_000
+priv const FILE_FOLDERS: u64 = 90_000
+priv const CLIP_ITEMS: u64 = 10_000
+
+priv const STEMS: [str; 24] = ["read", "schema", "pack", "set", "window", "index", "note", "plan", "user", "server", "client", "photo", "invoice", "report", "draft", "test", "main", "config", "style", "route", "table", "model", "view", "build"]
+priv const TAILS: [str; 12] = [".md", ".txt", ".rs", ".js", ".ts", ".png", ".json", ".pdf", ".py", ".html", ".css", ".csv"]
+
+priv fn made_up_name(i: u64) -> str {
+    if i < 6 { return ["README.md", "package.json", "index.js", "LICENSE", "schema.sql", "settings.json"][i].clone() }
+    "${STEMS[i % 24]}${if i % 3 == 0 { "-" } else { "" }}${STEMS[i / 24 % 24]}${i / 576}${TAILS[i / 7 % 12]}"
+}
+
+/// Writes an index of made-up files under `scope` to `path`.
+priv fn write_index(path: str, scope: blast.files.Scope) needs { Hands, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let (r, t) = (std.rand.seeded(11), blast.files.Tree { roots: scope.roots.clone(), parents: [0], called: [0] })
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let folder: u64 = 0
+    while folder < t.parents.len() {
+        t.starts.push(t.held.len().to_u32())
+        let names: Vec<(str, bool)> = []
+        for i in 0..3u64 { if t.parents.len() + i < FILE_FOLDERS { names.push(("${STEMS[r.below(24)]}${i}${r.below(400)}", true)) } }
+        for _ in 0..8u64 {
+            // Most files are called what many others are.
+            let pick = if r.below(4) == 0 { r.below(6) } else { r.below(FILE_NAMES) }
+            names.push((made_up_name(pick), false))
+        }
+        names.sort_by { a, b => a.0.cmp(b.0) }
+        let last = ""
+        for (name, is_folder) in names {
+            if name == last { continue }
+            last = name.clone()
+            let number = t.names.add(name)
+            t.held.push(if is_folder { number | blast.files.IS_FOLDER } else { number })
+            t.times.push((now - r.below(40_000_000)).to_u32())
+            if is_folder { t.parents.push(folder.to_u32()); t.called.push(number) }
+        }
+        folder += 1
+    }
+    std.sys.Fs.write(path, t.encode(scope.print(), blast.files.now_mark(scope)))?
+}
+
+/// Fills a clipboard history with made-up copies: mostly short texts, and some links, code and long ones.
+priv fn write_clips(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let at = clips_folder(folder)
+    let now = now_ms()
+    let (r, s) = (std.rand.seeded(7), blast.clips.open(at, blast.clips.Limits {}, now)?)
+    for i in 0..CLIP_ITEMS {
+        let words: Vec<str> = [STEMS[r.below(24)].clone() for _ in 0..(if i % 20 == 0 { 300u64 } else { 1 + r.below(24) })]
+        let text = std.text.join(words, " ")
+        if i % 7 == 0 { text = "https://example.com/${text.replace(" ", "-")}" } else if i % 9 == 0 { text = "const $text = load(${i});\n$text" }
+        let copied = blast.clips.Copied { app: blast.clips.App { id: "com.example.app${i % 12}", name: "App ${i % 12}" }, ..blast.clips.Copied.of("$text $i") }
+        // The newest is a minute old, and the oldest three weeks.
+        let when = now - ((CLIP_ITEMS - i) * 180_000).to_i64()
+        if blast.clips.stow(at, move copied, when)? is .Some(fresh) { let _ = s.add(move fresh)? }
+    }
+}
+
+/// Fills `folder` with what the tools read when blast starts.
+pub fn write_tools(folder: str, home: str) needs { Hands, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    write_index(index_path(folder), blast.files.Scope.of([home.clone()]))?
+    write_clips(folder)?
+}
+
+/// Serves blast until `done` says so. False when it takes over a second.
+priv fn until(mut r: Running, lanes: Lanes, done: Blast -> bool) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let end = std.perf.now_ns() + 1_000_000_000
+    while !done(r.blast) { if std.perf.now_ns() > end { return false }; let _ = turn(mut r, lanes, .Some(1.0)) }
+    true
+}
+
+/// Whether `screen` shows rows of its own for `query`.
+priv fn Blast.shows_rows(b: Blast, screen: blast.core.Screen, query: str) -> bool { b.on(screen) && b.awaits is .None && b.query_now() == .Some(query.clone()) && b.page.len() > 0 }
+
+/// One tool screen, or what blast holds once all of them were used.
+@derive(Copy, Eq)
+pub enum Tool { One(blast.core.Screen), Memory }
+
+pub fn bench_tool(mut r: Running, lanes: Lanes, what: Tool) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    load_all(mut r, lanes)
+    match what {
+        .One(screen) => bench_open(mut r, lanes, screen) && (screen == .Uninstall || bench_typing(mut r, lanes, screen))
+        .Memory => bench_memory(mut r, lanes)
+    }
+}
+
+/// Goes to `screen` as its hotkey does, or from the search with Tab and what was typed there.
+priv fn go_to(mut r: Running, lanes: Lanes, screen: blast.core.Screen) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
+    if screen == .Files { let _ = r.press_key("tab"); return }
+    r.blast.apply(.Go { screen })
+    r.wait_for_rows(lanes)
+    r.redraw()
+    r.hand_out(lanes)
+}
+
+priv fn put_away(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
+    if r.blast.is_open() { r.blast.apply(.Hotkey) }
+    r.redraw()
+    r.hand_out(lanes)
+}
+
+/// From the key to the frame with the screen's first rows. The first time is not counted, as whatever is read
+/// then stays.
+priv fn bench_open(mut r: Running, lanes: Lanes, screen: blast.core.Screen) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Stdio } {
+    let (took, good, typed): (Vec<u64>, bool, str) = ([], true, if screen == .Files { "readme" } else { "" })
+    for i in 0..61u64 {
+        let _ = r.panel.replay(.Hotkey(1))
+        let _ = until(mut r, lanes, { b => b.is_open() })
+        r.blast.apply(.Typed { text: typed.clone() })
+        r.redraw()
+        idle(mut r, lanes, 0.03)
+        let from = std.perf.now_ns()
+        go_to(mut r, lanes, screen)
+        if !until(mut r, lanes, { b => b.shows_rows(screen, typed) }) { good = false }
+        if i > 0 { took.push(std.perf.now_ns() - from) }
+        idle(mut r, lanes, 0.03)
+        put_away(mut r, lanes)
+        idle(mut r, lanes, 0.01)
+    }
+    say("opens with its first rows: ${figures(mut took)}")
+    good
+}
+
+/// From each letter to the frame with the rows for it.
+priv fn bench_typing(mut r: Running, lanes: Lanes, screen: blast.core.Screen) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    let good = true
+    for gap in [0.016f64, 0.0] {
+        let _ = r.panel.replay(.Hotkey(1))
+        let _ = until(mut r, lanes, { b => b.is_open() })
+        go_to(mut r, lanes, screen)
+        idle(mut r, lanes, 0.1)
+        let (took, ran, rows): (Vec<u64>, Vec<u64>, u64) = ([], [], 0)
+        for round in 0..(if gap > 0.0 { 15u64 } else { 41 }) {
+            for word in WORDS {
+                for i in 0..word.len() {
+                    let typed: str = word[..i + 1].clone()
+                    let _ = r.panel.replay(.Key { text: "${word[i..i + 1]}" })
+                    let (from, cpu) = (std.perf.now_ns(), ran_ns())
+                    if !until(mut r, lanes, { b => b.on(screen) && b.awaits is .None && b.query_now() == .Some(typed.clone()) }) { good = false }
+                    if round > 0 { took.push(std.perf.now_ns() - from); ran.push(ran_ns() - cpu); rows += r.blast.page.len() }
+                    if gap > 0.0 { idle(mut r, lanes, gap) }
+                }
+                r.blast.apply(.Typed { text: "" })
+                r.wait_for_rows(lanes)
+                r.redraw()
+                r.hand_out(lanes)
+                idle(mut r, lanes, 0.004)
+            }
+        }
+        let n = std.num.max(took.len(), 1)
+        say("keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}: ${figures(mut took)}\n  of that, the main thread ran: ${figures(mut ran)}\n  rows ${rows / n} a key")
+        put_away(mut r, lanes)
+        idle(mut r, lanes, 0.1)
+    }
+    good
+}
+
+/// Uses every tool a while, puts blast away, and says what it holds.
+priv fn bench_memory(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    say("memory, hidden, with the file index and the clipboard history open: ${memory_text(footprint())}")
+    for screen in [blast.core.Screen.Files, .Clipboard, .Processes, .Uninstall] {
+        for _ in 0..4u64 {
+            let _ = r.panel.replay(.Hotkey(1))
+            let _ = until(mut r, lanes, { b => b.is_open() })
+            go_to(mut r, lanes, screen)
+            idle(mut r, lanes, 0.1)
+            for word in WORDS {
+                r.blast.apply(.Typed { text: word.clone() })
+                idle(mut r, lanes, 0.05)
+                for _ in 0..3u64 { r.blast.apply(.Move { by: 8 }); r.redraw(); r.hand_out(lanes); idle(mut r, lanes, 0.02) }
+            }
+            put_away(mut r, lanes)
+        }
+        idle(mut r, lanes, 1.0)
+        say("  after ${match screen { .Files => "files", .Clipboard => "the clipboard", .Processes => "processes", _ => "uninstall" }}: ${memory_text(footprint())}")
+    }
+    idle(mut r, lanes, 1.5)
+    true
+}
+
+/// What Activity Monitor calls memory, for this program.
+priv fn footprint() -> u64 needs { Ticks } {
+    let usage: Vec<u64> = Vec.filled(64, 0)
+    if Ticks.usage(Ticks.own_id(), 4, mut usage.items.slice_mut(0, 64)) != 0 { return 0 }
+    // `ri_phys_footprint`, after a 16-byte id and seven other numbers.
+    usage[9]
+}

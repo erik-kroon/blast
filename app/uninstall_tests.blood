@@ -1,0 +1,167 @@
+/// The uninstall screen with made-up leftovers, and the part that waits for an app to quit.
+namespace blast
+
+priv fn leftover(path: str, reason: blast.remove.Reason, mark: blast.remove.Mark, size: Option<u64>) -> blast.remove.Leftover {
+    blast.remove.Leftover { path: path.clone(), name: std.path.file_name(path) ?? "", place: std.path.parent(path) ?? "", reason, mark, size: match size { .Some(bytes) => .Some(blast.remove.Size { bytes }), .None => .None } }
+}
+
+priv fn slate_files() -> blast.remove.Found {
+    blast.remove.Found { app: blast.remove.App { path: "/Applications/Slate.app", id: "com.test.Slate", names: ["Slate"] }, items: [
+        leftover("/Applications/Slate.app", .Bundle, .On, .None)
+        leftover("~/Library/Caches/com.test.Slate", .Id, .On, .Some(42_000_000))
+        leftover("~/Library/Containers/com.test.Slate", .Id, .Locked(.Private), .None)
+        leftover("~/Music/Slate", .Personal, .Off, .None)
+    ], unread: ["~/Documents"] }
+}
+
+/// blast on Slate's leftovers, from its own action.
+priv fn in_removal(running: bool) -> Blast {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sla")
+    let _ = b.hear(.Chord("⌘⌫"))
+    b.land(.Remove(.Listed { key: "com.test.Slate", found: .Ok(slate_files()), running }))
+    b
+}
+
+priv fn counts(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs { if j is .Remove(.Count { path }) { out.push(path.clone()) } }
+    out
+}
+
+test "an app's own action looks for what it leaves behind, and asks nothing yet" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sla")
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert b.on(.Uninstall) && b.view().ask is .None && b.view().crumb == "Uninstall Slate"
+    assert b.view().empty.starts_with("Looking for")
+    assert b.jobs.any({ j => j is .Remove(.List { app, others }) && app.name == "Slate" && others.len() == 2 })
+    // It came from the search, so that is where Escape goes.
+    let _ = b.hear(.Key(.Escape))
+    assert b.on(.Search)
+}
+
+test "certain files are ticked, private ones are locked with no size, and each says why it is there" {
+    let b = in_removal(false)
+    let v = b.view()
+    assert [g.title.clone() for g in v.groups] == ["Belongs to Slate", "Less certain", "Not looked in"]
+    assert v.item(1) is .Some(i) && i.row.title == "Caches" && i.row.side == "42 MB" && i.tick == .Some(.On)
+    assert v.item(2) is .Some(i) && i.row.title == "Containers" && i.row.side == "" && i.tick == .Some(.Locked)
+    assert v.item(3) is .Some(i) && i.tick == .Some(.Off)
+    assert v.layout is .Split { preview } && preview.facts.any({ f => f.name == "Still needs access" && f.value == "Containers" })
+    for _ in 0..2u64 { let _ = b.hear(.Key(.Down)) }
+    assert b.view().layout is .Split { preview } && preview.body is .About { note, .. } && note.contains("Full Disk Access") && !preview.facts.any({ f => f.name == "Size" })
+}
+
+test "sizes come one at a time, and never for what macOS would ask about" {
+    let b = in_removal(false)
+    assert counts(b) == ["/Applications/Slate.app"] && b.view().count == "2 items, over 42 MB"
+    b.jobs = []
+    b.land(.Remove(.Counted { path: "/Applications/Slate.app", size: blast.remove.Size { bytes: 1_100_000_000 } }))
+    assert counts(b) == ["~/Music/Slate"] && b.view().count == "2 items, 1.1 GB"
+    b.jobs = []
+    b.land(.Remove(.Counted { path: "~/Music/Slate", size: blast.remove.Size { bytes: 5 } }))
+    assert counts(b).is_empty()
+}
+
+test "Space and a click on the box tick a row, and a locked one says why it can't be" {
+    let b = in_removal(false)
+    let _ = b.hear(.Typed(" "))
+    assert b.view().query == "" && b.view().item(0) is .Some(i) && i.tick == .Some(.Off)
+    let _ = b.hear(.Click { on: .Tick(3), twice: false })
+    assert b.view().picked == 3 && b.view().item(3) is .Some(i) && i.tick == .Some(.On)
+    let _ = b.hear(.Click { on: .Tick(2), twice: false })
+    assert b.view().item(2) is .Some(i) && i.tick == .Some(.Locked) && b.view().count.contains("Full Disk Access")
+    let _ = b.hear(.Click { on: .Item(1), twice: false })
+    assert b.view().item(1) is .Some(i) && i.tick == .Some(.On)
+}
+
+test "all can be ticked and unticked at once, and Return with nothing ticked asks nothing" {
+    let b = in_removal(false)
+    let _ = b.hear(.Chord("⌘A"))
+    assert b.view().count.starts_with("3 items") && b.view().actions[1].title == "Select none"
+    let _ = b.hear(.Chord("⌘A"))
+    assert b.view().count == "Nothing ticked"
+    let _ = b.hear(.Key(.Return))
+    assert b.view().ask is .None && b.view().count == "Tick something first" && acts(b).is_empty()
+}
+
+test "Return asks first, then everything ticked goes, and ⌘Z brings it all back" {
+    let b = in_removal(true)
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.view().ask is .Some(q) && q.text == "Move Slate and 1 file (over 42 MB) to the Trash? It quits first."
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["uninstall Slate, 2 of its files, and have it quit"] && b.view().count.starts_with("Waiting for Slate")
+    let moved: Vec<blast.mac.trash.Moved> = [blast.mac.trash.Moved { from: "/Applications/Slate.app", to: "/T/Slate.app" }, blast.mac.trash.Moved { from: "~/Library/Caches/com.test.Slate", to: "/T/c" }]
+    b.land(.Remove(.Moved(.Ok(blast.mac.trash.Outcome { moved: moved.clone() }))))
+    assert b.view().groups[0].title == "In the Trash" && b.view().count.contains("⌘Z")
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘Z"))
+    assert acts(b) == ["put back /Applications/Slate.app, ~/Library/Caches/com.test.Slate"]
+    b.jobs = []
+    b.land(.Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: m.to.clone(), to: m.from.clone() } for m in moved] }))
+    assert b.view().count == "All 2 files are back where they were" && b.jobs.any({ j => j is .Remove(.List { .. }) })
+}
+
+test "what stayed behind is listed with the reason, and the rest can still go back" {
+    let b = in_removal(false)
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Key(.Return))
+    b.land(.Remove(.Moved(.Ok(blast.mac.trash.Outcome {
+        moved: [blast.mac.trash.Moved { from: "/Applications/Slate.app", to: "/T/Slate.app" }]
+        kept: [blast.mac.trash.Kept { path: "~/Library/Caches/com.test.Slate", name: "com.test.Slate", why: "It is locked" }]
+    }))))
+    let v = b.view()
+    assert v.count == "1 moved, 1 stayed" && v.groups[1].title == "Still where they were"
+    let _ = b.hear(.Key(.Down))
+    assert b.view().layout is .Split { preview } && preview.body is .About { note, .. } && note == "It is locked."
+}
+
+test "an app that will not quit keeps all its files, and it can be tried again" {
+    let b = in_removal(true)
+    let _ = b.hear(.Key(.Return))
+    let _ = b.hear(.Key(.Return))
+    b.land(.Remove(.Moved(.Err(Trouble { text: "Slate is still open, so nothing was moved." }))))
+    assert b.view().ask is .Some(q) && q.agree == "Try Again" && b.view().item(0) is .Some(i) && i.tick == .Some(.On)
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["uninstall Slate, 2 of its files, and have it quit"]
+}
+
+test "an app is picked by name first, and Escape goes back to it on the list" {
+    let b = ready()
+    b.apply(.Go { screen: .Uninstall })
+    assert b.view().crumb == "Uninstall" && b.view().len() == 3 && b.view().actions[0].title == "Show Its Files"
+    type_text(mut b, "wea")
+    let _ = b.hear(.Key(.Return))
+    assert b.view().crumb == "Uninstall Weather" && b.view().query == ""
+    b.land(.Remove(.Listed { key: "com.test.Weather", found: .Err("This app is part of macOS."), running: false }))
+    assert b.view().empty == "This app is part of macOS."
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().crumb == "Uninstall" && b.picked() is .Some(l) && l.row.title == "Weather"
+    let _ = b.hear(.Key(.Escape))
+    assert b.on(.Search)
+}
+
+/// What moving a file of Pen's comes to when Pen does not quit, and whether the file is still there.
+priv fn try_to_move(folder: str) -> (Result<blast.mac.trash.Outcome, Trouble>, u64) needs { blast.mac.trash.Bin, blast.mac.base.Cf, std.sys.Clock } {
+    let calls = std.sync.Shared.new_mutex<Vec<blast.mac.apps.Call>>([])
+    // `Noted` has two copies of Pen that never quit.
+    let said = provide { Noted(calls.share()) } { try quit_and_trash(pen(), ["$folder/note"], true, 50_000_000) }
+    let asked = std.sync.Shared.with_mutex(calls) { mut v => v.len() }
+    std.sync.Shared.release_mutex(move calls)
+    (said, asked)
+}
+
+test "while an app that has to quit stays open, nothing is moved" {
+    provide { blast.mac.panel.Native, blast.mac.trash.Bin, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text("${temp.path()}/note", "x")?
+        let (said, asked) = try_to_move(temp.path())
+        assert said is .Err(why) && why.text.contains("still open, so nothing was moved")
+        assert asked == 2 && std.sys.Fs.exists("${temp.path()}/note")?
+    }
+}

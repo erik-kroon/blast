@@ -1,0 +1,80 @@
+/// Times and sizes as a row's edge and a preview say them. A worker calls these, as the time zone comes from
+/// macOS.
+namespace blast
+
+/// Now, and where the days begin and end here.
+@derive(Copy)
+pub struct Today { pub ns: i64, pub date: std.time.Date }
+
+pub fn Today.now() -> Today needs { std.sys.Clock } { Today.at(std.time.wall_ns()) }
+
+pub fn Today.at(ns: i64) -> Today needs { std.sys.Clock } { Today { ns, date: local(ns).date } }
+
+/// UTC when macOS can't name the zone: a time that is a few hours off beats none.
+priv fn local(ns: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns }
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+/// How many days before today `ns` was. Something from the future counts as today.
+pub fn Today.days_since(t: Today, ns: i64) -> u64 needs { std.sys.Clock } {
+    std.num.max(std.time.days_from_civil(t.date) - std.time.days_from_civil(local(ns).date), 0).to_u64()
+}
+
+/// `Today`, `Yesterday`, `12 Dec`, and with a year when that is not this one.
+pub fn Today.day(t: Today, ns: i64) -> str needs { std.sys.Clock } {
+    let date = local(ns).date
+    match t.days_since(ns) {
+        0 => return "Today"
+        1 => return "Yesterday"
+        _ => {}
+    }
+    let short = "${date.day.to_u64()} ${std.time.month_short(date.month)}"
+    if date.year == t.date.year { short } else { "$short ${date.year}" }
+}
+
+/// `Today, 10:42`.
+pub fn Today.moment(t: Today, ns: i64) -> str needs { std.sys.Clock } { "${t.day(ns)}, ${clock(ns)}" }
+
+/// `10:42`.
+pub fn clock(ns: i64) -> str needs { std.sys.Clock } { std.time.format_time(local(ns).time)[..5].clone() }
+
+/// `Now`, `9 min` and `3 h` for the last day.
+pub fn ago(ns: i64) -> str {
+    let minutes = std.num.max(ns, 0) / 60_000_000_000
+    if minutes < 1 { "Now" } else if minutes < 60 { "$minutes min" } else { "${minutes / 60} h" }
+}
+
+/// Bytes on a disk, as Finder counts them: a kilobyte is 1,000 of them.
+pub fn size_text(bytes: u64) -> str { scaled(bytes, 1000) }
+
+/// Bytes in memory, as Activity Monitor counts them: a kilobyte is 1,024 of them.
+pub fn memory_text(bytes: u64) -> str { scaled(bytes, 1024) }
+
+priv fn scaled(bytes: u64, step: u64) -> str {
+    if bytes == 1 { return "1 byte" }
+    if bytes < step { return "$bytes bytes" }
+    let (n, unit) = (bytes.to_f64() / step.to_f64(), 0u64)
+    while n >= 999.5 && unit < 3 { n /= step.to_f64(); unit += 1 }
+    let name = ["KB", "MB", "GB", "TB"][unit]
+    // Two digits are enough to compare by, and only from a gigabyte on does the second one matter.
+    if unit < 2 || n >= 99.95 { return "${n.round().to_u64()} $name" }
+    let tenths = (n * 10.0).round().to_u64()
+    if tenths % 10 == 0 { "${tenths / 10} $name" } else { "${tenths / 10}.${tenths % 10} $name" }
+}
+
+/// `1,234,567`.
+pub fn counted_text(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `path` with the home folder as `~`.
+pub fn from_home(path: str, home: str) -> str {
+    if home.len() > 1 && path.starts_with(home) && (path.len() == home.len() || path.byte(home.len()) == '/') { "~${path[home.len()..]}" } else { path.clone() }
+}

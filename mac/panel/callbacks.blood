@@ -15,18 +15,26 @@ priv enum Note {
 
 /// A key the text box does not use itself.
 @derive(Copy, Eq)
-pub enum Key { Up, Down, PageUp, PageDown, Return, Escape, Tab }
+pub enum Key {
+    Up, Down, PageUp, PageDown, Return, Escape, Tab
+    /// Only over a grid or in a form. Elsewhere the text box uses them.
+    Left, Right
+    /// Only in a form.
+    BackTab, Space
+}
 
 /// How many notes a box holds. The loop empties it after every event, and an event leaves one or two.
 priv const NOTES: u64 = 63
-priv const BOX: u64 = 8 + NOTES * 8
+/// After the notes comes the `Keyboard` that shows, for a callback to know which keys blast wants.
+priv const KEYBOARD_AT: u64 = 8 + NOTES * 8
+priv const BOX: u64 = KEYBOARD_AT + 8
 
 priv fn Note.code(n: Note) -> u64 {
     match n {
         .Typed => 0
         .Left => 1
         .Theme => 2
-        .Key(key) => 16 + match key { .Up => 0, .Down => 1, .PageUp => 2, .PageDown => 3, .Return => 4, .Escape => 5, .Tab => 6 }
+        .Key(key) => 16 + match key { .Up => 0, .Down => 1, .PageUp => 2, .PageDown => 3, .Return => 4, .Escape => 5, .Tab => 6, .Left => 7, .Right => 8, .BackTab => 9, .Space => 10 }
         .Hotkey(id) => 1u64 << 32 | id.to_u64()
     }
 }
@@ -43,6 +51,10 @@ priv fn note_of(code: u64) -> Note {
         19 => .Key(.PageDown)
         20 => .Key(.Return)
         21 => .Key(.Escape)
+        23 => .Key(.Left)
+        24 => .Key(.Right)
+        25 => .Key(.BackTab)
+        26 => .Key(.Space)
         _ => .Key(.Tab)
     }
 }
@@ -88,6 +100,9 @@ priv fn new_ear() -> blast.mac.base.Ref needs { Native } {
     let _ = Mac.class_note(class, Mac.selector(c"controlTextDidChange:"), Mac.typed_work(), c"v@:@")
     let _ = Mac.class_note(class, Mac.selector(c"windowDidResignKey:"), Mac.left_work(), c"v@:@")
     let _ = Mac.class_command(class, Mac.selector(c"control:textView:doCommandBySelector:"), Mac.command_work(), c"B@:@@:")
+    // The same two for a long text, which is no control.
+    let _ = Mac.class_note(class, Mac.selector(c"textDidChange:"), Mac.typed_work(), c"v@:@")
+    let _ = Mac.class_area(class, Mac.selector(c"textView:doCommandBySelector:"), Mac.area_work(), c"B@:@:")
     let _ = Mac.class_change(class, Mac.selector(c"observeValueForKeyPath:ofObject:change:context:"), Mac.theme_work(), c"v@:@@@^v")
     Mac.class_ready(class)
     let made = Mac.create(class, BOX)
@@ -130,13 +145,31 @@ pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>
 pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, _editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
     let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
     provide { Native } {
-        let .Some(key) = key_of(command) else { return 0 }
+        let box = Mac.memory(ear)
+        let .Some(key) = key_of(command, peek(box.offset(KEYBOARD_AT))) else { return 0 }
+        leave(box, .Key(key))
+        1
+    }
+}
+
+/// A long text keeps Return and the arrows. Only what leads out of it is blast's.
+@c_fn("blast_panel_area")
+pub fn on_area(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _text: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+    let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
+    provide { Native } {
+        let .Some(key) = key_of(command, Keyboard.Form.code()) else { return 0 }
+        if !(key is .Escape | .Tab | .BackTab) { return 0 }
         leave(Mac.memory(ear), .Key(key))
         1
     }
 }
 
-priv fn key_of(sel: blast.mac.base.Ref) -> Option<Key> needs { Native } {
+priv fn key_of(sel: blast.mac.base.Ref, keyboard: u64) -> Option<Key> needs { Native } {
+    if keyboard == Keyboard.Grid.code() {
+        if sel == Mac.selector(c"moveLeft:") { return .Some(.Left) }
+        if sel == Mac.selector(c"moveRight:") { return .Some(.Right) }
+    }
+    if keyboard == Keyboard.Form.code() && sel == Mac.selector(c"insertBacktab:") { return .Some(.BackTab) }
     if sel == Mac.selector(c"moveUp:") { return .Some(.Up) }
     if sel == Mac.selector(c"moveDown:") { return .Some(.Down) }
     if sel == Mac.selector(c"insertNewline:") { return .Some(.Return) }

@@ -14,7 +14,17 @@ priv const MOST_COUNTED: u64 = 200
 
 /// The page of `screen` for `query`.
 pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
-    if screen != .Search { return coming(screen) }
+    match screen {
+        .Search => {}
+        .Emoji => return b.fill_emoji(query)
+        .Snippets => return b.fill_snippets(query)
+        .Notes => return b.fill_notes(query)
+        .Menus => return b.fill_menus(query)
+        .Files => return b.fill_files(query)
+        .Clipboard => return b.fill_clips(query)
+        .Processes => return b.fill_procs(query)
+        .Uninstall => return b.removal_page(query)
+    }
     if b.moving is .Some(m) { return b.fill_positions(query, m.app) }
     if query.trim_view().is_empty() { b.fill_empty() } else { b.fill_found(query) }
 }
@@ -22,9 +32,11 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
 priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
     let out = Page { hint: HINT }
     if b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
+    if quick_note(query) is .Some(line) { out.sections.push(Section { title: "Notes", lines: [line.clone()] }) }
     let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
     b.lean(mut hits)
     out.sections.append_move(b.sections_of(hits))
+    out.sections.append_move(b.menu_sections(query, MOST_BESIDE))
     let n = out.len()
     if n == 0 { out.sections.push(Section { title: if b.apps.is_empty() { "Still reading your apps" } else { "Nothing is called “$query”" }, lines: [] }) }
     out.count = if n == 0 { "No results" } else if n == 1 { "1 result" } else { "$n results" }
@@ -139,6 +151,7 @@ priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
             let row = blast.core.Row { detail: plain_address(t.address), ..t.row() }
             .Some(Line { row, art: match b.ardia() { .Some(a) => .Of(a.path.clone()), .None => .Drawn(Tile.Link.icon()) } })
         } else { .None }
+        .Snippet => if b.snippets is .Some(.Ok(s)) && at < s.all.len() { .Some(b.found_snippet(s, hit.at)) } else { .None }
         _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
     }
 }
@@ -152,6 +165,8 @@ priv fn Blast.line_with(b: Blast, key: str) -> Line {
     for p in b.panes { if key == blast.core.key_of(.Pane, p.key) { return pane_line(p) } }
     if key.starts_with("pane:") { return pane_line(blast.mac.apps.Pane { key: id, name: "System Settings", path: "/System/Applications/System Settings.app" }) }
     for c in b.commands { if c.id == id { return b.command_line(c) } }
+    if key.starts_with("snippet:") && b.snippet_line_for(key) is .Some(l) { return l.clone() }
+    if key.starts_with("note:") && b.note_line_for(key) is .Some(l) { return l.clone() }
     let kind = blast.core.KINDS.find_index({ k => key.starts_with(blast.core.key_of(k, "")) })
     b.command_line(own_command(id, id, "")).with_kind(match kind { .Some(i) => blast.core.KINDS[i], .None => .Command }, key)
 }
@@ -181,7 +196,7 @@ priv fn on_in_files(query: str) -> Line {
 
 /// The answer to `query` when it reads as a calculation. An amount of money may have to wait for the rates of
 /// the day: its row is here from the start, and says so.
-priv fn Blast.answer(mut b: Blast, query: str) -> Option<Line> {
+pub fn Blast.answer(mut b: Blast, query: str) -> Option<Line> {
     if b.calculator is .None { return .None }
     let money = names_money(query, b.money)
     if money { b.want_rates() }

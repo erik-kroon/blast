@@ -1,0 +1,147 @@
+/// Menus and menu bar icons: when they are read, where they show, and that nothing wrong is ever chosen.
+namespace blast
+
+const ITEMS: [str; 6] = ["File/New  ⌘N", "File/Export/PDF…  ⇧⌘E", "File/Export/Word…", "-Edit/Paste", "Edit/Select All  ⌘A", "View/Zebra crossing"]
+
+priv fn menu_jobs(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs {
+        let .Menus(what) = j else { continue }
+        match what {
+            .Read { app, .. } => out.push("menus of ${match app { .Some(a) => a.name.clone(), .None => "the front app" }}")
+            .Icons { .. } => out.push("icons")
+            .Press { choice, .. } => out.push("choose ${choice.row.title}")
+            .Drop(_) => {}
+        }
+    }
+    out
+}
+
+/// Answers what was asked about menus, as a Mac with these would.
+priv fn answer_menus(mut b: Blast) {
+    let turn = b.menus.turn
+    b.land(.Menus(.Read { turn, menus: .Ok(made_up_menus("Pages", ITEMS)) }))
+    b.land(.Menus(.Icons { turn, icons: .Ok(made_up_icons(["Wi-Fi", "Backup"])) }))
+    b.jobs = []
+}
+
+test "menus are asked for once an opening, and only when something is typed" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(1))
+    type_text(mut b, "e")
+    assert menu_jobs(b).is_empty()
+    for text in ["ex", "exp", "ex"] { type_text(mut b, text) }
+    assert menu_jobs(b) == ["menus of the front app", "icons"]
+    b.jobs = []
+    let _ = b.hear(.Hotkey(1))
+    open_it(mut b)
+    type_text(mut b, "ex")
+    assert menu_jobs(b) == ["menus of the front app", "icons"]
+}
+
+test "an item is found from the main search, below everything else, and chosen once blast is gone" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "slow")
+    answer_menus(mut b)
+    type_text(mut b, "export")
+    let titles = [g.title.clone() for g in b.view().groups]
+    assert titles.contains("Pages Menus") && titles[titles.len() - 1] == "Elsewhere"
+    let at = keys_shown(b).find_index({ k => k == "menu:test.app/File/Export/PDF…" }) ?? 99
+    assert b.view().item(at) is .Some(i) && i.keys && i.row.side == "⇧⌘E" && i.row.detail == "File › Export"
+    for _ in 0..at { let _ = b.hear(.Key(.Down)) }
+    let _ = b.hear(.Key(.Return))
+    assert !b.is_open() && menu_jobs(b) == ["choose PDF…"]
+}
+
+test "titles are never learned, and are gone when blast closes" {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Menus })
+    answer_menus(mut b)
+    type_text(mut b, "zebra")
+    let _ = b.hear(.Key(.Return))
+    b.land(.Menus(.Pressed { key: "menu:test.app/View/Zebra crossing", trouble: .None }))
+    assert b.menus.menus is .None && b.menus.icons is .None && b.menus.last is .None
+    assert !b.find.history.write(1_800_000_000).lower().contains("zebra")
+    for text in saves(b) { assert !text.lower().contains("zebra") }
+}
+
+test "the screen shows each menu with its items, and says what is switched off" {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Menus })
+    assert b.view().groups[0].title == "Reading the menus…"
+    answer_menus(mut b)
+    let v = b.view()
+    assert v.crumb == "Pages Menus" && [g.title.clone() for g in v.groups] == ["File", "Edit", "View", "Menu Bar Icons"] && v.count == "5 items"
+    assert v.item(1) is .Some(i) && i.row.title == "PDF…" && i.row.detail == "Export"
+    assert !keys_shown(b).any({ k => k.contains("Paste") })
+    type_text(mut b, "paste")
+    assert b.view().groups[0].title == "Pages has “Paste”, but doesn’t allow it right now"
+    type_text(mut b, "qqqq")
+    assert b.view().groups[0].title == "Nothing in Pages is called “qqqq”"
+}
+
+test "an item that has gone is reported, and Return looks for it once more" {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Menus })
+    answer_menus(mut b)
+    type_text(mut b, "new")
+    let _ = b.hear(.Key(.Return))
+    b.jobs = []
+    b.land(.Menus(.Pressed { key: "menu:test.app/File/New", trouble: .Some(menu_trouble(.Gone, "New")) }))
+    assert b.is_open() && menu_jobs(b).is_empty()
+    assert b.view().ask is .Some(q) && q.text == "“New” isn’t there any more, so nothing was chosen."
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert menu_jobs(b) == ["choose New"]
+}
+
+test "without Accessibility the screen says what to do" {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Menus })
+    b.land(.Menus(.Read { turn: b.menus.turn, menus: .Err(menu_trouble(.NotAllowed, "")) }))
+    assert b.view().groups[0].title.contains("until you allow it under Accessibility")
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["ask about Accessibility"]
+}
+
+test "another app's menus can be searched, and an answer for the app before is dropped" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let old = b.menus.turn
+    let _ = b.hear(.Chord("⌘F"))
+    assert b.view().crumb == "Slate Menus" && menu_jobs(b).contains("menus of Slate")
+    b.land(.Menus(.Read { turn: old, menus: .Ok(made_up_menus("Pages", ITEMS)) }))
+    assert b.menus.menus is .None
+    b.land(.Menus(.Read { turn: b.menus.turn, menus: .Ok(made_up_menus("Slate", ITEMS)) }))
+    assert b.view().len() == 5
+    // Closed meanwhile, nothing is taken in.
+    let turn = b.menus.turn
+    let _ = b.hear(.Hotkey(1))
+    b.land(.Menus(.Read { turn, menus: .Ok(made_up_menus("Slate", ITEMS)) }))
+    assert b.menus.menus is .None
+}
+
+test "an icon in the menu bar opens from the main search" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "backup")
+    answer_menus(mut b)
+    let at = keys_shown(b).find_index({ k => k == "menu:icon/Backup" }) ?? 99
+    for _ in 0..at { let _ = b.hear(.Key(.Down)) }
+    let _ = b.hear(.Key(.Return))
+    assert menu_jobs(b) == ["choose Backup"]
+}
+
+test "every reason is a whole sentence and names what was picked" {
+    for why in [blast.mac.menus.Trouble.NotAllowed, .NoMenus, .Gone, .Disabled, .Silent, .Unwilling, .OffScreen] {
+        let t = menu_trouble(why, "Export")
+        assert t.text.ends_with(".") && (why == .NotAllowed || t.text.contains("Export"))
+    }
+}

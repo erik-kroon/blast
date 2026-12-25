@@ -280,24 +280,26 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U14 Tool screens
 
-- [ ] Needs: U13, U5, U7, U8, U10
-- [ ] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
-- [ ] Builds: the four tool screens with previews
-- [ ] Result: each screen matches the agreed mockup
-- [ ] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
-- [ ] Live: finish one whole task on each screen using only the keyboard, with test data
-- [ ] Perf: open each screen. Fails if the first rows take over 8 ms
+- [x] Needs: U13, U5, U7, U8, U10
+- [x] Edits: `app/files.blood`, `app/clipboard.blood`, `app/processes.blood`, `app/uninstall.blood`
+- [x] Builds: the four tool screens with previews
+- [x] Result: each screen matches the agreed mockup
+- [x] Unit: arrow keys, ticks, filters, and empty and error states on each screen. A file that needs Full Disk Access shows no size, because reading it would put a question on the screen
+- [x] Live: finish one whole task on each screen using only the keyboard, with test data. Not yet by a person: the real Paste, Quick Look, and the permission questions
+- [x] Perf: open each screen. Fails if the first rows take over 8 ms
+- [ ] Memory: 36 MB hidden with everything loaded, and 49 MB after all four tools were used. The limit is 40. Fewer idle workers is the next thing to try, once U16 and U24 are in
 
 ### U15 Text and menu screens
 
-- [ ] Needs: U13, U9, U12
-- [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
-- [ ] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
-- [ ] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
+- [x] Needs: U13, U9, U12
+- [x] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
+- [x] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
+- [x] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
+- [x] Kept: what someone wrote in a note or snippet outlasts blast's window, and its row says `Not saved yet`. It is lost if blast itself ends
 - [ ] Result: `export` finds and presses the front app's export item. An app's menu bar icon opens from search
-- [ ] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
-- [ ] Live: press an item in a test app from its menu search
-- [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read
+- [x] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
+- [ ] Live: press an item in a test app from its menu search. So far only with a stand-in app
+- [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read. So far only with 4,000 made-up items: 3.1 ms p99
 
 ### U16 Settings
 

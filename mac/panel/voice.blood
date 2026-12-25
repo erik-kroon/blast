@@ -30,11 +30,25 @@ priv fn spoken_item(i: Item) -> str {
     out
 }
 
-/// What the keyboard acts on: the question, a line of the actions menu while it is open, or else a row.
+/// What the keyboard acts on: the question, then what blast has just said, a line of the actions menu while it is open, or else a row.
 priv fn spoken_pick(v: View) -> str {
     if v.ask is .Some(q) { return "${q.text} Return: ${q.agree}. Escape: Cancel." }
+    if v.form is .Some(f) { return spoken_form(f) }
+    if v.telling { return v.count.clone() }
     if v.menu is .Some(at) && v.actions.get_view(at) is .Some(a) { return "${a.title}, action" }
     match v.item(v.picked) { .Some(i) => spoken_item(i), .None => v.empty.clone() }
+}
+
+/// What went wrong, or else the field that has the keyboard, unless macOS reads that one out itself.
+priv fn spoken_form(f: Form) -> str {
+    if !f.trouble.is_empty() { return f.trouble.clone() }
+    if !f.busy.is_empty() { return f.busy.clone() }
+    let .Some(x) = f.fields.get_view(f.focus) else { return f.title.clone() }
+    match x.kind {
+        .Check => "${x.title}, ${if x.value == "true" { "ticked" } else { "not ticked" }}, Space changes it"
+        .Choice => "${x.title}: ${x.value}, left and right arrows change it"
+        .Text | .Area | .Secret => ""
+    }
 }
 
 priv fn describe(mut o: Voice, v: View, spots: Vec<(blast.mac.base.Rect, Spot)>) needs { Native } {
@@ -45,10 +59,14 @@ priv fn describe(mut o: Voice, v: View, spots: Vec<(blast.mac.base.Rect, Spot)>)
                 if at == v.picked { chosen = .Some(n) }
                 match v.item(at) { .Some(item) => spoken_item(item), .None => continue }
             }
+            // The text fields are macOS's own, and describe themselves.
+            .Field(at) => match v.form { .Some(f) if f.fields[at].kind == .Check => "${f.fields[at].title}, ${if f.fields[at].value == "true" { "ticked" } else { "not ticked" }}", _ => continue }
+            .Option { field, at } => match v.form { .Some(f) => "${f.fields[field].title}: ${f.fields[field].options[at]}${if f.fields[field].options[at] == f.fields[field].value { ", chosen" } else { "" }}", .None => continue }
+            .Button(at) => match v.form { .Some(f) => "${f.buttons[at].title}, ${f.buttons[at].keys}", .None => continue }
             .Agree => match v.ask { .Some(q) => "${q.agree}, Return", .None => continue }
             .Cancel => "Cancel, Escape"
             // Read out as they are picked.
-            .Action(_) | .Menu => continue
+            .Action(_) | .Menu | .Tick(_) => continue
         }
         set_part(mut o, n, label, rect(s.0.x, HEIGHT - s.0.y - s.0.h, s.0.w, s.0.h))
         n += 1
@@ -85,6 +103,7 @@ priv fn set_part(mut o: Voice, i: u64, label: str, at: blast.mac.base.Rect) need
 priv fn say_pick(mut o: Voice, v: View, window: blast.mac.base.Ref) needs { Native } {
     let words = spoken_pick(v)
     if words == o.said { return }
+    if words.is_empty() { o.said = ""; return }
     let about = pooled(Mac.init(Mac.alloc(Mac.c_dict())))
     Mac.put(about, ns(words), ns("AXAnnouncementKey"))
     Mac.put(about, Mac.whole(Mac.c_number(), 90), ns("AXPriorityKey"))

@@ -2,7 +2,7 @@
 /// every display, refuses the keyboard, and gets its keys from this program alone.
 namespace blast
 
-priv const BENCH_USAGE: str = "usage: blast bench keys|show|replay"
+priv const BENCH_USAGE: str = "usage: blast bench keys|menus|show|replay|screens [emoji|snippets|notes]|files|clipboard|processes|uninstall|memory"
 priv const WORDS: [str; 6] = ["readme", "schema", "settings", "package", "12*4+3", "window"]
 priv const TABS: u64 = 200
 
@@ -10,22 +10,38 @@ priv const TABS: u64 = 200
 pub shareable extern service Ticks {
     /// `CLOCK_THREAD_CPUTIME_ID` is 16: the time this thread has run, without the time it waited.
     fn read(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn own_id() -> i32 = "getpid"
+    fn usage(id: i32, version: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage"
 }
 
 priv fn ran_ns() -> u64 needs { Ticks } { Ticks.read(16) }
 
 pub fn bench(args: [str], home: str) -> u8
     needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, blast.mac.settings.Keychain, std.sys.Unix, std.tasks.Tasks, Ticks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
-    let what: str = if args.len() == 1 { args[0].clone() } else { "" }
-    if !(what is "keys" | "show" | "replay") {
+    if args.len() == 3 && args[0] == "made-up" { write_tools(args[1], args[2])?; return 0 }
+    let what: str = if args.len() == 1 || args.len() == 2 && args[0] == "screens" { args[0].clone() } else { "" }
+    if !(what is "keys" | "menus" | "screens" | "show" | "replay" | "files" | "clipboard" | "processes" | "uninstall" | "memory") {
         std.sys.Stdio.eprintln(BENCH_USAGE)
         return 2
     }
     let temp = std.r#test.TempDir.with_prefix("blast-bench")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let at = Place { home: home.clone(), folder: temp.path().clone(), root: "${temp.path()}/config", apart: true, environment: blast.extend.Environment.read() }
-    let r = open(.Away, .Some(Stand { tabs: made_up_tabs(TABS) }))
-    let good = with_workers(mut r, at, match what { "keys" => .BenchKeys, "show" => .BenchShow, _ => .BenchReplay })
+    let own: Option<str> = .None
+    let tool: Option<Tool> = match what { "files" => .Some(.One(.Files)), "clipboard" => .Some(.One(.Clipboard)), "processes" => .Some(.One(.Processes)), "uninstall" => .Some(.One(.Uninstall)), "memory" => .Some(.Memory), _ => .None }
+    if tool is .Some(_) {
+        at.home = "${temp.path()}/home"
+        std.sys.Fs.make_dir_all(at.home)?
+        at.home = std.sys.Fs.resolve(at.home)?
+        own = .Some(at.home.clone())
+        // Made by another process, so that none of the work for it counts as blast's memory.
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in ["bench", "made-up", at.folder.clone(), at.home.clone()] { std.sys.arg(mut cmd, a) }
+        if !((std.sys.Process.run_status(cmd)?).status is .Code(0)) { return 1 }
+    }
+    if what == "screens" { write_texts(at.folder)? }
+    let r = open(.Away, .Some(Stand { tabs: made_up_tabs(TABS), own }))
+    let good = with_workers(mut r, at, match tool { .Some(t) => .BenchTool(t), .None => match what { "keys" => .BenchKeys, "menus" => .BenchMenus, "screens" => .BenchScreens(if args.len() > 1 { args[1].clone() } else { "" }), "show" => .BenchShow, _ => .BenchReplay } })
     if r.panel.has_keyboard() {
         std.sys.Stdio.eprintln("blast: the test window took the keyboard. It must not.")
         return 1
@@ -34,7 +50,7 @@ pub fn bench(args: [str], home: str) -> u8
 }
 
 /// Waits until every list is in, every icon drawn and the calculator built.
-priv fn load_all(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn load_all(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let end = std.perf.now_ns() + 20_000_000_000
     while (r.blast.apps.is_empty() || r.blast.calculator is .None) && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
     settle(mut r, lanes)
@@ -45,7 +61,7 @@ priv fn load_all(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, b
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return } }
 
 /// Lets macOS and the loop work for `seconds`.
-priv fn idle(mut r: Running, lanes: Lanes, seconds: f64) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn idle(mut r: Running, lanes: Lanes, seconds: f64) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let end = std.perf.now_ns() + (seconds * 1e9).to_u64()
     while std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
 }
@@ -59,50 +75,152 @@ priv fn figures(mut ns: Vec<u64>) -> str {
     "${ms.len()} times, median ${ms[ms.len() / 2]} ms, 99th percentile ${ms[ms.len() * 99 / 100]} ms, longest ${ms[ms.len() - 1]} ms"
 }
 
-/// From a key in the queue to its frame handed to the window server: the text box, the search over every
-/// source, the drawing and the commit.
-priv fn bench_keys(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+/// How long keys took, from the queue to their frame handed to the window server.
+priv struct Timing { took: Vec<u64> = [], ran: Vec<u64> = [], wrong: u64 = 0, rows: u64 = 0 }
+
+/// Types each of `words`, `rounds` times over, and times every letter: the text box, the search over every
+/// source, the drawing and the commit. The first round fills the caches and does not count.
+priv fn time_words(mut r: Running, lanes: Lanes, words: [str], rounds: u64, gap: f64) -> Timing needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock } {
+    let t = Timing {}
+    for round in 0..rounds + 1 {
+        for word in words {
+            for i in 0..word.len() {
+                let _ = r.panel.replay(.Key { text: "${word[i..i + 1]}" })
+                let (from, cpu) = (std.perf.now_ns(), ran_ns())
+                // A worker's answer can take a turn before the key does. That is part of the wait.
+                while query_of(r) != word[..i + 1] && std.perf.now_ns() < from + 1_000_000_000 { let _ = turn(mut r, lanes, .Some(1.0)) }
+                if round > 0 {
+                    t.ran.push(ran_ns() - cpu)
+                    t.took.push(std.perf.now_ns() - from)
+                    t.rows += r.blast.state.rows.len()
+                }
+                if query_of(r) != word[..i + 1] { t.wrong += 1 }
+                if gap > 0.0 { idle(mut r, lanes, gap) }
+            }
+            r.blast.apply(.Typed { text: "" })
+            r.redraw()
+        }
+    }
+    t
+}
+
+priv fn Timing.says(mut t: Timing, what: str) -> str {
+    let n = std.num.max(t.took.len(), 1)
+    "$what: ${figures(mut t.took)}\n  of that, this thread ran: ${figures(mut t.ran)}\n  wrong text ${t.wrong}, rows ${t.rows / n} a key"
+}
+
+/// The main search, with every source on.
+priv fn bench_keys(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
     let good = true
     load_all(mut r, lanes)
     say("${r.blast.apps.len()} apps, ${r.blast.panes.len()} settings pages and places, ${r.blast.commands.len()} commands, $TABS made-up tabs, and the calculator")
     for gap in [0.016f64, 0.0] {
         let _ = r.panel.replay(.Hotkey(1))
         idle(mut r, lanes, 0.3)
-        let (took, ran, wrong): (Vec<u64>, Vec<u64>, u64) = ([], [], 0)
-        let (before, rows): (blast.mac.panel.Drawn, u64) = (r.panel.drawn, 0)
-        for round in 0..41u64 {
-            for word in WORDS {
-                for i in 0..word.len() {
-                    let _ = r.panel.replay(.Key { text: "${word[i..i + 1]}" })
-                    let (from, cpu) = (std.perf.now_ns(), ran_ns())
-                    // A worker's answer can take a turn before the key does. That is part of the wait.
-                    while query_of(r) != word[..i + 1] && std.perf.now_ns() < from + 1_000_000_000 { let _ = turn(mut r, lanes, .Some(1.0)) }
-                    // The first round fills the caches.
-                    if round > 0 {
-                        ran.push(ran_ns() - cpu)
-                        took.push(std.perf.now_ns() - from)
-                        rows += r.blast.state.rows.len()
-                    }
-                    if query_of(r) != word[..i + 1] { wrong += 1 }
-                    if gap > 0.0 { idle(mut r, lanes, gap) }
-                }
-                r.blast.apply(.Typed { text: "" })
-                r.redraw()
-            }
-        }
+        let before = r.panel.drawn
+        let t = time_words(mut r, lanes, WORDS, 40, gap)
         idle(mut r, lanes, 0.1)
-        let (frames, waits, n) = (r.panel.drawn.frames - before.frames, r.panel.drawn.waits - before.waits, took.len())
-        say("keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}: ${figures(mut took)}\n  of that, this thread ran: ${figures(mut ran)}\n  wrong text $wrong, rows ${rows / std.num.max(n, 1)} a key, frames $frames, waits for a surface $waits")
-        if wrong > 0 { good = false }
+        say("${t.says("keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}")}, frames ${r.panel.drawn.frames - before.frames}, waits for a surface ${r.panel.drawn.waits - before.waits}")
+        if t.wrong > 0 { good = false }
         let _ = r.panel.replay(.Hotkey(1))
         idle(mut r, lanes, 0.1)
     }
     good
 }
 
+/// More than any app that was measured: Safari has about 2,800.
+priv const LARGE: u64 = 4_000
+
+/// Builds a large app's menus on a thread of its own and hands them over, again and again, until `stop` says
+/// so. Real menus come once an opening, and the reading itself is mostly waiting for the other app.
+priv fn read_again_and_again(stop: std.sync.Channel<bool>, done: std.sync.Sink<Done>, turn: u64) needs { blast.mac.panel.Native, std.sys.Clock } {
+    let items = large_menus(LARGE)
+    while !(stop.try_recv() is .Ok(_)) {
+        hand_back(done, .Menus(.Read { turn, menus: .Ok(made_up_menus("Large App", items)) }))
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+/// The main search again, while a large app's menus are read and arrive.
+priv fn bench_menus(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    load_all(mut r, lanes)
+    let _ = r.panel.replay(.Hotkey(1))
+    idle(mut r, lanes, 0.3)
+    // Typing asks for the menus, and from then on the answers fit this opening.
+    let _ = time_words(mut r, lanes, ["ab"], 0, 0.0)
+    let good = true
+    let stop: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    let done = lanes.done.sink()
+    // The same keys on the same Mac a moment earlier, to tell the menus from everything else.
+    let alone = time_words(mut r, lanes, WORDS, 28, 0.016)
+    say(alone.says("the same without them, keys 16 ms apart"))
+    let turn = r.blast.menus.turn
+    let before = r.blast.menus.landed
+    scope {
+        let reader = fork { read_again_and_again(stop, done, turn) }
+        for (gap, rounds) in [(0.016f64, 28u64), (0.0, 28)] {
+            let t = time_words(mut r, lanes, WORDS, rounds, gap)
+            say(t.says("$LARGE menu items arriving again and again, keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}"))
+            if t.wrong > 0 { good = false }
+        }
+        let _ = stop.try_send(true)
+        std.tasks.Task.join_ok(move reader)
+    }
+    say("the menus arrived ${r.blast.menus.landed - before} times meanwhile, and `export the` finds ${r.blast.menu_sections("export the", 6).len()} group of them")
+    std.sync.Sink.release(move done)
+    std.sync.Channel.release(move stop)
+    good && r.blast.menus.landed > before
+}
+
+/// Fills blast's folder with notes and snippets, more than most people have.
+priv fn write_texts(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = ["garden", "meeting", "recipe", "travel", "budget", "ideas", "reading", "project"]
+    let (notes, snippets) = (notes_in(folder), snippets_in(folder))
+    std.sys.Fs.make_dir_all(notes)?
+    std.sys.Fs.make_dir_all(snippets)?
+    for i in 0..500u64 {
+        let text = "# ${words[i % 8]} $i\n"
+        for l in 0..60u64 { text.push("Line $l about the ${words[(i + l) % 8]} and the ${words[(i * 3 + l) % 8]} of the week.\n") }
+        std.sys.write_text(std.path.join(notes, "${words[i % 8]} $i.md"), text)?
+    }
+    for i in 0..200u64 { std.sys.write_text(std.path.join(snippets, "reply $i.txt"), "---\nname: ${words[i % 8]} reply $i\nkeyword: ;r$i\n---\nHi {argument name=\"Who\"},\nabout the ${words[i % 8]}: {clipboard}\n{date}\n")? }
+}
+
+/// Typing on the screens of emoji, snippets and notes, and walking over the emoji, all of them showing.
+/// `only` names one of them.
+priv fn bench_screens(mut r: Running, lanes: Lanes, only: str) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    load_all(mut r, lanes)
+    let good = true
+    for (screen, name, words) in [(blast.core.Screen.Emoji, "every emoji", ["heart", "hand", "cat", "flag"]), (.Snippets, "200 snippets", ["reply", "budget", "idea", "r12"]), (.Notes, "500 notes of 3 KB", ["garden", "week", "line", "travel"])] {
+        if !only.is_empty() && !name.contains(only) { continue }
+        r.blast.apply(.Go { screen })
+        // The first turn hands the work out, and the rest wait for it.
+        idle(mut r, lanes, 0.02)
+        idle(mut r, lanes, 0.8)
+        let shown = r.blast.state.rows.len()
+        for gap in [0.016f64, 0.0] {
+            let t = time_words(mut r, lanes, words, 24, gap)
+            say(t.says("$name, $shown rows with nothing typed, keys ${if gap > 0.0 { "16 ms apart" } else { "with no pause" }}"))
+            if t.wrong > 0 || shown < 100 { good = false }
+        }
+        if screen != .Emoji { continue }
+        let (took, ran): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0..300u64 {
+            let _ = r.press_key(if i / 40 % 2 == 0 { "down" } else { "up" })
+            let (from, cpu, at) = (std.perf.now_ns(), ran_ns(), r.blast.state.phase.clone())
+            while r.blast.state.phase == at && std.perf.now_ns() < from + 200_000_000 { let _ = turn(mut r, lanes, .Some(0.1)) }
+            ran.push(ran_ns() - cpu)
+            took.push(std.perf.now_ns() - from)
+            idle(mut r, lanes, 0.016)
+        }
+        say("walking over all of them, arrows 16 ms apart: ${figures(mut took)}\n  of that, this thread ran: ${figures(mut ran)}")
+    }
+    good
+}
+
 /// From the hotkey's event to macOS listing the window. The time macOS takes to notice the press comes
 /// before that, and the time to light the pixels after.
-priv fn bench_show(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Stdio } {
+priv fn bench_show(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Stdio } {
     let (called, listed): (Vec<u64>, Vec<u64>) = ([], [])
     // The first call for an event takes macOS 20 ms. `blast start` makes it long before any press.
     load_all(mut r, lanes)
@@ -124,7 +242,7 @@ priv fn bench_show(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel
 }
 
 /// Presses a key in the real text box and answers what became of it.
-priv fn press_real(mut r: Running, lanes: Lanes, name: str) -> blast.core.Phase needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn press_real(mut r: Running, lanes: Lanes, name: str) -> blast.core.Phase needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let _ = if name.len() == 1 { r.panel.replay(.Key { text: name.clone() }) } else { r.press_key(name) }
     // One turn may bring a worker's answer and not the key.
     settle(mut r, lanes)
@@ -132,7 +250,7 @@ priv fn press_real(mut r: Running, lanes: Lanes, name: str) -> blast.core.Phase 
 }
 
 /// The keys that are not letters reach blast through the text box too. The first that goes wrong is named.
-priv fn press_all(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn press_all(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let _ = r.panel.replay(.Hotkey(1))
     settle(mut r, lanes)
     let _ = press_real(mut r, lanes, "c")
@@ -169,6 +287,10 @@ priv fn replay(mut r: Running, lanes: Lanes) -> bool needs { Hands, blast.mac.pa
     say("the format tools work on a clipboard of their own: $format")
     let failed = press_all(mut r, lanes)
     say(if failed.is_empty() { "arrows, Escape, Tab and Command chords arrive: true" } else { "went wrong at: $failed" })
+    let form = press_form(mut r, lanes)
+    say(if form.is_empty() { "macOS's text fields in a form take keys, undo, and give the keyboard back: true" } else { "a form went wrong at: $form" })
+    let snippet = snippet_apart()
+    say("a snippet is filled in on a clipboard of its own: $snippet")
     let word = "schema"
     let (right, letters): (u64, u64) = (0, 0)
     for _ in 0..50u64 {
@@ -182,7 +304,47 @@ priv fn replay(mut r: Running, lanes: Lanes) -> bool needs { Hands, blast.mac.pa
         while turn(mut r, lanes, .Some(0.05)) {}
     }
     say("`schema` queued straight behind the hotkey: $right of 50 right, $letters of 300 letters")
-    right == 50 && bound && again && format && failed.is_empty()
+    right == 50 && bound && again && format && failed.is_empty() && form.is_empty() && snippet
+}
+
+/// The real text fields of a form. The first thing that goes wrong is named.
+priv fn press_form(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let _ = r.panel.replay(.Hotkey(1))
+    settle(mut r, lanes)
+    r.blast.new_note("")
+    r.redraw()
+    for key in ["T", "r", "i", "p", "tab", "a", "return", "b"] { let _ = press_real(mut r, lanes, key) }
+    if !(r.blast.form is .Some(f) && f.value(0) == "Trip" && f.value(1) == "a\nb") { return "typing in both fields" }
+    let _ = press_real(mut r, lanes, "⌘A")
+    let _ = press_real(mut r, lanes, "x")
+    if !(r.blast.form is .Some(f) && f.value(1) == "x") { return "Command-A in the long text" }
+    let _ = press_real(mut r, lanes, "⌘Z")
+    if !(r.blast.form is .Some(f) && f.value(1) == "a\nb") { return "undo" }
+    let _ = press_real(mut r, lanes, "backtab")
+    // Coming to a line by the keyboard selects it, as everywhere on a Mac.
+    let _ = press_real(mut r, lanes, "y")
+    if !(r.blast.form is .Some(f) && f.value(0) == "y" && f.form.focus == 0) { return "Shift-Tab" }
+    let _ = press_real(mut r, lanes, "escape")
+    if r.blast.form is .Some(_) || !r.blast.is_open() { return "Escape" }
+    if !(press_real(mut r, lanes, "s") is .Shown { query, .. } && query == "s") { return "typing after the form" }
+    r.blast.new_note("")
+    r.redraw()
+    if !(r.blast.form is .Some(f) && f.value(0) == "y" && f.value(1) == "a\nb") { return "coming back to the form" }
+    let _ = r.panel.replay(.Hotkey(1))
+    settle(mut r, lanes)
+    if r.blast.is_open() { return "the hotkey" }
+    ""
+}
+
+/// Fills in snippets on a clipboard that no app looks at. The person's own is left alone.
+priv fn snippet_apart() -> bool needs { Hands, blast.mac.base.Cf, std.sys.Clock } {
+    let .Some(board) = blast.mac.clipboard.Board.unique() else { return false }
+    defer board.discard()
+    let empty = try write_out("{clipboard}", "", [], board)
+    let plain = try write_out("Hi {argument name=\"Who\"}{cursor}, bye", "", [("Who", "Ann")], board)
+    let first = board.text()
+    let quoted = try write_out("> {clipboard | uppercase}", "", [], board)
+    empty is .Err(_) && plain is .Ok(5) && first == .Some("Hi Ann, bye") && quoted is .Ok(0) && board.text() == .Some("> HI ANN, BYE")
 }
 
 /// Copies and formats on a clipboard that no app looks at. The person's own is left alone.
