@@ -1,0 +1,73 @@
+namespace blast.extend
+
+priv fn choosing() -> Plugin {
+    let p = agents(["copy", "run:t3", "open:t3code"])
+    p.preferences = [
+        Preference { id: "program", title: "Program", kind: .Program, options: [], initial: "", needed: false, fills: "run:t3" }
+        Preference { id: "scheme", title: "Links", kind: .Scheme, options: [], initial: "t3code", needed: false, fills: "open:t3code" }
+    ]
+    p
+}
+
+test "a permission is asked for with what the person chose for it" {
+    let p = choosing()
+    assert p.asks([]) == p.permissions
+    assert p.asks([("program", ""), ("scheme", "t3code")]) == p.permissions
+    let asked = p.asks([("program", "/opt/a=b/t3"), ("scheme", "garden")])
+    assert asked == ["copy", "run:t3=/opt/a=b/t3", "open:t3code=garden"]
+    assert permission_text(asked[1]) == "Run the program /opt/a=b/t3, which can do whatever you can do with it"
+    assert permission_text("run:t3=/usr/local/bin/python3.13").starts_with("Do anything you can do on this Mac, through /usr/local/bin/python3.13")
+    assert permission_text(asked[2]) == "Open garden: links in the app that handles them"
+}
+
+test "a yes holds for the choice it was given for, and for no other" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = Folders { root: t.path(), home: t.path() }
+        let p = choosing()
+        let mine = "${t.path()}/t3"
+        save(mine, "#!/bin/sh\n", EXE)?
+        let values = [("program", mine.clone()), ("scheme", "garden")]
+        let g = Grants.none()
+        g.allow(p, ["run:t3", "open:t3code"], f, "key")?
+        assert g.missing(p, []) == ["copy"] && g.missing(p, values) == p.asks(values)
+        g.allow(p, p.asks(values), f, "key")?
+        let again = Grants.load(f, "key")
+        assert again.missing(p, values) == [] && again.missing(p, []) == ["run:t3", "open:t3code"]
+        // Nobody can say yes to a choice that is refused, or to one for a permission that has no preference.
+        again.allow(p, ["run:t3=/bin/zsh", "run:t3=${t.path()}/none", "open:t3code=file", "copy=x", "run:other=$mine"], f, "key")?
+        assert again.given.is_empty()
+    }
+}
+
+test "a program is a file that can start and is no shell, whatever it is called" {
+    provide { Real } {
+        let t = std.test.TempDir.with_prefix("blast")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (home, w) = (t.path().clone(), choosing().preferences[0].clone())
+        save("$home/t3", "#!/bin/sh\n", EXE)?
+        save("$home/notes", "", PLAIN)?
+        let link = std.sys.command("/bin/ln")
+        link.args = ["-s", "/bin/zsh", "$home/hidden"]
+        let _: Option<std.sys.Output> = try std.sys.Process.run(link)
+        for good in ["", "$home/t3", "~/t3"] { assert w.refuses(good, home) is .None }
+        for bad in ["t3", "$home/none", "$home/notes", home.clone(), "/bin/zsh", "/bin/ZSH", "/usr/bin/env", "$home/hidden", "$home/t3\nAllowed by you"] { assert w.refuses(bad, home) is .Some(_) }
+        assert w.refuses("$home/hidden", home) == .Some("a plugin cannot run /bin/zsh, which runs any other program")
+    }
+}
+
+test "links that act by themselves can be neither listed, chosen nor opened" {
+    provide { Real } {
+        let w = choosing().preferences[1].clone()
+        for a in ACTING {
+            assert permission_fault("open:${a.0}") is .Some(_)
+            assert w.refuses(a.0, "/") is .Some(_)
+            assert Act.Open("${std.text.ascii_upper_str(a.0)}:x").needs().is_err()
+        }
+        for bad in ["T3code", "t3code:", "t3code://x", "a b", "https", "é", "x"] { assert w.refuses(bad, "/") is .Some(_) }
+        for good in ["garden", "my-app.beta", ""] { assert w.refuses(good, "/") is .None }
+        let guide = std.sys.Fs.read_text("extend/PLUGINS.md")?
+        for a in ACTING { assert guide.contains("`${a.0}`") }
+    }
+}

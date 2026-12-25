@@ -1,0 +1,60 @@
+/// What `when` in plugin.json can ask of a text before blast offers an action for it. These are fixed questions
+/// and not patterns, so the longest text costs no more than its first `LOOKED_AT` bytes.
+namespace blast.extend
+
+@derive(Copy, Eq, Show) pub enum When { Always, Error, Link }
+
+priv const LOOKED_AT: u64 = 20_000
+
+pub fn When.holds(w: When, text: str) -> bool {
+    match w {
+        .Always => true
+        .Error => looks_like_error(text[..text.floor_char_boundary(LOOKED_AT)].clone())
+        .Link => text.len() <= LOOKED_AT && is_link(text.trim())
+    }
+}
+
+/// One address of a web page and nothing else.
+priv fn is_link(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= 32 { return false } }
+    text.starts_with("https://") && text.len() > 8 || text.starts_with("http://") && text.len() > 7
+}
+
+priv const FAILURES: [str; 24] = [
+    "error", "exception", "traceback", "panic", "panicked", "fatal", "failed", "failure", "segfault", "segmentation fault", "stack trace", "unresolved"
+    "unhandled", "cannot", "could not", "can't", "can’t", "unable to", "no such", "not found", "not defined", "permission denied", "refused", "timed out"
+]
+priv const CODES_FOLLOW: [str; 4] = ["exit code ", "exit status ", "with code ", "with status "]
+
+priv fn looks_like_error(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    if FAILURES.any({ f => holds_word(low, f, true) }) { return true }
+    // `TypeError`, `NullPointerException`
+    if holds_word(text, "Error", false) || holds_word(text, "Exception", false) { return true }
+    for c in CODES_FOLLOW {
+        let after = (low.find(c) ?? low.len()) + c.len()
+        if after < low.len() && low.byte(after) >= '1' && low.byte(after) <= '9' { return true }
+    }
+    text.lines().any({ l => is_trace_line(l) })
+}
+
+/// Whether `word` is in `text` with no letter or digit after it, nor before it when it has to be `whole`.
+priv fn holds_word(text: str, word: str, whole: bool) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(word, from) ?? text.len()
+        if at == text.len() { return false }
+        let end = at + word.len()
+        if (end == text.len() || !in_word(text.byte(end))) && (!whole || at == 0 || !in_word(text.byte(at - 1))) { return true }
+        from = end
+    }
+    false
+}
+
+/// `    at start (main.js:12)`
+priv fn is_trace_line(line: str) -> bool {
+    let said = line.trim_start()
+    if said.len() == line.len() || !said.starts_with("at ") { return false }
+    for i in 0..said.len() - 1 { if said.byte(i) == ':' && said.byte(i + 1) >= '0' && said.byte(i + 1) <= '9' { return true } }
+    false
+}

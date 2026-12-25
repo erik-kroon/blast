@@ -48,6 +48,7 @@ pub enum PluginNews {
     /// It is over. `why` is set when the plugin did not end it itself.
     Off { plugin: str, why: Option<str> }
     /// Something was refused because the person has not allowed it. The settings window is the place for that.
+    /// `permission` is as `Plugin.asks` gives it, for `permission_text`.
     NotAllowed { plugin: str, permission: str }
     /// Something the person picked could not be done.
     Refused { plugin: str, why: str }
@@ -114,6 +115,7 @@ priv struct Run {
     selection: Option<str> = .None
     /// What a trial sees as its storage. None of it is saved.
     store: Option<Store> = .None
+    began: std.time.Timestamp = std.time.Timestamp { ns: 0 }
 }
 
 priv struct Waiting { ticket: u64, name: str, call: u64, run: u64 }
@@ -403,6 +405,7 @@ priv fn Host.run_for_person(mut h: Host, run: u64, id: str, function: str, input
 }
 
 priv fn Host.run(mut h: Host, move r: Run, id: str, input: Input) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    r.began = std.sys.Clock.wall()
     if h.runs.len() >= RUNS_MOST { h.failed(r, "too many plugin commands are running"); return }
     let i = match h.ready(id, r.name) { .Ok(i) => i, .Err(why) => { h.failed(r, why); return } }
     let p = h.kept[i].plugin.clone()
@@ -411,6 +414,7 @@ priv fn Host.run(mut h: Host, move r: Run, id: str, input: Input) needs { std.sy
         // It gets the thing for its action alone, and only with that permission.
         let kind = item.thing()
         if !p.actions.any({ a => a.run == r.function && a.on == kind }) { h.failed(r, "`${r.function}` is no action for a ${kind.name()}"); return }
+        if !p.actions.any({ a => a.run == r.function && a.fits(item) }) { h.failed(r, "`${r.function}` is not for this ${kind.name()}"); return }
         if h.forbids(p, kind.name(), "this action") is .Some(why) { h.failed(r, why); return }
     }
     let values = read_preferences(h.folders, p)
@@ -455,7 +459,7 @@ priv fn Host.finished(mut h: Host, name: str, d: blast.plugins.Done) {
     let json = std.json.encode(d.value)
     let gives_rows = match k.plugin.rows { .Some(w) => w.run == r.function, .None => false }
     if r.by == .Rows || (r.by == .Trial && gives_rows) {
-        let (rows, faults) = read_rows(file, line, json, k.functions)
+        let (rows, faults) = read_rows(file, line, json, k.functions, r.began)
         h.news.push(.Rows { plugin, rows, faults })
         return
     }
@@ -475,11 +479,25 @@ priv fn Host.settle(mut h: Host, ticket: u64, result: Result<std.json.Value, str
 // ---- services
 
 /// Why the plugin may not do something that needs `permission`, or nothing when it may.
-priv fn Host.forbids(mut h: Host, p: Plugin, permission: str, what: str) -> Option<str> {
-    if !p.permissions.contains(permission) { return .Some("$what needs \"$permission\" in the permissions of plugin.json") }
-    if h.grants.covers(p.id, permission) { return .None }
-    h.news.push(.NotAllowed { plugin: p.id.clone(), permission: permission.clone() })
-    .Some("$what is not allowed yet: allow \"$permission\" for ${p.name} in blast's settings")
+priv fn Host.forbids(mut h: Host, p: Plugin, permission: str, what: str) -> Option<str> needs { std.sys.Fs } { h.permits(p, permission, what).err() }
+
+/// What the person chose for `permission`, or `""` when that is not theirs to choose. An error says why the plugin
+/// may not use it. The choice is read once, so the one that was allowed is the one that gets used.
+priv fn Host.permits(mut h: Host, p: Plugin, permission: str, what: str) -> Result<str, str> needs { std.sys.Fs } {
+    let asked = p.asks(read_preferences(h.folders, p))
+    asked.retain { a => reach(a) == permission }
+    if asked.is_empty() {
+        if p.permissions.contains(permission) { return .Err("$what opens ${permission.strip_prefix("open:") ?? ""}: links, and blast's settings name others for ${p.name}") }
+        return .Err("$what needs \"$permission\" in the permissions of plugin.json")
+    }
+    for a in asked {
+        let (bare, choice) = chosen(a)
+        for w in p.preferences { if w.fills == bare { if w.refuses(choice, h.folders.home) is .Some(why) { return .Err("$why. Change `${w.title}` for ${p.name} in blast's settings") } } }
+        if h.grants.covers(p.id, a) { return .Ok(choice) }
+    }
+    let (bare, choice) = chosen(asked[0])
+    h.news.push(.NotAllowed { plugin: p.id.clone(), permission: asked[0].clone() })
+    .Err("$what is not allowed yet: allow \"$bare\"${if choice.is_empty() { "" } else { ", which is now $choice," }} for ${p.name} in blast's settings")
 }
 
 priv fn text_arg(c: blast.plugins.Call, i: u64) -> Option<str> { if c.args.get_view(i) is .Some(.Str(s)) { .Some(s.clone()) } else { .None } }
@@ -499,7 +517,7 @@ priv fn Host.serve(mut h: Host, name: str, c: blast.plugins.Call) -> Option<Resu
             let .Some(program) = text_arg(c, 0) else { return .Some(.Err("blast.run needs the name of a program")) }
             let request = match read_program(program, c.args.get_cloned(1), c.args.get_cloned(2), h.folders.home) { .Ok(q) => q, .Err(why) => return .Some(.Err(why)) }
             if by == .Trial { return .Some(.Err("a trial runs no programs: when input.trial is true, use made-up data")) }
-            if h.forbids(p, "run:$program", what) is .Some(why) { return .Some(.Err(why)) }
+            request.file = match h.permits(p, "run:$program", what) { .Ok(file) => at_home(file, h.folders.home), .Err(why) => return .Some(.Err(why)) }
             h.news.push(.Start { ticket: h.wait_for(name, c), work: .Program(request) })
             return .None
         }
@@ -534,7 +552,7 @@ priv fn Host.wait_for(mut h: Host, name: str, c: blast.plugins.Call) -> u64 {
     h.count
 }
 
-priv fn Host.web(mut h: Host, name: str, p: Plugin, by: By, c: blast.plugins.Call) -> Option<Result<std.json.Value, str>> {
+priv fn Host.web(mut h: Host, name: str, p: Plugin, by: By, c: blast.plugins.Call) -> Option<Result<std.json.Value, str>> needs { std.sys.Fs } {
     let .Some(address) = text_arg(c, 0) else { return .Some(.Err("blast.web needs an address")) }
     let host = Address.read(address) catch { WebFault { why } => return .Some(.Err(why)) }
     if h.forbids(p, "web:${host.host}", "blast.web") is .Some(why) { return .Some(.Err(why)) }
@@ -548,7 +566,7 @@ priv fn Host.web(mut h: Host, name: str, p: Plugin, by: By, c: blast.plugins.Cal
 }
 
 /// `blast.turnOn({ title, run, every, awake })`. A plugin has one switch, and only a person's command turns it on.
-priv fn Host.turn_on(mut h: Host, k: u64, by: By, c: blast.plugins.Call) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+priv fn Host.turn_on(mut h: Host, k: u64, by: By, c: blast.plugins.Call) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
     let p = h.kept[k].plugin.clone()
     let r = Reader.of_data("", 0, match c.args.get_view(0) { .Some(o) => std.json.encode(o), .None => "null" })
     let .Some(n) = r.root() else { return .Err("blast.turnOn needs an object") }
@@ -577,7 +595,7 @@ priv fn Host.turn_off(mut h: Host, id: str, why: Option<str>) {
 }
 
 /// What the person picked goes through the same check as what the plugin's own code asks for.
-priv fn Host.act(mut h: Host, id: str, act: Act) {
+priv fn Host.act(mut h: Host, id: str, act: Act) needs { std.sys.Fs } {
     let .Some(i) = h.kept.find_index({ k => k.name == id }) else { h.news.push(.Refused { plugin: id.clone(), why: "the plugin is gone" }); return }
     let p = h.kept[i].plugin.clone()
     let no: Option<str> = match act.needs() { .Ok(permission) => h.forbids(p, permission, "this action"), .Err(why) => .Some(why) }
@@ -643,10 +661,16 @@ priv fn preferences_path(f: Folders, id: str) -> str { "${f.data()}/plugins/$id/
 pub fn read_preferences(f: Folders, p: Plugin) -> Vec<(str, str)> needs { std.sys.Fs } {
     let set = Store.load(preferences_path(f, p.id))
     let out: Vec<(str, str)> = []
-    for w in p.preferences { out.push((w.id.clone(), if set.get(w.id) is .Str(v) { v } else { w.initial.clone() })) }
+    for w in p.preferences {
+        let value = if set.get(w.id) is .Str(v) { v } else { w.initial.clone() }
+        // A scheme that was emptied is the plugin's own again.
+        out.push((w.id.clone(), if value.is_empty() && w.kind == .Scheme { w.initial.clone() } else { value }))
+    }
     out
 }
 
+/// Saves what the person chose. `Preference.refuses` says beforehand whether a program or a scheme can be used, and
+/// afterwards the permission it is for has to be asked for again.
 pub fn set_preference(f: Folders, plugin: str, id: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = preferences_path(f, plugin)
     let set = Store.load(path)

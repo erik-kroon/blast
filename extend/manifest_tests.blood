@@ -55,9 +55,41 @@ test "every mistake in a manifest is reported, with its line and the right name"
     ]
 }
 
+test "a preference can set the program or the links of one permission, and an action can ask for a kind of text" {
+    let (read, none) = read_manifest("agents", "plugin.json", r#"{ "blast": 1, "name": "Agents", "commands": [{ "run": "a", "title": "A" }], "permissions": ["run:t3", "open:t3code", "clip", "file"],
+  "actions": [{ "run": "a", "title": "A", "on": "clip", "when": "error" }, { "run": "a", "title": "A", "on": "clip" }],
+  "preferences": [{ "id": "p", "title": "P", "type": "program", "for": "run:t3" }, { "id": "s", "title": "S", "type": "scheme", "for": "open:t3code" }] }"#)
+    assert told(none) == []
+    let .Some(p) = read else { assert false; return }
+    assert p.actions[0].when == .Error && p.actions[1].when == .Always
+    assert p.preferences[0].fills == "run:t3" && p.preferences[0].initial == ""
+    assert p.preferences[1].fills == "open:t3code" && p.preferences[1].initial == "t3code"
+    let (_, faults) = read_manifest("agents", "plugin.json", r#"{ "blast": 1, "name": "Agents", "commands": [{ "run": "a", "title": "A" }], "permissions": ["run:t3", "open:t3code", "clip", "file"],
+  "actions": [{ "run": "a", "title": "A", "on": "file", "when": "error" },
+    { "run": "a", "title": "A", "on": "clip", "when": "eror" }],
+  "preferences": [
+    { "id": "a", "title": "A", "type": "program" },
+    { "id": "b", "title": "B", "type": "program", "for": "open:t3code" },
+    { "id": "c", "title": "C", "type": "scheme", "for": "open:other" },
+    { "id": "d", "title": "D", "type": "program", "for": "run:t3", "default": "/x" },
+    { "id": "e", "title": "E", "type": "program", "for": "run:t3" },
+    { "id": "f", "title": "F", "type": "text", "for": "run:t3" }] }"#)
+    assert told(faults) == [
+        "2 bad-value -", "3 bad-value error"
+        "5 missing-field -", "6 bad-value -", "7 permission-not-listed -", "8 bad-value -", "9 duplicate -", "10 bad-value -"
+    ]
+}
+
+test "a link that ignores the person's choice is found before it is opened" {
+    let (read, _) = read_manifest("agents", "plugin.json", r#"{ "blast": 1, "name": "A", "commands": [{ "run": "a", "title": "A" }], "permissions": ["open:t3code"], "preferences": [{ "id": "app", "title": "App", "type": "scheme", "for": "open:t3code" }] }"#)
+    let .Some(p) = read else { assert false; return }
+    let faults = read_code("main.js", "// \"t3code://x\"\nconst a = blast.preferences.app + \"://x\";\nconst b = `t3code://x`;\n", p)
+    assert told(faults) == ["3 bad-value -"] && faults[0].fix == "Start it with blast.preferences.app + \":\""
+}
+
 test "a permission names one host or program exactly" {
     for ok in ["web:api.github.com", "web:127.0.0.1:8080", "run:t3", "open:obsidian", "folder"] { assert permission_fault(ok) is .None }
-    for bad in ["web:", "web:API.com", "web:x.com/", "web:a@b.com", "web:x..com", "web:.com", "web:x.com:0", "web:x.com:99999", "run:", "run:../x", "run:a b", "run:zsh", "run:env", "open:", "open:data", "all", ""] { assert permission_fault(bad) is .Some(_) }
+    for bad in ["web:", "web:API.com", "web:x.com/", "web:a@b.com", "web:x..com", "web:.com", "web:x.com:0", "web:x.com:99999", "run:", "run:../x", "run:a b", "run:zsh", "run:zsh-5.9", "run:env", "open:", "open:data", "open:https", "open:file", "open:T3code", "all", ""] { assert permission_fault(bad) is .Some(_) }
 }
 
 test "code that will fail when it runs is found before that" {
