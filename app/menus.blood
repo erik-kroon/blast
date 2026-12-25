@@ -1,0 +1,292 @@
+/// The menus of the app that was in front, by their titles, and the icons at the right of the menu bar, from
+/// every app. Reading them waits for other apps, so a worker does it, on a lane where nothing else waits.
+///
+/// A title can hold the name of a page or a document. They stay in memory until blast closes, in an index
+/// whose picks are never learned.
+namespace blast
+
+pub enum MenuJob {
+    /// The menus of `app`, or else of the one in front. An answer with an older `turn` is dropped.
+    Read { turn: u64, app: Option<blast.mac.apps.App> }
+    /// `screens` are the displays as the main thread sees them. It fills them in when it hands the job out.
+    Icons { turn: u64, screens: Vec<blast.mac.menus.Screen> }
+    Press { choice: Choice, screens: Vec<blast.mac.menus.Screen> }
+    /// Frees lists that nobody needs any more. With thousands of titles that takes a millisecond, which is
+    /// better spent here than between two keys.
+    Drop(Vec<Choices>)
+}
+
+pub enum MenuDone {
+    Read { turn: u64, menus: Result<Choices, Trouble> }
+    Icons { turn: u64, icons: Result<Choices, Trouble> }
+    Pressed { key: str, trouble: Option<Trouble> }
+    Dropped
+}
+
+/// One thing to choose.
+pub struct Choice {
+    pub row: blast.core.Row
+    /// The menu it is in, `File`. Nothing for an icon.
+    pub menu: str
+    pub does: Chosen
+}
+
+pub enum Chosen {
+    Item { pid: i32, item: blast.mac.menus.Item }
+    Icon(blast.mac.menus.Icon)
+    /// Only in a test.
+    MadeUp
+}
+
+/// All there is to choose, and an index to find it with.
+pub struct Choices {
+    /// The app whose menus these are, and its bundle ID. Icons come from many.
+    pub app: str
+    pub id: str
+    pub all: Vec<Choice>
+    /// Titles of what the app does not allow right now.
+    pub off: Vec<str>
+    /// Not everything came in time.
+    pub cut: bool
+    priv index: blast.find.Index
+}
+
+/// What the main thread knows of them. It is all dropped when blast closes.
+pub struct MenuDesk {
+    /// The app whose menus were asked for. Nothing means the one in front.
+    pub of: Option<blast.mac.apps.App> = .None
+    pub menus: Option<Result<Choices, Trouble>> = .None
+    pub icons: Option<Result<Choices, Trouble>> = .None
+    /// Counts what was asked for, and `first` is where this opening began.
+    pub turn: u64 = 0
+    priv first: u64 = 1
+    priv asked: bool = false
+    priv icons_asked: bool = false
+    /// How often menus have arrived, for the measurements.
+    pub landed: u64 = 0
+    /// What was chosen last, to be tried again if it fails.
+    priv last: Option<Choice> = .None
+}
+
+/// A single letter finds something in nearly every menu.
+priv const LEAST_TYPED: u64 = 2
+/// How many to show on the screen of their own. The rest are found by typing.
+priv const MOST_MENUS: u64 = 200
+
+/// Builds the index too, so the main thread only has to take it.
+pub fn choices(app: str, id: str, move all: Vec<Choice>, off: Vec<str>, cut: bool) -> Choices {
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(all.len())
+    for c in all { entries.push(blast.find.Entry { key: c.row.key.clone(), title: c.row.title.clone(), words: c.row.detail.replace(" › ", " ") }) }
+    let index = blast.find.Index.new()
+    index.put(.MenuItem, move entries, .Private)
+    Choices { app: app.clone(), id: id.clone(), all: move all, off: off.clone(), cut, index: move index }
+}
+
+/// Does `job` on a worker.
+pub fn work_menus(move job: MenuJob) -> MenuDone needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.apps.Machine, std.sys.Clock } {
+    match job {
+        .Read { turn, app } => .Read { turn, menus: try { .Ok(read_menus(app)?) } catch { why => .Err(why) } }
+        .Icons { turn, screens } => .Icons { turn, icons: try { .Ok(read_icons(screens)?) } catch { why => .Err(why) } }
+        .Drop(_) => .Dropped
+        .Press { choice, screens } => {
+            // blast has only just gone, and its keyboard goes back to the app below.
+            std.sys.Clock.sleep(std.time.millis(40))
+            let done = try press_choice(choice, screens)
+            .Pressed { key: choice.row.key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(menu_trouble(why, choice.row.title)) } }
+        }
+    }
+}
+
+priv fn press_choice(c: Choice, screens: [blast.mac.menus.Screen]) needs { blast.mac.menus.Bars, std.sys.Clock } fails { blast.mac.menus.Trouble } {
+    match c.does {
+        .Item { pid, item } => { let _ = blast.mac.menus.press(pid, item)? }
+        .Icon(icon) => blast.mac.menus.open_icon(icon, screens)?
+        .MadeUp => {}
+    }
+}
+
+priv fn read_menus(app: Option<blast.mac.apps.App>) -> Choices needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.apps.Machine, std.sys.Clock } fails { Trouble } {
+    let (pid, id, name): (i32, str, str) = match app {
+        .Some(a) => {
+            let copies = blast.mac.apps.running_of(a)
+            if copies.is_empty() { fail Trouble { text: "${a.name} isn’t running, so it has no menus to search." } }
+            (copies[0].pid, a.id.clone() ?? a.key, a.name.clone())
+        }
+        .None => match blast.mac.access.Access.front() { .Some(a) => (a.pid, a.id.clone(), a.name.clone()), .None => fail Trouble { text: "No app is in front, so there are no menus to search." } }
+    }
+    let found = try { blast.mac.menus.menus(pid)? } catch { why => fail menu_trouble(why, name) }
+    let all: Vec<Choice> = Vec.with_capacity(found.items.len())
+    for item in found.items { all.push(Choice { row: item.row(id), menu: item.path[0].clone(), does: .Item { pid, item: item.clone() } }) }
+    choices(name, id, move all, [i.path[i.path.len() - 1].clone() for i in found.disabled], !found.whole)
+}
+
+priv fn read_icons(screens: [blast.mac.menus.Screen]) -> Choices needs { blast.mac.menus.Bars, std.sys.Clock } fails { Trouble } {
+    let found = try { blast.mac.menus.icons(screens)? } catch { why => fail menu_trouble(why, "") }
+    let all: Vec<Choice> = []
+    for i in found.all {
+        let name: str = if i.name.is_empty() { i.app.name.clone() } else { i.name.clone() }
+        let key = blast.core.key_of(.MenuItem, "icon/${i.app.id}/${i.ident}/${i.twin}")
+        all.push(Choice { row: blast.core.Row { kind: .MenuItem, key, title: name, detail: i.app.name.clone(), side: if i.shown { "Menu bar" } else { "Off screen" } }, menu: "", does: .Icon(i.clone()) })
+    }
+    choices("", "", move all, [], !found.silent.is_empty())
+}
+
+/// Why nothing was chosen. `what` is what the person picked, or the app.
+pub fn menu_trouble(why: blast.mac.menus.Trouble, what: str) -> Trouble {
+    match why {
+        .NotAllowed => Trouble { text: "blast can’t read or choose menus until you allow it under Accessibility.", fix: .AllowWindows }
+        .NoMenus => Trouble { text: "$what has no menus." }
+        .Gone => Trouble { text: "“$what” isn’t there any more, so nothing was chosen." }
+        .Disabled => Trouble { text: "The app doesn’t allow “$what” right now." }
+        .Silent => Trouble { text: if what.is_empty() { "The apps with icons in the menu bar didn’t answer." } else { "“$what” didn’t answer in time." } }
+        .Unwilling => Trouble { text: "The app doesn’t let blast choose “$what”." }
+        .OffScreen => Trouble { text: "macOS has no room for “$what” in the menu bar, and nothing appeared when blast pressed it. Quit an app that has an icon there, then try again." }
+    }
+}
+
+/// Asks for both lists, once at each opening. Nothing is asked of the app in front before the person types.
+priv fn Blast.want_menus(mut b: Blast) {
+    if b.menus.asked || !b.is_open() { return }
+    b.menus.asked = true
+    b.menus.turn += 1
+    let turn = b.menus.turn
+    b.jobs.push(.Menus(.Read { turn, app: b.menus.of.clone() }))
+    if b.menus.icons_asked { return }
+    b.menus.icons_asked = true
+    b.jobs.push(.Menus(.Icons { turn, screens: [] }))
+}
+
+/// Drops every title when blast closes. An answer that is still on its way has an old `turn` by then.
+pub fn Blast.drop_menus(mut b: Blast) {
+    b.free(std.mem.take(mut b.menus.menus))
+    b.free(std.mem.take(mut b.menus.icons))
+    b.menus = MenuDesk { landed: b.menus.landed, turn: b.menus.turn, first: b.menus.turn + 1, last: b.menus.last.clone() }
+}
+
+priv fn Blast.free(mut b: Blast, move old: Option<Result<Choices, Trouble>>) {
+    if old is .None { return }
+    match move old {
+        .Some(.Ok(c)) => b.jobs.push(.Menus(.Drop([c])))
+        _ => {}
+    }
+}
+
+/// Shows the menus of `app`, which need not be in front.
+pub fn Blast.search_menus_of(mut b: Blast, app: blast.mac.apps.App) {
+    b.menus.of = .Some(app.clone())
+    b.menus.menus = .None
+    b.menus.asked = false
+    b.apply(.Go { screen: .Menus })
+}
+
+pub fn Blast.land_menus(mut b: Blast, move done: MenuDone) {
+    match move done {
+        .Read { turn, menus } => { if turn != b.menus.turn || turn < b.menus.first || !b.is_open() { return }; b.free(std.mem.replace(mut b.menus.menus, .Some(menus))); b.menus.landed += 1 }
+        // They are the same whichever app is in front.
+        .Icons { turn, icons } => { if turn < b.menus.first || !b.is_open() { return }; b.menus.icons = .Some(icons) }
+        .Dropped => return
+        .Pressed { key, trouble } => {
+            let doing = b.done_with(key)
+            if trouble is .Some(why) { b.tell(why, doing) } else { b.menus.last = .None }
+            return
+        }
+    }
+    if b.state.phase is .Shown { screen: .Menus, .. } { b.answer_again() } else { b.catch_up() }
+}
+
+/// The app's own menus and the menu bar's icons that answer `query`, for the main search. They come after
+/// everything else, since a menu has a word for almost anything.
+pub fn Blast.menu_sections(mut b: Blast, query: str, most: u64) -> Vec<Section> {
+    let out: Vec<Section> = []
+    if std.text.grapheme_count(query.trim()) < LEAST_TYPED { return out }
+    b.want_menus()
+    let q = blast.find.Query.new(query)
+    if b.menus.menus is .Some(.Ok(c)) { b.add_found(mut out, c, q, "${c.app} Menus", most) }
+    if b.menus.icons is .Some(.Ok(c)) { b.add_found(mut out, c, q, "Menu Bar Icons", most) }
+    out
+}
+
+priv fn Blast.add_found(b: Blast, mut out: Vec<Section>, c: Choices, q: blast.find.Query, title: str, most: u64) {
+    let lines = [b.choice_line(c, c.all[h.at]) for h in c.index.search(q, b.secs(), most)]
+    if !lines.is_empty() { out.push(Section { title: title.clone(), lines: move lines }) }
+}
+
+priv fn Blast.choice_line(b: Blast, from: Choices, c: Choice) -> Line {
+    let id: str = match c.does { .Icon(i) => i.app.id.clone(), _ => from.id.clone() }
+    let art: Art = match b.apps.find_index({ a => a.id == .Some(id.clone()) }) { .Some(i) => .Of(b.apps[i].path.clone()), .None => .Drawn(Tile.Menus.icon()) }
+    Line { row: c.row.clone(), art, keys: !c.menu.is_empty() && !c.row.side.is_empty(), learned: false }
+}
+
+pub fn Blast.fill_menus(mut b: Blast, query: str) -> Page {
+    b.want_menus()
+    let name: str = match (b.menus.of, b.menus.menus) { (.Some(a), _) => a.name.clone(), (.None, .Some(.Ok(c))) => c.app.clone(), _ => "" }
+    let out = Page { crumb: if name.is_empty() { "Menus" } else { "$name Menus" }, hint: "What do you want to choose?" }
+    let (found, total, cut): (u64, u64, bool) = (0, 0, false)
+    match b.menus.menus {
+        .None => out.sections.push(Section { title: if name.is_empty() { "Reading the menus…" } else { "Reading the menus of $name…" }, lines: [] })
+        .Some(.Err(why)) => {
+            let fix: Vec<Line> = if why.fix == .AllowWindows { [Line { row: blast.core.Row { title: "Allow It in System Settings", ..b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS)).row }, art: .Drawn(Tile.Allow.icon()), learned: false }] } else { [] }
+            out.sections.push(Section { title: why.text.clone(), lines: fix })
+        }
+        .Some(.Ok(c)) => {
+            cut = c.cut
+            total = c.all.len()
+            for (line, menu) in b.found_in(c, query) {
+                let title: str = if query.trim_view().is_empty() { menu.clone() } else { "Menu Items" }
+                if out.sections.is_empty() || out.sections[out.sections.len() - 1].title != title { out.sections.push(Section { title, lines: [] }) }
+                out.sections[out.sections.len() - 1].lines.push(line.clone())
+                found += 1
+            }
+            if found == 0 { out.sections.push(Section { title: why_none(c, query), lines: [] }) }
+        }
+    }
+    if b.menus.icons is .Some(.Ok(c)) {
+        let lines = [f.0.clone() for f in b.found_in(c, query)]
+        if !lines.is_empty() { out.sections.push(Section { title: "Menu Bar Icons", lines: move lines }) }
+    }
+    out.count = if total == 0 { "" } else if cut { "$found of $total items, and some that didn’t come in time" } else if found < total { "$found of $total items" } else { "$total items" }
+    out
+}
+
+/// What of `c` answers `query`, as lines, with the menu each is in. Under the heading of its menu a line need
+/// not name it again.
+priv fn Blast.found_in(b: Blast, c: Choices, query: str) -> Vec<(Line, str)> {
+    if !query.trim_view().is_empty() { return [(b.choice_line(c, c.all[h.at]), c.all[h.at].menu.clone()) for h in c.index.search(blast.find.Query.new(query), b.secs(), MOST_MENUS)] }
+    let out: Vec<(Line, str)> = []
+    for x in c.all.view_of()[..std.num.min(c.all.len(), MOST_MENUS)] {
+        let line = b.choice_line(c, x)
+        if !x.menu.is_empty() { line.row.detail = if line.row.detail.len() > x.menu.len() { line.row.detail[x.menu.len() + " › ".len()..].clone() } else { "" } }
+        out.push((line, x.menu.clone()))
+    }
+    out
+}
+
+/// An item that the app has switched off is not in the list, and that is worth saying.
+priv fn why_none(c: Choices, query: str) -> str {
+    let low = query.trim().lower()
+    if low.is_empty() { return "${c.app} has no menu items to choose right now" }
+    for t in c.off { if t.lower().starts_with(low) { return "${c.app} has “$t”, but doesn’t allow it right now" } }
+    "Nothing in ${c.app} is called “${query.trim()}”"
+}
+
+priv fn named(list: Option<Result<Choices, Trouble>>, key: str) -> Option<Choice> {
+    let .Some(.Ok(c)) = list else { return .None }
+    let .Some(at) = c.all.find_index({ x => x.row.key == key }) else { return .None }
+    .Some(c.all[at].clone())
+}
+
+/// Chooses what `line` names. blast closes first, so that the app has its keyboard back.
+pub fn Blast.do_menu(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let key = line.row.key.clone()
+    let choice = named(b.menus.menus, key)
+    if choice is .None { choice = named(b.menus.icons, key) }
+    if choice is .None && b.menus.last is .Some(last) && last.row.key == key { choice = .Some(last.clone()) }
+    let .Some(c) = choice else {
+        b.tell(menu_trouble(.Gone, line.row.title), .Some(Doing { verb, line: line.clone(), at: b.now }))
+        return
+    }
+    if b.is_open() { b.apply(.Hotkey) }
+    b.menus.last = .Some(c.clone())
+    b.expect(verb, line)
+    b.jobs.push(.Menus(.Press { choice: c, screens: [] }))
+}

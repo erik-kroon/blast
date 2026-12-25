@@ -26,6 +26,7 @@ pub enum Job {
     Emoji(EmojiJob)
     Snippets(SnippetJob)
     Notes(NoteJob)
+    Menus(MenuJob)
     /// The one that changes something. It only ever comes from an `Effect.Do`. `key` is the row it was for.
     Do { act: Act, key: str }
 }
@@ -70,6 +71,7 @@ pub enum Done {
     Emoji(EmojiDone)
     Snippets(SnippetDone)
     Notes(NoteDone)
+    Menus(MenuDone)
     /// What there is to say of it, or why it did not happen.
     Did { key: str, said: Result<str, Trouble> }
     /// The text is on the clipboard, and ⌘V can be pressed.
@@ -97,6 +99,8 @@ pub enum Lane {
     Eyes
     /// One window command at a time: each needs what the last one remembers.
     Windows
+    /// Other apps' menus. An app that hangs costs seconds, so nobody waits behind it.
+    Menus
     /// Several workers. Emptying a full Trash takes minutes, and the color picker waits for the person.
     Hands
     Net
@@ -108,6 +112,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Emoji(what) => if what is .Draw { .. } { .Icons } else { .Files }
         // One that reads the clipboard waits for the app that made the copy.
         .Snippets(what) => if what is .Write { .. } | .Wait { .. } { .Hands } else { .Files }
+        .Menus(what) => if what is .Press { .. } { .Hands } else { .Menus }
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
@@ -132,7 +137,7 @@ pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.cl
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
-    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, blast.mac.trash.Bin, Pixels, std.os.Libc
+    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, Pixels, std.os.Libc
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
@@ -169,6 +174,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
         .Snippets(what) => .Snippets(work_snippets(what, desk))
         .Notes(what) => .Notes(work_notes(what, desk))
+        .Menus(what) => .Menus(work_menus(move what))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
             if act is .Paste(_) && said is .Ok(_) {
