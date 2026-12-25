@@ -1,0 +1,275 @@
+/// Time zones, handed over as the files the system keeps them in, and calendar math on moments.
+namespace blast.calc
+
+/// The folder of the system's time zone files. The app reads every file under it whose name starts
+/// with a capital letter, folders included, into `ZoneFile`s.
+pub const ZONE_FOLDER: str = "/usr/share/zoneinfo"
+
+/// A time zone file: its path under `ZONE_FOLDER` (`Europe/Stockholm`), and what is in it.
+pub struct ZoneFile { pub id: str, pub bytes: Vec<u8> }
+
+/// When a zone's clocks differ from UTC, and by how much.
+struct Rules {
+    /// The instants its offset changes, and the offsets in seconds east of UTC: one before the
+    /// first change, then one from each change on.
+    changes: Vec<i64>
+    offsets: Vec<i32>
+    /// What happens every year after the last change.
+    yearly: Option<Yearly>
+}
+
+/// Daylight saving time that starts and ends on the same rule each year.
+struct Yearly { winter: i64, summer: i64, starts: Turn, ends: Turn }
+
+/// `M3.5.0/2`: the 5th (so last) Sunday of March, `secs` after its midnight by the clocks then in use.
+@derive(Copy)
+struct Turn { month: u8, week: i64, weekday: i64, secs: i64 }
+
+struct Zone { id: str, rules: Rules }
+
+pub struct Zones {
+    /// UTC first.
+    all: Vec<Zone>
+    /// Lowercased name to its place in `all`.
+    by_id: Map<str, u32>
+    home: u32
+}
+
+/// An instant: seconds since 1970 began in UTC, and nanoseconds after them.
+@derive(Copy, Eq, Ord)
+pub struct Instant { pub secs: i64, pub nanos: u32 }
+
+/// The instant of a clock that counts nanoseconds since 1970, as `std.time.wall_ns` does.
+pub fn Instant.of(ns: i64) -> Instant {
+    Instant { secs: std.i64.div_floor(ns, 1_000_000_000), nanos: std.i64.rem_floor(ns, 1_000_000_000).to_u32() }
+}
+
+/// The years a moment may be in.
+const FIRST_YEAR: i32 = -9999
+const LAST_YEAR: i32 = 9999
+
+/// Only UTC.
+pub fn Zones.utc() -> Zones { Zones.new([], "UTC") }
+
+/// The zones in `files`, at home in `home` (`Europe/Stockholm`), or in UTC when there is no such
+/// zone. A file that isn't a time zone is left out.
+pub fn Zones.new(files: Vec<ZoneFile>, home: str) -> Zones {
+    let z = Zones { all: [Zone { id: "UTC", rules: Rules { changes: [], offsets: [0], yearly: .None } }], by_id: Map.new(), home: 0 }
+    z.by_id.insert("utc", 0)
+    for f in files {
+        if f.id == "UTC" { continue }
+        let .Ok(rules) = move (try Rules.parse(f.bytes)) else { continue }
+        z.by_id.insert(std.text.lower(f.id), z.all.len().to_u32())
+        z.all.push(Zone { id: f.id.clone(), rules })
+    }
+    z.home = z.find(home) ?? 0
+    z
+}
+
+/// The zone that `/etc/localtime` links to: `/var/db/timezone/zoneinfo/Europe/Stockholm` is
+/// `Europe/Stockholm`.
+pub fn zone_of_link(target: str) -> Option<str> {
+    let folder = "zoneinfo/"
+    let .Ok(at) = try target.find(folder) else { return .None }
+    .Some(target[at + folder.len()..].clone())
+}
+
+/// The zone called `id`, whatever its case.
+fn Zones.find(z: Zones, id: str) -> Option<u32> { z.by_id.lookup_str(std.text.lower(id)) }
+
+@derive(Copy)
+struct BadZone {}
+
+/// Reads a time zone file (RFC 8536). It holds the same table twice, with 32-bit times and then
+/// with 64-bit ones, and then the yearly rule as text. Only the second table is used.
+fn Rules.parse(b: [u8]) -> Rules fails { BadZone } {
+    let first = Table.at(b, 0, 4)?
+    if b[4] < '2' { fail BadZone {} }
+    let t = Table.at(b, first.end, 8)?
+    let changes = Vec.with_capacity<i64>(t.times)
+    let offsets = Vec.with_capacity<i32>(t.times + 1)
+    let kinds = t.from + t.times * 9
+    offsets.push(std.bytes.load_i32_be(b, kinds))
+    for i in 0..t.times {
+        let kind = b[t.from + t.times * 8 + i].to_u64()
+        if kind >= t.kinds { fail BadZone {} }
+        changes.push(std.bytes.load_i64_be(b, t.from + i * 8))
+        offsets.push(std.bytes.load_i32_be(b, kinds + kind * 6))
+    }
+    let text = std.text.from_utf8_lossy(b[t.end..]).trim()
+    Rules { changes, offsets, yearly: Yearly.parse(text) }
+}
+
+/// One of the tables in a zone file: where it starts and ends, and how many changes of offset and
+/// kinds of offset it lists.
+@derive(Copy)
+struct Table { from: u64, end: u64, times: u64, kinds: u64 }
+
+/// The table whose 44-byte header is at `at`, with times of `size` bytes.
+fn Table.at(b: [u8], at: u64, size: u64) -> Table fails { BadZone } {
+    let from = at + 44
+    if from > b.len() || !b[at..at + 4].eq(b"TZif") { fail BadZone {} }
+    // In the order they are written: UT marks, standard marks, leap seconds, changes, kinds, letters.
+    let n: [u64; 6] = [0; 6]
+    for i in 0..6 { n[i] = std.bytes.load_u32_be(b, at + 20 + i * 4).to_u64() }
+    let end = from + n[3] * (size + 1) + n[4] * 6 + n[5] + n[2] * (size + 4) + n[1] + n[0]
+    if n[4] == 0 || end > b.len() { fail BadZone {} }
+    Table { from, end, times: n[3], kinds: n[4] }
+}
+
+/// Reads `CET-1CEST,M3.5.0,M10.5.0/3`. A zone without daylight saving time has no commas, and its
+/// last offset stays.
+fn Yearly.parse(text: str) -> Option<Yearly> {
+    let parts = text.split(",")
+    if parts.len() != 3 { return .None }
+    let at: u64 = 0
+    let winter = zone_offset(parts[0], mut at)?
+    let summer = zone_offset(parts[0], mut at) ?? winter + 3600
+    .Some(Yearly { winter, summer, starts: Turn.parse(parts[1])?, ends: Turn.parse(parts[2])? })
+}
+
+/// Reads past a zone's letters (`CET`, `<+0330>`), then its offset. The text counts hours west of
+/// UTC, and the answer is seconds east.
+priv fn zone_offset(text: str, mut at: u64) -> Option<i64> {
+    if at < text.len() && text.byte(at) == '<' {
+        while at < text.len() && text.byte(at) != '>' { at += 1 }
+        at += 1
+    } else {
+        while at < text.len() && text.byte(at) >= 'A' { at += 1 }
+    }
+    let from = at
+    while at < text.len() && text.byte(at) < '<' { at += 1 }
+    if at == from { return .None }
+    .Some(-clock_secs(text[from..at])?)
+}
+
+/// `-3:30` or `24` as seconds.
+priv fn clock_secs(text: str) -> Option<i64> {
+    let sign: i64 = if text.starts_with("-") { -1 } else { 1 }
+    let from: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let (secs, size): (i64, i64) = (0, 3600)
+    for part in text[from..].clone().split(":") {
+        let n = std.num.parse_i64(part) ?? return .None
+        secs += n * size
+        size /= 60
+    }
+    .Some(secs * sign)
+}
+
+fn Turn.parse(text: str) -> Option<Turn> {
+    let halves = text.split("/")
+    let day = halves[0].split(".")
+    if day.len() != 3 || !day[0].starts_with("M") { return .None }
+    let secs = if halves.len() > 1 { clock_secs(halves[1])? } else { 7200 }
+    let numbers = try { [std.num.parse_i64(day[0][1..])?, std.num.parse_i64(day[1])?, std.num.parse_i64(day[2])?] } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if numbers[0] < 1 || numbers[0] > 12 { return .None }
+    .Some(Turn { month: numbers[0].to_u8(), week: numbers[1], weekday: numbers[2], secs })
+}
+
+/// The turn in `year`, in seconds since 1970 by the clocks then in use.
+fn Turn.in_year(t: Turn, year: i32) -> i64 {
+    let first = std.time.days_from_civil(std.time.Date { year, month: std.time.Month(t.month), day: std.time.Day(1) })
+    // 1 January 1970 was a Thursday.
+    let day = first + std.i64.rem_floor(t.weekday - (first + 4), 7) + (t.week - 1) * 7
+    let days = std.time.days_in_month(year, std.time.Month(t.month)).to_i64()
+    if day >= first + days { day -= 7 }
+    day * DAY_SECONDS + t.secs
+}
+
+fn Yearly.offset_at(y: Yearly, at: i64) -> i64 {
+    let year = std.time.civil_from_days(std.i64.div_floor(at + y.winter, DAY_SECONDS)).year
+    let on = y.starts.in_year(year) - y.winter
+    let off = y.ends.in_year(year) - y.summer
+    // South of the equator the year begins and ends in summer.
+    let summer = if on < off { at >= on && at < off } else { at >= on || at < off }
+    if summer { y.summer } else { y.winter }
+}
+
+/// Seconds east of UTC at an instant.
+fn Rules.offset_at(r: Rules, at: i64) -> i64 {
+    let (lo, hi): (u64, u64) = (0, r.changes.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.changes[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == r.changes.len() { if r.yearly is .Some(y) { return y.offset_at(at) } }
+    r.offsets[lo].to_i64()
+}
+
+/// The instant clocks show `local`. A time they skip is read as if they hadn't yet, and one they
+/// show twice is the first.
+fn Rules.instant(r: Rules, local: i64) -> i64 {
+    // No offset is as much as a day, so these are the offsets on either side of `local`.
+    let before = local - r.offset_at(local - DAY_SECONDS)
+    if before + r.offset_at(before) == local { return before }
+    let after = local - r.offset_at(local + DAY_SECONDS)
+    if after + r.offset_at(after) == local { after } else { before }
+}
+
+/// A moment as its zone's clocks and calendar show it.
+@derive(Copy)
+struct Civil { date: std.time.Date, secs: i64 }
+
+fn Zones.civil(z: Zones, m: Moment) -> Civil {
+    let local = m.at.secs + z.all[m.zone].rules.offset_at(m.at.secs)
+    Civil { date: std.time.civil_from_days(std.i64.div_floor(local, DAY_SECONDS)), secs: std.i64.rem_floor(local, DAY_SECONDS) }
+}
+
+/// The instant a zone's clocks show `c`.
+fn Zones.instant(z: Zones, zone: u32, c: Civil) -> i64 {
+    z.all[zone].rules.instant(std.time.days_from_civil(c.date) * DAY_SECONDS + c.secs)
+}
+
+/// Midnight of a day at home.
+fn Zones.day(z: Zones, year: i64, month: i64, day: i64) -> Moment fails { Wrong } {
+    let bad = month < 1 || month > 12 || day < 1 || day > 31 || year < FIRST_YEAR.to_i64() || year > LAST_YEAR.to_i64()
+    let date: Option<std.time.Date> = if bad { .None } else { (try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))).ok() }
+    let .Some(found) = date else { fail Wrong.Said("${year}-${month}-${day} is not a date") }
+    Moment { at: Instant { secs: z.instant(z.home, Civil { date: found, secs: 0 }), nanos: 0 }, zone: z.home, precision: .Day }
+}
+
+/// `m` moved by whole months, then whole days, its clock kept.
+fn Zones.shift(z: Zones, m: Moment, months: i64, days: i64) -> Moment fails { Wrong } {
+    if months == 0 && days == 0 { return m }
+    let c = z.civil(m)
+    let moved = std.time.add_months_checked(c.date, months) ?? fail too_far()
+    let there = std.time.add_days_checked(moved, days) ?? fail too_far()
+    if there.year < FIRST_YEAR || there.year > LAST_YEAR { fail too_far() }
+    let secs = z.instant(m.zone, Civil { date: there, secs: c.secs })
+    Moment { at: Instant { secs, nanos: m.at.nanos }, zone: m.zone, precision: m.precision }
+}
+
+priv fn too_far() -> Wrong { .Said("that is too far away for a date") }
+
+/// `at` moved by seconds, to the nanosecond.
+fn Instant.after(at: Instant, secs: f64) -> Instant fails { Wrong } {
+    let whole = secs.floor()
+    let moved = at.secs.to_f64() + whole
+    // The first second of year -9999 to the last of 9999.
+    if !(moved > -377_705_116_800.0 && moved < 253_402_300_800.0) { fail too_far() }
+    let nanos = at.nanos.to_u64() + ((secs - whole) * 1.0e9).round().to_u64()
+    Instant { secs: at.secs + whole.to_i64() + (nanos / 1_000_000_000).to_i64(), nanos: (nanos % 1_000_000_000).to_u32() }
+}
+
+/// `a - b` in seconds.
+fn Instant.since(a: Instant, b: Instant) -> Num fails { Wrong } {
+    let whole = Num.int(a.secs - b.secs)
+    if a.nanos == b.nanos { return whole }
+    whole.add(Num.int(a.nanos.to_i64() - b.nanos.to_i64()).div(Num.int(1_000_000_000))?)?
+}
+
+/// `Fri 25 Dec 2026`, and `, 17:00` for a moment whose time matters.
+fn Zones.show(z: Zones, m: Moment) -> str {
+    let c = z.civil(m)
+    let year = "${c.date.year.abs()}"
+    let sign = if c.date.year < 0 { "-" } else { "" }
+    while sign.len() + year.len() < 4 { year = "0${year}" }
+    let day = "${std.time.weekday_short(std.time.weekday(c.date))} ${c.date.day.to_i64()} ${std.time.month_short(c.date.month)} ${sign}${year}"
+    match m.precision {
+        .Day => day
+        .Minute => "${day}, ${two(c.secs / 3600)}:${two(c.secs / 60 % 60)}"
+    }
+}
+
+/// `7` as `07`.
+priv fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }

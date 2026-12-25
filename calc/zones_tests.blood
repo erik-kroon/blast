@@ -1,0 +1,61 @@
+/// The time zone reader, on the system's own files.
+namespace blast.calc
+
+/// `YYYY-MM-DD` at `secs` past midnight on the clocks of `zone`, as an instant.
+priv fn on_clocks(z: Zones, zone: str, date: str, secs: i64) -> i64 fails { NotFound, std.Malformed } {
+    z.instant(z.find(zone) ?? fail NotFound {}, Civil { date: std.time.parse_date(date)?, secs })
+}
+
+test "clocks that skip an hour or show one twice" {
+    provide { std.sys.Host } {
+        let z = Zones.new(zone_files(), "Europe/Stockholm")
+        let hour: i64 = 3600
+        // 02:30 is skipped on 29 March 2026: it is read as 01:30 UTC, which clocks show as 03:30.
+        let skipped = on_clocks(z, "Europe/Stockholm", "2026-03-29", 2 * hour + 1800)?
+        assert skipped == on_clocks(z, "UTC", "2026-03-29", hour + 1800)?
+        // 02:30 comes twice on 25 October 2026: it is the first, at 00:30 UTC.
+        let twice = on_clocks(z, "Europe/Stockholm", "2026-10-25", 2 * hour + 1800)?
+        assert twice == on_clocks(z, "UTC", "2026-10-25", 1800)?
+    }
+}
+
+test "summer south of the equator, clocks that go back for winter, half hours and far years" {
+    provide { std.sys.Host } {
+        let z = Zones.new(zone_files(), "UTC")
+        let cases: [(str, str, i64); 8] = [
+            ("Australia/Sydney", "2026-01-15", 11 * 3600), ("Australia/Sydney", "2026-07-15", 10 * 3600),
+            ("Australia/Sydney", "2090-01-15", 11 * 3600), ("Europe/Dublin", "2090-07-15", 3600), ("Europe/Dublin", "2090-01-15", 0),
+            ("Asia/Kathmandu", "2026-01-15", 20_700), ("America/New_York", "2090-07-15", -14_400), ("Asia/Tokyo", "2090-07-15", 32_400),
+        ]
+        for c in cases {
+            let there = on_clocks(z, c.0, c.1, 43_200)?
+            assert "${c.0} ${c.1} ${on_clocks(z, "UTC", c.1, 43_200)? - there}" == "${c.0} ${c.1} ${c.2}"
+        }
+    }
+}
+
+test "home, however it is said" {
+    provide { std.sys.Host } {
+        assert zone_of_link("/var/db/timezone/zoneinfo/Europe/Stockholm") == Option<str>.Some("Europe/Stockholm")
+        assert zone_of_link("/etc/somewhere") is .None
+        let files = zone_files()
+        let at_home = Calculator.new(Zones.new(files, "europe/stockholm"))
+        assert row(at_home, "5pm in tokyo") == "Wed 23 Dec 2026, 01:00"
+        let nowhere = Calculator.new(Zones.new(files, "Nowhere/City"))
+        assert row(nowhere, "5pm in tokyo") == "Wed 23 Dec 2026, 02:00"
+    }
+}
+
+test "a file that isn't a time zone, or is cut short, is left out" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("${ZONE_FOLDER}/Europe/Stockholm")?
+        let files: Vec<ZoneFile> = [ZoneFile { id: "Not/Zone", bytes: b"TZif2 and nothing more" }, ZoneFile { id: "Em/Pty", bytes: [] }]
+        for n in 0..whole.len() / 16 { files.push(ZoneFile { id: "Cut/At${n}", bytes: whole.slice(0, n * 16) }) }
+        files.push(ZoneFile { id: "Europe/Stockholm", bytes: whole })
+        let z = Zones.new(files, "Europe/Stockholm")
+        assert z.find("Not/Zone") is .None
+        assert z.find("Em/Pty") is .None
+        assert z.find("Cut/At1") is .None
+        assert z.all[z.home].id == "Europe/Stockholm"
+    }
+}

@@ -1,4 +1,64 @@
+/// The calculator: an answer to what someone types, when it reads as a calculation, a conversion or
+/// a question about dates. It has no capabilities. The clock, the time zones and the exchange rates
+/// all arrive as values.
 namespace blast.calc
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U4"
+pub struct Calculator {
+    priv zones: Zones
+    priv rates: Option<Rates>
+    priv grammar: Grammar
+}
+
+/// What answers a query.
+@derive(Eq, Show)
+pub struct Answer {
+    /// As shown: `1,628.89 usd`.
+    pub text: str
+    /// What copying gives: the same without commas between the thousands.
+    pub copy: str
+    /// To show beside it: `rates from 9 Dec 2026` once the rates it used are over a day old.
+    pub note: str = ""
+    /// The day of the exchange rates it used, `2026-12-09`, however new they are.
+    pub rates_of: Option<str> = .None
+}
+
+/// Builds the grammar, which takes a few milliseconds, so call it on a worker. Without rates, no
+/// currency has a name.
+pub fn Calculator.new(move zones: Zones, move rates: Option<Rates> = .None) -> Calculator {
+    let grammar = Grammar.new(zones, rates)
+    Calculator { zones, rates, grammar }
+}
+
+/// Answers with these rates from now on. As slow as `Calculator.new`.
+pub fn Calculator.set_rates(mut c: Calculator, move rates: Rates) {
+    c.rates = .Some(rates)
+    c.grammar = Grammar.new(c.zones, c.rates)
+}
+
+/// The rates in use, whose `age_days` says when to download new ones.
+pub fn Calculator.rates(c: Calculator) -> Option<view Rates> { if c.rates is .Some(r) { .Some(r) } else { .None } }
+
+/// The answer to `query`, or `.None` for words, names and lone numbers.
+pub fn Calculator.answer(c: Calculator, now: Instant, query: str) -> Option<Answer> {
+    let .Ok(tree) = move (try c.grammar.read_query(query)) else { return .None }
+    // One word or number is never a calculation; a phrase with no holes is.
+    let phrases = c.grammar.phrases_in(tree.tokens.view_of())
+    if phrases.is_empty() && tree.tokens.len() < 2 || c.grammar.hopeless(tree, phrases) { return .None }
+    (try c.evaluate(now, mut tree, move phrases)).ok()
+}
+
+/// The answer to `query`, or why it has none, for the command line.
+pub fn Calculator.ask(c: Calculator, now: Instant, query: str) -> Answer fails { Silence } {
+    let tree = match move (try c.grammar.read_query(query)) {
+        .Ok(t) => t
+        .Err(e) => fail Silence.Unreadable(World.said(c.grammar, Tree {}, e))
+    }
+    if tree.tokens.is_empty() { fail Silence.Empty }
+    let phrases = c.grammar.phrases_in(tree.tokens.view_of())
+    c.evaluate(now, mut tree, move phrases)?
+}
+
+/// The answer as a row of the main list. Its key holds the query, which answers again.
+pub fn Answer.row(a: Answer, query: str) -> blast.core.Row {
+    blast.core.Row { kind: .Answer, key: blast.core.key_of(.Answer, query), title: a.text.clone(), detail: query.clone(), side: a.note.clone() }
+}
