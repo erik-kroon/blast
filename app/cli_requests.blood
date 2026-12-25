@@ -24,7 +24,7 @@ pub fn Blast.asked(mut b: Blast, to: i32, r: Request) {
 
 priv fn Blast.answer_now(mut b: Blast, to: i32, r: Request) -> Option<Reply> {
     let a = Asked { args: r.args.clone(), yes: r.yes }
-    if a.args.is_empty() { return .Some(failure("missing-argument", "Nothing was asked.", "blast help")) }
+    if a.args.is_empty() { return .Some(failure(.MissingArgument, "Nothing was asked.", "blast help")) }
     if refused(a) is .Some(why) { return .Some(why) }
     let name = a.args[0].clone()
     let text = std.text.join(a.args.slice(1, a.args.len()), " ")
@@ -33,7 +33,7 @@ priv fn Blast.answer_now(mut b: Blast, to: i32, r: Request) -> Option<Reply> {
         "search" => return .Some(rows_reply(b.rows_for(text)))
         "calc" => return b.sum_reply(to, text)
         "clipboard" => {
-            if !b.permits.allowed.clipboard { return .Some(failure("not-allowed", "The person has not allowed the command line to read the clipboard.", "Only they can: blast blast.settings, then Clipboard, Let the command line read it")) }
+            if !b.permits.allowed.clipboard { return .Some(failure(.NotAllowed, "The person has not allowed the command line to read the clipboard.", "Only they can: blast blast.settings, then Clipboard, Let the command line read it")) }
             b.pending.push(Pending { to, on: .Copied })
             b.jobs.push(.ReadCopied)
             return .None
@@ -76,7 +76,7 @@ priv fn Blast.sum_reply(mut b: Blast, to: i32, text: str) -> Option<Reply> {
         b.pending.push(Pending { to, on: .Sum(text.clone()) })
         return .None
     }
-    .Some(failure("not-found", "“$text” is nothing to calculate.", "blast calc \"15% of 340\""))
+    .Some(failure(.NotFound, "“$text” is nothing to calculate.", "blast calc \"15% of 340\""))
 }
 
 /// Does the first action of the row with `key`.
@@ -84,19 +84,20 @@ priv fn Blast.run_key(mut b: Blast, to: i32, given: str, yes: bool) -> Option<Re
     let key = if given.contains(":") { given.clone() } else { blast.core.key_of(.Command, given) }
     let .Some(line) = b.known_line(key) else {
         let known = [k.0.clone() for k in b.nameable(true)]
-        return .Some(mistyped("not-found", "Nothing has the key $given.", key, known, "blast search NAME lists keys"))
+        return .Some(mistyped(.NotFound, "Nothing has the key $given.", key, known, "blast search NAME lists keys"))
     }
     let verb = b.usual(line)
     if b.asks_too(key) { line.sure = true }
-    if (line.sure || blast.core.asks_first(line.row.kind, verb, key, b.settings.ways, false)) && !yes { return .Some(failure("needs-yes", "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
-    let (before, news) = (b.jobs.len(), b.news_now())
+    if (line.sure || blast.core.asks_first(line.row.kind, verb, key, b.settings.ways, false)) && !yes { return .Some(failure(.NeedsYes, "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
+    let news = b.news_now()
     b.carry_out(verb, line)
-    if b.jobs.slice(before, b.jobs.len()).any({ j => j is .Do { key: k, .. } && k == key }) {
+    // Whatever kind of thing it is, blast remembers it until a worker says how it went.
+    if b.is_doing(key) {
         b.pending.push(Pending { to, on: .Key(key) })
         return .None
     }
     let said = b.news_now()
-    if said != news { return .Some(failure("not-available", said, "")) }
+    if said != news { return .Some(failure(.NotAvailable, said, "")) }
     .Some(done_reply(key, ""))
 }
 
@@ -115,16 +116,21 @@ pub fn Blast.answer_cli(mut b: Blast, key: str, said: Result<str, Trouble>) -> b
     b.pending = [b.pending[j].clone() for j in 0..b.pending.len() if j != i]
     b.reply(to, match said {
         .Ok(words) => done_reply(key, words)
-        .Err(why) => failure(if why.fix is .Again { "failed" } else { "not-allowed" }, why.text, match why.fix { .Again => "", _ => "The person can allow it: blast blast.settings, then Permissions" })
+        .Err(why) => failure(if why.fix is .Again { .Failed } else { .NotAllowed }, why.text, match why.fix { .Again => "", _ => "The person can allow it: blast blast.settings, then Permissions" })
     })
     true
+}
+
+/// Tells a command that what it asked for is done, when nobody had anything to say of it.
+pub fn Blast.answer_finished(mut b: Blast) {
+    for key in [k.clone() for p in b.pending if p.on is .Key(k) && !b.is_doing(k)] { let _ = b.answer_cli(key, .Ok("")) }
 }
 
 /// The clipboard was read for the command line.
 pub fn Blast.copied_read(mut b: Blast, text: Result<str, Trouble>) {
     let all = std.mem.take(mut b.pending)
     for p in move all {
-        if p.on is .Copied { b.reply(p.to, match text { .Ok(t) => Reply { text: t.clone(), data: std.json.encode(t) }, .Err(why) => failure("failed", why.text, "") }) } else { b.pending.push(move p) }
+        if p.on is .Copied { b.reply(p.to, match text { .Ok(t) => Reply { text: t.clone(), data: std.json.encode(t) }, .Err(why) => failure(.Failed, why.text, "") }) } else { b.pending.push(move p) }
     }
 }
 

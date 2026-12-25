@@ -307,6 +307,14 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
     if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Typed { text: before }); b.select_text = true }
 }
 
+/// Lets go of all that is about the question before: what it waits for, the keys that were pressed for its rows, and that the
+/// person was among them. A Return for one question must never do something to the next.
+priv fn Blast.end_question(mut b: Blast) {
+    b.awaits = .None
+    b.later = []
+    b.browsing = false
+}
+
 priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
     b.state.ends_work = b.visited == .Uninstall && b.removal.ends_app()
     // Most keys are letters, and those look at no row.
@@ -319,7 +327,7 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
                 b.leave_form()
                 if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
-                b.awaits = .None
+                b.end_question()
                 let page = b.fill(screen, query)
                 // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
                 if b.awaits is .None || screen != .Search { b.page = move page }
@@ -413,7 +421,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
     b.visit(.Search)
-    b.awaits = .None
+    b.end_question()
     b.tabs = []
     b.find.put(.Tab, [], .Private)
     b.standing = Standing {}
@@ -459,6 +467,11 @@ priv fn Blast.want_icon(mut b: Blast, path: str) {
 
 /// What a worker found or did.
 pub fn Blast.land(mut b: Blast, move done: Done) {
+    b.take_in(move done)
+    if !b.pending.is_empty() { b.answer_finished() }
+}
+
+priv fn Blast.take_in(mut b: Blast, move done: Done) {
     match move done {
         .Listed { apps, panes, folders } => {
             if folders != b.folders { b.folders = move folders; b.put_folders() }
@@ -687,6 +700,8 @@ pub fn Blast.pick(mut b: Blast, key: str) {
 }
 
 /// Takes back that a worker was asked to do something to `key`.
+pub fn Blast.is_doing(b: Blast, key: str) -> bool { b.doing.any({ d => d.line.row.key == key }) }
+
 pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
     let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
     (try b.doing.swap_remove(i)).ok()
@@ -695,6 +710,7 @@ pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
 /// Shows why something did not happen, and opens blast to say so if the pick was only just made.
 pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
     let .Some(d) = move doing else { b.report(trouble.text); return }
+    if b.answer_cli(d.line.row.key, .Err(trouble.clone())) { return }
     if !b.is_open() {
         if b.now - d.at > SOON { b.report(trouble.text); b.warn(trouble.text); return }
         b.apply(.Hotkey)
