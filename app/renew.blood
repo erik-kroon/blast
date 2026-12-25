@@ -7,6 +7,9 @@ namespace blast
 @derive(Copy, Eq)
 pub struct Build { inode: u64, modified: i64, len: u64 }
 
+/// The same for a copy of the program somewhere else.
+pub fn Build.name(b: Build) -> str { "${b.modified}-${b.len}" }
+
 pub fn build_at(exe: str) -> Option<Build> needs { std.sys.Fs } {
     let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe)) else { return .None }
     .Some(Build { inode: s.inode, modified: s.modified.ns, len: s.len })
@@ -37,15 +40,32 @@ pub fn was_replaced(own: Program) -> bool needs { std.sys.Fs, std.sys.Process, s
 priv const RESTS_MS: i64 = 1000
 
 /// Whether blast can end just now and start again without anyone noticing. What lives only in this process would be
-/// lost: a window, something half written, a command that runs, and whatever is under way.
+/// lost: blast's window, something half written, a command that runs, a word that somebody still reads, and whatever is under way.
+/// An open settings window is none of that. People forget it, and the new blast opens it again: see `open_again`.
 pub fn Blast.can_rest(b: Blast) -> bool {
-    !b.is_open() && !b.room.open && b.form is .None && b.drafts.is_empty() && b.pasting is .None
+    !b.is_open() && !b.is_half_done() && b.settings_rest() == 0 && b.form is .None && b.drafts.is_empty() && b.pasting is .None
         && b.doing.is_empty() && b.jobs.is_empty() && b.saving == 0 && !b.any_run()
+        && b.noticed is .None && !b.inbox.catching && b.returning is .None
 }
 
 /// The last thing in the file of errors when a new blast is to begin. macOS writes there too, so it is a whole line.
 priv const NEXT: str = "blast: the new one begins"
 
-pub fn say_next() needs { std.sys.Stdio } { std.sys.Stdio.eprintln(NEXT) }
+/// What it goes on with when the settings window was open. The name of the page follows.
+priv const NEXT_AT: str = "$NEXT, with Settings at "
 
-pub fn tells_of_next(errors: str) -> bool { errors.lines().any({ l => l == NEXT }) }
+fn next_words(page: Option<SettingsPage>) -> str { match page { .Some(p) => "$NEXT_AT${p.name()}", .None => NEXT.clone() } }
+
+pub fn say_next(page: Option<SettingsPage>) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(next_words(page)) }
+
+/// The page that such a line names. One that this blast doesn't have is none.
+priv fn page_in(line: str) -> Option<SettingsPage> { for p in PAGES { if line == next_words(.Some(p)) { return .Some(p) } }; .None }
+
+pub fn tells_of_next(errors: str) -> bool { errors.lines().any({ l => l == NEXT || l.starts_with(NEXT_AT) }) }
+
+/// The page of the settings window that was open when the last blast made room for this one.
+pub fn page_left_open(errors: str) -> Option<SettingsPage> {
+    let out: Option<SettingsPage> = .None
+    for l in errors.lines() { if l == NEXT { out = .None } else if l.starts_with(NEXT_AT) { out = page_in(l) } }
+    out
+}

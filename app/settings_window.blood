@@ -7,6 +7,11 @@ pub struct Room {
     /// The window is there.
     pub open: bool = false
     pub page: SettingsPage = .General
+    /// What was typed into the box over the pages. While there is something, the settings that it names show and no page.
+    pub find: str = ""
+    /// The control that a row of blast's own search leads to, and how often one did.
+    pub seek: str = ""
+    pub seek_times: u64 = 0
     /// What the hotkeys page is searched for.
     pub filter: str = ""
     /// What few people change shows on this page too.
@@ -19,8 +24,10 @@ pub struct Room {
     pub form: Option<SettingsForm> = .None
     pub facts: Facts = Facts {}
     pub maker: Maker = Maker {}
-    /// Who has the keys that the person wants somewhere else: the row they want them for, and the keys.
-    priv take: Option<(str, str)> = .None
+    /// When the person last did something in the window, or brought it to the front, in nanoseconds since 1970.
+    pub there: i64 = 0
+    /// What it changes to take keys from what has them.
+    priv take: Vec<Edit> = []
     /// The control whose work a worker is doing, for what may have to be said about it.
     priv asked: str = ""
 }
@@ -49,6 +56,9 @@ pub fn FormKind.fields(k: FormKind) -> Vec<(str, str, str)> {
 
 pub fn FormKind.agree(k: FormKind) -> str { match k { .Alias | .Snippet | .Link => "Add", .Skip | .Layout => "Save" } }
 
+/// Where it is filled in.
+priv fn FormKind.page(k: FormKind) -> SettingsPage { match k { .Alias => .Search, .Skip => .Files, .Layout => .Windows, .Snippet => .Snippets, .Link => .Extensions } }
+
 pub fn SettingsForm.value(f: SettingsForm, name: str) -> str {
     for v in f.values { if v.0 == name { return v.1.clone() } }
     ""
@@ -58,17 +68,39 @@ priv fn form_kind(name: str) -> FormKind { match name { "Alias" => .Alias, "Skip
 
 /// Opens the window at the page called `page`, or where it was.
 pub fn Blast.open_settings(mut b: Blast, page: str) {
-    if b.is_open() { b.apply(.Hotkey) }
-    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p } }
+    b.returning = .None
+    b.leave_for_settings()
+    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p; b.room.find = "" } }
     b.room.open = true
+    b.room.there = b.now
     b.jobs.push(.Settings(.Facts))
     b.jobs.push(.Settings(.Show(.Open(b.settings_view(b.config.dark)))))
 }
 
+/// Opens the window at `page` as it was when the last blast ended. Nobody asked for it now, so it goes behind whatever
+/// the person works in, and takes no key.
+pub fn Blast.open_again(mut b: Blast, page: SettingsPage) {
+    b.room.page = page
+    b.room.open = true
+    b.jobs.push(.Settings(.Facts))
+    b.jobs.push(.Settings(.Show(.Again(b.settings_view(b.config.dark)))))
+}
+
+/// Whether something that the person has begun in the window would be lost with it: a form with something in it, a hotkey
+/// that is being recorded, or a theme that is not saved.
+pub fn Blast.is_half_done(b: Blast) -> bool {
+    let typed: bool = match b.room.form { .Some(f) => f.values.any({ v => !v.1.trim_view().is_empty() && !(f.kind == .Skip && v.1 == std.text.join(b.settings.skip, ", ")) }), .None => false }
+    b.room.open && (typed || !b.room.recording.is_empty() || b.has_unsaved_theme())
+}
+
+/// How long the window must be left alone before blast may end with it, in nanoseconds from now. Whoever is in the middle
+/// of the settings would see it go and come back under their hands.
+pub fn Blast.settings_rest(b: Blast) -> i64 { if b.room.open { std.num.max(b.room.there + blast.mac.settings.JUST_THERE - b.now, 0) } else { 0 } }
+
 /// The page about what the person is looking at, or none to come back to the one they left.
 pub fn Blast.page_for_here(b: Blast) -> str {
     let .Shown { screen, .. } | .Asking { screen, .. } = b.state.phase else { return "" }
-    match screen { .Files => "files", .Clipboard => "clipboard", .Snippets => "snippets", .Notes => "files", _ => "" }
+    match screen { .Files => "files", .Clipboard => "clipboard", .Snippets => "snippets", .Notes => "files", .Inbox => "inbox", _ => "" }
 }
 
 /// Another app has the keys that open blast. The page has the reason under them, and a place to record others.
@@ -77,13 +109,22 @@ pub fn Blast.ask_for_hotkey(mut b: Blast) { b.open_settings("general") }
 /// Hands the window what it is to show. The loop fills in whether that is dark.
 pub fn Blast.show_settings(mut b: Blast) { if b.room.open { b.jobs.push(.Settings(.Show(.Change(b.settings_view(b.config.dark))))) } }
 
+/// Takes in how things are, and shows them where that is another way than before.
+priv fn Blast.take_facts(mut b: Blast, f: Facts) {
+    if f == b.room.facts { return }
+    if f.accessibility && !b.room.facts.accessibility { b.expanding.lost = false }
+    let old = std.mem.replace(mut b.room.facts, f.clone())
+    if f.layouts != old.layouts { b.list_commands() }
+    b.note_trust()
+    // Its rows say how these are.
+    if b.greets() { b.catch_up() }
+    b.show_settings()
+}
+
 pub fn Blast.land_settings(mut b: Blast, move done: SettingsDone) {
     match move done {
-        .Facts(f) => {
-            if f.accessibility && !b.room.facts.accessibility { b.expanding.lost = false }
-            if f.layouts != b.room.facts.layouts { b.room.facts = f; b.list_commands() } else if f != b.room.facts { b.room.facts = f } else { return }
-            b.show_settings()
-        }
+        .Facts(f) => b.take_facts(f)
+        .Given(g) => b.take_facts(b.room.facts.clone().with(g))
         .Permits(p) => {
             if p.trouble is .Some(why) { b.report(why) }
             let before = std.mem.replace(mut b.permits, move p)
@@ -111,6 +152,7 @@ pub fn Blast.land_settings(mut b: Blast, move done: SettingsDone) {
             b.show_settings()
         }
         .Input(i) => {
+            b.room.there = b.now
             b.hear_settings(i)
             // Every input is answered, whether or not it changed anything: the window's worker waits for that.
             b.show_settings()
@@ -118,7 +160,8 @@ pub fn Blast.land_settings(mut b: Blast, move done: SettingsDone) {
         .Heard(h) => b.land_heard(h)
         .Expanded(e) => b.land_expanded(e)
         .Deaf => b.stopped_listening()
-        .Quiet => if b.room.open { b.jobs.push(.Settings(.Facts)) }
+        .Kept => b.saving -= std.num.min(b.saving, 1)
+        .Quiet => if b.room.open { b.jobs.push(.Settings(.Given)) }
         .Themed(t) => b.land_themes(move t)
     }
 }
@@ -132,12 +175,17 @@ priv fn Blast.stop_recording(mut b: Blast) {
 }
 
 priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
-    if b.hear_maker(input) { return }
+    if b.hear_maker(input) {
+        // Its page is the only one that it can go on.
+        if !b.room.find.is_empty() { b.room.find = ""; b.room.page = .Appearance }
+        return
+    }
     match input {
         .Tab(at) => {
             b.stop_recording()
             b.room.say = .None
             b.room.form = .None
+            if at < PAGES.len() { b.room.find = "" }
             if at < PAGES.len() { b.room.more = b.room.more && b.room.page == PAGES[at]; b.room.page = PAGES[at]; b.jobs.push(.Settings(.Facts)) } else { b.jobs.push(.Settings(.OpenPlace { what: "text", name: "" })) }
         }
         .Switched { id, on } => { b.room.say = .None; b.switch(id, on) }
@@ -151,16 +199,25 @@ priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
             b.change([edit_setting(s, all[at].0)])
         }
         .Slid { id, value } => if setting_in(id) is .Some(s) { b.change([edit_setting(s, .Whole(value.to_i64()))]) }
-        .Typed { id, text } => if id == "filter" { b.room.filter = text.clone() } else { b.fill_field(id, text) }
+        .Typed { id, text } => match id {
+            _ if id == FIND => { b.stop_recording(); b.room.say = .None; b.room.form = .None; b.room.find = text.clone() }
+            "filter" => b.room.filter = text.clone()
+            _ => b.fill_field(id, text)
+        }
         .Entered(id) => if id.starts_with("field:") { b.finish_form() }
         .Pressed(id) => b.press_in_settings(id)
         .Picked { id, path } => b.take_path(id, path)
         .Recorded { id, code, control, option, shift, command } => { let c = blast.mac.panel.Chord { code, control, option, shift, command }; b.take_keys(id, if id.starts_with("keys:$ACT") { b.name_here(c) } else { b.name_of(c) }) }
         .Gave(_) => b.stop_recording()
+        // They come back from System Settings, or from the editor with a snippet.
+        .Front => b.jobs.push(.Settings(.Facts))
         .Dyed { .. } => {}
+        // One thing at a time, as everywhere: what was begun on the page, and then the way here.
+        .Back => if b.room.form is .Some(_) { b.room.form = .None } else if b.room.page == .Hotkeys && !b.room.filter.is_empty() { b.room.filter = "" } else { b.leave_settings() }
         .Closed => {
             b.stop_recording()
             b.room = Room { page: b.room.page, facts: b.room.facts.clone(), maker: std.mem.replace(mut b.room.maker, Maker {}) }
+            b.settings_closed()
         }
     }
 }
@@ -180,6 +237,7 @@ priv fn Blast.switch(mut b: Blast, id: str, on: bool) {
     match id {
         "login" => b.jobs.push(.Settings(.Login(on)))
         "expand" => b.jobs.push(.Settings(.Allow(.Expand(on))))
+        "shift" => b.jobs.push(.Settings(.Allow(.Shift(on))))
         "allow-clipboard" => b.jobs.push(.Settings(.Allow(.Clipboard(on))))
         _ => {}
     }
@@ -203,7 +261,7 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
         "form" => match rest {
             "no" => b.room.form = .None
             "ok" => { b.finish_form(); return }
-            kind => { let k = form_kind(kind); b.room.form = .Some(SettingsForm { kind: k, values: if k == .Skip { [("skip", std.text.join(b.settings.skip, ", "))] } else { [] } }) }
+            kind => { let k = form_kind(kind); b.room.find = ""; b.room.page = k.page(); b.room.form = .Some(SettingsForm { kind: k, values: if k == .Skip { [("skip", std.text.join(b.settings.skip, ", "))] } else { [] } }) }
         }
         "more" => b.room.more = !b.room.more
         "shelf" => if shelf_called(rest) is .Some(s) { b.room.shelves.push(s) }
@@ -211,6 +269,7 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
         "down" => b.move_entry(rest, false)
         "unpin" => b.change_list(.Pins, rest, false)
         "clear" => b.change([edit_hotkey(rest, "")])
+        "unhide" => b.change([edit_hidden(rest, false)])
         "alias-drop" => b.change([edit_item(rest, "alias", .None)])
         "folder-drop" => b.change_list(.Folders, rest, false)
         "never-drop" => b.change_list(.ClipNever, rest, false)
@@ -258,26 +317,22 @@ pub fn Blast.name_here(b: Blast, c: blast.mac.panel.Chord) -> str {
 /// The person pressed `keys` for the control `id`.
 priv fn Blast.take_keys(mut b: Blast, id: str, keys: str) {
     if b.room.recording != id { return }
-    let key = id["keys:".len()..].clone()
     b.stop_recording()
-    if keys.is_empty() { b.say_under(id, "blast can’t use that key.", .None); return }
-    let unfit = match act_of(key) { .Some(verb) => unfit_act(verb, keys), .None => unfit_keys(keys) }
-    if unfit is .Some(why) { b.say_under(id, why, .None); return }
-    if b.settings.keys_of(key) == keys { return }
-    let shown = spaced_keys(keys)
-    let holders = b.settings.holders(keys, key)
-    if holders.is_empty() { b.change([edit_hotkey(key, keys)]); return }
-    // Nothing can take the one that opens blast.
-    if holders.contains(OPEN) { b.say_under(id, "$shown opens blast. Change that one first.", .None); return }
-    b.room.take = .Some((key.clone(), keys.clone()))
-    b.say_under(id, "$shown is used by ${b.title_for(holders[0])}.", .Some(blast.mac.settings.Button { id: "take", title: "Use it here" }))
+    match b.weigh_keys(id["keys:".len()..].clone(), keys) {
+        .Same => {}
+        .Free(edits) => b.change(edits.clone())
+        .Unfit(why) => b.say_under(id, why, .None)
+        .Held { says, edits } => {
+            b.room.take = edits.clone()
+            b.say_under(id, says, .Some(blast.mac.settings.Button { id: "take", title: "Use it here" }))
+        }
+    }
 }
 
 /// Moves the keys from the row that has them to the one that the person wants them for.
 priv fn Blast.take_over(mut b: Blast) {
-    let .Some((key, keys)) = std.mem.take(mut b.room.take) else { return }
-    let edits: Vec<Edit> = [edit_hotkey(holder, "") for holder in b.settings.holders(keys, key) if holder != OPEN]
-    edits.push(edit_hotkey(key, keys))
+    let edits = std.mem.take(mut b.room.take)
+    if edits.is_empty() { return }
     b.room.say = .None
     b.change(move edits)
 }
@@ -314,8 +369,7 @@ priv fn Blast.finish_form(mut b: Blast) {
             let (key, _) = b.alias_target(f.value("what"))
             let typed = f.value("alias").trim()
             if key.is_empty() { "Write the name of an app or a command." }
-            else if typed.is_empty() || typed.contains(" ") { "An alias is one word." }
-            else if b.settings.aliases.find_index({ a => a.typed == typed && a.key != key }) is .Some(i) { "“$typed” is the alias of ${b.line_for(b.settings.aliases[i].key).row.title} already." }
+            else if b.unfit_alias(key, typed) is .Some(why) { why }
             else { b.change([edit_item(key, "alias", .Some(typed))]); b.room.form = .None; "" }
         }
         .Skip => {

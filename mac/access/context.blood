@@ -42,7 +42,7 @@ pub fn context() -> Seen needs { Access, std.sys.Clock, std.sys.Fs } {
         // An app that already failed to answer is not asked again.
         if out.trouble is .None {
             let l = Limit { until: began + CONTEXT_NS - REST_NS, each: CONTEXT_NS }
-            try { out.context.selection = selected_in(control, l)? } catch { why => out.trouble = .Some(why) }
+            try { out.context.selection = match selected_in(control, l)? { .Text(text) => .Some(text), _ => .None } } catch { why => out.trouble = .Some(why) }
         }
     }
     out
@@ -58,14 +58,49 @@ priv fn document_of(pid: i32, l: Limit) -> (str, Option<Element>) needs { Access
     (text_in(Access.read(windows[0], ["AXDocument"], l.wait()?)?, 0), control)
 }
 
-/// The selected text, never from a password field.
-fn selected_in(control: Element, l: Limit) -> Option<str> needs { Access, std.sys.Clock } fails { Refused } {
+/// What is selected in a control.
+@derive(Eq)
+pub enum Selected {
+    Text(str)
+    /// The control says that nothing is.
+    Nothing
+    /// It is a password field, and nothing in it is ever read.
+    Secret
+    TooLong
+    /// It does not say. Something may be selected all the same.
+    Unsure
+    /// blast may not ask.
+    NotAllowed
+}
+
+fn selected_in(control: Element, l: Limit) -> Selected needs { Access, std.sys.Clock } fails { Refused } {
     let v = Access.read(control, ["AXRole", "AXSubrole", "AXSelectedTextRange"], l.wait()?)?
-    if text_in(v, 0) == "AXSecureTextField" || text_in(v, 1) == "AXSecureTextField" { return .None }
-    if v.len() > 2 && v[2] is .Range { count, .. } { if count == 0 || count > MOST_SELECTED { return .None } }
+    if text_in(v, 0) == "AXSecureTextField" || text_in(v, 1) == "AXSecureTextField" { return .Secret }
+    if v.len() > 2 && v[2] is .Range { count, .. } {
+        // Only a text field surely means its own text. A web page can have an empty range and a selection.
+        if count == 0 { return if text_in(v, 0) is "AXTextField" | "AXTextArea" | "AXComboBox" { .Nothing } else { .Unsure } }
+        if count > MOST_SELECTED { return .TooLong }
+    }
     let text = text_in(Access.read(control, ["AXSelectedText"], l.wait()?)?, 0)
+    if text.trim_view().is_empty() { return .Unsure }
     // Web pages and some editors give no range, so the length is checked here too.
-    if text.trim_view().is_empty() || text.len() > MOST_SELECTED * 3 { .None } else { .Some(text) }
+    if text.len() > MOST_SELECTED * 3 { .TooLong } else { .Text(text) }
+}
+
+/// The person waits for this one, so the app has a little longer than for `context`.
+priv const SELECTED_NS: u64 = 200_000_000
+
+/// What is selected in the app in front, for when the person asks for it, and the ID of that app.
+pub fn selected() -> (Selected, str) needs { Access, std.sys.Clock } {
+    let pool = Access.open()
+    defer Access.close(pool)
+    let .Some(app) = Access.front() else { return (.Nothing, "") }
+    if !Access.allowed() { return (.NotAllowed, app.id) }
+    let l = limit(SELECTED_NS, SELECTED_NS)
+    let what = try {
+        match element_in(Access.read(app_element(app.pid)?, ["AXFocusedUIElement"], l.wait()?)?, 0) { .Some(control) => selected_in(control, l)?, .None => Selected.Unsure }
+    } catch { _ => Selected.Unsure }
+    (what, app.id)
 }
 
 /// Folders that Finder shows as one file.

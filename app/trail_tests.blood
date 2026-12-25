@@ -1,0 +1,174 @@
+/// Going into things and back: with ←, →, Escape and the name of the place, and from the settings.
+namespace blast
+
+priv fn way(mut b: Blast, key: blast.mac.panel.Key) { let _ = b.hear(.Key(key)) }
+
+/// The screen, what is typed, and the title of the picked row.
+priv fn place(b: Blast) -> str {
+    let row: str = match b.picked() { .Some(l) => l.row.title.clone(), .None => "" }
+    match b.state.phase { .Shown { screen, query, menu, .. } => "${b.view().crumb}/$query/$row${if menu is .Some(_) { "/menu" } else { "" }}${if screen == .Search { "" } else { "." }}", .Asking { .. } => "asking", .Hidden => "hidden" }
+}
+
+test "→ goes into a tool, and ← and Escape and its name lead back to the same words and row" {
+    for back in 0..3u64 {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, "emoji")
+        let from = place(b)
+        assert from.starts_with("/emoji/Emoji") && !b.view().back
+        way(mut b, .Right)
+        assert b.on(.Emoji) && b.view().query == "" && b.view().back
+        // Among the emoji the arrows go from one to the next.
+        if back == 0 { way(mut b, .Left); assert b.on(.Emoji); way(mut b, .Escape) }
+        if back == 1 { way(mut b, .Escape) }
+        if back == 2 { let _ = b.hear(.Click { on: .Back, twice: false }) }
+        assert place(b) == from && b.select_text && !b.view().back
+        // The first search is the end of the way for ←, and only Escape closes.
+        way(mut b, .Left)
+        assert place(b) == from
+        way(mut b, .Escape)
+        assert b.view().query == ""
+        way(mut b, .Escape)
+        assert !b.is_open()
+    }
+}
+
+test "at a row that leads nowhere → opens its actions, and ← closes them" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sla")
+    let from = place(b)
+    way(mut b, .Right)
+    assert place(b) == "$from/menu"
+    way(mut b, .Right)
+    assert place(b) == "$from/menu"
+    way(mut b, .Left)
+    assert place(b) == from
+}
+
+test "a key that is held down moves the caret and takes no step" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "notes")
+    way(mut b, .Return)
+    assert b.on(.Notes)
+    let _ = b.hear(.Again(.Left))
+    assert b.on(.Notes)
+    way(mut b, .Left)
+    assert b.on(.Search)
+}
+
+test "a tool that its own hotkey opened leads back out, and one that was opened over another leads back there" {
+    let b = ready()
+    b.apply(.Go { screen: .Notes })
+    assert !b.view().back
+    way(mut b, .Left)
+    assert b.on(.Notes)
+    b.apply(.Go { screen: .Snippets })
+    way(mut b, .Escape)
+    assert b.on(.Notes)
+    way(mut b, .Escape)
+    assert !b.is_open()
+}
+
+test "Tab into file search takes the words along, and one Escape brings them back" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sla")
+    let from = place(b)
+    way(mut b, .Tab)
+    assert b.on(.Files) && b.view().query == "sla"
+    way(mut b, .Escape)
+    assert place(b) == from
+    // What was typed there goes first.
+    way(mut b, .Tab)
+    type_text(mut b, "slab")
+    way(mut b, .Escape)
+    assert b.on(.Files) && b.view().query == ""
+    way(mut b, .Escape)
+    assert place(b) == from
+}
+
+test "a list of positions, and the window that is to move, lead back to the search as it was" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "positions")
+    let from = place(b)
+    way(mut b, .Right)
+    assert b.shelf is .Some(_) && b.view().back
+    type_text(mut b, "half")
+    way(mut b, .Left)
+    assert place(b) == from
+    type_text(mut b, "sla")
+    let chosen = place(b)
+    b.expect(.Place, b.line_for("app:com.test.Slate"))
+    b.land(.WindowOf { key: "app:com.test.Slate", app: "Slate", window: .Ok(blast.windows.WindowId { pid: 1, number: 7 }) })
+    assert b.moving is .Some(_) && b.view().query == ""
+    way(mut b, .Left)
+    assert b.moving is .None && place(b) == chosen
+}
+
+/// Closes the settings window as its own process does.
+priv fn shut(mut b: Blast) { b.land(.Settings(.Input(.Closed))) }
+
+test "Escape in the settings leads back to where the person left, once macOS has put the app from before in front" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let from = place(b)
+    let _ = b.hear(.Chord("⌘,"))
+    assert !b.is_open() && b.room.open
+    b.jobs = []
+    b.land(.Settings(.Input(.Back)))
+    assert !b.room.open && b.jobs.any({ j => j is .Settings(.Show(.Close)) }) && !b.can_rest()
+    shut(mut b)
+    assert !b.is_open()
+    // blast itself in front is still the settings window on its way out.
+    b.hear_front(OWN_ID)
+    assert !b.is_open()
+    b.hear_front("com.test.Slate")
+    assert place(b) == from && b.select_text && b.returning is .None
+    // It goes both ways round.
+    let _ = b.hear(.Chord("⌘,"))
+    b.land(.Settings(.Input(.Back)))
+    b.hear_front("com.test.Slate")
+    assert !b.is_open()
+    shut(mut b)
+    assert place(b) == from
+}
+
+test "without a word from macOS the window comes back after a moment, and into the tool with the way there" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "notes")
+    way(mut b, .Return)
+    let _ = b.hear(.Chord("⌘,"))
+    b.land(.Settings(.Input(.Back)))
+    shut(mut b)
+    assert !b.is_open() && b.nap() is .Some(wait) && wait <= 0.25
+    b.now += 300_000_000
+    b.tick()
+    assert b.on(.Notes)
+    way(mut b, .Left)
+    assert b.on(.Search) && b.view().query == "notes"
+}
+
+test "Escape takes back what was begun on a page first, and closing the settings otherwise leads nowhere" {
+    let b = ready()
+    open_it(mut b)
+    let _ = b.hear(.Chord("⌘,"))
+    b.room.form = .Some(SettingsForm { kind: .Alias, values: [] })
+    b.land(.Settings(.Input(.Back)))
+    assert b.room.open && b.room.form is .None && b.returning is .None
+    shut(mut b)
+    b.hear_front("com.test.Slate")
+    b.now += 1_000_000_000
+    b.tick()
+    assert !b.is_open()
+    // From the menu bar the settings are no step from anywhere.
+    b.open_settings("")
+    b.land(.Settings(.Input(.Back)))
+    shut(mut b)
+    b.hear_front("com.test.Slate")
+    assert !b.is_open()
+}

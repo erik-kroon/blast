@@ -1,0 +1,86 @@
+/// A text beside the list that is longer than the preview: its lines, how far it goes, and that nothing of it is lost.
+namespace blast.mac.panel
+
+priv fn reading(text: str) -> View { View { layout: .Split { preview: Preview { body: .Text(text.clone()), facts: [Fact { name: "Section", value: "Work" }] } }, ..listed(3, 0, beside()) } }
+
+/// All lines of `text`, as they are set `wide` points wide.
+priv fn lines_of_text(text: str, wide: f64) -> Vec<str> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let s = new_setter()
+    let f = Folded { text: text.clone(), wide }
+    let across = (wide / one_line(mut s, "0", .Code).width).to_u64()
+    while !f.is_whole() { f.step(s, across) }
+    let out: Vec<str> = []
+    for l in f.lines {
+        let line: str = text[l.0.to_u64()..l.1.to_u64()].clone()
+        assert one_line(mut s, line.trim_end(), .Code).width <= wide + 1.0
+        out.push(line)
+    }
+    free_setter(move s)
+    out
+}
+
+test "lines break at their own ends, at spaces, after hyphens, and in the middle of what has neither" {
+    provide { Native } {
+        // Nine letters and a bit.
+        let s = new_setter()
+        let nine = one_line(mut s, "0", .Code).width * 9.3
+        free_setter(move s)
+        assert lines_of_text("a\n\nb\n", nine) == ["a", "", "b"] && lines_of_text("", nine) == []
+        let cases: Vec<(str, Vec<str>)> = [
+            ("one two three", ["one two", "three"]), ("one two  \nthree", ["one two  ", "three"]), ("well-known word", ["well-", "known", "word"])
+            ("abcdefghijklmnopqrst", ["abcdefghi", "jklmnopqr", "st"]), ("      abcdefgh", ["      abc", "defgh"])
+        ]
+        for (text, want) in cases { assert lines_of_text(text, nine) == want }
+    }
+}
+
+test "nothing of a text is lost or doubled, whatever is in it and however wide it is set" {
+    provide { Native } {
+        for text in [
+            "Go through the importer once more:\n\n1. What happens to a row without a date?\n   - and to two of them?\n\nWrite down what you find.  \n\n"
+            "Grüße aus der Süßwarenabteilung, 日本語の長い文章がここにありますが改行はありません。 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 ende"
+            "{\"a\":1,\"b\":[${std.text.repeat("12345,", 400)}0]}", "${std.text.repeat("-", 300)}\n${std.text.repeat(" ", 300)}x"
+        ] {
+            for wide in [80.0f64, 214.0, 362.0] {
+                let set = std.text.join(lines_of_text(text, wide), "").replace(" ", "")
+                assert set == text.replace(" ", "").replace("\n", "")
+            }
+        }
+    }
+}
+
+test "a longer text scrolls, stops at its end, and says how far down it is" {
+    provide { Native } {
+        let text = std.text.join(["line $i" for i in 0..200u64], "\n")
+        let top = page_of(reading(text), Scroll {})
+        let most = top.read_lines
+        assert most > 5 && top.read_from == 0 && top.pane.w > 0.0 && spot_at([(top.pane, Spot.Menu)], 500.0, 150.0) == .Some(.Menu)
+        assert page_of(reading(text), Scroll { read: 7 }).read_from == 7
+        assert page_of(reading(text), Scroll { read: 100_000 }).read_from == 200 - most
+        let at: Vec<f64> = []
+        for read in [0u64, 50, 100, 100_000] { for m in page_of(reading(text), Scroll { read }).marks { if m is .Box { at: thumb, tint: .Thumb, .. } { at.push(thumb.y) } } }
+        assert at.len() == 4 && at[0] < at[1] && at[1] < at[2] && at[2] < at[3]
+        // One that fits has nothing to scroll, and the wheel is the list's.
+        let short = page_of(reading("one\ntwo"), Scroll { read: 3 })
+        assert short.pane.w == 0.0 && short.read_from == 0 && !short.marks.any({ m => m is .Box { tint: .Thumb, .. } })
+    }
+}
+
+test "of a text of many pages, only the lines that show are looked for" {
+    provide { Native } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let s = new_setter()
+        let v = reading(std.text.repeat("some words of a very long text\n", 20_000))
+        let page = arrange(v, mut s, Scroll {}, false)
+        assert s.folded is .Some(f) && f.lines.len() == page.read_lines + 1
+        let _ = arrange(v, mut s, Scroll { read: 40 }, false)
+        assert s.folded is .Some(f) && f.lines.len() == page.read_lines + 41
+        // Another text is another matter.
+        let _ = arrange(reading("short"), mut s, Scroll {}, false)
+        assert s.folded is .Some(f) && f.lines.len() == 1
+        free_setter(move s)
+    }
+}

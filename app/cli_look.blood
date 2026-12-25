@@ -7,7 +7,7 @@
 /// app's from it.
 namespace blast
 
-priv const LOOK_SCREENS: [str; 14] = ["search", "ask", "files", "clipboard", "processes", "uninstall", "disk", "emoji", "snippets", "blanks", "editor", "notes", "note", "menus"]
+priv const LOOK_SCREENS: [str; 15] = ["search", "ask", "files", "clipboard", "processes", "uninstall", "disk", "emoji", "snippets", "blanks", "editor", "notes", "note", "inbox", "menus"]
 
 @derive(Eq)
 priv struct Looking { what: str = "", out: str = "", dark: Option<bool> = .None, query: str = "", tall: bool = true }
@@ -20,11 +20,11 @@ priv fn looking(args: [str]) -> Result<Looking, Reply> {
             "--dark" => l.dark = .Some(true)
             "--light" => l.dark = .Some(false)
             "--for" if i + 1 < args.len() => { i += 1; l.query = args[i].clone() }
-            a => if a.starts_with("--") { return .Err(mistyped("unknown-option", "blast look has no option $a.", a, ["--dark", "--light", "--for"], "It has --dark, --light and --for TEXT.")) } else if l.what.is_empty() { l.what = a.clone() } else if l.out.is_empty() { l.out = a.clone() } else { return .Err(failure("unknown-option", "blast look takes a name and one file, and got $a too.", "blast look search out.png")) }
+            a => if a.starts_with("--") { return .Err(mistyped(.UnknownOption, "blast look has no option $a.", a, ["--dark", "--light", "--for"], "It has --dark, --light and --for TEXT.")) } else if l.what.is_empty() { l.what = a.clone() } else if l.out.is_empty() { l.out = a.clone() } else { return .Err(failure(.UnknownOption, "blast look takes a name and one file, and got $a too.", "blast look search out.png")) }
         }
         i += 1
     }
-    if l.what.is_empty() || !l.out.ends_with(".png") { return .Err(failure("missing-argument", "blast look needs a name and a file that ends in .png.", "blast look search out.png")) }
+    if l.what.is_empty() || !l.out.ends_with(".png") { return .Err(failure(.MissingArgument, "blast look needs a name and a file that ends in .png.", "blast look search out.png")) }
     .Ok(l)
 }
 
@@ -44,8 +44,9 @@ pub fn look(args: [str], mut desk: Desk) -> Reply needs { Hands, blast.mac.setti
         let more = name.ends_with(".more")
         let page: str = if name.is_empty() { "general" } else if more { name[..name.len() - ".more".len()].clone() } else { name }
         let pages = [std.text.lower(p.name()) for p in PAGES]
-        if !pages.contains(std.text.lower(page)) { return mistyped("not-found", "The settings window has no page called $page.", page, pages, "Its pages are ${std.text.join(pages, ", ")}.") }
+        if !pages.contains(std.text.lower(page)) { return mistyped(.NotFound, "The settings window has no page called $page.", page, pages, "Its pages are ${std.text.join(pages, ", ")}.") }
         b.room.more = more
+        b.room.find = l.query.clone()
         look_settings(mut b, desk, page, dark)
     } else if LOOK_SCREENS.any({ s => s == l.what }) {
         look_screen(mut b, mut desk, l.what, l.query, theme)
@@ -62,8 +63,8 @@ pub fn look(args: [str], mut desk: Desk) -> Reply needs { Hands, blast.mac.setti
             match look_plugin(desk, id, function, l.query, theme) { .Ok(p) => p, .Err(r) => return r }
         }
     }
-    let .Some(bytes) = png else { return failure("failed", "macOS could not draw the picture.", "") }
-    std.sys.Fs.write(l.out, bytes) catch { std.sys.IoError { .. } => return failure("failed", "blast can't write ${l.out}.", "Name a file in a folder that exists.") }
+    let .Some(bytes) = png else { return failure(.Failed, "macOS could not draw the picture.", "") }
+    std.sys.Fs.write(l.out, bytes) catch { std.sys.IoError { .. } => return failure(.Failed, "blast can't write ${l.out}.", "Name a file in a folder that exists.") }
     let notes = ["${n.0}: ${std.text.join(n.1, ", ")}" for n in b.config.notes if n.0 == l.what || l.what == "theme.${n.0}"]
     Reply { text: if notes.is_empty() { l.out.clone() } else { "${l.out}\nMade easier to read in ${std.text.join(notes, "; ")}." }, data: "{\"file\":${std.json.encode(l.out)},\"corrected\":${std.json.encode(notes)}}" }
 }
@@ -76,15 +77,15 @@ priv fn look_icon(args: [str]) -> Reply needs { blast.mac.panel.Native, std.sys.
         if args[i] == "--size" && i + 1 < args.len() {
             i += 1
             size = std.num.parse_u64(args[i]) ?? 0
-            if size < 16 || size > 1024 { return failure("unknown-option", "An icon can't be ${args[i]} pixels wide.", "Use a number from 16 to 1024.") }
-        } else if args[i].starts_with("--") { return mistyped("unknown-option", "blast look icon has no option ${args[i]}.", args[i], ["--size"], "It has --size PIXELS.") } else { plain.push(args[i].clone()) }
+            if size < 16 || size > 1024 { return failure(.UnknownOption, "An icon can't be ${args[i]} pixels wide.", "Use a number from 16 to 1024.") }
+        } else if args[i].starts_with("--") { return mistyped(.UnknownOption, "blast look icon has no option ${args[i]}.", args[i], ["--size"], "It has --size PIXELS.") } else { plain.push(args[i].clone()) }
         i += 1
     }
-    if plain.len() != 2 || !plain[1].ends_with(".png") { return failure("missing-argument", "blast look icon needs a name and a file that ends in .png.", "blast look icon ${blast.icon.DEFAULT.id()} out.png") }
+    if plain.len() != 2 || !plain[1].ends_with(".png") { return failure(.MissingArgument, "blast look icon needs a name and a file that ends in .png.", "blast look icon ${blast.icon.DEFAULT.id()} out.png") }
     let names = [n.id() for n in blast.icon.NAMES]
-    let .Some(name) = blast.icon.named(plain[0]) else { return mistyped("not-found", "There is no icon called ${plain[0]}.", plain[0], names, "There are ${std.text.join(names, ", ")}.") }
-    let .Some(bytes) = blast.mac.panel.app_icon_png(name, size.to_u32()) else { return failure("failed", "macOS could not draw the picture.", "") }
-    std.sys.Fs.write(plain[1], bytes) catch { std.sys.IoError { .. } => return failure("failed", "blast can't write ${plain[1]}.", "Name a file in a folder that exists.") }
+    let .Some(name) = blast.icon.named(plain[0]) else { return mistyped(.NotFound, "There is no icon called ${plain[0]}.", plain[0], names, "There are ${std.text.join(names, ", ")}.") }
+    let .Some(bytes) = blast.mac.panel.app_icon_png(name, size.to_u32()) else { return failure(.Failed, "macOS could not draw the picture.", "") }
+    std.sys.Fs.write(plain[1], bytes) catch { std.sys.IoError { .. } => return failure(.Failed, "blast can't write ${plain[1]}.", "Name a file in a folder that exists.") }
     Reply { text: plain[1].clone(), data: "{\"file\":${std.json.encode(plain[1])}}" }
 }
 
@@ -93,7 +94,7 @@ priv fn nothing_called(what: str, kind: str, themes: [str], plugins: [str]) -> R
     known.push("settings")
     for t in themes { known.push(if kind == "theme" { "theme.$t" } else { t.clone() }) }
     for p in plugins { known.push(if kind == "plugin" { "plugin.$p" } else { p.clone() }) }
-    mistyped("not-found", "There is no screen, theme or plugin called $what.", what, known, "There are ${std.text.join(known, ", ")}.")
+    mistyped(.NotFound, "There is no screen, theme or plugin called $what.", what, known, "There are ${std.text.join(known, ", ")}.")
 }
 
 priv fn plugin_ids(desk: Desk) -> Vec<str> needs { std.sys.Fs } {

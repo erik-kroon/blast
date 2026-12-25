@@ -29,7 +29,9 @@ pub enum Key {
 priv const NOTES: u64 = 63
 /// After the notes comes the `Keyboard` that shows, for a callback to know which keys blast wants.
 priv const KEYBOARD_AT: u64 = 8 + NOTES * 8
-priv const BOX: u64 = KEYBOARD_AT + 8
+/// 1 while the words that blast selected on the way back still stand so, with another step back to take.
+priv const CAME_BACK_AT: u64 = KEYBOARD_AT + 8
+priv const BOX: u64 = CAME_BACK_AT + 8
 
 priv fn Note.code(n: Note) -> u64 {
     match n {
@@ -131,7 +133,7 @@ pub fn on_no(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) 
 
 @c_fn("blast_panel_typed")
 pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { leave(Mac.memory(ear), .Typed) } }
+    if me is .Some(ear) { provide { Native } { let box = Mac.memory(ear); poke(box.offset(CAME_BACK_AT), 0); leave(box, .Typed) } }
 }
 
 @c_fn("blast_panel_left")
@@ -148,14 +150,30 @@ pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>
 /// The text box asks before it acts on a key. By then an input method has had its turn, so Return that
 /// picks a Japanese word never gets here.
 @c_fn("blast_panel_command")
-pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, _editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
     let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
     provide { Native } {
         let box = Mac.memory(ear)
-        let .Some(key) = key_of(command, peek(box.offset(KEYBOARD_AT))) else { return 0 }
+        let keyboard = peek(box.offset(KEYBOARD_AT))
+        let key = key_of(command, keyboard)
+        if key is .None && keyboard == Keyboard.Rows.code() && editor is .Some(e) { key = way_of(command, e, peek(box.offset(CAME_BACK_AT)) == 1) }
+        poke(box.offset(CAME_BACK_AT), 0)
+        let .Some(key) = key else { return 0 }
         leave(box, .Key(key))
         1
     }
+}
+
+/// ← with the caret before the first letter, and → with it behind the last: the text has nothing left for them. Whoever
+/// `came_back` has words selected that nobody selected, and goes on back with the next ←.
+priv fn way_of(sel: blast.mac.base.Ref, editor: blast.mac.base.Ref, came_back: bool) -> Option<Key> needs { Native } {
+    let left = sel == Mac.selector(c"moveLeft:")
+    if !left && sel != Mac.selector(c"moveRight:") { return .None }
+    let at = Mac.selected(editor)
+    let end = match Mac.string(editor) { .Some(s) => Mac.string_len(s).to_i64(), .None => 0 }
+    if left && came_back && at.at == 0 && at.len == end { return .Some(.Left) }
+    if at.len != 0 { return .None }
+    if left && at.at == 0 { .Some(.Left) } else if !left && at.at == end { .Some(.Right) } else { .None }
 }
 
 /// A long text keeps Return and the arrows. Only what leads out of it is blast's.

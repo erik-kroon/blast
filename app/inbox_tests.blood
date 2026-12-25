@@ -1,0 +1,446 @@
+/// The inbox as a person uses it: catching, finding, ticking off, sorting, and what is said of each.
+namespace blast
+
+priv const THINGS: str = "buy milk\n- [ ] call Ann\n  about the garden\n- [x] book the train\n\n## Work\n- [ ] write the plan\n- [ ] https://example.com/plan\n"
+
+/// Does the inbox jobs that wait, as the worker would, until none are left.
+priv fn sort_mail(mut b: Blast, desk: Desk) needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock } {
+    let left: Vec<Job> = []
+    while b.jobs.any({ j => j is .Inbox(_) }) {
+        for j in move std.mem.take(mut b.jobs) { if j is .Inbox(what) { b.land(.Inbox(work_inbox(what, desk))) } else { left.push(move j) } }
+    }
+    b.jobs.append_move(move left)
+}
+
+priv fn file_in(folder: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${notes_in(folder)}/Inbox.md") ?? "" }
+
+/// On the inbox's screen, with `text` in the file.
+priv fn with_inbox(folder: str, text: str) -> (Blast, Desk) needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(notes_in(folder))?
+    std.sys.write_text("${notes_in(folder)}/Inbox.md", text)?
+    let (b, desk) = (ready(), Desk.new("/no-home", folder, 8.0))
+    b.permits.allowed.shift = true
+    b.room.facts.accessibility = true
+    b.press(b.line_for("cmd:open.inbox"), .Run)
+    assert b.view().empty == "Reading your inbox…"
+    sort_mail(mut b, desk)
+    b.jobs = []
+    (b, desk)
+}
+
+/// Every row, as `section/title`, with a mark at what is done.
+priv fn shown_in(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.page.sections { for l in s.lines { out.push("${s.title}/${if l.row.side == "Done" { "x " } else { "" }}${l.row.title}") } }
+    out
+}
+
+/// Tests share the temporary folder's life and what a worker may call.
+priv bundle Mailroom = { blast.mac.settings.Native, Hands, std.sys.Host }
+
+test "things show by section, the newest first, and what is done last in its section" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, _) = with_inbox(temp.path(), THINGS)?
+        assert shown_in(b) == ["Inbox/call Ann", "Inbox/buy milk", "Inbox/x book the train", "Work/https://example.com/plan", "Work/write the plan"]
+        let v = b.view()
+        assert v.crumb == "Inbox" && v.count == "4 to do" && v.item(0) is .Some(i) && i.row.detail == "about the garden" && i.tick is .None
+        assert v.layout is .Split { preview } && preview.body == .Text("call Ann\nabout the garden")
+        // Closed, blast knows nothing of it any more, and no history has it.
+        let _ = b.hear(.Hotkey(1))
+        assert b.inbox.list is .None && !b.find.history.write(1_800_000_000).contains("item:")
+    }
+}
+
+test "typing filters, and the last row adds what was typed" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), THINGS)?
+        type_text(mut b, "plan")
+        assert shown_in(b) == ["Work/https://example.com/plan", "Work/write the plan", "Add/Add “plan”"]
+        // Something fits, so Return is about that, and ⌘N adds.
+        assert b.view().item(2) is .Some(i) && i.keys && i.row.side == "⌘N"
+        let _ = b.hear(.Chord("⌘N"))
+        assert b.is_open() && b.query_now() == .Some("")
+        sort_mail(mut b, desk)
+        assert b.view().count == "Added to your inbox" && b.picked() is .Some(l) && l.row.title == "plan"
+        type_text(mut b, "water the beds")
+        assert shown_in(b) == ["Not in here yet/Add “water the beds”"]
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert shown_in(b)[..2].to_vec() == ["Inbox/water the beds", "Inbox/plan"] && b.is_open()
+        assert file_in(temp.path()) == THINGS.replace("- [x] book the train\n", "- [x] book the train\n- [ ] plan\n- [ ] water the beds\n")
+    }
+}
+
+test "Return pastes and ⌘C copies, and only the setting marks it done, once it was pasted" {
+    provide { Mailroom } {
+        for (setting, worked) in [(false, true), (true, true), (true, false)] {
+            let temp = std.r#test.TempDir.with_prefix("blast")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let (b, desk) = with_inbox(temp.path(), THINGS)?
+            b.settings.inbox_done = setting
+            let key = b.page.rows()[0].key.clone()
+            let _ = b.hear(.Key(.Return))
+            assert !b.is_open() && acts(b) == ["paste “call Ann\nabout the garden”"] && !b.jobs.any({ j => j is .Inbox(_) })
+            b.land(.Did { key, said: if worked { .Ok("") } else { .Err(Trouble { text: "No." }) } })
+            // Where the text is, everybody sees.
+            assert b.noticed is .None
+            sort_mail(mut b, desk)
+            assert file_in(temp.path()).contains("- [x] call Ann\n  about the garden\n") == (setting && worked)
+        }
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, _) = with_inbox(temp.path(), THINGS)?
+        let key = b.page.rows()[0].key.clone()
+        let _ = b.hear(.Chord("⌘C"))
+        b.land(.Did { key, said: .Ok("Copied") })
+        assert !b.is_open() && b.notice() is .Some(n) && n.text == "Copied"
+    }
+}
+
+test "Space marks as done once one has gone to the list, ⌘D always, and ⌘Z takes it back" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), THINGS)?
+        // Before that a space is only a space.
+        type_text(mut b, " ")
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == THINGS
+        type_text(mut b, "")
+        to_row(mut b)
+        assert b.view().actions[2].title == "Mark as Done" && b.view().actions[2].keys == SPACE
+        type_text(mut b, " ")
+        sort_mail(mut b, desk)
+        assert b.query_now() == .Some("") && b.view().count == "Done. ⌘Z takes it back"
+        // The pick is on what comes next, and Space goes on there.
+        assert shown_in(b)[..3].to_vec() == ["Inbox/buy milk", "Inbox/x book the train", "Inbox/x call Ann"] && b.picked() is .Some(l) && l.row.title == "buy milk"
+        let _ = b.hear(.Chord("⌘Z"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == THINGS && b.view().count == "Back as it was"
+        // While one types, ⌘Z is about the text, and ⌘D still marks.
+        type_text(mut b, "milk")
+        let _ = b.hear(.Chord("⌘D"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()).contains("- [x] buy milk\n")
+        type_text(mut b, "mil")
+        assert !b.hear(.Chord("⌘Z"))
+    }
+}
+
+test "what is ticked goes together: a list to copy, one of several, another section, and away" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), THINGS)?
+        let _ = b.hear(.Chord("⌘J"))
+        assert b.view().count == "Tick two or more first"
+        let _ = b.hear(.Chord("⌘T"))
+        let _ = b.hear(.Key(.Down))
+        let _ = b.hear(.Click { on: .Tick(1), twice: false })
+        assert b.view().count == "2 ticked" && b.view().actions[1].title == "Copy 2 as a List" && b.view().item(1) is .Some(i) && i.tick == .Some(.On)
+        assert b.text_of_items(b.page.sections[0].lines[2]) == "- call Ann\n  about the garden\n- buy milk"
+        // To a section that is not there yet.
+        let _ = b.hear(.Chord("⌘M"))
+        assert shown_in(b) == ["Move to/No section", "Move to/Work"]
+        type_text(mut b, "Home")
+        assert shown_in(b) == ["Move to/New section “Home”"]
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert b.view().count == "2 moved. ⌘Z takes it back" && shown_in(b) == ["Inbox/x book the train", "Work/https://example.com/plan", "Work/write the plan", "Home/call Ann", "Home/buy milk"]
+        for _ in 0..2u64 { let _ = b.hear(.Click { on: .Item(3), twice: false }); let _ = b.hear(.Chord("⌘T")); let _ = b.hear(.Key(.Down)); let _ = b.hear(.Chord("⌘T")); if b.inbox.ticked.len() == 2 { break } }
+        let _ = b.hear(.Chord("⌘J"))
+        sort_mail(mut b, desk)
+        assert b.view().count == "One of 2 now. ⌘Z takes it back" && file_in(temp.path()).ends_with("## Home\n- [ ] call Ann\n  about the garden\n\n  buy milk\n")
+        let before = file_in(temp.path())
+        let _ = b.hear(.Chord("⌘A"))
+        let _ = b.hear(.Chord("⌘⌫"))
+        // It can be taken back, so nobody is asked.
+        assert b.view().ask is .None
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == "\n## Work\n\n## Home\n" && b.view().count == "4 removed. ⌘Z takes it back"
+        let _ = b.hear(.Chord("⌘Z"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == before
+    }
+}
+
+test "⌘Z takes back a move, but not what another program has written since" {
+    provide { Mailroom } {
+        for theirs in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("blast")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let (b, desk) = with_inbox(temp.path(), THINGS)?
+            let _ = b.hear(.Chord("⌘M"))
+            type_text(mut b, "Work")
+            let _ = b.hear(.Key(.Return))
+            sort_mail(mut b, desk)
+            assert b.view().count == "Moved. ⌘Z takes it back"
+            let now = file_in(temp.path())
+            if theirs { now.push("theirs\n"); std.sys.write_text("${notes_in(temp.path())}/Inbox.md", now)? }
+            let _ = b.hear(.Chord("⌘Z"))
+            sort_mail(mut b, desk)
+            assert file_in(temp.path()) == if theirs { now } else { THINGS }
+            assert b.view().count == if theirs { "Another program has written in it since, so it stays as it is" } else { "Back as it was" }
+            // There is one step back, and then ⌘Z is the text box's.
+            assert !b.hear(.Chord("⌘Z"))
+        }
+    }
+}
+
+test "`# Name` picks or makes the section for new ones, and they go there from everywhere" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), THINGS)?
+        type_text(mut b, "#")
+        assert shown_in(b) == ["Add to/No section", "Add to/Work"]
+        // A tag or a number is no section.
+        type_text(mut b, "#123")
+        assert shown_in(b) == ["Not in here yet/Add “#123”"]
+        type_text(mut b, "# Later")
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert b.view().count == "New ones go to “Later” now" && file_in(temp.path()).ends_with("\n\n## Later\n") && b.view().hint == "Find, or add to “Later”"
+        type_text(mut b, "rest")
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert b.view().count == "Added to “Later”" && b.picked() is .Some(l) && l.row.title == "rest"
+        // Another blast, and the command line.
+        let c = ready()
+        c.asked(5, Request { args: ["note", "sleep"] })
+        sort_mail(mut c, desk)
+        assert file_in(temp.path()).ends_with("## Later\n- [ ] rest\n- [ ] sleep\n") && c.jobs.any({ j => j is .Reply { to: 5, reply } && reply.text == "Added to “Later”" }) && c.noticed is .None
+    }
+}
+
+test "`note buy milk` adds a line, says so in the notice, and keeps it when the disk says no" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = (ready(), Desk.new("/no-home", temp.path(), 8.0))
+        for line in ["buy milk", "call Bob: 5 pm"] {
+            open_it(mut b)
+            type_text(mut b, "note $line")
+            assert b.view().item(0) is .Some(i) && i.row.title == "Add “$line”"
+            let _ = b.hear(.Key(.Return))
+            assert !b.is_open()
+            sort_mail(mut b, desk)
+            assert b.notice() is .Some(n) && n.text == "Added to your inbox"
+        }
+        assert file_in(temp.path()) == "- [ ] buy milk\n- [ ] call Bob: 5 pm\n" && !b.find.history.write(1_800_000_000).contains("milk")
+        for no in ["note", "note ", "notes about milk", "footnote x"] { assert "$no ${meanings(no).any({ r => r.means is .Note(_) })}" == "$no false" }
+        assert meanings("  Note Buy Milk").any({ r => r.sure && r.means == .Note("Buy Milk") })
+        open_it(mut b)
+        type_text(mut b, "note eggs")
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, Desk.new("/no-home", "/dev/null", 8.0))
+        assert b.is_open() && b.view().ask is .Some(q) && q.text.starts_with("“eggs” isn’t in your inbox.") && q.agree == "Try Again"
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()).ends_with("- [ ] eggs\n")
+    }
+}
+
+test "what is selected is caught while blast stays closed, and the notice says so" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = (ready(), Desk.new("/no-home", temp.path(), 8.0))
+        // By its hotkey, and by Shift twice.
+        b.settings.hotkeys.push(Hotkey { key: "cmd:$CATCH", keys: "⌃⌥I" })
+        for shift in [false, true] {
+            b.noticed = .None
+            if shift { b.land(.Settings(.Heard(.Twice))) } else { let _ = b.hear(.Hotkey(b.settings.hotkeys.len().to_u32())) }
+            assert !b.is_open() && b.jobs.len() == 1 && b.jobs[0] is .Inbox(.Look)
+            b.jobs = []
+            b.land(.Inbox(.Caught { what: .Text("  an answer\n  worth keeping\n"), link: if shift { "https://example.com/a" } else { "" } }))
+            sort_mail(mut b, desk)
+            assert !b.is_open() && b.notice() is .Some(n) && n.text == if shift { "Already in your inbox" } else { "Added to your inbox" }
+        }
+        // The same text twice is one thing, from the page that is known by now.
+        assert file_in(temp.path()) == "- [ ] an answer\n  worth keeping\n  <https://example.com/a>\n"
+        // An app that does not say is made to copy, by the one who has the clipboard.
+        b.land(.Inbox(.Caught { what: .Unsure, link: "" }))
+        assert !b.is_open() && b.jobs.len() == 1 && b.jobs[0] is .Clips(.Catch { .. }) && b.jobs[0].reaches_out()
+        // Nothing opens for a password field.
+        b.land(.Inbox(.Caught { what: .Secret, link: "" }))
+        assert !b.is_open() && b.notice() is .Some(n) && n.text.starts_with("Couldn’t add that.")
+        // With nothing selected the inbox opens, ready to be written in.
+        b.land(.Inbox(.Caught { what: .Nothing, link: "" }))
+        assert b.on(.Inbox) && b.query_now() == .Some("")
+        b.end_notice()
+        assert b.notice() is .None
+    }
+}
+
+test "in blast's own window the same command takes what was selected below it" {
+    let b = ready()
+    open_it(mut b)
+    b.land(.Seen { opening: b.opening, seen: seen_with(.Some("hello"), .None), offers: [] })
+    b.press(b.line_for("cmd:$CATCH"), .Run)
+    assert !b.is_open() && b.jobs.any({ j => j is .Inbox(.Add { text: "hello", .. }) })
+}
+
+test "one is changed in a form, and a longer one is written there" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), "a\n- [x] b\n")?
+        let _ = b.hear(.Chord("⌘E"))
+        assert b.view().form is .Some(f) && f.fields[0].value == "a"
+        let _ = b.hear(.Filled { at: 0, text: "a\nand more" })
+        let _ = b.hear(.Chord("⌘↵"))
+        sort_mail(mut b, desk)
+        assert b.view().form is .None && b.view().count == "Saved. ⌘Z takes it back" && file_in(temp.path()) == "- [ ] a\n  and more\n- [x] b\n"
+        let _ = b.hear(.Chord("⌘Z"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == "a\n- [x] b\n" && b.view().count == "Back as it was"
+        // Another program changes it while the form is open: both stay.
+        let _ = b.hear(.Chord("⌘E"))
+        std.sys.write_text("${notes_in(temp.path())}/Inbox.md", "- [ ] theirs\n")?
+        let _ = b.hear(.Filled { at: 0, text: "mine" })
+        let _ = b.hear(.Chord("⌘↵"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()) == "- [ ] theirs\n- [ ] mine\n" && b.view().count.starts_with("It had changed meanwhile, so yours is a new one")
+        let _ = b.hear(.Chord("⌘N"))
+        let _ = b.hear(.Filled { at: 0, text: "one\ntwo" })
+        let _ = b.hear(.Chord("⌘↵"))
+        sort_mail(mut b, desk)
+        assert file_in(temp.path()).ends_with("- [ ] mine\n- [ ] one\n  two\n") && b.view().count == "Added to your inbox"
+    }
+}
+
+test "the main search finds at most three that are not done, by how their words begin, below everything else" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), "- [ ] sketch one\n- [ ] sketch two\n- [x] sketch three\n- [ ] a sketch\n- [ ] sketch four\n- [ ] kvetch\n")?
+        b.apply(.Go { screen: .Search })
+        type_text(mut b, "ske")
+        let last = b.page.sections.len() - 1
+        assert b.view().item(0) is .Some(i) && i.row.kind == .App
+        assert shown_in(b).filter({ r => r.starts_with("In your inbox/") }) == ["In your inbox/sketch four", "In your inbox/a sketch", "In your inbox/sketch two"] && last > 0
+        for none in ["s", "etch", "three"] { type_text(mut b, none); assert !keys_shown(b).any({ k => k.starts_with("item:") }) }
+        // Marked done from here, it is not found any more, and ⌘Z brings it back.
+        type_text(mut b, "sketch four")
+        b.pick(b.page.rows()[(b.page.rows().find_index({ r => r.kind == .Item }) ?? 0)].key)
+        let _ = b.hear(.Chord("⌘D"))
+        sort_mail(mut b, desk)
+        assert b.on(.Search) && !keys_shown(b).any({ k => k.starts_with("item:") })
+        let _ = b.hear(.Chord("⌘Z"))
+        sort_mail(mut b, desk)
+        assert keys_shown(b).any({ k => k.starts_with("item:") })
+        // The command line does not hear of it, and a setting leaves it out.
+        assert !b.rows_for("sketch four").any({ r => r.kind == .Item })
+        b.wear(settings_from("[search]\ninbox = false\n"))
+        assert !keys_shown(b).any({ k => k.starts_with("item:") })
+    }
+}
+
+test "the row for Shift twice is there until it works, and only the person turns it on" {
+    let b = ready()
+    b.apply(.Go { screen: .Inbox })
+    b.land(.Inbox(.Listed { opening: b.opening, all: .Ok(InboxList.of(blast.texts.Inbox.read(""), "")) }))
+    assert shown_in(b) == ["Nothing here yet/Catch text with Shift Shift"] && !b.listens()
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert b.jobs.any({ j => j is .Settings(.Allow(.Shift(true))) })
+    b.land(.Settings(.Permits(Permits { allowed: Allowed { shift: true }, grants: blast.extend.Grants.none() })))
+    b.answer_again()
+    assert shown_in(b) == ["Nothing here yet/Shift Shift isn’t ready yet"] && !b.listens()
+    b.land(.Settings(.Facts(Facts { accessibility: true, keywords: [";sig"] })))
+    b.answer_again()
+    assert b.view().empty == "Nothing here yet" && b.listens() && !b.expands()
+    // Text expansion is off, so the listener hears of no keyword, and then macOS tells it no key.
+    b.begin_listening()
+    assert b.expanding.orders.len() == 1 && b.expanding.orders[0] is .Shift(true)
+}
+
+test "what a plugin offers for a clip is offered for what is in the inbox" {
+    provide { Mailroom } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, _) = with_inbox(temp.path(), THINGS)?
+        let made = blast.extend.read_manifest("ask", "plugin.json", r#"{ "blast": 1, "name": "Ask", "commands": [{ "run": "start", "title": "Start" }], "actions": [{ "run": "ask", "title": "Ask an Agent", "on": "clip" }], "permissions": ["clip"] }"#).0
+        if made is .Some(p) { b.extras.plugins.all = [p.clone()] }
+        let _ = b.hear(.Chord("⌘T"))
+        let _ = b.hear(.Key(.Down))
+        let _ = b.hear(.Chord("⌘T"))
+        let all = b.view().actions
+        assert all[all.len() - 1].title == "Ask an Agent"
+        let _ = b.hear(.Click { on: .Action(all.len() - 1), twice: false })
+        assert b.extras.plugins.runs.len() == 1 && b.extras.plugins.runs[0].input.item == .Some(.Clip { text: "- call Ann\n  about the garden\n- buy milk" })
+    }
+}
+
+test "every action that nobody would see says a word, once, and only while blast is closed" {
+    let line = Line { row: blast.core.Row { kind: .App, key: "app:x", title: "Mail" }, art: .Drawn(Tile.App.icon()) }
+    for (verb, word) in [(blast.core.Verb.Copy, "Copied"), (.CopyPath, "Path copied"), (.Quit, "Quitting Mail"), (.Trash, "Moved to the Trash"), (.Open, ""), (.Paste, ""), (.Place, ""), (.SetHotkey, "")] { assert word_after(verb, line, 1) == word }
+    let b = ready()
+    b.say("Copied")
+    assert b.notice() is .Some(n) && n.text == "Copied" && b.nap() is .Some(s) && s < 2.0
+    b.now += NOTICE_NS
+    b.end_notice()
+    assert b.notice() is .None && b.nap() is .None
+    // Opening blast hides it, and then the window says it.
+    b.say("Copied")
+    open_it(mut b)
+    b.end_notice()
+    assert b.notice() is .None
+    b.say("Moved")
+    assert b.view().count == "Moved" && b.notice() is .None
+    let _ = b.hear(.Hotkey(1))
+    b.wear(settings_from("[general]\nnotices = false\n"))
+    b.say("Copied")
+    assert b.notice() is .None
+}
+
+test "a failure that comes too late to open blast is told in the notice, and again when it opens" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Return))
+    b.now += SOON + 1
+    b.land(.Did { key: "app:com.test.Slate", said: .Err(Trouble { text: "Slate didn’t open." }) })
+    assert !b.is_open() && b.notice() is .Some(n) && n.text == "Slate didn’t open." && b.news_now() == "Slate didn’t open."
+}
+
+test "the inbox is in the folder that the person chose for the notes" {
+    provide { Hands, blast.mac.base.Cf, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), "- [ ] in blast's own\n")?
+        let vault = "${temp.path()}/vault"
+        std.sys.Fs.make_dir_all("$vault/Work")?
+        // One of the same name further down is another note.
+        std.sys.write_text("$vault/Work/Inbox.md", "bread\n")?
+        desk.notes_at = vault.clone()
+        type_text(mut b, "buy milk")
+        let _ = b.hear(.Key(.Return))
+        sort_mail(mut b, desk)
+        assert std.sys.Fs.read_text("$vault/Inbox.md")? == "- [ ] buy milk\n" && std.sys.Fs.read_text("$vault/Work/Inbox.md")? == "bread\n"
+        assert file_in(temp.path()) == "- [ ] in blast's own\n"
+    }
+}
+
+test "what is in the inbox shows once in the main search, and not as a line of a note too" {
+    provide { Hands, blast.mac.base.Cf, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_inbox(temp.path(), "- [ ] water the roses\n")?
+        std.sys.write_text("${notes_in(temp.path())}/Garden.md", "beans, then roses\n")?
+        b.apply(.Go { screen: .Search })
+        b.jobs = [b.note_names(), .Inbox(.Read { opening: b.opening })]
+        for j in move std.mem.take(mut b.jobs) { match j { .Notes(what) => b.land(.Notes(work_notes(what, mut desk))), .Inbox(what) => b.land(.Inbox(work_inbox(what, desk))), _ => {} } }
+        type_text(mut b, "roses")
+        for j in move std.mem.take(mut b.jobs) { if j is .Notes(what) { b.land(.Notes(work_notes(what, mut desk))) } }
+        assert [r.title.clone() for r in b.page.rows() if r.kind is .Note | .Item] == ["water the roses", "Garden"]
+        // Its name leads to its screen, and to nothing else.
+        type_text(mut b, "inbox")
+        assert keys_shown(b).contains("cmd:open.inbox") && !b.page.rows().any({ r => r.kind == .Note })
+    }
+}

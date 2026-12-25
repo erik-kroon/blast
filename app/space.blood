@@ -304,12 +304,15 @@ priv fn Space.meant(s: Space, key: str, t: SpaceNews) -> Vec<str> { if s.ticked.
 
 // ---- what a row can do
 
+/// Whether there is a way into the row: it is a sort, or a folder that Finder does not show as one thing.
+pub fn has_inside(l: Line) -> bool { sort_of(l.row.key) is .Some(_) || l.art == Art.Of(FOLDER_ICON) && !blast.space.is_package(id_of(l.row.key)) }
+
 /// The verbs for `line`, with their names here.
 pub fn Blast.verbs_on_disk(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> {
     let (key, sort) = (line.row.key.clone(), sort_of(line.row.key))
     let .Some(t) = b.space.told else { return [] }
     let path = id_of(key)
-    let folder = line.art == Art.Of(FOLDER_ICON) && !blast.space.is_package(path)
+    let folder = has_inside(line)
     let goes = places_of(key, t).all({ p => blast.space.may_go(p, t.home) })
     let out: Vec<(blast.core.Verb, str)> = []
     for verb in b.settings.ways.verbs(.Disk) {
@@ -330,7 +333,7 @@ pub fn Blast.verbs_on_disk(b: Blast, line: Line) -> Vec<(blast.core.Verb, str)> 
 pub fn Blast.do_disk(mut b: Blast, verb: blast.core.Verb, line: Line) {
     let (key, path) = (line.row.key.clone(), id_of(line.row.key))
     match verb {
-        .Open => b.go_in(key)
+        .Open => b.look_inside(key)
         .Reveal => b.start(.Reveal(path), verb, line)
         .CopyPath => b.start(.Copy(path), verb, line)
         .QuickLook => b.start_here(.QuickLook(path), verb, line)
@@ -381,7 +384,7 @@ priv fn around(paths: [str]) -> str {
 
 // ---- in and out
 
-priv fn Blast.go_in(mut b: Blast, key: str) {
+priv fn Blast.look_inside(mut b: Blast, key: str) {
     let to: SpaceAt = match sort_of(key) { .Some(k) => .Sort(k), .None => .Folder(id_of(key)) }
     b.space.steps.push(SpaceStep { at: b.space.at.clone(), query: b.query_now() ?? "", key: key.clone() })
     b.space.at = move to
@@ -389,15 +392,12 @@ priv fn Blast.go_in(mut b: Blast, key: str) {
     b.apply(.Typed { text: "" })
 }
 
-/// Escape with nothing typed: out of the folder, back to its row.
+/// Out of the folder, or of a sort, and back on its row.
 pub fn Blast.step_back_disk(mut b: Blast) -> bool {
     let from = b.space.steps.pop() ?? return false
     b.space.at = from.at.clone()
     b.space.most = SPACE_ROWS
-    b.back_to = .Some(from.key.clone())
-    b.apply(.Typed { text: from.query.clone() })
-    // The rows were here already.
-    if b.awaits is .None { b.back_to = .None; b.pick(from.key) }
+    b.apply(.Typed { text: from.query.clone(), pick: from.key.clone() })
     true
 }
 
@@ -458,7 +458,8 @@ priv fn Blast.renew_space(mut b: Blast) {
         if b.space.at is .Sort(_) && !titles.is_empty() && !b.page.sections.is_empty() { b.page.sections[0].title = titles[0].clone() }
     } else {
         b.page = move fresh
-        b.state.answered = false
+        // Whoever has picked nothing yet stays at the top, and whoever came back on their own row.
+        if b.state.phase is .Shown { picked: 0, .. } { b.state.answered = false }
     }
     let count: str = match b.space.told { .Some(t) if !b.space.ticked.is_empty() => b.space.ticked_text(t), _ => "" }
     b.page.count = count

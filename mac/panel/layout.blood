@@ -78,11 +78,16 @@ struct Page {
     boxes: Vec<(u64, blast.mac.base.Rect)> = []
     /// Where a long text is. The wheel scrolls that, and not the page.
     paper: blast.mac.base.Rect = blast.mac.base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The same for a text beside the list that is longer than its preview: from which line it shows, and how many.
+    pane: blast.mac.base.Rect = blast.mac.base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    read_from: u64 = 0
+    read_lines: u64 = 0
 }
 
-/// How the list keeps its place: by following the picked item, or where the person scrolled it to.
+/// How the list keeps its place: by following the picked item, or where the person scrolled it to. And the first line that
+/// shows of the text beside it.
 @derive(Copy)
-priv struct Scroll { top: f64 = 0.0, follow: bool = true }
+priv struct Scroll { top: f64 = 0.0, follow: bool = true, read: u64 = 0 }
 
 /// A way to draw rows.
 @derive(Copy)
@@ -135,7 +140,7 @@ priv fn arrange(v: View, mut s: Setter, scroll: Scroll, typed: bool) -> Page nee
     let rows = if v.rows == .Compact { COMPACT_ROWS } else if split { SPLIT_ROWS } else { COLUMN_ROWS }
     if v.layout is .Grid { page.put_grid(v, mut s, scroll) } else { page.put_list(v, mut s, list_on(if split { SPLIT } else { COLUMN }, page.tall), rows, scroll) }
     match v.layout {
-        .Split { preview } => page.put_preview(v, mut s, preview)
+        .Split { preview } => page.put_preview(v, mut s, preview, scroll.read)
         .Column | .Grid => {
             page.put_foot(v, mut s)
             if v.menu is .Some(m) { page.put_menu(v, mut s, m) }
@@ -191,7 +196,11 @@ fn Page.put_crumb(mut p: Page, s: Setter, words: Words, x: f64, middle: f64) -> 
 priv fn Page.put_bar(mut p: Page, v: View, mut s: Setter, split: bool, typed: bool) needs { Native } {
     let middle = if split { HEAD_MIDDLE_SPLIT } else { HEAD_MIDDLE }
     let (x, right): (f64, f64) = (SIDE, WIDTH - SIDE)
-    if v.crumb.len() > 0 { x += p.put_crumb(s, one_line(mut s, v.crumb, .Crumb), x, middle) + CRUMB_GAP }
+    if v.crumb.len() > 0 {
+        let w = p.put_crumb(s, one_line(mut s, if v.back { "‹ ${v.crumb}" } else { v.crumb }, .Crumb), x, middle)
+        if v.back { p.place(rect(x, middle - CRUMB_TALL / 2.0, w, CRUMB_TALL), .Back, "Back, Escape") }
+        x += w + CRUMB_GAP
+    }
     if split && v.count.len() > 0 && (v.telling || v.groups.any({ g => g.items.any({ i => i.tick is .Some(_) }) })) {
         let words = fitted(mut s, v.count, .Crumb, MOST_TOLD)
         right -= words.width + CRUMB_ROOM * 2.0
@@ -376,7 +385,8 @@ fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
     p.put_rule(0.0, p.tall - FOOT, WIDTH)
     // Return answers the question now.
     if v.actions.get_view(v.lead) is .Some(first) && v.ask is .None {
-        right = p.put_button(mut s, "Actions", "⌘K", .Menu, right, middle) - BUTTON_GAP
+        // While keys are recorded there is no key for the rest.
+        if !v.records { right = p.put_button(mut s, "Actions", "⌘K", .Menu, right, middle) - BUTTON_GAP }
         right = p.put_button(mut s, first.title, first.keys, .Action(v.lead), right, middle) - BUTTON_GAP
     }
     // The name of what is picked, which nothing else on a grid says.
@@ -488,7 +498,7 @@ priv fn Page.put_lines(mut p: Page, v: View, mut s: Setter, m: Menu, shown: u64,
 }
 
 /// The preview, the facts and the actions, from the bottom up: the preview gets what is left.
-priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) needs { Native } {
+priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview, from: u64) needs { Native } {
     let (x, right, y, bottom): (f64, f64, f64, f64) = (LIST_WIDE, WIDTH - EDGE, HEAD, p.tall - EDGE)
     let w = right - x
     p.marks.push(.Box { at: rect(x, y, w, bottom - y), round: ROUND_PANE, tint: .Pane })
@@ -518,7 +528,7 @@ priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) 
         if end - y - PANE_ROOM * 2.0 < BODY_LEAST { end = y + ((end - y) / 2.0).floor() } else { p.put_rule(x, end, w) }
         p.put_facts(mut s, preview.facts, x + PANE_ROOM, right - PANE_ROOM, end + FACT_ABOVE)
     }
-    if end - y - PANE_ROOM * 2.0 >= BODY_LEAST { p.put_body(mut s, preview.body, rect(x + PANE_ROOM, y + PANE_ROOM, w - PANE_ROOM * 2.0, end - y - PANE_ROOM * 2.0)) }
+    if end - y - PANE_ROOM * 2.0 >= BODY_LEAST { p.put_body(mut s, preview.body, rect(x + PANE_ROOM, y + PANE_ROOM, w - PANE_ROOM * 2.0, end - y - PANE_ROOM * 2.0), from) }
     p.marks.push(.Unclip)
 }
 
@@ -533,13 +543,10 @@ fn Page.put_facts(mut p: Page, mut s: Setter, facts: Vec<Fact>, x: f64, right: f
     }
 }
 
-priv fn Page.put_body(mut p: Page, mut s: Setter, body: Body, at: blast.mac.base.Rect) needs { Native } {
+priv fn Page.put_body(mut p: Page, mut s: Setter, body: Body, at: blast.mac.base.Rect, from: u64) needs { Native } {
     match body {
         .Nothing => {}
-        .Text(text) => {
-            let lines = wrapped(mut s, text, .Code, at.w, std.f64.max((at.h + PANE_ROOM) / CODE_LEADING, 0.0).to_u64())
-            for i in 0..lines.len() { p.say(lines[i], s, .Code, .Text, at.x, at.y + (i.to_f64() + 0.5) * CODE_LEADING) }
-        }
+        .Text(text) => p.put_text(mut s, text, at, from)
         .Picture(picture) => {
             let (w, h) = (Mac.picture_w(picture).to_f64(), Mac.picture_h(picture).to_f64())
             let fit = std.f64.min(PICTURE_MOST / w, std.f64.min(at.h, PICTURE_MOST) / h)

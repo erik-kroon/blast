@@ -19,6 +19,8 @@ enum Do {
     Held(std.text.Char)
     /// A click into the same field, before its first letter.
     Click
+    /// Shift, down and up.
+    Shift
     /// Another app comes to the front, as with ⌘Tab.
     App(i32)
     /// The app moves the keyboard to another of its controls by itself, and may say so.
@@ -51,6 +53,9 @@ struct FakeApp {
 struct FakeMac {
     allowed: bool = true
     started: bool = false
+    /// What it was asked to pass on, and how much was pressed.
+    hears: Hears = Hears {}
+    presses: u64 = 0
     prompts: u64 = 0
     apps: Vec<FakeApp> = []
     front: i32 = 1
@@ -136,7 +141,7 @@ fn FakeApp.take(mut a: FakeApp, act: Do) {
             a.text = ""
             a.caret = 0
         }
-        .Escape | .Shortcut | .App(_) | .Composes(_) | .Drop => {}
+        .Escape | .Shortcut | .Shift | .App(_) | .Composes(_) | .Drop => {}
     }
 }
 
@@ -152,7 +157,7 @@ fn stroke_of(act: Do, pid: i32) -> Option<Stroke> {
         .Tab => .Some(Stroke { code: TAB, pid })
         .Escape => .Some(Stroke { code: ESCAPE, pid })
         .Shortcut => .Some(Stroke { code: 11, flags: COMMAND, pid })
-        .Click | .App(_) | .Control { .. } | .Composes(_) | .Drop => .None
+        .Click | .Shift | .App(_) | .Control { .. } | .Composes(_) | .Drop => .None
     }
 }
 
@@ -161,13 +166,17 @@ fn FakeMac.act(mut m: FakeMac, act: Do) {
     let a = m.at(m.front)
     let stroke = stroke_of(act, m.front)
     if (stroke is .Some(_) || act is .Click) && m.gate is .Some(g) { let g = g; let _ = g.step(.Person, m.front); m.gate = .Some(g) }
-    if stroke is .Some(k) {
+    if stroke is .Some(_) || act is .Click { m.presses += 1 }
+    if act is .Shift && m.hears.held {
+        if m.apps[a].password { m.heard.push(.Secret) } else { for flags in [SHIFT, 0u64] { m.heard.push(.Held { flags, presses: m.presses }) } }
+    }
+    if stroke is .Some(k) && m.hears.keys {
         let secret = m.apps[a].password && m.apps[a].careful
         if secret { m.heard.push(.Secret) } else if m.look != m.front { m.heard.push(.Unseen(m.front)) } else { m.apps[a].read += 1; m.heard.push(.Key(k)) }
     }
     m.apps[a].take(act)
     match act {
-        .Click => m.heard.push(.Click)
+        .Click => if m.hears.keys { m.heard.push(.Click) }
         .App(pid) => { m.front = pid; m.heard.push(.Front(pid)) }
         .Tab => m.heard.push(.Moved)
         .Control { says } => if says { m.heard.push(.Moved) }
@@ -203,6 +212,7 @@ layer Keyboard.Fake(move mac: Shared<Mutex<FakeMac>>, jobs: std.sync.Channel<Job
     fn ask() { Shared.with_mutex(mac) { m => m.prompts += 1 } }
     fn secure() -> bool { Shared.with_mutex(mac) { m => m.apps[m.at(m.front)].password && m.apps[m.at(m.front)].careful } }
     fn start() -> bool { Shared.with_mutex(mac) { m => m.started = true; m.heard.push(.Front(m.front)); m.heard.push(.Layout(Layout { composes: m.composes })) }; true }
+    fn hear(what: Hears) -> bool { Shared.with_mutex(mac) { m => m.hears = what }; true }
     fn stop() { Shared.with_mutex(mac) { m => m.started = false } }
     fn wake() { Shared.with_mutex(mac) { m => m.heard.push(.Woken) } }
     fn next(until: Option<u64>) -> Note {
@@ -336,12 +346,13 @@ fn typed(text: str, gap: u64) -> Vec<(u64, Do)> {
 fn two_apps() -> Vec<FakeApp> { [FakeApp { pid: 1 }, FakeApp { pid: 2 }] }
 
 /// Runs `mac` until nothing happens any more, with an owner of the snippets that takes `think` for its text.
-fn run(mac: FakeMac, keywords: Vec<str>, think: u64) -> FakeMac needs { Permit, Keyboard, Desk, std.sys.Clock } {
+fn run(mac: FakeMac, keywords: Vec<str>, think: u64, shift: bool = false) -> FakeMac needs { Permit, Keyboard, Desk, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let ended = false
     Desk.change { m => m = mac.clone(); for x in mut m.plan { x.0 += start } }
     Desk.with_jobs { jobs =>
         let _ = jobs.try_send(.Words(keywords.clone()))
+        if shift { let _ = jobs.try_send(.Shift(true)) }
         ended = try {
             listen(jobs) { move h =>
                 let now = std.sys.Clock.now()
@@ -365,6 +376,7 @@ fn FakeMac.hears(mut m: FakeMac, h: Heard, ready: u64) {
             if m.calls is .None { m.calls = .Some(0) }
             if m.with is .Some(_) { m.answers.push((ready, id)) }
         }
+        .Twice => m.told.push("twice")
         .Replaced { .. } => m.told.push("replaced")
         .Left { why, .. } => m.told.push("left ${std.text.show(why)}")
     }

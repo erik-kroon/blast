@@ -1,0 +1,70 @@
+/// How the switches of this Mac stand: a row such as Keep Awake says "On" or "Off". macOS is asked on a worker, once an
+/// opening and only for the rows that show, and again after a switch was used. When blast closes the answers are dropped,
+/// so none is ever older than the opening. Without an answer a row says nothing.
+///
+/// Dark mode needs no question: macOS tells the main thread of every change. Bluetooth says nothing, because macOS may ask
+/// the person for a permission first, and a row that only shows must not lead to that.
+namespace blast
+
+@derive(Copy, Eq)
+pub enum MacSwitch { Awake, Mute, Wifi }
+
+pub const MAC_SWITCHES: [(str, MacSwitch); 3] = [("system.keep-awake", .Awake), ("system.mute", .Mute), ("system.wifi", .Wifi)]
+
+priv fn switch_of(key: str) -> Option<MacSwitch> { if !key.starts_with("cmd:system.") { return .None }; match MAC_SWITCHES.find_index({ s => key["cmd:".len()..] == s.0 }) { .Some(i) => .Some(MAC_SWITCHES[i].1), .None => .None } }
+
+pub struct Standing { priv asked: Vec<MacSwitch> = [], priv now: Vec<(MacSwitch, bool)> = [] }
+
+/// How the one that a command turns stands, in a word, or nothing.
+pub fn Blast.stands(b: Blast, id: str) -> str {
+    if id == "system.dark-mode" { return if b.config.dark { "On" } else { "Off" } }
+    let .Some(s) = switch_of("cmd:$id") else { return "" }
+    match b.standing.now.find({ n => n.0 == s }) { .Some(n) => if n.1 { "On" } else { "Off" }, .None => "" }
+}
+
+/// The Mac went dark, or light again.
+pub fn Blast.turn_dark(mut b: Blast, dark: bool) {
+    if dark == b.config.dark { return }
+    b.config.dark = dark
+    b.show_settings()
+    if b.is_open() { b.catch_up() }
+}
+
+/// Asks about those on the page that nobody has asked about since blast opened.
+pub fn Blast.ask_switches(mut b: Blast) {
+    if !b.is_open() { return }
+    let new: Vec<MacSwitch> = []
+    for s in b.page.sections { for l in s.lines { if switch_of(l.row.key) is .Some(one) && !b.standing.asked.contains(one) && !new.contains(one) { new.push(one) } } }
+    if new.is_empty() { return }
+    b.standing.asked.append_copy(new)
+    b.jobs.push(.Switches { opening: b.opening, which: move new })
+}
+
+/// The one with `key` was used, so what is known of it is over.
+pub fn Blast.switch_used(mut b: Blast, key: str) {
+    let .Some(s) = switch_of(key) else { return }
+    b.standing.asked.retain { a => a != s }
+    b.standing.now.retain { n => n.0 != s }
+    // The row lets go of the old answer now, and the new one is asked for as it is made again.
+    if b.is_open() { b.catch_up() }
+}
+
+pub fn Blast.land_switches(mut b: Blast, opening: u64, all: Vec<(MacSwitch, bool)>) {
+    if opening != b.opening || !b.is_open() { return }
+    for (s, on) in all { b.standing.now.retain { n => n.0 != s }; b.standing.now.push((s, on)) }
+    b.catch_up()
+}
+
+/// Asks macOS. One that this Mac does not have is left out.
+pub fn read_switches(which: [MacSwitch]) -> Vec<(MacSwitch, bool)> needs { blast.mac.apps.Machine } {
+    let out: Vec<(MacSwitch, bool)> = []
+    for s in which {
+        let on: Option<bool> = match s {
+            .Awake => .Some(blast.mac.apps.is_awake())
+            .Mute => blast.mac.apps.Machine.sound().muted
+            .Wifi => blast.mac.apps.Machine.wifi()
+        }
+        if on is .Some(yes) { out.push((s, yes)) }
+    }
+    out
+}
