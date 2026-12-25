@@ -1,0 +1,117 @@
+/// What a person changes about any theme: the shape and strength of the picked row, the size of its dots, the tiles,
+/// and how much of the desktop shows through. Each leaves the theme as it is until it is set.
+///
+/// Whatever they choose, words can still be read: a color goes as far as that allows and no further.
+namespace blast
+
+@derive(Eq)
+pub struct Taste {
+    pub row: RowLook = .Theme
+    pub strength: Strength = .Subtle
+    pub dots: Dots = .Fine
+    pub tiles: Tiles = .Theme
+    pub glass: Glass = .Theme
+}
+
+@derive(Copy, Eq)
+pub enum RowLook {
+    /// As the theme has it.
+    Theme
+    /// One color, without dots.
+    Flat
+    Fades(blast.mac.panel.Fade)
+}
+
+@derive(Copy, Eq)
+pub enum Strength { Subtle, Medium, Strong }
+
+@derive(Copy, Eq)
+pub enum Dots { Fine, Medium, Coarse }
+
+@derive(Copy, Eq)
+pub enum Tiles {
+    Theme
+    /// Each tile its own color, by what it does.
+    Colors
+}
+
+/// How much of the desktop shows through the window.
+@derive(Copy, Eq)
+pub enum Glass { Theme, Off, Little, Some, Lots }
+
+/// The words for them in the settings file, the usual one first.
+pub const ROWS: [(str, RowLook, str); 8] = [
+    ("theme", .Theme, "As the theme has it"), ("slant", .Fades(.Slant), "Slant"), ("smoke", .Fades(.Smoke), "Smoke"), ("bow", .Fades(.Bow), "Bow")
+    ("drift", .Fades(.Drift), "Drift"), ("shards", .Fades(.Shards), "Shards"), ("straight", .Fades(.Straight), "Straight"), ("flat", .Flat, "One color")
+]
+pub const STRENGTHS: [(str, Strength, str); 3] = [("subtle", .Subtle, "Subtle"), ("medium", .Medium, "Medium"), ("strong", .Strong, "Strong")]
+pub const DOTS: [(str, Dots, str); 3] = [("fine", .Fine, "Fine"), ("medium", .Medium, "Medium"), ("coarse", .Coarse, "Coarse")]
+pub const TILES: [(str, Tiles, str); 2] = [("theme", .Theme, "The theme's"), ("colors", .Colors, "Each its own")]
+pub const GLASSES: [(str, Glass, str); 5] = [("theme", .Theme, "As the theme has it"), ("off", .Off, "Not at all"), ("little", .Little, "A little"), ("some", .Some, "Some"), ("lots", .Lots, "A lot")]
+
+/// `t` as this person likes it.
+pub fn Taste.on(p: Taste, t: blast.mac.panel.Theme) -> blast.mac.panel.Theme {
+    let out = t.clone()
+    if p.tiles == .Colors { out.plate = .None }
+    let alpha: Option<f64> = match p.glass { .Theme => .None, .Off => .Some(1.0), .Little => .Some(0.93), .Some => .Some(0.84), .Lots => .Some(0.72) }
+    if alpha is .Some(a) {
+        out.background = seen_through(t.background, t, a)
+        out.dark_background = seen_through(t.dark_background, t, a)
+    }
+    match p.row {
+        .Theme => {}
+        .Flat => out.burn = .None
+        // Any theme can have dots: they are made from the color of its picked row.
+        .Fades(fade) => {
+            let b = t.burn ?? blast.mac.panel.Burn { ash: thinned(t.selection, 0.45), ink: t.selection }
+            out.burn = .Some(blast.mac.panel.Burn { fade, ..b })
+        }
+    }
+    if out.burn is .Some(b) {
+        out.burn = .Some(blast.mac.panel.Burn { ink: stronger(b, out, p.strength), dot: match p.dots { .Fine => 2.0, .Medium => 3.0, .Coarse => 4.0 }, ..b.clone() })
+    }
+    out
+}
+
+priv fn thinned(c: blast.mac.panel.Color, by: f64) -> blast.mac.panel.Color { blast.mac.panel.Color { a: c.a * by, ..c } }
+
+/// `top` as it looks on the solid color `under`.
+pub fn laid(top: blast.mac.panel.Color, under: blast.mac.panel.Color) -> blast.mac.panel.Color { mixed(blast.mac.panel.Color { a: 1.0, ..under }, top, top.a) }
+
+/// `ground` with as much of the desktop in it as `a` leaves, or less when details could not be read over a white
+/// desktop or a black one. It goes in steps from solid, so that more never shows less.
+priv fn seen_through(ground: blast.mac.panel.Color, t: blast.mac.panel.Theme, a: f64) -> blast.mac.panel.Color {
+    let last = solid(ground)
+    for i in 1..=100u64 {
+        let c = blast.mac.panel.Color { a: 1.0 - i.to_f64() / 100.0, ..ground }
+        if c.a < a - 0.001 { return last }
+        if !desks().all({ d => contrast(solid(t.dark_foreground), laid(c, d)) >= LEAST && contrast(solid(t.foreground), laid(c, d)) >= LEAST }) { return last }
+        last = c
+    }
+    last
+}
+
+priv const LEAST: f64 = 4.5
+
+priv fn desks() -> [blast.mac.panel.Color; 2] { [blast.mac.panel.rgb(0xffffff, 1.0), blast.mac.panel.rgb(0, 1.0)] }
+
+priv fn solid(c: blast.mac.panel.Color) -> blast.mac.panel.Color { blast.mac.panel.Color { a: 1.0, ..c } }
+
+/// The ink of `b`, further from its ash the stronger it is, for as far as every word on the row can be read.
+priv fn stronger(b: blast.mac.panel.Burn, t: blast.mac.panel.Theme, how: Strength) -> blast.mac.panel.Color {
+    let most: f64 = match how { .Subtle => return b.ink, .Medium => 2.2, .Strong => 3.6 }
+    let ash = laid(b.ash, solid(t.background))
+    let ink = laid(b.ink, ash)
+    let words = [t.foreground, t.selection_foreground ?? t.dark_foreground, t.red]
+    let last = b.ink
+    for i in 1..=80u64 {
+        let k = 1.0 + i.to_f64() * 0.05
+        if k > most + 0.001 { return last }
+        let tried = blast.mac.panel.Color { r: further(ash.r, ink.r, k), g: further(ash.g, ink.g, k), b: further(ash.b, ink.b, k) }
+        if !words.all({ w => contrast(laid(w, tried), tried) >= LEAST }) { return last }
+        last = tried
+    }
+    last
+}
+
+priv fn further(from: f64, to: f64, k: f64) -> f64 { std.f64.clamp(from + (to - from) * k, 0.0, 1.0) }

@@ -164,20 +164,17 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     Mac.picture_of(c)
 }
 
-/// The side of a dot, in points.
-priv const DOT: f64 = 2.0
-
 /// Draws the ink of a picked row, in dots of one size. It fades as print does: not by a paler ink, but by dots that
 /// lie further and further apart. The way it looks follows dithercn (MIT, github.com/opencoredev/dithercn).
 priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, scale: f64) needs { Native } {
-    let side = (DOT * scale + 0.5).floor()
+    let side = std.f64.max((b.dot * scale + 0.5).floor(), 1.0)
     let across = (w / side).ceil().to_u64()
     fill_with(c, b.ink)
     for j in 0..(h / side).ceil().to_u64() {
         let from: Option<u64> = .None
         // Dots that touch are one box, or the whole part would take thousands.
         for i in 0..=across {
-            let inked = i < across && tone_at(b, (i.to_f64() + 0.5) * side / scale, (j.to_f64() + 0.5) * side / scale, w / scale) > ordered(i, j)
+            let inked = i < across && tone_at(b, (i.to_f64() + 0.5) * side / scale, (j.to_f64() + 0.5) * side / scale, w / scale, h / scale) > ordered(i, j)
             if inked && from is .None { from = .Some(i) }
             if inked { continue }
             if from is .Some(first) { Mac.fill_rect(c, rect(first.to_f64() * side, h - (j + 1).to_f64() * side, (i - first).to_f64() * side, side)) }
@@ -186,13 +183,33 @@ priv fn paint_burn(c: blast.mac.base.Ref, b: Burn, w: f64, h: f64, scale: f64) n
     }
 }
 
-/// How much of the ink there is at a point of a row `w` wide, from 0 to 1. A straight fade looks like a machine's, so
-/// this one goes in wisps. They are the same in every row: they depend on the place alone.
-priv fn tone_at(b: Burn, x: f64, y: f64, w: f64) -> f64 {
+/// How much of the ink there is at a point of a row `w` by `h`, from 0 to 1. It depends on the place alone, so
+/// nothing flickers, and a narrow row has as much of the shape as a wide one.
+priv fn tone_at(b: Burn, x: f64, y: f64, w: f64, h: f64) -> f64 {
     // From 0, where it begins to come apart, to 1 at the end of the row.
     let way = (x / w - b.solid) / (1.0 - b.solid)
-    let wisp = (clouds(x / 120.0 + 7.3, y / 11.0 + 2.2) - 0.5) * 1.05 * eased(-0.25, 0.2, way) * (1.0 - eased(0.7, 1.1, way))
-    std.f64.pow(std.f64.clamp(1.0 - way * 0.96 - wisp, 0.0, 1.0), 1.2)
+    // -1 at the top, 1 at the bottom.
+    let v = y / h * 2.0 - 1.0
+    let bent = match b.fade {
+        .Straight => 0.0
+        .Slant => v * 0.26 * std.f64.min(150.0 / w + 0.35, 1.0)
+        .Bow => (v * v * 0.34 - 0.08) * eased(-0.45, 0.25, way)
+        .Drift => (clouds(x / 64.0 + 3.1, y / 30.0 + 1.7) - 0.5) * 0.62 * eased(-0.28, 0.12, way) * (1.0 - eased(0.75, 1.12, way))
+        .Smoke => (clouds(x / 120.0 + 7.3, y / 11.0 + 2.2) - 0.5) * 1.05 * eased(-0.25, 0.2, way) * (1.0 - eased(0.7, 1.1, way)) - way * 0.04
+        .Shards => return shards_at(b, x / w, y / h)
+    }
+    std.f64.pow(std.f64.clamp(1.0 - way - bent, 0.0, 1.0), 1.2)
+}
+
+/// Four rays that lie along the row: how high each is, how far it goes, and how thick it is.
+priv const RAYS: [[f64; 3]; 4] = [[0.10, 0.72, 0.20], [0.33, 1.12, 0.19], [0.57, 0.62, 0.17], [0.80, 0.98, 0.21]]
+
+priv fn shards_at(b: Burn, x: f64, y: f64) -> f64 {
+    let far: f64 = 0.0
+    for r in RAYS { far = std.f64.max(far, r[1] * std.f64.pow(std.f64.max(1.0 - (y - r[0] - (r[0] - 0.45) * 0.1 * x).abs() / r[2], 0.0), 0.8)) }
+    let from = b.solid * 0.72
+    let way = (x - from) / ((1.0 - from) * std.f64.clamp(0.45 + far * 0.6, 0.15, 1.0))
+    std.f64.pow(std.f64.clamp(1.0 - way, 0.0, 1.0), 1.12) * (1.0 - eased(0.8, 1.02, x))
 }
 
 /// 0 up to `from`, 1 after `to`, and a soft S between them.
