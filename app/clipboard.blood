@@ -1,0 +1,487 @@
+/// Clipboard history. The store lives with a worker, the keeper: opening it, saving to it and reading a big
+/// item back all wait for the disk. Another worker, the watcher, notices copies and gives them to the keeper.
+/// What the person copied is in the keeper's store and in the rows that show, and nowhere else.
+namespace blast
+
+@derive(Eq)
+pub struct ClipAsk { pub turn: u64, pub query: str, pub most: u64 }
+
+/// For the keeper. `key` is the row it is for.
+pub enum ClipJob {
+    /// Open the store, or try again.
+    Open
+    Find(ClipAsk)
+    Peek { key: str }
+    /// The small picture of a copied image, for its row.
+    Thumb { place: str }
+    /// A new copy, from the watcher.
+    Add(blast.clips.Fresh)
+    Pin { key: str, on: bool }
+    Delete { key: str }
+    /// Put it on the clipboard as it was copied, and with `paste` have ⌘V pressed.
+    Use { key: str, paste: bool }
+    /// What the format tools make of it.
+    Formats { key: str }
+    SaveSnippet { key: str }
+}
+
+pub enum ClipDone {
+    Found { turn: u64, sections: Vec<Section>, more: bool }
+    /// Something was copied, pinned or deleted.
+    Changed
+    /// The store can't be opened, and why.
+    Broken(str)
+    /// The store can't take new copies.
+    Unsaved
+    Access(blast.mac.clipboard.Access)
+    /// An image to show for the row with `key`, in `preview`.
+    Loaded { key: str, preview: blast.mac.panel.Preview, bytes: Vec<u8> }
+    Formats { key: str, lines: Vec<Line> }
+}
+
+/// One item under the format tools. Without `lines`, the tools still work.
+@derive(Eq)
+priv struct Formatting { key: str, title: str, query: str, lines: Option<Vec<Line>> }
+
+/// What the main thread knows of the clipboard.
+pub struct Clips {
+    priv access: blast.mac.clipboard.Access = .Allowed
+    priv broken: Option<str> = .None
+    /// The last answer.
+    priv sections: Vec<Section> = []
+    priv more: bool = false
+    priv most: u64 = CLIPS_ASKED
+    priv formatting: Option<Formatting> = .None
+}
+
+pub fn Clips.new() -> Clips { Clips {} }
+
+/// How many items one answer has. The list asks for more when the pick comes near its end.
+priv const CLIPS_ASKED: u64 = 100
+priv const MOST_CLIPS: u64 = 10_000
+
+pub const CLIP_ACCESS: str = "clip-access"
+pub const OPEN_CLIPS: str = "open-clips"
+/// Where the person says which apps may read the clipboard.
+pub const PASTEBOARD: str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard"
+/// The place of a copied image's small picture, before its id. See `Art.Of`.
+pub const THUMB_OF: str = "clip/"
+
+priv fn Clips.is_shut(c: Clips) -> bool { c.access is .Asks | .Denied }
+
+pub fn Blast.fill_clips(mut b: Blast, query: str) -> Page {
+    if b.clips.formatting is .Some(_) { return b.clips_page(query) }
+    b.clips.most = CLIPS_ASKED
+    b.ask_clips(query)
+    b.awaits = .Some(b.state.turn)
+    b.clips_page(query)
+}
+
+priv fn Blast.ask_clips(mut b: Blast, query: str) { b.jobs.push(.Clips(.Find(ClipAsk { turn: b.state.turn, query: query.clone(), most: b.clips.most }))) }
+
+pub fn Blast.clips_page(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Clipboard", hint: "Search what you copied", beside: true }
+    if b.clips.formatting is .Some(f) {
+        out.crumb = "Change format"
+        out.hint = "Format"
+        let .Some(all) = f.lines else { return out }
+        let lines = matching(all, query)
+        out.empty = if all.is_empty() { "None of the format tools changes this." } else { "No format is called “$query”." }
+        if !lines.is_empty() { out.sections.push(Section { title: f.title.clone(), lines }) }
+        return out
+    }
+    if b.clips.broken is .Some(why) {
+        out.sections.push(Section { title: "Your history can’t be opened", lines: [Line { note: why.clone(), ..choice(OPEN_CLIPS, "Open it again", why, .Restart, "Try Again") }] })
+        return out
+    }
+    out.sections = b.clips.sections.clone()
+    if b.clips.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show older items", "", .More, "Show More")] }) }
+    if b.awaits is .None {
+        out.empty = if query.trim_view().is_empty() { "Nothing yet. What you copy from now on shows here." } else { "Nothing you copied matches “$query”." }
+        if b.clips.is_shut() { out.sections.push(Section { title: "Not set up yet", lines: [access_line()] }) }
+    }
+    out
+}
+
+/// What to do when macOS keeps the clipboard from blast.
+priv fn access_line() -> Line {
+    Line {
+        note: "macOS keeps what you copy from blast, so new copies aren’t in the history. In System Settings, set blast to Always Allow."
+        ..choice(CLIP_ACCESS, "Let blast read what you copy", "New copies aren’t kept until then", .Allow, "Open Settings")
+    }
+}
+
+/// How many pinned items stand before the rest. With nothing typed the pick starts after them, on what was
+/// copied last.
+pub fn Clips.first(c: Clips) -> u64 {
+    match c.sections.get_view(0) { .Some(s) if s.title == PINNED && c.sections.len() > 1 => s.lines.len(), _ => 0 }
+}
+
+priv const PINNED: str = "Pinned"
+
+pub fn Blast.want_more_clips(mut b: Blast, picked: u64) {
+    if !b.clips.more || b.clips.most >= MOST_CLIPS || b.clips.formatting is .Some(_) || picked + NEAR_END < b.page.len() { return }
+    b.clips.more = false
+    b.clips.most = std.num.min(b.clips.most * 3, MOST_CLIPS)
+    b.ask_clips(b.query_now() ?? "")
+}
+
+pub fn Blast.land_clips(mut b: Blast, move done: ClipDone) {
+    let here = b.on(.Clipboard)
+    match move done {
+        .Found { turn, sections, more } => {
+            if turn != b.state.turn || !here || b.clips.formatting is .Some(_) { return }
+            b.clips.broken = .None
+            b.clips.sections = move sections
+            b.clips.more = more
+            b.answered()
+        }
+        .Changed => if here && b.awaits is .None && b.clips.formatting is .None { b.ask_clips(b.query_now() ?? "") }
+        .Broken(why) => {
+            b.clips.broken = .Some(why)
+            if here { b.answered() }
+        }
+        .Unsaved => b.report("blast can’t save what you copy. The disk may be full")
+        .Access(now) => {
+            b.clips.access = now
+            if here { b.answered() }
+        }
+        .Loaded { key, preview, bytes } => b.jobs.push(.Peek(.Picture { key, preview, bytes: move bytes }))
+        .Formats { key, lines } => if b.clips.formatting is .Some(f) && f.key == key {
+            b.clips.formatting = .Some(Formatting { lines: .Some(lines), ..f.clone() })
+            if here { b.answered() }
+        }
+    }
+}
+
+pub fn Blast.do_clip(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let key = line.row.key.clone()
+    match verb {
+        .Pin => { b.expect(verb, line); b.jobs.push(.Clips(.Pin { key, on: !line.is_pinned() })) }
+        .Delete => { b.expect(verb, line); b.jobs.push(.Clips(.Delete { key })) }
+        .Format => {
+            b.jobs.push(.Clips(.Formats { key: key.clone() }))
+            b.clips.formatting = .Some(Formatting { key, title: line.row.title.clone(), query: b.query_now() ?? "", lines: .None })
+            b.apply(.Typed { text: "" })
+        }
+        .SaveSnippet => { b.expect(verb, line); b.jobs.push(.Clips(.SaveSnippet { key })) }
+        _ => {
+            // The app below has to have the keyboard back before anything is pasted into it.
+            if b.is_open() { b.apply(.Hotkey) }
+            b.expect(verb, line)
+            b.jobs.push(.Clips(.Use { key, paste: verb == .Paste }))
+        }
+    }
+}
+
+priv fn Line.is_pinned(l: Line) -> bool { !l.called.is_empty() }
+
+/// Escape on an empty text box goes from the formats back to the item.
+pub fn Blast.step_back_clips(mut b: Blast) -> bool {
+    let .Some(f) = std.mem.replace(mut b.clips.formatting, .None) else { return false }
+    b.back_to = .Some(f.key.clone())
+    b.apply(.Typed { text: f.query.clone() })
+    true
+}
+
+// The keeper.
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Where the history is.
+priv fn clips_folder(folder: str) -> str { std.path.join(folder, "clipboard") }
+
+/// Where the snippets are, one text file each.
+pub fn snippets_folder(folder: str) -> str { std.path.join(folder, "snippets") }
+
+/// How often to look for items that are too old.
+priv const EXPIRE_MS: i64 = 3_600_000
+
+/// Holds the store and does everything to it, until its lane closes. `boards` has the clipboard, and is empty when
+/// macOS keeps it out of reach.
+pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, boards: [blast.mac.clipboard.Board], folder: str)
+    needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(store) = open_store(jobs, done, clips_folder(folder)) else { return }
+    let expired = now_ms()
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let now = now_ms()
+        if now - expired > EXPIRE_MS {
+            expired = now
+            let _ = store.expire(now) ?? 0
+        }
+        match move job {
+            .Open => hand_back(done, .Clips(.Changed))
+            .Find(ask) => hand_back(done, .Clips(found_clips(store, ask)))
+            .Peek { key } => hand_back(done, peek_clip(store, key))
+            .Thumb { place } => hand_back(done, .Drawn { picture: thumb_at(mut store, place), path: place })
+            .Add(fresh) => hand_back(done, .Clips(if (try store.add(move fresh)) is .Ok(_) { .Changed } else { .Unsaved }))
+            .Pin { key, on } => {
+                hand_back(done, .Did { said: try pin_clip(mut store, key, on), key })
+                hand_back(done, .Clips(.Changed))
+            }
+            .Delete { key } => {
+                hand_back(done, .Did { said: try delete_clip(mut store, key), key })
+                hand_back(done, .Clips(.Changed))
+            }
+            .Use { key, paste } => {
+                let used = try use_clip(mut store, key, boards, now)
+                if used is .Ok(_) && paste {
+                    // The app that was in front needs a moment to have the keyboard back.
+                    std.sys.Clock.sleep(std.time.millis(40))
+                    hand_back(done, .Ready { key })
+                } else { hand_back(done, .Did { key, said: match used { .Ok(_) => .Ok("Copied"), .Err(why) => .Err(why) } }) }
+            }
+            .Formats { key } => hand_back(done, .Clips(.Formats { lines: formats_of(clip_text(store, key) ?? ""), key }))
+            .SaveSnippet { key } => hand_back(done, .Did { said: try save_snippet(clip_text(store, key) ?? "", snippets_folder(folder)), key })
+        }
+    }
+}
+
+/// The store, once it opens. While it can't, whoever asks hears why. Nothing when the lane closes first.
+priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, at: str) -> Option<blast.clips.Store> needs { blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
+    loop {
+        match move (try blast.clips.open(at, blast.clips.Limits {}, now_ms())) {
+            .Ok(s) => {
+                hand_back(done, .Clips(.Changed))
+                return .Some(move s)
+            }
+            .Err(_) => hand_back(done, .Clips(.Broken("blast can’t open the folder that holds it. The disk may be full, or the folder isn’t yours.")))
+        }
+        loop {
+            let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+            if job is .Open | .Find(_) { break }
+        }
+    }
+}
+
+priv fn use_clip(mut s: blast.clips.Store, key: str, boards: [blast.mac.clipboard.Board], now: i64) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Fs } fails { Trouble } {
+    let id = blast.clips.id_of(key) ?? 0
+    let .Some(i) = s.find(id) else { fail Trouble { text: "That item isn’t in the history any more." } }
+    if boards.is_empty() { fail Trouble { text: "macOS doesn’t let blast use the clipboard." } }
+    let pieces = try { s.load(i)? } catch {
+        blast.clips.Damaged { .. } => fail Trouble { text: "Part of that item is gone from the disk, so it can’t be copied." }
+        std.sys.IoError { .. } => fail Trouble { text: "That item can’t be read from the disk." }
+    }
+    try { boards[0].write(pieces)? } catch { why => fail Trouble { text: sentence(why.why()) } }
+    // It was used, so it goes to the top. When the disk won't have that, it still was copied.
+    s.raise(id, now) ?? ()
+}
+
+priv const UNCHANGED: Trouble = Trouble { text: "The history can’t be changed on the disk, so that item stays as it was." }
+
+priv fn pin_clip(mut s: blast.clips.Store, key: str, on: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+    try { s.pin(blast.clips.id_of(key) ?? 0, on)? } catch { _ => fail UNCHANGED }
+    if on { "Pinned. It stays until you unpin it" } else { "Unpinned" }
+}
+
+priv fn delete_clip(mut s: blast.clips.Store, key: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    try { s.forget(blast.clips.id_of(key) ?? 0)? } catch { std.sys.IoError { .. } => fail UNCHANGED }
+    "Deleted"
+}
+
+priv fn clip_text(s: blast.clips.Store, key: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(i) = s.find(blast.clips.id_of(key) ?? 0) else { return .None }
+    let read: Option<str> = try s.text(i)
+    read
+}
+
+/// The rows for `ask`, the pinned ones first and then by day.
+priv fn found_clips(s: blast.clips.Store, ask: ClipAsk) -> ClipDone needs { std.sys.Clock } {
+    let hits = s.search(blast.clips.Ask { text: ask.query.clone(), most: ask.most })
+    let today = Today.now()
+    let out: Vec<Section> = []
+    for h in hits {
+        let item = s.items[h.at.to_u64()]
+        let title: str = if item.pinned { PINNED } else { match today.days_since(item.at * 1_000_000) { 0 => "Today", 1 => "Yesterday", _ => "Earlier" } }
+        let last = out.len()
+        if last == 0 || out[last - 1].title != title { out.push(Section { title, lines: [] }); last += 1 }
+        out[last - 1].lines.push(clip_line(item, today))
+    }
+    .Found { turn: ask.turn, sections: move out, more: hits.len() >= ask.most }
+}
+
+priv fn clip_line(item: blast.clips.Item, today: Today) -> Line needs { std.sys.Clock } {
+    let at = item.at * 1_000_000
+    let when = match today.days_since(at) { 0 => ago(today.ns - at), 1 => clock(at), _ => today.day(at) }
+    let row = blast.core.Row {
+        kind: .Clip, key: blast.core.key_of(.Clip, "${item.id}")
+        title: if item.kind == .Link { plain_address(item.title) } else { item.title.clone() }
+        detail: if item.app.name.is_empty() { kind_name(item) } else { item.app.name.clone() }
+        side: if item.pinned { PINNED } else { when }
+    }
+    Line { row, art: clip_art(item), learned: false, called: if item.pinned { [(blast.core.Verb.Pin, "Unpin")] } else { [] } }
+}
+
+priv fn clip_art(item: blast.clips.Item) -> Art {
+    match item.kind {
+        .Text | .Rich => .Drawn(if is_code(item.title) { Tile.Code.icon() } else { Tile.Text.icon() })
+        .Link => .Drawn(Tile.Link.icon())
+        .Color => .Drawn(.Color((item.color ?? 0) >> 8))
+        .Image => .Of("$THUMB_OF${item.id}")
+        // The first of several stands for them all.
+        .Files => .Of(icon_place(item.title.split(" and ")[0], false))
+    }
+}
+
+priv fn kind_name(item: blast.clips.Item) -> str {
+    match item.kind {
+        .Text => if is_code(item.title) { "Code" } else { "Text" }
+        .Rich => "Formatted text"
+        .Link => "Link"
+        .Color => "Color"
+        .Image => "Image"
+        .Files => "File"
+    }
+}
+
+/// Whether a text that starts with the line `first` reads as code. The line is all that a row has, and the
+/// preview goes by it too, so that both say the same.
+pub fn is_code(first: str) -> bool {
+    let t = first.trim()
+    if t.len() < 2 { return t is "{" | "[" }
+    if t.starts_with("#!") || t.starts_with("<?") || t.starts_with("</") || t.starts_with("//") || t.starts_with("/*") || t.starts_with("$ ") { return true }
+    if t.starts_with("<") && t.ends_with(">") || t.starts_with("{\"") || t.starts_with("[{") { return true }
+    if t.ends_with("{") || t.ends_with(";") || t.ends_with("=>") || t.ends_with("->") || t.ends_with("(") || t.ends_with("});") { return true }
+    let marks: u64 = 0
+    for m in ["(", "{", "}", " = ", "=>", "->", "::", "==", "&&", "||", "();", "[", "\": "] { if t.contains(m) { marks += 1 } }
+    let word: str = t.split(" ")[0].clone()
+    if word is "const" | "var" | "fn" | "func" | "def" | "struct" | "enum" | "pub" | "async" | "await" | "SELECT" | "INSERT" | "UPDATE" | "CREATE" | "#include" { return true }
+    // A sentence can begin with one of these and have a bracket further on.
+    let maybe = word is "let" | "class" | "import" | "from" | "export" | "return" | "public" | "private" | "function" | "package" | "if" | "for" | "while" | "use"
+    marks >= 3 || maybe && (marks >= 2 || t.ends_with("'") || t.ends_with("\""))
+}
+
+/// What stands beside the row with `key`. An image comes as bytes, for another worker to make small.
+priv fn peek_clip(s: blast.clips.Store, key: str) -> Done needs { blast.mac.apps.IconSys, Pixels, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock } {
+    let nothing = Peeked { key: key.clone(), preview: blast.mac.panel.Preview {} }
+    let .Some(i) = s.find(blast.clips.id_of(key) ?? 0) else { return .Peeked(move nothing) }
+    let item = s.items[i]
+    let at = item.at * 1_000_000
+    let today = Today.now()
+    let facts: Vec<blast.mac.panel.Fact> = []
+    if !item.app.name.is_empty() { facts.push(blast.mac.panel.Fact { name: "From", value: item.app.name.clone() }) }
+    let kind = blast.mac.panel.Fact { name: "Type", value: kind_name(item) }
+    let when = blast.mac.panel.Fact { name: "Copied", value: if today.ns - at < 60_000_000_000 { "Just now" } else { today.moment(at) } }
+    if item.kind == .Color {
+        let c = item.color ?? 0
+        facts.push(kind)
+        facts.push(blast.mac.panel.Fact { name: "RGB", value: "${c >> 24}, ${c >> 16 & 255}, ${c >> 8 & 255}" })
+        facts.push(when)
+        return .Peeked(Peeked { key: key.clone(), preview: blast.mac.panel.Preview { body: .About { icon: .Color(c >> 8), title: item.title.clone(), note: "" }, facts } })
+    }
+    if item.kind == .Image {
+        let (w, h) = item.shape
+        if w > 0 { kind.value = "Image, $w × $h" }
+        facts.push(kind)
+        facts.push(when)
+        let bytes = image_bytes(s, i)
+        let gone = about_clip(item, if bytes is .None { "The picture is gone from the disk." } else { "" }, facts)
+        return match move bytes { .Some(raw) => .Clips(.Loaded { key: key.clone(), preview: gone, bytes: raw }), .None => .Peeked(Peeked { key: key.clone(), preview: gone }) }
+    }
+    let read: Option<str> = try s.text(i)
+    let .Some(text) = read else {
+        facts.push(kind)
+        return .Peeked(Peeked { key: key.clone(), preview: about_clip(item, "It can’t be read from the disk any more.", facts) })
+    }
+    let lines = text.trim().split("\n").len()
+    if item.kind == .Files {
+        if lines == 1 {
+            // Its name and place are in the history. The file itself is not looked at, for macOS might ask the
+            // person about it.
+            facts.push(kind)
+            facts.push(when)
+            let picture: Option<blast.mac.base.Ref> = match blast.mac.apps.draw_icon(icon_of(icon_place(text, false)), BIG_ICON) { .Some(icon) => picture_of(icon), .None => .None }
+            let icon: blast.mac.panel.Icon = match picture { .Some(p) => .Picture(p), .None => Tile.Text.icon() }
+            return .Peeked(Peeked { key: key.clone(), picture, preview: blast.mac.panel.Preview { body: .About { icon, title: item.title.clone(), note: std.path.parent(text) ?? "" }, facts } })
+        }
+        kind.value = "$lines files"
+    } else if lines > 1 { kind.value = "${kind.value}, ${counted_text(lines)} lines" }
+    facts.push(kind)
+    facts.push(when)
+    .Peeked(Peeked { key: key.clone(), preview: blast.mac.panel.Preview { body: if text.trim_view().is_empty() { .About { icon: Tile.Text.icon(), title: item.title.clone(), note: "" } } else { .Text(excerpt(text)) }, facts } })
+}
+
+priv fn about_clip(item: blast.clips.Item, note: str, facts: Vec<blast.mac.panel.Fact>) -> blast.mac.panel.Preview {
+    blast.mac.panel.Preview { body: .About { icon: if item.kind == .Image { Tile.Picture.icon() } else { Tile.Text.icon() }, title: item.title.clone(), note: note.clone() }, facts: facts.clone() }
+}
+
+/// A copied image as its app gave it.
+priv fn image_bytes(s: blast.clips.Store, i: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read: Option<Vec<Vec<blast.clips.Part>>> = try s.load(i)
+    let .Some(pieces) = move read else { return .None }
+    for piece in move pieces { for part in move piece { if part.form.is_image() { return .Some(move part.bytes) } } }
+    .None
+}
+
+/// The middle of a copied image's thumbnail, as large as a square of it goes.
+priv fn thumb_at(mut s: blast.clips.Store, place: str) -> Option<blast.mac.base.Ref> needs { Pixels, blast.mac.base.Cf, std.sys.Fs } {
+    let id = std.num.parse_u64(place[THUMB_OF.len()..]) ?? return .None
+    let .Some(i) = s.find(id) else { return .None }
+    let read: Option<Option<blast.clips.Thumb>> = try s.thumb(i)
+    let .Some(.Some(t)) = read else { return .None }
+    let (w, h) = (t.w.to_u64(), t.h.to_u64())
+    let side = std.num.min(w, h)
+    if side == 0 || t.bgra.len() < w * h * 4 { return .None }
+    let (left, top) = ((w - side) / 2, (h - side) / 2)
+    let pixels = std.bytes.Bytes.with_capacity(side * side * 4)
+    for y in 0..side {
+        let from = ((top + y) * w + left) * 4
+        pixels.push_bytes(t.bgra.view_of()[from..from + side * 4])
+    }
+    picture_of(blast.mac.apps.Icon { px: side.to_u32(), pixels: pixels.into_vec() })
+}
+
+/// The format tools that make something else of `text`, each with what it makes.
+priv fn formats_of(text: str) -> Vec<Line> needs { std.sys.Random } {
+    let out: Vec<Line> = []
+    if text.len() > MOST_OFFERED { return out }
+    for c in blast.core.commands() {
+        if !(c.does is .Format) || c.id == "format.uuid" { continue }
+        offer(mut out, c.id, text, (try blast.clips.format(c.id, text)).ok())
+    }
+    out
+}
+
+/// Keeps `text` as a snippet that is called what it begins with, and says so.
+priv fn save_snippet(text: str, folder: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let first = blast.clips.first_line(text)
+    let name = first[..first.floor_char_boundary(std.num.min(first.len(), 48))].trim()
+    let all = blast.texts.Snippets.open(folder)
+    try { let _ = all.add(name, "", text)? } catch {
+        blast.texts.BadSnippet { why } => fail Trouble { text: sentence(why) }
+        std.sys.IoError { .. } => fail Trouble { text: "The snippet couldn’t be saved. The disk may be full." }
+    }
+    "Saved as the snippet “$name”"
+}
+
+// The watcher.
+
+/// Gives each new copy to the keeper, until `stop` closes. The slow part, saving a big one, is done here. A
+/// test says which app every copy is `from`, so that it learns nothing of the person's own.
+pub fn serve_copies(stop: std.sync.Channel<u8>, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str)
+    needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if boards.is_empty() { return }
+    let board = boards[0]
+    let w = blast.mac.clipboard.Watch.new(board, [])
+    let known: Option<blast.mac.clipboard.Access> = .None
+    while !stop.is_closed() {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let seen = blast.mac.clipboard.next(mut w)
+        // It costs a question to macOS, so only at the start, after a copy, and while blast is kept out.
+        if known is .None | .Some(.Asks | .Denied) || !(seen is .Same) {
+            let now = board.access()
+            if known != .Some(now) { known = .Some(now); hand_back(done, .Clips(.Access(now))) }
+        }
+        let .New(copied) = move seen else { continue }
+        if from is .Some(name) { copied.app = blast.clips.App { name: name.clone() } }
+        match move (try blast.clips.stow(clips_folder(folder), move copied, now_ms())) {
+            .Ok(.Some(fresh)) => { let _ = clips.try_send(.Add(move fresh)) }
+            .Ok(.None) => {}
+            .Err(_) => hand_back(done, .Clips(.Unsaved))
+        }
+    }
+}

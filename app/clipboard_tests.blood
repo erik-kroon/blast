@@ -1,0 +1,193 @@
+/// The clipboard screen without a clipboard, and then the keeper's part on a history made for the test.
+namespace blast
+
+priv fn clip(id: u64, title: str, pinned: bool) -> Line {
+    Line { art: .Drawn(Tile.Text.icon()), learned: false, called: if pinned { [(blast.core.Verb.Pin, "Unpin")] } else { [] }, row: blast.core.Row { kind: .Clip, key: "clip:$id", title: title.clone(), detail: "Editor", side: if pinned { PINNED } else { "Now" } } }
+}
+
+/// blast on the clipboard screen with one pinned item and two others.
+priv fn in_clips() -> Blast {
+    let b = ready()
+    let _ = b.hear(.Hotkey(2))
+    let turn = b.state.turn
+    b.land(.Clips(.Found { turn, sections: [Section { title: PINNED, lines: [clip(1, "regards", true)] }, Section { title: "Today", lines: [clip(3, "newest", false), clip(2, "older", false)] }], more: false }))
+    b.jobs = []
+    b
+}
+
+priv fn clip_jobs(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs {
+        let .Clips(job) = j else { continue }
+        match job {
+            .Find(ask) => out.push("find ${ask.query}")
+            .Pin { key, on } => out.push("${if on { "pin" } else { "unpin" }} $key")
+            .Delete { key } => out.push("delete $key")
+            .Use { key, paste } => out.push("${if paste { "paste" } else { "copy" }} $key")
+            .Formats { key } => out.push("formats $key")
+            .SaveSnippet { key } => out.push("save $key")
+            .Open => out.push("open")
+            _ => {}
+        }
+    }
+    out
+}
+
+test "Option-V opens on what was copied last, below the pinned items" {
+    let b = in_clips()
+    assert b.view().crumb == "Clipboard" && b.view().picked == 1
+    let _ = b.hear(.Key(.Return))
+    assert clip_jobs(b) == ["paste clip:3"] && !b.is_open()
+}
+
+test "blast is gone before anything is pasted, and ⌘V waits for the text to be on the clipboard" {
+    let b = in_clips()
+    let _ = b.hear(.Key(.Return))
+    assert !b.is_open() && b.pasting is .None
+    b.land(.Ready { key: "clip:3" })
+    assert b.pasting == .Some("clip:3")
+}
+
+test "an item that can't be pasted brings blast back with the reason" {
+    let b = in_clips()
+    let _ = b.hear(.Key(.Return))
+    b.land(.Did { key: "clip:3", said: .Err(Trouble { text: "Part of that item is gone from the disk, so it can’t be copied." }) })
+    assert b.is_open() && b.view().ask is .Some(q) && q.text.starts_with("Part of that item")
+    assert b.pasting is .None
+}
+
+test "each action does its own thing to the picked item, and only deleting asks" {
+    for (keys, job) in [("⌘C", "copy clip:3"), ("⌘P", "pin clip:3"), ("⌘⇧F", "formats clip:3"), ("⌘S", "save clip:3")] {
+        let b = in_clips()
+        let _ = b.hear(.Chord(keys.clone()))
+        assert clip_jobs(b)[0] == job
+        assert b.is_open() == (keys != "⌘C")
+    }
+    let b = in_clips()
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert clip_jobs(b).is_empty() && b.view().ask is .Some(q) && q.text == "Delete “newest” from blast for good?"
+    let _ = b.hear(.Key(.Return))
+    assert clip_jobs(b) == ["delete clip:3"]
+}
+
+test "a pinned item can be unpinned, and says so" {
+    let b = in_clips()
+    let _ = b.hear(.Key(.Up))
+    assert b.view().actions[2].title == "Unpin" && b.view().actions[1].title == "Copy only"
+    let _ = b.hear(.Chord("⌘P"))
+    assert clip_jobs(b) == ["unpin clip:1"]
+}
+
+test "the formats of an item can be searched and copied, and Escape goes back to it" {
+    let b = in_clips()
+    let _ = b.hear(.Key(.Down))
+    let _ = b.hear(.Chord("⌘⇧F"))
+    assert b.view().crumb == "Change format"
+    provide { std.sys.Random.Fixed } { b.land(.Clips(.Formats { key: "clip:2", lines: formats_of("some words") })) }
+    type_text(mut b, "upper")
+    assert b.view().len() == 1
+    assert b.view().layout is .Split { preview } && preview.body == .Text("SOME WORDS")
+    for _ in 0..2u64 { let _ = b.hear(.Key(.Escape)) }
+    let turn = b.state.turn
+    b.land(.Clips(.Found { turn, sections: [Section { title: "Today", lines: [clip(3, "newest", false), clip(2, "older", false)] }], more: false }))
+    assert b.view().crumb == "Clipboard" && b.view().picked == 1
+    let _ = b.hear(.Chord("⌘⇧F"))
+    b.land(.Clips(.Formats { key: "clip:2", lines: [Line { gives: "SOME WORDS", learned: false, art: .Drawn(Tile.Text.icon()), row: blast.core.Row { kind: .Answer, key: "answer:x", title: "Upper" } }] }))
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["copy “SOME WORDS”"] && !b.is_open()
+}
+
+test "a copy made while the list shows leaves the pick on its item" {
+    let b = in_clips()
+    b.land(.Clips(.Changed))
+    assert clip_jobs(b) == ["find "]
+    let turn = b.state.turn
+    b.land(.Clips(.Found { turn, sections: [Section { title: "Today", lines: [clip(9, "just now", false), clip(3, "newest", false)] }], more: false }))
+    assert b.picked() is .Some(l) && l.row.key == "clip:3"
+}
+
+test "when macOS keeps the clipboard from blast, the screen says what to do" {
+    for how in [blast.mac.clipboard.Access.Denied, .Asks] {
+        let b = in_clips()
+        b.land(.Clips(.Access(how)))
+        let v = b.view()
+        let last = v.groups[v.groups.len() - 1]
+        assert last.title == "Not set up yet" && last.items[0].row.title == "Let blast read what you copy"
+        for _ in 0..5u64 { let _ = b.hear(.Key(.Down)) }
+        assert b.view().layout is .Split { preview } && preview.body is .About { note, .. } && note.contains("Always Allow")
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["open $PASTEBOARD"]
+    }
+}
+
+test "an empty history, a search without a match and a broken store each say so" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(2))
+    let turn = b.state.turn
+    b.land(.Clips(.Found { turn, sections: [], more: false }))
+    assert b.view().empty.starts_with("Nothing yet")
+    type_text(mut b, "zz")
+    let now = b.state.turn
+    b.land(.Clips(.Found { turn: now, sections: [], more: false }))
+    assert b.view().empty == "Nothing you copied matches “zz”."
+    b.land(.Clips(.Broken("The disk is full.")))
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert clip_jobs(b) == ["open"]
+}
+
+test "code is told from prose by its first line" {
+    for t in ["const total = items.reduce(", "{", "fn main() {", "#!/bin/sh", "<div class=\"a\">", "import x from 'y'", "SELECT * FROM t WHERE a == 1;", "{\"a\": 1}", "let x = [1, 2]", "return (a || b)"] { assert "$t ${is_code(t)}" == "$t true" }
+    for t in ["Kind regards, and thanks again", "for the meeting (at noon)", "Let me know", "import the photos", "a", "See you at 5 (or 6)", "use it well", "https://example.com"] { assert "$t ${is_code(t)}" == "$t false" }
+}
+
+priv fn keep(mut s: blast.clips.Store, move c: blast.clips.Copied, at: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let .Some(fresh) = blast.clips.stow(s.folder, move c, at)? else { return "" }
+    "clip:${s.add(move fresh)? ?? 0}"
+}
+
+test "the keeper groups items by day and shows each kind for what it is" {
+    provide { std.sys.Host, blast.mac.panel.Native, blast.mac.apps.IconSys, blast.mac.clipboard.Pb, Pixels } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let now = now_ms()
+        let s = blast.clips.open("${temp.path()}/clips", blast.clips.Limits { days: 9000 }, now)?
+        let day: i64 = 86_400_000
+        let old = keep(mut s, blast.clips.Copied.of("long ago"), now - 40 * day)?
+        let kept = keep(mut s, blast.clips.Copied.of("for ever"), now - 30 * day)?
+        s.pin(blast.clips.id_of(kept) ?? 0, true)?
+        let color = keep(mut s, blast.clips.Copied.of("#D97D4A"), now)?
+        let code = keep(mut s, blast.clips.Copied { app: blast.clips.App { name: "Zed" }, ..blast.clips.Copied.of("fn a() {\n  1\n}") }, now)?
+        let one = keep(mut s, blast.clips.Copied { pieces: [[blast.clips.Part { form: .File, bytes: blast.clips.address_of("/Users/x/plan.pdf") }]] }, now)?
+        let .Found { sections, more, .. } = found_clips(s, ClipAsk { turn: 1, query: "", most: 100 }) else { assert false; return }
+        assert [x.title.clone() for x in sections] == [PINNED, "Today", "Earlier"] && !more
+        assert [l.row.key.clone() for l in sections[1].lines] == [one.clone(), code.clone(), color.clone()]
+        assert sections[2].lines[0].row.key == old && sections[0].lines[0].row.side == PINNED
+        assert sections[1].lines[2].art == .Drawn(.Color(0xd97d4a)) && sections[1].lines[0].art == .Of(".pdf")
+        for (key, kind) in [(color.clone(), "Color"), (code, "Code, 3 lines"), (one, "File")] {
+            let .Peeked(p) = peek_clip(s, key) else { assert false; return }
+            assert p.preview.facts.any({ f => f.name == "Type" && f.value == kind })
+            if p.picture is .Some(ref) { blast.mac.base.Cf.release(ref) }
+        }
+        // Another word for word search, and one that has gone.
+        let .Found { sections: some, .. } = found_clips(s, ClipAsk { turn: 1, query: "ever for", most: 100 }) else { assert false; return }
+        assert some.len() == 1 && some[0].lines.len() == 1
+        assert peek_clip(s, "clip:99") is .Peeked(p) && p.preview == blast.mac.panel.Preview {}
+        assert delete_clip(mut s, color)? == "Deleted" && s.items.len() == 4
+        let missing = try use_clip(mut s, color, [], now)
+        assert missing is .Err(why) && why.text.contains("isn’t in the history")
+    }
+}
+
+test "an item becomes a snippet that is called what it begins with" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = "${temp.path()}/snippets"
+        assert save_snippet("Kind regards,\nand thanks", folder)?.contains("Kind regards,")
+        let all = blast.texts.Snippets.open(folder)
+        assert all.all.len() == 1 && all.all[0].name == "Kind regards," && all.all[0].text == "Kind regards,\nand thanks"
+        assert (try save_snippet("  \n ", folder)) is .Err(_)
+    }
+}

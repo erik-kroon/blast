@@ -20,6 +20,8 @@ pub struct Stand {
     pub slow: bool = false
     /// A home folder that was made for the test. What only touches files in there is really done.
     pub own: Option<str> = .None
+    /// The test's own clipboard. A sandbox allows none.
+    pub board: Option<blast.mac.clipboard.Board> = .None
     priv late: Vec<Done> = []
 }
 
@@ -120,6 +122,8 @@ pub const HELP_STEPS: str = """
   tabs N                  How many made-up tabs Ardia has
   no-tabs NotAsked|Slow   Why its tabs cannot be read
   refuse TEXT             The next thing to do fails, and says this
+  copy TEXT               What another app copies, to the test's own clipboard
+  board                   Print the text on that clipboard
   forbid, allow           Whether Accessibility is granted
   slow, late              Hold every answer back, and hand them over
   crash                   Crash a worker
@@ -130,7 +134,7 @@ pub const HELP_STEPS: str = """
 """
 
 /// Takes steps until the input ends.
-pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // Until the lists are in, a search would find nothing.
     load_all(mut r, lanes)
     while next_line() is .Some(line) {
@@ -163,7 +167,7 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Does one step, and answers what it prints.
-priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let (word, rest): (str, str) = match (try line.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (line.clone(), "") }
     let .Some(s) = std.mem.take(mut r.stand) else { return "" }
     let out = ""
@@ -180,6 +184,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "did" => out = std.text.join(std.mem.take(mut s.log), "\n")
         _ => {}
     }
+    let board = s.board
     r.stand = .Some(s)
     let v = r.blast.view()
     match word {
@@ -205,10 +210,30 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
             if !good { out = "no picture" }
         }
         "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
+        "copy" => if board is .Some(b) { copy_as_app(b, rest) } else { out = "no clipboard to copy to" }
+        "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
         "in" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out
+}
+
+/// Puts `text` on `board` without blast's own mark, so that the watcher takes it for another app's.
+priv fn copy_as_app(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let item = blast.mac.clipboard.Pb.new(blast.mac.clipboard.Pb.item_class())
+    defer blast.mac.base.Cf.release(item)
+    let data = blast.mac.clipboard.Pb.new_data(.None, text.replace("\\n", "\n"))
+    defer blast.mac.base.Cf.release(data)
+    if blast.mac.base.string("public.utf8-plain-text") is .Some(kind) {
+        let _ = blast.mac.clipboard.Pb.set_data(item, data, kind)
+        blast.mac.base.Cf.release(kind)
+    }
+    let list = blast.mac.clipboard.Pb.array(blast.mac.clipboard.Pb.array_class())
+    blast.mac.clipboard.Pb.add(list, item)
+    let _ = blast.mac.clipboard.Pb.clear(board.ref)
+    let _ = blast.mac.clipboard.Pb.write(board.ref, list)
 }
 
 /// Every row under its heading, with the picked one marked.
