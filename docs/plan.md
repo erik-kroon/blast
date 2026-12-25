@@ -19,6 +19,8 @@ Erik settled these on 2026-12-25:
 - The layout is Mixed. Search and processes use one column. Files, clipboard, and uninstall use a list with a preview beside it.
 - blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
 - blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
+- The settings window follows the agreed mockup, and rows start as Roomy.
+- An agent can set up and extend blast through text files and the command line.
 
 blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
 
@@ -100,6 +102,8 @@ Each folder is one Blood package with one owner per wave.
 - Files that blast removes go to the Trash. blast never deletes a user's file.
 - A shell command runs only when the query starts with `>`, or from a command the user saved.
 - Clipboard items that an app marks as concealed or temporary are never stored.
+- Text files and other programs never grant access. Text expansion, plugin permissions, and reading clipboard history from the command line are turned on only in the settings window.
+- Opening, closing, and key presses have no animation.
 - Tests use a temporary home folder. No test reads the user's clipboard, files, or running apps.
 
 ## Order
@@ -247,7 +251,7 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 - [ ] Edits: `app/search.blood`, `app/menu.blood`, `app/context.blood`
 - [ ] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
 - [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
-- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility
+- [ ] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result
 - [ ] Live: run the U3 cases by typing them in the real window
 - [ ] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
 
@@ -275,9 +279,11 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 
 - [ ] Needs: U13
 - [ ] Edits: `app/settings.blood`, `app/config.blood`, `mac/login/`
-- [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions, and opening at login
+- [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions, themes, and opening at login
+- [ ] The file: holds only what the user changed. An entry with a built-in command's name changes only the fields it gives, such as its title, words, or hotkey. blast writes a schema beside the file, and its own edits keep the user's comments and order
+- [ ] Themes: one small color file each. blast also reads Omarchy's `colors.toml`
 - [ ] Result: an edit in the window appears in the file, and the reverse
-- [ ] Unit: a broken settings file keeps the last good settings and says which line is wrong
+- [ ] Unit: one bad entry is reported with its line and skipped, and the rest apply. A file that cannot be read keeps the last good settings. A setting that grants access is refused in the file
 - [ ] Live: change every setting in the window, restart, and compare
 - [ ] Perf: hidden memory after the settings window closes. Fails if it stays over 2 MB above the figure before it opened
 
@@ -285,10 +291,12 @@ Erik reviews U2, U13, U14, U16, and U18 on screen before they count as finished,
 
 - [ ] Needs: U13
 - [ ] Edits: `app/cli.blood`, `app/socket.blood`
-- [ ] Builds: every command from the table over a socket that only the user can open, with `--json`
+- [ ] Builds: every command from the table over a socket that only the user can open, with `--json`. Both ends check that the other runs as the same user
+- [ ] For agents: `blast look SCREEN|PLUGIN|THEME out.png` draws what the user would see without showing it. `blast config check` reports mistakes. `blast skill` prints a guide that says what to edit, what not to touch, and how to check the result
+- [ ] Errors: each has a fixed code, names the closest match for a typing mistake, and gives the command that fixes it when there is one
 - [ ] Result: scripts and agents can drive blast
-- [ ] Unit: every command in the table has a command line form, and secrets never appear in output
-- [ ] Live: search, run, and read back state from a shell
+- [ ] Unit: every command in the table has a command line form. Clipboard contents are refused until the user allows them in settings
+- [ ] Live: search, run, and read back state from a shell. A fresh agent that has only `blast skill` adds a quicklink, a theme, and a plugin, and checks each with `blast look`
 - [ ] Perf: `blast search slack`. Fails over 15 ms, start to finish
 
 ### U18 Text expansion
