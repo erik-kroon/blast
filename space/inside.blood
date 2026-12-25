@@ -1,0 +1,95 @@
+/// What is in one folder, biggest first. Files are read there and then, since only folders are kept. A folder that was too
+/// small to be kept is sized when somebody goes to where it is.
+namespace blast.space
+
+pub struct Item {
+    pub name: str
+    pub path: str
+    pub folder: bool
+    /// Nothing for a folder that macOS keeps closed.
+    pub weight: Option<Weight>
+}
+
+pub struct Inside {
+    pub path: str
+    pub whole: Weight
+    pub items: Vec<Item> = []
+    /// How many more there are, and what they take.
+    pub left: u64 = 0
+    pub left_bytes: u64 = 0
+    /// Something is still being read, here or elsewhere.
+    pub busy: bool = false
+    /// It is closed, or gone.
+    pub shut: Option<Shut> = .None
+}
+
+/// What the screen asks: the survey of everything, and one of the small folders in the folder that shows.
+pub struct Looker {
+    pub survey: Survey
+    priv near: Option<Survey> = .None
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Looker.new(move survey: Survey) -> Looker { Looker { survey: move survey } }
+
+pub fn Looker.is_done(l: Looker) -> bool { l.survey.is_done() && (l.near is .None || l.near is .Some(n) && n.is_done()) }
+
+/// Reads on, first what is near: somebody waits for it.
+pub fn Looker.work<T: ?Discard + std.Portable>(mut l: Looker, end: u64, calls: std.sync.Channel<T>) needs { Disk, blast.files.Policy, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if l.near is .Some(n) && !n.is_done() {
+        let .Some(near) = std.mem.take(mut l.near) else { return }
+        near.work(end, calls)
+        l.near = .Some(move near)
+        return
+    }
+    l.survey.work(end, calls)
+}
+
+priv fn Looker.weight(l: Looker, path: str) -> Option<Weight> { match l.survey.weight(path) { .Some(w) => .Some(w), .None => match l.near { .Some(n) => n.weight(path), .None => .None } } }
+
+/// What is in the folder at `path`, the `most` biggest. With `dig`, the small ones are to be sized too.
+pub fn Looker.inside(mut l: Looker, path: str, most: u64, dig: bool) -> Inside needs { Disk, std.os.Libc } {
+    let out = Inside { path: path.clone(), whole: Weight {} }
+    let seen: Vec<(str, Seen)> = []
+    if (try read_folder(path, mut l.buf, { name, s => seen.push((std.text.from_utf8_lossy(name), s)) })) is .Err(why) { out.shut = .Some(why) }
+    let known = l.weight(path)
+    let folders = l.survey.folders_in(path) ?? match l.near { .Some(n) => n.folders_in(path) ?? Map.new(), .None => Map.new() }
+    let top = path == l.survey.home
+    let (small, there): (Vec<str>, u64) = ([], 0)
+    for (name, s) in seen {
+        let at = if path == "/" { "/$name" } else { "$path/$name" }
+        // The Trash has a row of its own, and another disk is none of this one's.
+        if s.mounted || top && name == ".Trash" { continue }
+        there += 1
+        if !(s.entry is .Folder) { out.items.push(Item { name: name.clone(), path: at, folder: false, weight: .Some(Weight { bytes: s.bytes, full: s.full, files: 1, time: s.time }) }); continue }
+        if s.away { continue }
+        let w: Option<Weight> = match folders.lookup(name) { .Some(w) => .Some(w), .None => match l.near { .Some(n) => n.weight(at), .None => .None } }
+        if w is .None && !l.survey.is_shut(at) && !s.vault {
+            // It has not been read yet, or it was too small to be kept.
+            if dig && !(known is .Some(k) && !k.done) { small.push(move at) }
+            continue
+        }
+        out.items.push(Item { name: name.clone(), path: at, folder: true, weight: w })
+    }
+    if dig && !small.is_empty() { l.near = .Some(Survey.sizes_of(small, l.survey.now)) }
+    if top { for o in l.survey.others() { there += 1; out.items.push(Item { name: std.path.file_name(o) ?? o.clone(), path: o.clone(), folder: true, weight: l.survey.weight(o) }) } }
+    let sum = Weight {}
+    for i in out.items { if i.weight is .Some(w) { sum.bytes += w.bytes; sum.full += w.full; sum.files += w.files; sum.time = std.num.max(sum.time, w.time) } }
+    out.whole = if top { l.survey.whole() } else { known ?? sum }
+    out.items.sort_by { a, b => heavier(a, b) }
+    if out.items.len() > most { out.items.truncate(most) }
+    let shown: u64 = 0
+    for i in out.items { if i.weight is .Some(w) { shown += w.bytes } }
+    out.left = there - out.items.len()
+    out.left_bytes = out.whole.bytes - std.num.min(shown, out.whole.bytes)
+    out.busy = !l.is_done()
+    out
+}
+
+/// Biggest first, a folder before a file of its size, and closed ones last.
+priv fn heavier(a: Item, b: Item) -> Ordering {
+    let (x, y): (u64, u64) = (match a.weight { .Some(w) => w.bytes + 1, .None => 0 }, match b.weight { .Some(w) => w.bytes + 1, .None => 0 })
+    if x != y { return y.cmp(x) }
+    if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+    a.name.cmp(b.name)
+}

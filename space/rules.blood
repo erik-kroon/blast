@@ -1,0 +1,128 @@
+/// What can go without harm, because it is made again by itself. `RULES` is the whole list, and nothing else is ever
+/// offered. A folder counts by what stands beside it and not by its name alone: a `target` without a `Cargo.toml` is
+/// somebody's work.
+namespace blast.space
+
+/// What the screen puts together in one row.
+@derive(Copy, Eq, Show)
+pub enum Sort { Modules, Builds, Caches, Packages, Installers }
+
+pub const SORTS: [Sort; 5] = [.Modules, .Builds, .Caches, .Packages, .Installers]
+
+/// How a rule finds its places. A path is one in the home folder.
+@derive(Eq)
+pub enum Finds {
+    /// Every folder with the name that lies beside such a file. With `old`, only of projects that nobody touched for a month.
+    Beside { name: str, sign: Sign, old: bool }
+    /// Everything that is right in this folder.
+    EachIn(str)
+    Exactly(str)
+    /// Files with such an ending right in this folder that have been there for a month.
+    OldFiles { folder: str, endings: str }
+}
+
+pub struct Rule { pub sort: Sort, pub finds: Finds }
+
+/// The first that fits counts.
+pub const RULES: [Rule; 11] = [
+    Rule { sort: .Modules, finds: .Beside { name: "node_modules", sign: .Package, old: true } }
+    Rule { sort: .Builds, finds: .Beside { name: "target", sign: .Cargo, old: false } }
+    Rule { sort: .Builds, finds: .EachIn("Library/Developer/Xcode/DerivedData") }
+    Rule { sort: .Builds, finds: .Exactly(".cache/blood") }
+    Rule { sort: .Packages, finds: .Exactly(".npm/_cacache") }
+    Rule { sort: .Packages, finds: .Exactly("Library/pnpm/store") }
+    Rule { sort: .Packages, finds: .Exactly(".local/share/pnpm/store") }
+    Rule { sort: .Packages, finds: .Exactly("Library/Caches/Homebrew") }
+    Rule { sort: .Packages, finds: .Exactly("Library/Caches/pip") }
+    Rule { sort: .Caches, finds: .EachIn("Library/Caches") }
+    Rule { sort: .Installers, finds: .OldFiles { folder: "Downloads", endings: ".dmg .pkg .mpkg .xip" } }
+]
+
+/// Files that say what the folder around them is.
+@derive(Copy, Eq)
+pub enum Sign { Git, Package, Cargo }
+
+/// Which of them a folder has.
+@derive(Copy, Eq)
+pub struct Signs { pub git: bool = false, pub package: bool = false, pub cargo: bool = false }
+
+pub fn Signs.has(s: Signs, one: Sign) -> bool { match one { .Git => s.git, .Package => s.package, .Cargo => s.cargo } }
+
+pub fn Signs.note(mut s: Signs, name: [u8]) {
+    if name[0] == '.' { if std.bytes.eq(name, b".git") { s.git = true } } else if name[0] == 'p' { if std.bytes.eq(name, b"package.json") { s.package = true } } else if name[0] == 'C' { if std.bytes.eq(name, b"Cargo.toml") { s.cargo = true } }
+}
+
+/// The rule for the folder `name`. `within` is the folder it is in, as a path in the home folder, or nothing when that is
+/// somewhere else, and `signs` is what stands beside it.
+pub fn rule_for(within: Option<str>, name: str, signs: Signs) -> Option<u64> {
+    for i in 0..RULES.len() {
+        let fits = match RULES[i].finds {
+            .Beside { name: wanted, sign, .. } => name == wanted && signs.has(sign)
+            // What macOS keeps for itself there is its own business, and it needs much of it all the time.
+            .EachIn(folder) => within == .Some(folder.clone()) && !name.starts_with("com.apple.") && !name.starts_with(".")
+            .Exactly(path) => within is .Some(w) && path.len() == w.len() + 1 + name.len() && path.starts_with(w) && path.ends_with("/$name")
+            .OldFiles { .. } => false
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+/// The same for the file `name`, as far as its name goes.
+pub fn rule_for_file(within: Option<str>, name: str) -> Option<u64> {
+    let .Some(w) = within else { return .None }
+    let low = std.text.lower(name)
+    for i in 0..RULES.len() { if RULES[i].finds is .OldFiles { folder, endings } && w == folder && endings.split(" ").any({ e => low.ends_with(e) && low.len() > e.len() }) { return .Some(i) } }
+    .None
+}
+
+/// Whether what `rule` finds waits until its project has rested.
+pub fn Rule.waits(r: Rule) -> bool { r.finds is .Beside { old: true, .. } }
+
+/// Whether the folder around it is what somebody works in, so that whoever has that open needs this.
+pub fn Rule.is_of_project(r: Rule) -> bool { r.finds is .Beside { .. } }
+
+/// How long nobody may have touched something before it counts as old, in seconds: 30 days.
+pub const RESTED: u32 = 2_592_000
+
+/// Whether something that changed at `time` has rested by `now`. A time to come is no rest.
+pub fn has_rested(time: u32, now: u32) -> bool { time < now && now - time > RESTED }
+
+// ---- what is not looked at, and what never goes
+
+/// Without Full Disk Access macOS would put a question on the person's screen for each of these.
+priv const PRIVATE: [str; 9] = [
+    "Library/Containers", "Library/Group Containers", "Library/Mobile Documents", "Library/CloudStorage", "Library/Calendars", "Library/Reminders"
+    "Library/Application Support/AddressBook", "Library/Cookies", "Library/HomeKit"
+]
+/// The same for libraries of pictures and music, wherever they lie.
+priv const LIBRARIES: [str; 3] = [".photoslibrary", ".musiclibrary", ".tvlibrary"]
+
+/// Whether macOS would ask the person before anyone may look into the folder `name`.
+pub fn would_ask(within: Option<str>, name: str) -> bool {
+    if LIBRARIES.any({ l => name.ends_with(l) }) { return true }
+    within is .Some(w) && PRIVATE.any({ p => p.len() == w.len() + 1 + name.len() && p.starts_with(w) && p.ends_with("/$name") })
+}
+
+/// Folders that a Mac or its apps need where they are. What is in them may go.
+priv const FIXED: [str; 14] = ["", "Library", "Applications", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Sites", ".Trash", ".config", ".ssh"]
+
+/// Whether the person may move what is at `path` to the Trash from here.
+pub fn may_go(path: str, home: str) -> bool {
+    if std.path.normalize(path) != path { return false }
+    if path.starts_with("/Applications/") { return true }
+    let .Some(at) = in_home(path, home) else { return false }
+    // Everything right in the Library belongs to macOS, such as Caches and Application Support.
+    !FIXED.any({ f => f == at }) && !at.starts_with(".Trash/") && !(at.starts_with("Library/") && !at["Library/".len()..].contains("/"))
+}
+
+/// `path` as one in the home folder: nothing for the folder itself, and `None` elsewhere.
+pub fn in_home(path: str, home: str) -> Option<str> {
+    if path == home { return .Some("") }
+    if home.len() > 1 && path.len() > home.len() && path.starts_with(home) && path.byte(home.len()) == '/' { .Some(path[home.len() + 1..].clone()) } else { .None }
+}
+
+/// Folders that Finder shows as one thing. Nobody wants to go in, and what is inside does not work alone.
+priv const PACKAGES: [str; 14] = [".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".framework", ".bundle", ".xcarchive", ".fcpbundle", ".imovielibrary", ".logicx", ".band", ".sparsebundle", ".rtfd", ".pvm"]
+
+pub fn is_package(name: str) -> bool { PACKAGES.any({ p => name.len() > p.len() && name.ends_with(p) }) }

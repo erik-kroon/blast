@@ -1,0 +1,496 @@
+/// All folders of the person's with their sizes, while they are being read and after it. Nothing in here touches the disk:
+/// `next` says which folder to read, and `take_in` adds what was in it to that folder and to all around it. So every size is
+/// right as far as blast has read, at any time.
+///
+/// A disk can hold tens of millions of files, and a few megabytes have to do for all of them. So files are only counted, and
+/// a folder that has been read whole and turns out small is forgotten: it is in the sizes of those around it. What is small
+/// follows from how much there is.
+namespace blast.space
+
+/// Folders under this size are not kept, and with more of them than `MOST_KEPT` that size grows.
+priv const SMALL: u64 = 1_000_000
+priv const MOST_KEPT: u64 = 40_000
+
+priv struct Node {
+    /// For a root, its whole path.
+    name: str
+    up: u32
+    bytes: u64 = 0
+    full: u64 = 0
+    files: u64 = 0
+    /// When a file in it last changed, but for those in places that can be cleared.
+    time: u32 = 0
+    /// When something was last added to it or taken out.
+    changed: u32 = 0
+    /// How many folders in it, itself included, are still to be read.
+    open: u32 = 1
+    /// The place that it is in or is, by its number.
+    place: u32 = NONE
+    /// The folder of the project that it is in: the nearest one with a `.git`, or else the outermost with a `package.json`.
+    project: u32 = NONE
+    /// It is where its place begins.
+    begins: bool = false
+    /// Some place waits to hear whether this project has rested.
+    asked: bool = false
+    /// It stays however small it is.
+    stays: bool = false
+    there: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum Fate { Waiting, Offered, Fresh, Gone }
+
+/// Somewhere that a rule has found.
+priv struct Place {
+    rule: u64
+    path: str
+    /// Who has this open needs it.
+    around: str
+    project: u32 = NONE
+    fate: Fate
+    bytes: u64 = 0
+    full: u64 = 0
+    /// What nothing else shares.
+    alone: u64 = 0
+    files: u64 = 0
+    time: u32 = 0
+}
+
+/// A folder to read. `within` is where it is in the home folder, when what can go is looked for there.
+pub struct Errand { pub path: str, priv within: Option<str>, priv full_access: bool, priv node: u32, priv lane: u64, priv place: u32, priv rules: bool }
+
+/// A folder inside the one that was read.
+priv struct Inner { name: str, time: u32, rule: Option<u64> = .None, shut: Option<Shut> = .None }
+
+/// What was in it.
+pub struct Listing {
+    priv folders: Vec<Inner> = []
+    priv installers: Vec<(u64, str, Seen)> = []
+    priv shared: Vec<Seen> = []
+    priv signs: Signs = Signs {}
+    priv bytes: u64 = 0
+    priv full: u64 = 0
+    priv alone: u64 = 0
+    priv files: u64 = 0
+    priv time: u32 = 0
+    priv shut: Option<Shut> = .None
+}
+
+pub struct Survey {
+    pub home: str
+    priv full_access: bool
+    /// Seconds since 1970, as it began.
+    pub now: u32
+    priv nodes: Vec<Node> = []
+    priv free: Vec<u32> = []
+    priv roots: u64
+    /// The folders still to be read, for each folder in the home folder. All of them are read side by side, so that none has
+    /// to wait for a large one, and each from its depths, so that there are never many at a time.
+    priv lanes: Vec<Vec<u32>> = []
+    priv turn: u64 = 0
+    /// How many are being read just now.
+    priv out: u64 = 0
+    priv small: u64 = 0
+    priv live: u64 = 0
+    priv tidy_at: u64 = MOST_KEPT
+    priv places: Vec<Place> = []
+    priv shares: Shares
+    pub uses: Uses = Uses {}
+    /// The folders that macOS keeps closed: how many, and the first of them.
+    priv shut: Vec<str> = []
+    priv shut_count: u64 = 0
+    priv vaults: u64 = 0
+    /// What went to the Trash from here.
+    priv went: Vec<Went> = []
+    priv in_trash: u64 = 0
+}
+
+priv struct Went { path: str, bytes: u64, full: u64, files: u64, fates: Vec<(u32, Fate)> }
+
+/// The home folder and `others`, to look for what can go as well as for sizes.
+pub fn Survey.new(home: str, others: [str], full_access: bool, now: u32) -> Survey {
+    let roots: Vec<str> = [home.clone()]
+    for o in others { roots.push(o.clone()) }
+    let s = Survey.sizes_of(roots, now)
+    s.home = home.clone()
+    s.full_access = full_access
+    s.small = SMALL
+    s
+}
+
+/// Only the sizes of `roots` and what is in them, down to the smallest as long as there are not too many.
+pub fn Survey.sizes_of(roots: [str], now: u32) -> Survey {
+    let s = Survey { home: "", full_access: true, now, roots: roots.len(), shares: Shares.new() }
+    for r in roots { let id = s.put(Node { name: r.clone(), up: NONE, stays: true }); s.lanes.push([id]) }
+    s
+}
+
+/// Whether everything has been read.
+pub fn Survey.is_done(s: Survey) -> bool { s.out == 0 && s.lanes.all({ l => l.is_empty() }) }
+
+/// The next folder to read. Nothing when all are read, or the rest is being read.
+pub fn Survey.next(mut s: Survey) -> Option<Errand> {
+    let n = s.lanes.len()
+    for i in 0..n {
+        let lane = (s.turn + i) % n
+        let .Some(node) = s.lanes[lane].try_pop() else { continue }
+        s.turn = lane + 1
+        s.out += 1
+        let path = s.path_of(node)
+        return .Some(Errand { within: in_home(path, s.home), path, full_access: s.full_access, node, lane, place: s.nodes[node.to_u64()].place, rules: !s.home.is_empty() })
+    }
+    .None
+}
+
+priv fn Survey.path_of(s: Survey, node: u32) -> str {
+    let (chain, at): (Vec<u32>, u32) = ([], node)
+    while at != NONE { chain.push(at); at = s.nodes[at.to_u64()].up }
+    let out = ""
+    for i in 0..chain.len() {
+        if i > 0 { out.push("/") }
+        out.push(s.nodes[chain[chain.len() - 1 - i].to_u64()].name)
+    }
+    out
+}
+
+priv fn Survey.put(mut s: Survey, move n: Node) -> u32 {
+    s.live += 1
+    if s.free.try_pop() is .Some(id) { s.nodes[id.to_u64()] = move n; return id }
+    s.nodes.push(move n)
+    s.nodes.len().to_u32() - 1
+}
+
+priv fn Survey.drop(mut s: Survey, id: u32) {
+    s.nodes[id.to_u64()] = Node { name: "", up: NONE, open: 0, there: false }
+    s.free.push(id)
+    s.live -= 1
+}
+
+/// Reads the folder of `e`. Any thread may, and nobody has to wait for it.
+pub fn Errand.read(e: Errand, mut buf: std.bytes.Bytes) -> Listing needs { Disk, std.os.Libc } {
+    let l = Listing {}
+    let read = try read_folder(e.path, mut buf, { name, seen =>
+        match seen.entry {
+            .Folder => {
+                l.full += seen.full
+                l.bytes += seen.full
+                // A download has to be asked for, and another disk is not this one.
+                if seen.away || seen.mounted { return }
+                l.folders.push(Inner { name: std.text.from_utf8_lossy(name), time: seen.time, shut: if seen.vault { .Some(.Vault) } else { .None } })
+            }
+            _ => {
+                l.files += 1
+                l.full += seen.full
+                l.bytes += seen.bytes
+                // Finder writes this one whenever somebody looks.
+                if seen.time > l.time && !std.bytes.eq(name, b".DS_Store") { l.time = seen.time }
+                if !e.rules { return }
+                l.signs.note(name)
+                if seen.names == 1 { l.alone += seen.full } else if e.place != NONE && seen.full > 0 { l.shared.push(seen) }
+                if e.place == NONE && e.within is .Some(_) && rule_for_file(e.within, std.text.from_utf8_lossy(name)) is .Some(rule) { l.installers.push((rule, std.text.from_utf8_lossy(name), seen)) }
+            }
+        }
+    })
+    if read is .Err(why) { l.shut = .Some(why); return l }
+    if !e.rules { return l }
+    for f in l.folders { if f.name == ".git" { l.signs.git = true } }
+    let signs = l.signs
+    for f in mut l.folders {
+        if e.place == NONE { f.rule = rule_for(e.within, f.name, signs) }
+        if !e.full_access && f.shut is .None && would_ask(e.within, f.name) { f.shut = .Some(.Private) }
+    }
+    l
+}
+
+/// Adds what was in the folder of `e` to all that is known.
+pub fn Survey.take_in(mut s: Survey, e: Errand, move l: Listing) {
+    s.out -= 1
+    let at = e.node.to_u64()
+    if l.shut is .Some(why) { s.note_shut(e.path, why) }
+    // Somebody whose whole home folder is a repository has not one project.
+    if e.rules && s.nodes[at].up != NONE && (l.signs.git || l.signs.package && s.nodes[at].project == NONE) { s.nodes[at].project = e.node }
+    let project = s.nodes[at].project
+    if e.place != NONE {
+        let p = e.place.to_u64()
+        s.places[p].bytes += l.bytes
+        s.places[p].full += l.full
+        s.places[p].alone += l.alone
+        s.places[p].files += l.files
+        s.places[p].time = std.num.max(s.places[p].time, l.time)
+        for f in l.shared { s.shares.add(e.place, f.id, f.full, f.names) }
+    }
+    for (rule, name, seen) in l.installers {
+        // Browsers can give a download the time of the original, so the folder of downloads does not say when it came.
+        let fate: Fate = if has_rested(seen.time, s.now) { .Offered } else { .Fresh }
+        s.places.push(Place { rule, path: "${e.path}/$name", around: "${e.path}/$name", fate, bytes: seen.bytes, full: seen.full, alone: if seen.names == 1 { seen.full } else { 0 }, files: 1, time: seen.time })
+    }
+    let (queued, later): (u32, Vec<u32>) = (0, [])
+    let apart = e.node == 0 && !s.home.is_empty()
+    for f in move l.folders {
+        if f.shut is .Some(why) { s.note_shut("${e.path}/${f.name}", why); continue }
+        let n = Node { name: f.name.clone(), up: e.node, changed: f.time, place: e.place, project, stays: apart }
+        let first = false
+        if f.rule is .Some(rule) {
+            n.place = s.places.len().to_u32()
+            n.begins = true
+            first = true
+            let path = "${e.path}/${f.name}"
+            let waits = RULES[rule].waits()
+            // It was made or changed by whoever installed something, and that is a touch too.
+            let fate: Fate = if !waits { .Offered } else if project == NONE || !has_rested(f.time, s.now) { .Fresh } else { .Waiting }
+            if fate == .Waiting { s.nodes[project.to_u64()].asked = true }
+            s.places.push(Place { rule, around: if RULES[rule].is_of_project() { e.path.clone() } else { path.clone() }, path, project, fate })
+        }
+        let id = s.put(move n)
+        queued += 1
+        if apart { s.lanes.push([id]) } else if first { later.push(id) } else { s.lanes[e.lane].push(id) }
+    }
+    // What can go is read before the rest, as people come here for that.
+    for id in later { s.lanes[e.lane].push(id) }
+    s.add_up(e.node, l.bytes, l.full, l.files, l.time, queued)
+    if s.live > s.tidy_at { s.tidy() }
+}
+
+priv const MOST_NAMED: u64 = 40
+
+priv fn Survey.note_shut(mut s: Survey, path: str, why: Shut) {
+    match why {
+        .Private => {
+            s.shut_count += 1
+            if s.shut.len() < MOST_NAMED { s.shut.push(path.clone()) }
+        }
+        .Vault => s.vaults += 1
+        .Gone => {}
+    }
+}
+
+/// Adds to the folder `id`, which has been read, and to all around it. `queued` folders in it are still to be read.
+priv fn Survey.add_up(mut s: Survey, id: u32, bytes: u64, full: u64, files: u64, time: u32, queued: u32) {
+    let (at, newest, whole): (u32, u32, Vec<u32>) = (id, time, [])
+    while at != NONE {
+        let i = at.to_u64()
+        s.nodes[i].bytes += bytes
+        s.nodes[i].full += full
+        s.nodes[i].files += files
+        s.nodes[i].time = std.num.max(s.nodes[i].time, newest)
+        s.nodes[i].open = s.nodes[i].open + queued - 1
+        if s.nodes[i].begins { newest = 0 }
+        if s.nodes[i].open == 0 { whole.push(at) }
+        at = s.nodes[i].up
+    }
+    for w in whole { s.finish(w) }
+}
+
+/// All in the folder `id` has been read.
+priv fn Survey.finish(mut s: Survey, id: u32) {
+    let i = id.to_u64()
+    if s.nodes[i].asked {
+        s.nodes[i].asked = false
+        let rested = has_rested(s.nodes[i].time, s.now)
+        for p in mut s.places { if p.fate == .Waiting && p.project == id { p.fate = if rested { .Offered } else { .Fresh } } }
+    }
+    if !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(id) }
+}
+
+/// Forgets the smallest folders, until few enough are left.
+priv fn Survey.tidy(mut s: Survey) {
+    loop {
+        let whole: u64 = 0
+        for n in s.nodes { if n.there && n.open == 0 { whole += 1 } }
+        if whole <= MOST_KEPT / 2 { break }
+        s.small = std.num.max(s.small * 2, 4096)
+        // Whatever is in a small folder is small too, so nobody is left without the folder around it.
+        for i in 0..s.nodes.len() { if s.nodes[i].there && s.nodes[i].open == 0 && !s.nodes[i].stays && s.nodes[i].bytes < s.small { s.drop(i.to_u32()) } }
+        if s.small > 1 << 50 { break }
+    }
+    s.tidy_at = std.num.max(MOST_KEPT, s.live * 2)
+}
+
+/// Gives back the room that only reading needed, once everything has been read.
+pub fn Survey.pack(mut s: Survey) {
+    if !s.is_done() { return }
+    s.tidy()
+    let (to, kept): (Vec<u32>, Vec<Node>) = (Vec.filled(s.nodes.len(), NONE), Vec.with_capacity(s.live))
+    for i in 0..s.nodes.len() { if s.nodes[i].there { to[i] = kept.len().to_u32(); kept.push(std.mem.replace(mut s.nodes[i], Node { name: "", up: NONE, there: false })) } }
+    for n in mut kept { if n.up != NONE { n.up = to[n.up.to_u64()] }; n.project = NONE }
+    s.nodes = move kept
+    s.free = []
+    s.lanes = []
+}
+
+// ---- what is known
+
+/// How much there is in a folder.
+@derive(Copy, Eq)
+pub struct Weight { pub bytes: u64 = 0, pub full: u64 = 0, pub files: u64 = 0, pub time: u32 = 0, pub done: bool = true }
+
+priv fn Node.weight(n: Node) -> Weight { Weight { bytes: n.bytes, full: n.full, files: n.files, time: std.num.max(n.time, if n.time == 0 { n.changed } else { 0 }), done: n.open == 0 } }
+
+priv fn Survey.node_at(s: Survey, path: str) -> Option<u32> {
+    for r in 0..s.roots {
+        let root: view str = s.nodes[r].name
+        if path == root { return .Some(r.to_u32()) }
+        if !path.starts_with(root) || path.byte(root.len()) != '/' { continue }
+        let at = r.to_u32()
+        let rest: str = path[root.len() + 1..].clone()
+        for part in rest.split("/") {
+            let .Some(i) = s.nodes.find_index({ n => n.up == at && n.there && n.name == part }) else { return .None }
+            at = i.to_u32()
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+/// How much is at `path`, or nothing for what is not known by itself.
+pub fn Survey.weight(s: Survey, path: str) -> Option<Weight> { match s.node_at(path) { .Some(i) => .Some(s.nodes[i.to_u64()].weight()), .None => .None } }
+
+/// The folders in the one at `path` that are known, by name. Nothing when that one is not.
+pub fn Survey.folders_in(s: Survey, path: str) -> Option<Map<str, Weight>> {
+    let .Some(at) = s.node_at(path) else { return .None }
+    let out: Map<str, Weight> = Map.new()
+    for n in s.nodes { if n.up == at && n.there { out.insert(n.name.clone(), n.weight()) } }
+    .Some(out)
+}
+
+/// How much of everything has been read.
+pub fn Survey.whole(s: Survey) -> Weight {
+    let w = Weight { done: s.is_done() }
+    for r in 0..s.roots { let one = s.nodes[r].weight(); w.bytes += one.bytes; w.full += one.full; w.files += one.files }
+    w
+}
+
+/// The folders that macOS kept closed though the person could allow it: how many, and the first of them.
+pub fn Survey.closed(s: Survey) -> (u64, Vec<str>) { (s.shut_count, s.shut.clone()) }
+
+pub fn Survey.is_shut(s: Survey, path: str) -> bool { s.shut.any({ p => p == path }) }
+
+/// The folders that are looked at beside the home folder.
+pub fn Survey.others(s: Survey) -> Vec<str> { [s.nodes[i].name.clone() for i in 1..s.roots] }
+
+/// Somewhere that can go without harm.
+pub struct Safe {
+    pub sort: Sort
+    pub path: str
+    /// What comes free when only this one goes, and how large it looks.
+    pub free: u64
+    pub full: u64
+    pub files: u64
+    pub time: u32
+}
+
+/// All that can go.
+pub struct Clearing {
+    pub all: Vec<Safe> = []
+    /// For each of `SORTS`, what comes free when all of it goes, and how many places are left out as somebody has them open.
+    pub free: Vec<u64> = []
+    pub used: Vec<u64> = []
+}
+
+/// Less than this is not worth a row.
+priv const WORTH: u64 = 1_000_000
+
+/// What can go as far as is known now. Nothing that a program has open is among it.
+pub fn Survey.clearing(s: Survey) -> Clearing {
+    let out = Clearing { free: Vec.filled(SORTS.len(), 0), used: Vec.filled(SORTS.len(), 0) }
+    let kinds: Vec<u64> = Vec.filled(s.places.len(), SORTS.len())
+    for i in 0..s.places.len() {
+        let p: view Place = s.places[i]
+        if p.fate != .Offered || p.full < WORTH { continue }
+        let sort = RULES[p.rule].sort
+        let k = SORTS.find_index({ o => o == sort }) ?? 0
+        if s.uses.who(p.around) is .Some(_) { out.used[k] += 1; continue }
+        kinds[i] = k
+    }
+    let (alone, together) = s.shares.free(s.places.len(), SORTS.len(), { p => if kinds[p.to_u64()] < SORTS.len() { .Some(kinds[p.to_u64()]) } else { .None } })
+    out.free = move together
+    for i in 0..s.places.len() {
+        if kinds[i] == SORTS.len() { continue }
+        let p: view Place = s.places[i]
+        out.free[kinds[i]] += p.alone
+        out.all.push(Safe { sort: SORTS[kinds[i]], path: p.path.clone(), free: p.alone + alone[i], full: p.full, files: p.files, time: p.time })
+    }
+    // The same number of bytes in another order would make rows change places.
+    out.all.sort_by { a, b => if a.free != b.free { b.free.cmp(a.free) } else if a.full != b.full { b.full.cmp(a.full) } else { a.path.cmp(b.path) } }
+    out
+}
+
+/// How much is in the Trash, and whether that is all of it. Without Full Disk Access macOS lets nobody look, and only what
+/// went there from here is known.
+pub fn Survey.trash(s: Survey) -> (u64, bool) {
+    let at = "${s.home}/.Trash"
+    if s.shut.any({ p => p == at }) { return (s.in_trash, false) }
+    match s.weight(at) { .Some(w) => (w.bytes + s.in_trash, w.done), .None => (s.in_trash, false) }
+}
+
+// ---- what goes and comes back
+
+/// Takes away what went to the Trash. `file` is its weight if it is no folder. Nobody may be reading meanwhile.
+pub fn Survey.went(mut s: Survey, path: str, file: Option<Weight>) {
+    let node = s.node_at(path)
+    let w = match node { .Some(i) => s.nodes[i.to_u64()].weight(), .None => file ?? Weight {} }
+    let one = Went { path: path.clone(), bytes: w.bytes, full: w.full, files: w.files, fates: [] }
+    for i in 0..s.places.len() { if s.places[i].fate != .Gone && is_in(s.places[i].path, path) { one.fates.push((i.to_u32(), s.places[i].fate)); s.places[i].fate = .Gone } }
+    let open: u32 = match node { .Some(i) => s.nodes[i.to_u64()].open, .None => 0 }
+    let up: Option<u32> = match node { .Some(i) => .Some(s.nodes[i.to_u64()].up), .None => s.nearest(path) }
+    if node is .Some(i) { s.forget(i) }
+    let (at, whole): (u32, Vec<u32>) = (up ?? NONE, [])
+    while at != NONE {
+        let i = at.to_u64()
+        s.nodes[i].bytes -= std.num.min(w.bytes, s.nodes[i].bytes)
+        s.nodes[i].full -= std.num.min(w.full, s.nodes[i].full)
+        s.nodes[i].files -= std.num.min(w.files, s.nodes[i].files)
+        if open > 0 { s.nodes[i].open -= open; if s.nodes[i].open == 0 { whole.push(at) } }
+        at = s.nodes[i].up
+    }
+    for i in whole { s.finish(i) }
+    s.in_trash += w.bytes
+    s.went.push(move one)
+}
+
+/// Adds what came back from there. Its folders are sized again when somebody looks.
+pub fn Survey.came_back(mut s: Survey, path: str) {
+    let .Some(i) = s.went.find_index({ w => w.path == path }) else { return }
+    let one = s.went.swap_remove(i) ?? return
+    for (p, fate) in one.fates { s.places[p.to_u64()].fate = fate }
+    let at = s.nearest(path) ?? NONE
+    while at != NONE {
+        let i = at.to_u64()
+        s.nodes[i].bytes += one.bytes
+        s.nodes[i].full += one.full
+        s.nodes[i].files += one.files
+        at = s.nodes[i].up
+    }
+    s.in_trash -= std.num.min(one.bytes, s.in_trash)
+}
+
+/// The Trash was emptied.
+pub fn Survey.emptied(mut s: Survey) {
+    let old = s.weight("${s.home}/.Trash")
+    if old is .Some(w) && w.done { s.went("${s.home}/.Trash", .None) }
+    s.went = []
+    s.in_trash = 0
+}
+
+/// The nearest folder around `path` that is known.
+priv fn Survey.nearest(s: Survey, path: str) -> Option<u32> {
+    let at = path.clone()
+    while at.len() > 1 { at = std.path.parent(at) ?? return .None; if s.node_at(at) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Forgets a folder with all that is in it, and what of it was still to be read.
+priv fn Survey.forget(mut s: Survey, id: u32) {
+    let all: Vec<bool> = Vec.filled(s.nodes.len(), false)
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].there { continue }
+        let at = i.to_u32()
+        while at != NONE && at != id { at = s.nodes[at.to_u64()].up }
+        all[i] = at == id
+    }
+    for l in mut s.lanes { l.retain { one => !all[one.to_u64()] } }
+    for i in 0..all.len() { if all[i] { s.drop(i.to_u32()) } }
+}
+
+/// Whether `path` is `folder` or inside it.
+pub fn is_in(path: str, folder: str) -> bool { path.starts_with(folder) && (path.len() == folder.len() || path.byte(folder.len()) == '/') }

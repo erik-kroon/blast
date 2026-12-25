@@ -1,0 +1,107 @@
+/// Who has something open just now. Nothing that a program works with is offered, and before anything goes this is asked
+/// once more. macOS only tells of the person's own programs, which are those that have anything of theirs open.
+namespace blast.space
+
+@target(os: "macos")
+pub shareable extern service Programs {
+    fn all(kind: u32, of: u32, @ptr mut to: [u8], size: i32) -> i32 = "proc_listpids"
+    fn info(pid: i32, what: i32, extra: u64, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn file(pid: i32, fd: i32, what: i32, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidfdinfo"
+    fn path(pid: i32, @ptr mut to: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn own() -> i32 = "getpid"
+    fn user() -> u32 = "geteuid"
+}
+
+/// A place, and the program that has it open.
+@derive(Eq)
+pub struct Use { pub path: str, pub who: str }
+
+pub struct Uses {
+    /// In the order of their paths.
+    priv all: Vec<Use> = []
+    /// Folders that a program needs with all that is in them, whether or not it has that open.
+    priv folders: Vec<Use> = []
+}
+
+pub fn Uses.of(move all: Vec<Use>, folders: Vec<Use> = []) -> Uses {
+    all.sort_by { a, b => a.path.cmp(b.path) }
+    Uses { all: move all, folders: folders.clone() }
+}
+
+/// Who has `path` open, or something in it.
+pub fn Uses.who(u: Uses, path: str) -> Option<str> {
+    if u.folders.find_index({ f => is_in(path, f.path) }) is .Some(i) { return .Some(u.folders[i].who.clone()) }
+    // The first that is not before `path`. All that is in it follows, but for names such as `a-b` between `a` and `a/c`.
+    let (low, high): (u64, u64) = (0, u.all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if u.all[middle].path.cmp(path) is .Less { low = middle + 1 } else { high = middle }
+    }
+    for i in low..u.all.len() {
+        let one: view str = u.all[i].path
+        if !one.starts_with(path) { break }
+        if one.len() == path.len() || one.byte(path.len()) == '/' { return .Some(u.all[i].who.clone()) }
+    }
+    .None
+}
+
+// `sys/proc_info.h`: the programs of one person, their folders, their open files, and where such a file is.
+priv const OF_USER: u32 = 4
+priv const FOLDERS: i32 = 9
+priv const FILES: i32 = 1
+priv const FILE_PATH: i32 = 2
+/// `struct proc_vnodepathinfo` and `struct vnode_fdinfowithpath`, and where the path begins in each.
+priv const FOLDERS_SIZE: u64 = 2352
+priv const FOLDER_AT: u64 = 152
+priv const FILE_SIZE: u64 = 1200
+priv const FILE_AT: u64 = 176
+priv const LONGEST: u64 = 1024
+priv const MOST_FILES: u64 = 65_536
+
+/// Every app and everything in `home` that a program has open, runs from or works in, blast aside. Takes some 50 ms: call it on a worker.
+pub fn uses_in(home: str) -> Vec<Use> needs { Programs } {
+    let out: Vec<Use> = []
+    let pids: Vec<u8> = Vec.filled(65_536, 0)
+    let n = Programs.all(OF_USER, Programs.user(), mut pids, 65_536)
+    let files: Vec<u8> = Vec.filled(8192, 0)
+    for i in 0..std.num.max(n, 0).to_u64() / 4 {
+        let pid = std.bytes.load_u32_le(pids, i * 4).to_i32()
+        if pid <= 0 || pid == Programs.own() { continue }
+        let program: [u8; 4096] = [0; 4096]
+        let long = Programs.path(pid, mut program, 4096)
+        if long <= 0 { continue }
+        let path = std.text.from_utf8_lossy(program[0..long.to_u64()])
+        let who = name_of(path)
+        note(mut out, home, path, who)
+        let folder: [u8; 2352] = [0; 2352]
+        if Programs.info(pid, FOLDERS, 0, mut folder, FOLDERS_SIZE.to_i32()) > 0 { note(mut out, home, text_in(folder[FOLDER_AT..FOLDER_AT + LONGEST]), who) }
+        for f in 0..open_files(pid, mut files) {
+            // Only files and folders have a path.
+            if std.bytes.load_u32_le(files, f * 8 + 4) != 1 { continue }
+            let one: [u8; 1200] = [0; 1200]
+            if Programs.file(pid, std.bytes.load_u32_le(files, f * 8).to_i32(), FILE_PATH, mut one, FILE_SIZE.to_i32()) > 0 { note(mut out, home, text_in(one[FILE_AT..FILE_AT + LONGEST]), who) }
+        }
+    }
+    out
+}
+
+priv fn note(mut out: Vec<Use>, home: str, path: str, who: str) { if path.starts_with("/Applications/") || in_home(path, home) is .Some(at) && !at.is_empty() { out.push(Use { path: path.clone(), who: who.clone() }) } }
+
+/// Reads the open files of `pid` into `to`, which grows to fit, and answers how many.
+priv fn open_files(pid: i32, mut to: Vec<u8>) -> u64 needs { Programs } {
+    loop {
+        let room = to.len()
+        let n = std.num.max(Programs.info(pid, FILES, 0, mut to, room.to_i32()), 0).to_u64()
+        if n + 8 <= room || room >= MOST_FILES * 8 { return n / 8 }
+        to.resize_u8(room * 2, 0)
+    }
+}
+
+/// What the person calls the program at `path`: the app that it is in, or its own name.
+priv fn name_of(path: str) -> str {
+    for part in path.split("/") { if part.ends_with(".app") && part.len() > 4 { return part[..part.len() - 4].clone() } }
+    std.path.file_name(path) ?? path.clone()
+}
+
+/// Text up to the first NUL.
+priv fn text_in(b: [u8]) -> str { std.text.from_utf8_lossy(b[0..std.bytes.find_byte(b, 0, b.len(), 0)]) }

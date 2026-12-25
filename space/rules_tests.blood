@@ -1,0 +1,87 @@
+/// Each rule with what it finds, and with what looks like it and is somebody's work.
+namespace blast.space
+
+priv const PLAIN: Signs = Signs {}
+priv const NODE: Signs = Signs { package: true }
+priv const RUST: Signs = Signs { cargo: true }
+
+/// The sort of the rule that finds `path` in the home folder, with `signs` beside it.
+priv fn sort_at(path: str, signs: Signs) -> Option<Sort> {
+    let within: str = std.path.parent(path) ?? ""
+    match rule_for(.Some(within), std.path.file_name(path) ?? path, signs) { .Some(i) => .Some(RULES[i].sort), .None => .None }
+}
+
+test "node_modules goes beside a package.json, and nowhere else" {
+    assert sort_at("code/shop/node_modules", NODE) == .Some(.Modules)
+    assert sort_at("code/shop/node_modules", PLAIN) is .None && sort_at("code/shop/node_modules", RUST) is .None
+    assert sort_at("code/shop/modules", NODE) is .None
+    // Outside the home folder too, where a path says nothing.
+    assert rule_for(.None, "node_modules", NODE) is .Some(i) && RULES[i].waits()
+}
+
+test "target goes beside a Cargo.toml, and is somebody's work without one" {
+    assert sort_at("code/engine/target", RUST) == .Some(.Builds)
+    for signs in [PLAIN, NODE, Signs { git: true }] { assert sort_at("code/engine/target", signs) is .None }
+    // Rust makes no `build`, and nobody else says that they did.
+    assert sort_at("code/engine/build", RUST) is .None
+}
+
+test "what Xcode built goes, project by project, and nothing beside it" {
+    assert sort_at("Library/Developer/Xcode/DerivedData/Shop-abcdef", PLAIN) == .Some(.Builds)
+    for p in ["Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/Archives", "code/DerivedData/Shop", "Library/Developer/Xcode/DerivedData/Shop/Build"] { assert sort_at(p, PLAIN) is .None }
+}
+
+test "Blood's cache goes, and other caches in that folder stay" {
+    assert sort_at(".cache/blood", PLAIN) == .Some(.Builds)
+    for p in [".cache/models", "code/blood", ".cache/blood/v1", ".cache"] { assert sort_at(p, PLAIN) is .None }
+}
+
+test "npm's downloads go, and its settings stay" {
+    assert sort_at(".npm/_cacache", PLAIN) == .Some(.Packages)
+    for p in [".npm", ".npm/_logs", "code/_cacache"] { assert sort_at(p, PLAIN) is .None }
+}
+
+test "pnpm's store goes from both of its places" {
+    for p in ["Library/pnpm/store", ".local/share/pnpm/store"] { assert sort_at(p, PLAIN) == .Some(.Packages) }
+    // Beside it are the programs that pnpm installed.
+    for p in ["Library/pnpm", "Library/pnpm/global", ".local/share/pnpm", "code/store"] { assert sort_at(p, PLAIN) is .None }
+}
+
+test "Homebrew's and pip's downloads are packages, and not the cache of an app" {
+    for p in ["Library/Caches/Homebrew", "Library/Caches/pip"] { assert sort_at(p, PLAIN) == .Some(.Packages) }
+}
+
+test "each app's cache goes by itself, and macOS keeps its own" {
+    for p in ["Library/Caches/com.example.Pen", "Library/Caches/Pen"] { assert sort_at(p, PLAIN) == .Some(.Caches) }
+    for p in ["Library/Caches", "Library/Caches/com.apple.Safari", "Library/Caches/.hidden", "code/Caches/Pen", "Library/Application Support/Pen", "Library/Caches/Pen/Deep"] { assert sort_at(p, PLAIN) is .None }
+}
+
+test "an installer goes from Downloads alone, by its ending" {
+    for name in ["Pen 2.1.dmg", "pen.PKG", "Xcode.xip", "pen.mpkg"] { assert rule_for_file(.Some("Downloads"), name) is .Some(i) && RULES[i].sort == .Installers }
+    for name in ["thesis.pdf", "pen.zip", "dmg", ".dmg", "pen.dmg.txt"] { assert rule_for_file(.Some("Downloads"), name) is .None }
+    for within in ["Documents", "Downloads/old", "code/Downloads", ""] { assert rule_for_file(.Some(within.clone()), "pen.dmg") is .None }
+    assert rule_for_file(.None, "pen.dmg") is .None
+}
+
+test "every rule is one of those above" {
+    // Whoever adds one adds its test, and counts it here.
+    assert RULES.len() == 11
+    for s in SORTS { let n: u64 = 0; for r in RULES { if r.sort == s { n += 1 } }; assert n > 0 }
+}
+
+test "a month of rest is thirty days and more, and a time to come is none" {
+    let now: u32 = 1_800_000_000
+    assert has_rested(now - RESTED - 1, now) && !has_rested(now - RESTED, now) && !has_rested(now, now) && !has_rested(now + 5, now)
+}
+
+test "what macOS asks about is known by its place, and libraries of pictures by their name" {
+    for p in ["Library/Containers", "Library/Group Containers", "Library/Mobile Documents", "Library/Application Support/AddressBook"] { assert would_ask(.Some(std.path.parent(p) ?? ""), std.path.file_name(p) ?? "") }
+    assert would_ask(.Some("Pictures"), "Photos Library.photoslibrary") && would_ask(.None, "Old.photoslibrary")
+    for (within, name) in [("Library", "Caches"), ("code", "Containers"), ("", "Library"), ("Documents", "letters")] { assert !would_ask(.Some(within.clone()), name) }
+}
+
+test "nothing that a Mac needs in its place can go, and what is in there can" {
+    let home = "/Users/sam"
+    for p in ["/Users/sam", "/Users/sam/Library", "/Users/sam/Library/Caches", "/Users/sam/Library/Application Support", "/Users/sam/Documents", "/Users/sam/Downloads", "/Users/sam/.Trash", "/Users/sam/.Trash/old", "/Users/sam/.ssh", "/Applications", "/", "/Users", "/Users/kim/notes", "/usr/local/bin", "/Users/samuel/code", "/Users/sam/code/../Library"] { assert !may_go(p, home) }
+    for p in ["/Users/sam/code", "/Users/sam/Documents/letters", "/Users/sam/Library/Caches/Pen", "/Applications/Pen.app", "/Users/sam/Movies/trip.mov"] { assert may_go(p, home) }
+}

@@ -1,0 +1,199 @@
+/// The tree with folders that were never on a disk, read in any order.
+namespace blast.space
+
+priv const NOW: u32 = 1_800_000_000
+priv const OLD: u32 = 1_700_000_000
+priv const H: str = "/Users/sam"
+
+/// A made-up folder: the folders in it, and its files as a size and a time.
+priv struct Made { path: str, folders: Vec<str> = [], bytes: u64 = 0, files: u64 = 0, time: u32 = 0, signs: Signs = Signs {}, shut: Option<Shut> = .None, shared: Vec<Seen> = [], changed: u32 = OLD }
+
+priv fn listing_of(all: [Made], e: Errand) -> Listing {
+    let .Some(i) = all.find_index({ m => m.path == e.path }) else { return Listing {} }
+    let m: view Made = all[i]
+    let l = Listing { bytes: m.bytes, full: m.bytes, alone: m.bytes, files: m.files, time: m.time, signs: m.signs, shut: m.shut }
+    let within = in_home(e.path, H)
+    for f in m.folders {
+        let own: u32 = match all.find_index({ o => o.path == "${m.path}/$f" }) { .Some(at) => all[at].changed, .None => OLD }
+        l.folders.push(Inner { name: f.clone(), time: own, rule: if e.place == NONE && e.rules { rule_for(within, f, m.signs) } else { .None } })
+    }
+    if e.place != NONE { for x in m.shared { l.shared.push(x); l.full += x.full; l.bytes += x.bytes; l.files += 1 } }
+    l
+}
+
+/// Reads all of `all`, with as many folders at a time as `side`, and takes them in from the last to the first.
+priv fn read_all(mut s: Survey, all: [Made], side: u64) {
+    while !s.is_done() {
+        let some: Vec<Errand> = []
+        while some.len() < side && s.next() is .Some(e) { some.push(move e) }
+        while some.try_pop() is .Some(e) { let l = listing_of(all, e); s.take_in(e, move l) }
+    }
+}
+
+priv fn surveyed(all: [Made], side: u64 = 1) -> Survey {
+    let s = Survey.new(H, ["/Applications"], true, NOW)
+    read_all(mut s, all, side)
+    s
+}
+
+priv fn mb(n: u64) -> u64 { n * 1_000_000 }
+
+priv fn some_home() -> Vec<Made> {
+    [
+        Made { path: H, folders: ["code", "Movies", "Library"], bytes: 10, files: 1 }
+        Made { path: "$H/code", folders: ["shop", "tiny"], bytes: mb(1), files: 2, time: 5 }
+        Made { path: "$H/code/shop", folders: ["src", "node_modules"], signs: Signs { git: true, package: true }, time: OLD, bytes: 100, files: 3 }
+        Made { path: "$H/code/shop/src", bytes: mb(3), files: 30, time: OLD }
+        Made { path: "$H/code/shop/node_modules", folders: ["left"], bytes: mb(40), files: 400, time: NOW }
+        Made { path: "$H/code/shop/node_modules/left", bytes: mb(2), files: 9, time: NOW }
+        Made { path: "$H/code/tiny", bytes: 5, files: 1 }
+        Made { path: "$H/Movies", bytes: mb(500), files: 2, time: 9 }
+        Made { path: "$H/Library", folders: ["Caches"] }
+        Made { path: "$H/Library/Caches", folders: ["Pen", "com.apple.Pen"] }
+        Made { path: "$H/Library/Caches/Pen", bytes: mb(7), files: 70, time: 8 }
+        Made { path: "$H/Library/Caches/com.apple.Pen", bytes: mb(9), files: 1, time: 8 }
+        Made { path: "/Applications", folders: ["Pen.app"] }
+        Made { path: "/Applications/Pen.app", bytes: mb(90), files: 50, time: 3 }
+    ]
+}
+
+test "every folder has what is in it and below it, whatever was read first" {
+    for side in [1u64, 3, 50] {
+        let s = surveyed(some_home(), side)
+        assert s.weight("$H/code") is .Some(w) && w.bytes == mb(46) + 105 && w.files == 445 && w.done
+        assert s.weight("$H/code/shop/node_modules") is .Some(w) && w.bytes == mb(42)
+        assert s.weight(H) is .Some(w) && w.bytes == mb(562) + 115
+        assert s.whole().bytes == mb(652) + 115 && s.whole().done
+        // Small ones are not kept by themselves.
+        assert s.weight("$H/code/tiny") is .None && s.folders_in("$H/code") is .Some(all) && all.len() == 1
+    }
+}
+
+test "sizes are right as far as it has read, from the first folder on" {
+    let (s, last) = (Survey.new(H, [], true, NOW), 0u64)
+    while s.next() is .Some(e) {
+        let l = listing_of(some_home(), e)
+        let more = l.bytes
+        s.take_in(e, move l)
+        assert s.whole().bytes == last + more
+        last += more
+    }
+    assert s.is_done()
+    // After the home folder itself, all that is in it is read side by side.
+    let t = Survey.new(H, [], true, NOW)
+    let first: Vec<str> = []
+    for _ in 0..4u64 { if t.next() is .Some(e) { first.push(e.path.clone()); let l = listing_of(some_home(), e); t.take_in(e, move l) } }
+    assert first == [H, "$H/code", "$H/Movies", "$H/Library"]
+}
+
+test "an old project's packages can go, and those of one that was touched stay" {
+    let c = surveyed(some_home()).clearing()
+    assert [x.path.clone() for x in c.all] == ["$H/code/shop/node_modules", "$H/Library/Caches/Pen"]
+    assert c.all[0].free == mb(42) && c.free == [mb(42), 0, mb(7), 0, 0]
+    // A file deep in the project, or the packages themselves, were changed the other day.
+    for path in ["$H/code/shop/src", "$H/code/shop"] {
+        let all = some_home()
+        for m in mut all { if m.path == path { m.time = NOW - 100 } }
+        assert surveyed(all).clearing().free[0] == 0
+    }
+    let all = some_home()
+    for m in mut all { if m.path == "$H/code/shop/node_modules" { m.changed = NOW - 100 } }
+    assert surveyed(all).clearing().free[0] == 0
+}
+
+test "packages deep in a repository wait for all of it" {
+    let all = [
+        Made { path: H, folders: ["mono"] }
+        Made { path: "$H/mono", folders: ["packages", "docs"], signs: Signs { git: true }, time: OLD }
+        Made { path: "$H/mono/packages", folders: ["ui"] }
+        Made { path: "$H/mono/packages/ui", folders: ["node_modules"], signs: Signs { package: true }, time: OLD }
+        Made { path: "$H/mono/packages/ui/node_modules", bytes: mb(5), files: 5 }
+        Made { path: "$H/mono/docs", bytes: 5, files: 1, time: NOW - 5 }
+    ]
+    assert surveyed(all).clearing().all.is_empty()
+    all[5].time = OLD
+    assert surveyed(all).clearing().all.len() == 1
+    // Until the last folder of it is read, nobody knows.
+    let s = Survey.new(H, [], true, NOW)
+    for _ in 0..5u64 { if s.next() is .Some(e) { let l = listing_of(all, e); s.take_in(e, move l); assert s.clearing().all.is_empty() } }
+}
+
+test "a home folder that is a repository is not one project" {
+    let all = some_home()
+    all[0].signs = Signs { git: true }
+    assert surveyed(all).clearing().free[0] == mb(42)
+}
+
+test "nothing that a program has open is offered, and it is said how much that is" {
+    let s = surveyed(some_home())
+    s.uses = Uses.of([Use { path: "$H/code/shop/src/main.js", who: "Editor" }, Use { path: "$H/Library/Caches/Penny", who: "Penny" }])
+    let c = s.clearing()
+    // Whoever works in the project needs its packages. A name that only begins the same is somebody else.
+    assert [x.path.clone() for x in c.all] == ["$H/Library/Caches/Pen"] && c.used == [1u64, 0, 0, 0, 0]
+    s.uses = Uses.of([Use { path: "$H/Library/Caches/Pen/db", who: "Pen" }])
+    assert [x.path.clone() for x in s.clearing().all] == ["$H/code/shop/node_modules"]
+}
+
+test "a cache that shares its blocks with what stays frees nothing of them" {
+    let all = some_home()
+    for m in mut all { if m.path == "$H/Library/Caches/Pen" { m.shared = [Seen { entry: .File, full: mb(20), bytes: mb(10), names: 2, id: 5 }, Seen { entry: .File, full: mb(4), bytes: mb(2), names: 2, id: 6 }, Seen { entry: .File, full: mb(4), bytes: mb(2), names: 2, id: 6 }] } }
+    let c = surveyed(all).clearing()
+    assert c.all[1].free == mb(11) && c.all[1].full == mb(35) && c.free[2] == mb(11)
+}
+
+test "what goes to the Trash is gone from all around it, and comes back whole" {
+    let s = surveyed(some_home())
+    let before = s.clearing().free
+    s.went("$H/code/shop", .None)
+    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(1) + 5 && w.files == 3
+    assert s.weight("$H/code/shop") is .None && s.clearing().free[0] == 0 && s.trash() == (mb(45) + 100, false)
+    // A file is not known by itself.
+    s.went("$H/Movies/trip.mov", .Some(Weight { bytes: mb(300), full: mb(300), files: 1 }))
+    assert s.weight("$H/Movies") is .Some(w) && w.bytes == mb(200)
+    s.came_back("$H/code/shop")
+    s.came_back("$H/Movies/trip.mov")
+    assert s.weight("$H/code") is .Some(w) && w.bytes == mb(46) + 105
+    assert s.clearing().free == before && s.trash().0 == 0
+}
+
+test "something can go while the rest is still being read" {
+    let s = Survey.new(H, [], true, NOW)
+    for _ in 0..3u64 { if s.next() is .Some(e) { let l = listing_of(some_home(), e); s.take_in(e, move l) } }
+    s.went("$H/code", .None)
+    read_all(mut s, some_home(), 2)
+    assert s.is_done() && s.whole().done && s.weight("$H/code") is .None && s.whole().bytes == mb(516) + 10
+}
+
+test "with a great many folders only the largest are kept, and no byte is lost" {
+    let s = Survey.sizes_of(["/a"], NOW)
+    let made: u64 = 0
+    // A folder of 60,000 folders, a few of them large.
+    if s.next() is .Some(e) { s.take_in(e, Listing { folders: [Inner { name: "f$i", time: 1 } for i in 0..60_000u64] }) }
+    while s.next() is .Some(e) {
+        let bytes = if made % 1000 == 0 { mb(900) } else { mb(2) + made }
+        made += 1
+        s.take_in(e, Listing { bytes, full: bytes, files: 1 })
+    }
+    s.pack()
+    let (sum, n) = (0u64, 0u64)
+    for i in 0..60_000u64 { n += 1; sum += if i % 1000 == 0 { mb(900) } else { mb(2) + i } }
+    assert s.whole().bytes == sum && s.whole().files == n
+    let large: u64 = 0
+    if s.folders_in("/a") is .Some(kept) { for w in kept.values_view() { if w.bytes == mb(900) { large += 1 } } }
+    assert s.nodes.len() <= MOST_KEPT / 2 + 1 && large == 60
+}
+
+test "folders that stay closed are named, and those that nobody may open are not the person's to allow" {
+    let all = some_home()
+    all.push(Made { path: "$H/Library/Mail", shut: .Some(.Private) })
+    all.push(Made { path: "$H/Library/Vault", shut: .Some(.Vault) })
+    all.push(Made { path: "$H/Library/Gone", shut: .Some(.Gone) })
+    for m in mut all { if m.path == "$H/Library" { for n in ["Mail", "Vault", "Gone"] { m.folders.push(n.clone()) } } }
+    assert surveyed(all).closed() == (1, ["$H/Library/Mail"])
+}
+
+test "who has a folder open is found by whole names" {
+    let u = Uses.of([Use { path: "/h/a/b", who: "one" }, Use { path: "/h/a-b/c", who: "two" }, Use { path: "/h/z", who: "three" }])
+    assert u.who("/h/a") == .Some("one") && u.who("/h/a/b") == .Some("one") && u.who("/h/a-b") == .Some("two")
+    assert u.who("/h/a/b/c") is .None && u.who("/h/y") is .None && u.who("/h/zz") is .None && u.who("/h/a/") is .None
+}
