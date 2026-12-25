@@ -9,6 +9,9 @@ pub struct Blast {
     pub settings: Settings
     /// What else the person's folder holds: themes, and the mistakes in it.
     pub config: Configured
+    /// The settings window, and what the person has allowed there.
+    pub room: Room
+    pub permits: Permits
     /// Nanoseconds since 1970. The loop sets it before each turn.
     pub now: i64
     /// For the workers, in order. The loop hands them out once the window is as it should be, so whatever
@@ -80,13 +83,13 @@ priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
-    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, config: Configured {}, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words() }
+    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, config: Configured {}, room: Room {}, permits: Permits { grants: blast.extend.Grants.none() }, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words() }
     // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
     b.find.put(.Tab, [], .Private)
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.ReadConfig, .Recall, .List, .Reckon]
+    b.jobs = [.ReadConfig, .Recall, .List, .Reckon, .Settings(.Permits), .Settings(.Facts)]
     b
 }
 
@@ -321,7 +324,8 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         }
         .Ready { key } => b.pasting = .Some(key)
         .Configured(found) => match move found { .Ok(c) => b.take_config(c), .Err(why) => b.report(why.text) }
-        .Touched => b.jobs.push(.ReadConfig)
+        .Touched => { b.jobs.push(.ReadConfig); b.jobs.push(.Settings(.Facts)) }
+        .Settings(done) => b.land_settings(move done)
     }
 }
 
@@ -365,6 +369,7 @@ pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
     if b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
+    for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
     let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.commands.len())
     for c in b.commands { entries.push(b.entry(blast.core.key_of(.Command, c.id), c.title, c.words, b.settings.find_commands)) }
     b.find.put(.Command, move entries)
@@ -502,6 +507,16 @@ priv fn Blast.forget(mut b: Blast) {
     b.save()
     b.answer_again()
     b.said = "Forgotten"
+}
+
+/// Forgets everything that was learned, for good.
+pub fn Blast.forget_all(mut b: Blast) {
+    b.find.history = blast.find.History.new()
+    // It also knew what must never be learned.
+    b.find.put(.Answer, [], .Private)
+    b.put_tabs([])
+    b.save()
+    b.answer_again()
 }
 
 /// Whether anything that was picked moves `key` for `query`.

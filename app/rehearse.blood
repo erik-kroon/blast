@@ -59,6 +59,12 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             .AskPermission => { s.log.push("ask about Ardia"); .Permission(.Allowed) }
         })
         .Fetch => { s.log.push("download the rates"); .NotFetched }
+        .Settings(what) => match what {
+            .Login(on) => { s.log.push("open at login: $on"); .Settings(.Wrote(.Ok(""))) }
+            .OpenPlace { what: place, name } => { s.log.push("open $place $name"); .Settings(.Wrote(.Ok(""))) }
+            .AskTabs => { s.log.push("ask about Ardia"); .Settings(.Wrote(.Ok(""))) }
+            _ => .Settings(.Wrote(.Err(NOT_ALLOWED)))
+        }
         // The rest is not reaching out, and a worker does it.
         _ => .Moved
     }
@@ -74,6 +80,7 @@ pub fn Act.words(a: Act) -> str {
         .Quit { app, force } => "${if force { "force quit" } else { "quit" }} ${app.name}"
         .System(id) => "run $id"
         .Place { id, on } => "$id on ${match on { .Some(w) => "window ${w.number}", .None => "the front window" }}"
+        .Arrange(l) => "arrange ${l.name}"
         .Format { id, text } => "$id on ${match text { .Some(t) => "“$t”", .None => "the clipboard" }}"
         .Copy(text) => "copy “$text”"
         .Paste(text) => "paste “$text”"
@@ -103,6 +110,9 @@ pub const HELP_STEPS: str = """
   refuse TEXT             The next thing to do fails, and says this
   forbid, allow           Whether Accessibility is granted
   slow, late              Hold every answer back, and hand them over
+  settings [PAGE]         Open the settings window, off every display, at that page
+  use ID [HOW]            Use a control of it: on, off, a place, a number, a text
+  page                    Print what the page shows
   crash                   Crash a worker
   first, rows, said, asks, did    Print the first row, all rows, the line at the bottom, the question, and what
                           would have been done
@@ -175,6 +185,12 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "hold" => { let _ = r.panel.replay(.Held { command: rest.contains("⌘"), shift: rest.contains("⇧") }) }
         "click" | "double" => { let _ = r.blast.hear(.Click { on: .Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1), twice: word == "double" }) }
         "crash" => scope { std.tasks.Task.join_ok(fork { crash() }) }
+        "settings" => r.blast.open_settings(rest)
+        "use" => {
+            let (id, how): (str, str) = match (try rest.split_once(" ")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (rest.clone(), "") }
+            r.blast.jobs.push(.Settings(.Show(.Use { id, how })))
+        }
+        "page" => out = page_text(r.blast.settings_view(false))
         "first" => out = if v.item(0) is .Some(i) { i.row.title.clone() } else { "" }
         "rows" => out = rows_text(v)
         "said" => out = v.count.clone()
@@ -193,6 +209,32 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         _ => out = "no step called $word"
     }
     out
+}
+
+/// The page of the settings window as text: each row with what its controls show.
+priv fn page_text(v: blast.mac.settings.View) -> str {
+    let out: Vec<str> = ["[${v.title}]"]
+    for g in v.groups {
+        if !g.title.is_empty() { out.push("== ${g.title}") }
+        for r in g.rows {
+            let shown: Vec<str> = []
+            for c in r.controls {
+                shown.push(match c {
+                    .Switch { on, .. } => if on { "on" } else { "off" }
+                    .Segments { options, at, .. } | .Choice { options, at, .. } => options[at].clone()
+                    .Slider { value, .. } => "$value"
+                    .Press { title, .. } | .Quiet { title, .. } | .Browse { title, .. } => "($title)"
+                    .Keys { keys, id, .. } => if v.recording == id { "press keys" } else if keys.is_empty() { "no keys" } else { keys.clone() }
+                    .Chip(t) | .Code(t) => t.clone()
+                    .State { text, .. } => text.clone()
+                    .Field { text, .. } => "“$text”"
+                })
+            }
+            out.push("  ${r.title} | ${std.text.join(shown, " ")}")
+            if r.say is .Some(s) { out.push("    ! ${s.text}${match s.button { .Some(b) => " (${b.title})", .None => "" }}") }
+        }
+    }
+    std.text.join(out, "\n")
 }
 
 /// Every row under its heading, with the picked one marked.

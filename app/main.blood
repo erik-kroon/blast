@@ -41,16 +41,54 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             return guard(args)?
         }
     }
-    provide { blast.mac.panel.Native, Hands, Ticks, blast.mac.settings.Run, std.tasks.PoolTasks } {
-        match first {
-            "start" => return start(home, how)?
-            "snap" => return snap(args[1..], home)?
-            "bench" => return bench(args[1..], home)?
-            _ => {}
+    // blast starts it with a pipe at each end. Nobody else has a use for it.
+    if first == "settings-window" {
+        provide { blast.mac.settings.Native, std.tasks.PoolTasks } { blast.mac.settings.run_window(if args.contains("--away") { .Away } else { .Desktop }) }
+        return 0
+    }
+    provide { blast.mac.settings.Native, Hands, Ticks, blast.mac.settings.Sec, std.tasks.PoolTasks } {
+        // Only a blast that serves the person touches their keychain.
+        if first == "start" && how.trial is .None { provide { blast.mac.settings.Keychain.Login } { return start(home, how)? } }
+        provide { blast.mac.settings.Keychain.Plain("${how.trial ?? "/nowhere"}/key") } {
+            match first {
+                "start" => return start(home, how)?
+                "snap" => return snap(args[1..], home)?
+                "bench" => return bench(args[1..], home)?
+                "look" => {
+                    let rest: Vec<str> = args.slice(1, args.len())
+                    let (desk, json) = (desk_for(home, take_test(mut rest)), take_flag(mut rest, "--json"))
+                    return look(rest, mut desk).print(json)
+                }
+                _ => {}
+            }
         }
     }
     std.sys.Stdio.eprintln("blast: no command called $first. Try blast help.")
     2
+}
+
+/// Takes `--test FOLDER` out of `args`.
+priv fn take_test(mut args: Vec<str>) -> Option<str> {
+    let .Some(i) = args.find_index({ a => a == "--test" }) else { return .None }
+    if i + 1 >= args.len() { return .None }
+    let folder = args[i + 1].clone()
+    args = [args[j].clone() for j in 0..args.len() if j != i && j != i + 1]
+    .Some(folder)
+}
+
+/// Takes `flag` out of `args`, and says whether it was there.
+priv fn take_flag(mut args: Vec<str>, flag: str) -> bool {
+    let had = args.contains(flag)
+    args.retain { a => a != flag }
+    had
+}
+
+/// The person's folders, or those of a test.
+priv fn desk_for(home: str, trial: Option<str>) -> Desk needs { std.sys.Process } {
+    let d = Desk.new(home, match trial { .Some(folder) => folder.clone(), .None => folder_in(home) }, Settings.new().gap)
+    if trial is .Some(folder) { d.root = "$folder/config"; d.apart = true }
+    d.plugins = own_plugins()
+    d
 }
 
 /// How `blast start` was asked to run.

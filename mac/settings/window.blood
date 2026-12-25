@@ -1,0 +1,743 @@
+/// The settings window, made of macOS's own controls, so that VoiceOver, the keyboard, input methods and the
+/// person's accent color work as they do everywhere. It runs in a process of its own: see `window_process.blood`.
+///
+/// A `View` replaces the one before. A group whose controls are the same keeps them and changes only what they
+/// show, so a switch slides and a text box keeps its cursor.
+namespace blast.mac.settings
+
+/// Everything the window asks of macOS.
+pub bundle Native = { blast.mac.panel.Native, Run, Ui }
+
+/// `Away` is for tests and pictures: no display shows it, and it never has the keyboard.
+@derive(Copy, Eq)
+pub enum Stage { Desktop, Away }
+
+pub struct Window {
+    priv app: blast.mac.base.Ref
+    priv window: blast.mac.base.Ref
+    priv side: blast.mac.base.Ref
+    priv scroll: blast.mac.base.Ref
+    /// What scrolls.
+    priv sheet: blast.mac.base.Ref
+    /// The target of every control. Its memory holds the notes.
+    priv hand: blast.mac.base.Ref
+    priv stage: Stage
+    priv view: Option<View> = .None
+    priv tabs: Vec<Part> = []
+    priv heads: Vec<blast.mac.base.Ref> = []
+    priv built: Vec<Built> = []
+    priv tag: i64 = 0
+}
+
+/// A group as it was built.
+priv struct Built { group: Group, title: Option<blast.mac.base.Ref>, box: blast.mac.base.Ref, tall: f64, parts: Vec<Part> }
+
+/// A control that the person can use.
+priv struct Part { tag: i64, id: str, ref: blast.mac.base.Ref }
+
+// ---- the agreed look
+
+priv const WIDE: f64 = 700.0
+priv const TALL: f64 = 524.0
+priv const SIDE: f64 = 172.0
+/// From the page's edge to its text, and the width between.
+priv const EDGE: f64 = 20.0
+priv const PAGE: f64 = WIDE - SIDE - EDGE * 2.0
+priv const TAB: f64 = 30.0
+/// Where the first tab is: under the window's three buttons.
+priv const TABS_TOP: f64 = 40.0
+
+@derive(Copy, Eq)
+priv enum Shade { Text, Quiet, Line, Picked, Field, Ring, Box, Back, Side, Warn, Good, Accent }
+
+/// As the mockup has it: a color, how much of it, for light and for dark.
+priv fn tint(s: Shade, dark: bool) -> blast.mac.panel.Color {
+    let (hex, a): (u32, f64) = match s {
+        .Text => if dark { (0xffffff, 0.93) } else { (0, 0.88) }
+        .Quiet => if dark { (0xffffff, 0.6) } else { (0, 0.58) }
+        .Line => if dark { (0xffffff, 0.085) } else { (0, 0.09) }
+        .Picked => if dark { (0xffffff, 0.115) } else { (0, 0.075) }
+        .Field => if dark { (0xffffff, 0.08) } else { (0xffffff, 1.0) }
+        .Ring => if dark { (0xffffff, 0.14) } else { (0, 0.18) }
+        .Box => if dark { (0xffffff, 0.045) } else { (0xffffff, 1.0) }
+        .Back => if dark { (0x1f2023, 1.0) } else { (0xf4f3f1, 1.0) }
+        .Side => if dark { (0, 0.17) } else { (0, 0.035) }
+        .Warn => if dark { (0xffb067, 1.0) } else { (0xa34f00, 1.0) }
+        .Good => if dark { (0x62d28a, 1.0) } else { (0x1c7a3e, 1.0) }
+        .Accent => if dark { (0x2f7df0, 1.0) } else { (0x0a66d8, 1.0) }
+    }
+    blast.mac.panel.rgb(hex, a)
+}
+
+priv fn shade(s: Shade, dark: bool) -> blast.mac.base.Ref needs { Native } { ns_color(tint(s, dark)) }
+
+priv fn ns_color(c: blast.mac.panel.Color) -> blast.mac.base.Ref needs { Native } { Ui.color(Ui.c_color(), c.r, c.g, c.b, c.a) }
+
+/// The solid color that `top` comes to on `under`, which is solid itself.
+priv fn laid_on(top: blast.mac.panel.Color, under: blast.mac.panel.Color) -> blast.mac.panel.Color {
+    let rest = 1.0 - top.a
+    blast.mac.panel.Color { r: top.r * top.a + under.r * rest, g: top.g * top.a + under.g * rest, b: top.b * top.a + under.b * rest }
+}
+
+/// A color for text on `on`, solid. AppKit may draw a text more than once, as it does for a picture, and a
+/// see-through color would come out stronger each time.
+priv fn ink(s: Shade, on: Shade, dark: bool) -> blast.mac.base.Ref needs { Native } {
+    let page = tint(.Back, dark)
+    ns_color(laid_on(tint(s, dark), if on == .Back { page } else { laid_on(tint(on, dark), page) }))
+}
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> blast.mac.base.Rect { blast.mac.base.Rect { x, y, w, h } }
+
+/// `t` as an `NSString` in the current pool.
+priv fn ns(t: str) -> blast.mac.base.Ref needs { Native } { Ui.later(text(t)) }
+
+// ---- opening
+
+/// `NSWindowStyleMask`: titled, closable, miniaturizable, resizable, and content under the title bar.
+priv const STYLE: u64 = 1 | 2 | 4 | 8 | 1 << 15
+priv const AWAY: f64 = -20000.0
+
+pub fn Window.open(stage: Stage) -> Window needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let app = Run.app(Run.c_app())
+    // blast has no Dock icon, and neither has this.
+    let _ = Ui.policy(app, 1)
+    // Tab goes to every control, whatever System Settings says: this window is all controls.
+    let _ = Ui.class_yes(Run.c_app(), Run.selector(c"isFullKeyboardAccessEnabled"), Ui.yes_work(), c"B@:")
+    Ui.launched(app)
+    let hand = new_hand()
+    let class = made_class(Ui.c_window(), c"BlastSettings")
+    // Off the desktop it is drawn as it looks in front.
+    if stage == .Away {
+        for name in [c"isKeyWindow", c"isMainWindow", c"hasKeyAppearance", c"hasMainAppearance", c"_hasActiveAppearance", c"_hasActiveControls"] { let _ = Ui.class_yes(class, Run.selector(name), Ui.yes_work(), c"B@:") }
+        let _ = Ui.class_scale(class, Run.selector(c"backingScaleFactor"), Ui.scale_work(), c"d@:")
+    }
+    Run.class_ready(class)
+    let window = Ui.window(Run.alloc(class), rect(AWAY, AWAY, WIDE, TALL), STYLE, 2, 0)
+    Ui.frees(window, 0)
+    Ui.set_title(window, ns("blast Settings"))
+    Ui.clear_bar(window, 1)
+    Ui.title_shown(window, 1)
+    Ui.least(window, Size { w: WIDE, h: 360.0 })
+    Ui.most(window, Size { w: WIDE, h: 1400.0 })
+    Run.delegate(window, hand)
+    let flipped = made_class(Ui.c_view(), c"BlastSheet")
+    let _ = Ui.class_yes(flipped, Run.selector(c"isFlipped"), Ui.yes_work(), c"B@:")
+    Run.class_ready(flipped)
+    let all = Ui.framed(Run.alloc(flipped), rect(0.0, 0.0, WIDE, TALL))
+    Ui.set_content(window, all)
+    let side = Ui.framed(Run.alloc(flipped), rect(0.0, 0.0, SIDE, TALL))
+    Ui.layered(side, 1)
+    // `NSViewHeightSizable`.
+    Ui.stretches(side, 16)
+    Ui.role(side, ns("AXRadioGroup"))
+    Ui.spoken(side, 1)
+    Ui.says(side, ns("Pages"))
+    let scroll = Ui.framed(Run.alloc(Ui.c_scroll()), rect(SIDE, 0.0, WIDE - SIDE, TALL))
+    Ui.stretches(scroll, 16)
+    Ui.scroller(scroll, 1)
+    Ui.scroller_style(scroll, 1)
+    Ui.backed(scroll, 0)
+    Ui.edged(scroll, 0)
+    // The page has its own room under the title bar, which shows nothing.
+    Ui.insets_itself(scroll, 0)
+    let sheet = Ui.framed(Run.alloc(flipped), rect(0.0, 0.0, WIDE - SIDE, TALL))
+    Ui.document(scroll, sheet)
+    Ui.add(all, scroll)
+    Ui.add(all, side)
+    if stage == .Desktop { Ui.main_menu(app, new_menu()) }
+    Window { app, window, side, scroll, sheet, hand, stage }
+}
+
+/// Never shown, since blast has no menu bar, but it gives ⌘C, ⌘V, ⌘Z, ⌘W and ⌘Q their meaning.
+priv fn new_menu() -> blast.mac.base.Ref needs { Native } {
+    let bar = Ui.later(Run.init(Run.alloc(Run.c_menu())))
+    let holder = Run.add_item(bar, ns(""), .None, ns(""))
+    let menu = Ui.later(Run.init(Run.alloc(Run.c_menu())))
+    for (title, sel, key, shift) in [("Undo", c"undo:", "z", false), ("Redo", c"redo:", "z", true), ("Cut", c"cut:", "x", false), ("Copy", c"copy:", "c", false), ("Paste", c"paste:", "v", false), ("Select All", c"selectAll:", "a", false), ("Close", c"performClose:", "w", false), ("Quit", c"performClose:", "q", false)] {
+        let item = Run.add_item(menu, ns(title), .Some(Run.selector(sel)), ns(key))
+        Ui.key_mods(item, if shift { COMMAND | SHIFT } else { COMMAND })
+    }
+    Ui.submenu(holder, menu)
+    bar
+}
+
+/// Puts the window in front of the others and gives it the keyboard.
+pub fn Window.show(w: Window) needs { Native } {
+    if w.stage == .Away { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if Ui.visible(w.window) == 0 { Ui.center(w.window) }
+    Ui.activate(w.app, 1)
+    Ui.front(w.window, .None)
+}
+
+// ---- drawing a view
+
+pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let before = std.mem.take(mut w.view)
+    let (fresh, moved): (bool, bool) = match before { .Some(b) => (b.dark != view.dark, b.at != view.at || b.title != view.title), .None => (true, true) }
+    if fresh { w.dress(view.dark) }
+    if fresh || !(before is .Some(b) && b.tabs == view.tabs && b.at == view.at) { w.draw_tabs(view) }
+    let focus = w.focused_id()
+    if fresh || moved { w.clear() }
+    if fresh || moved || !(before is .Some(b) && b.lead == view.lead) { w.draw_head(view) }
+    let kept = std.mem.take(mut w.built)
+    let at: u64 = 0
+    for old in move kept {
+        if at < view.groups.len() && alike(old.group, view.groups[at]) { w.bring_up_to_date(mut old, view.groups[at]); w.built.push(move old) } else {
+            old.remove()
+            if at < view.groups.len() { let made = w.build(view.groups[at], view); w.built.push(move made) }
+        }
+        at += 1
+    }
+    for i in at..view.groups.len() { let made = w.build(view.groups[i], view); w.built.push(move made) }
+    w.view = .Some(move view)
+    w.stack(moved)
+    Ui.key_loop(w.window)
+    if !moved && !focus.is_empty() && w.focused_id() != focus { w.focus_on(focus) }
+}
+
+priv fn Window.dress(w: Window, dark: bool) needs { Native } {
+    let name = if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }
+    if Ui.appearance(Ui.c_appearance(), ns(name)) is .Some(look) { Ui.wear(w.window, look) }
+    Ui.background(w.window, shade(.Back, dark))
+    if Ui.layer(w.side) is .Some(l) { Ui.fill(l, Ui.cg(shade(.Side, dark))) }
+}
+
+/// The label of a view, or a part of one.
+priv fn words(t: str, size: f64, weight: f64, color: blast.mac.base.Ref, wraps: bool) -> blast.mac.base.Ref needs { Native } {
+    let l = if wraps { Ui.long_label(Ui.c_text(), ns(t)) } else { Ui.label(Ui.c_text(), ns(t)) }
+    Ui.selectable(l, 0)
+    Ui.set_font(l, Ui.font(Ui.c_font(), size, weight))
+    Ui.text_color(l, color)
+    // `NSLineBreakByTruncatingTail`.
+    if !wraps { Ui.breaks(l, 4) }
+    l
+}
+
+/// How tall a label is when it is `wide`.
+priv fn height_in(label: blast.mac.base.Ref, wide: f64) -> f64 needs { Native } { Ui.cell_size(Ui.cell(label), rect(0.0, 0.0, wide, 10000.0)).h.ceil() }
+
+/// A plain box of one color.
+priv fn slab(at: blast.mac.base.Rect, color: blast.mac.base.Ref, round: f64) -> blast.mac.base.Ref needs { Native } {
+    let v = Ui.later(Ui.framed(Run.alloc(Ui.c_view()), at))
+    Ui.layered(v, 1)
+    if Ui.layer(v) is .Some(l) {
+        Ui.fill(l, Ui.cg(color))
+        Ui.round(l, round)
+    }
+    v
+}
+
+priv fn Window.draw_tabs(mut w: Window, view: View) needs { Native } {
+    let had = w.focused_id().starts_with("tab:")
+    for t in w.tabs { if Ui.above(t.ref) is .Some(row) { Ui.remove(row) } }
+    w.tabs = []
+    let line = slab(rect(SIDE - 1.0, 0.0, 1.0, 2000.0), shade(.Line, view.dark), 0.0)
+    Ui.add(w.side, line)
+    let y = TABS_TOP
+    for i in 0..view.tabs.len() {
+        let t: view Tab = view.tabs[i]
+        // The last one is set apart at the bottom.
+        let last = i + 1 == view.tabs.len()
+        let row = slab(rect(8.0, if last { TALL - 10.0 - TAB } else { y }, SIDE - 16.0, TAB), shade(if i == view.at { .Picked } else { .Side }, view.dark), 7.0)
+        if i != view.at { if Ui.layer(row) is .Some(l) { Ui.fill(l, Ui.cg(Ui.color(Ui.c_color(), 0.0, 0.0, 0.0, 0.0))) } }
+        // `NSViewMinYMargin`: it stays at the bottom, seen from the top.
+        if last { Ui.stretches(row, 8) }
+        let b = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), rect(5.0, 2.0, SIDE - 16.0 - 10.0, TAB - 4.0)))
+        Ui.bordered(b, 0)
+        // `NSImageLeft`, and `NSTextAlignmentLeft`.
+        Ui.image_at(b, 2)
+        Ui.hugs(b, 1)
+        Ui.align(b, 0)
+        if blast.mac.panel.tile_picture(blast.mac.panel.Shape { lines: t.lines.clone(), solid: t.solid.clone() }, t.color, 20.0, 5.0) is .Some(picture) {
+            Run.set_image(b, Ui.later(Ui.image(Run.alloc(Run.c_image()), picture, Size { w: 25.0, h: 20.0 })))
+            blast.mac.base.Cf.release(picture)
+        }
+        style_title(b, t.name, 13.0, if i == view.at { 0.23 } else { 0.0 }, ink(if last { .Quiet } else { .Text }, .Side, view.dark), false, 0.0)
+        Ui.role(b, ns("AXRadioButton"))
+        Ui.worth(b, Ui.whole(Ui.c_number(), if i == view.at { 1 } else { 0 }))
+        let says = if t.dot { "${t.name}, needs your attention" } else { t.name.clone() }
+        Ui.says(b, ns(says))
+        let part = w.hook(b, "tab:$i")
+        w.tabs.push(move part)
+        Ui.add(row, b)
+        if t.dot { Ui.add(row, slab(rect(SIDE - 16.0 - 14.0, (TAB - 7.0) / 2.0, 7.0, 7.0), shade(.Warn, view.dark), 3.5)) }
+        Ui.add(w.side, row)
+        y += TAB
+    }
+    if had { let _ = Ui.focus(w.window, .Some(w.tabs[std.num.min(view.at, w.tabs.len() - 1)].ref)) }
+}
+
+/// Gives a button a title with a style of its own.
+priv fn style_title(b: blast.mac.base.Ref, title: str, size: f64, weight: f64, color: blast.mac.base.Ref, mono: bool, spread: f64) needs { Native } {
+    let look = Ui.later(Run.init(Run.alloc(Ui.c_dict())))
+    Ui.put(look, if mono { Ui.font_mono(Ui.c_font(), size, weight) } else { Ui.font(Ui.c_font(), size, weight) }, ns("NSFont"))
+    Ui.put(look, color, ns("NSColor"))
+    if spread != 0.0 { Ui.put(look, Ui.number(Ui.c_number(), spread), ns("NSKern")) }
+    Ui.styled_title(b, Ui.later(Ui.styled(.None, ns(title), look)))
+}
+
+/// Has a control tell when it is used.
+priv fn Window.hook(mut w: Window, ref: blast.mac.base.Ref, id: str) -> Part needs { Native } {
+    w.tag += 1
+    Run.set_tag(ref, w.tag)
+    Run.target(ref, w.hand)
+    Ui.action(ref, Run.selector(c"blastActed:"))
+    Part { tag: w.tag, id: id.clone(), ref }
+}
+
+priv fn Window.clear(mut w: Window) needs { Native } {
+    for h in w.heads { Ui.remove(h) }
+    w.heads = []
+    for b in move std.mem.take(mut w.built) { b.remove() }
+}
+
+priv fn Built.remove(b: Built) needs { Native } {
+    if b.title is .Some(t) { Ui.remove(t) }
+    Ui.remove(b.box)
+}
+
+priv fn Window.draw_head(mut w: Window, view: View) needs { Native } {
+    for h in w.heads { Ui.remove(h) }
+    let title = words(view.title, 17.0, 0.3, ink(.Text, .Back, view.dark), false)
+    Ui.role(title, ns("AXHeading"))
+    w.heads = [title]
+    if !view.lead.is_empty() { w.heads.push(words(view.lead, 13.0, 0.0, ink(.Quiet, .Back, view.dark), true)) }
+    for h in w.heads { Ui.add(w.sheet, h) }
+}
+
+/// Puts everything under each other, from the top.
+priv fn Window.stack(w: Window, from_top: bool) needs { Native } {
+    let y: f64 = 16.0
+    Ui.set_frame(w.heads[0], rect(EDGE - 2.0, y, PAGE + 4.0, 22.0))
+    y += 34.0
+    if w.heads.len() > 1 {
+        let tall = height_in(w.heads[1], 400.0)
+        Ui.set_frame(w.heads[1], rect(EDGE - 2.0, y - 6.0, 400.0, tall))
+        y += tall + (if w.built.len() > 0 && w.built[0].title is .Some(_) { 18.0 } else { 6.0 })
+    }
+    for i in 0..w.built.len() {
+        let b: view Built = w.built[i]
+        if i > 0 { y += if w.built[i - 1].group.bare { 10.0 } else { 18.0 } }
+        if b.title is .Some(t) {
+            Ui.set_frame(t, rect(EDGE, y, PAGE, 16.0))
+            y += 22.0
+        }
+        Ui.set_frame(b.box, rect(EDGE, y, PAGE, b.tall))
+        y += b.tall
+    }
+    let shown = Ui.seen(w.scroll)
+    Ui.set_frame(w.sheet, rect(0.0, 0.0, WIDE - SIDE, std.f64.max(y + 22.0, shown.h)))
+    if from_top { Ui.scroll(w.sheet, blast.mac.base.Point { x: 0.0, y: 0.0 }) }
+}
+
+priv fn Window.build(mut w: Window, g: Group, view: View) -> Built needs { Native } {
+    let dark = view.dark
+    let title: Option<blast.mac.base.Ref> = if g.title.is_empty() { .None } else { .Some(words(g.title, 12.0, 0.3, ink(.Quiet, .Back, dark), false)) }
+    if title is .Some(t) { Ui.role(t, ns("AXHeading")); Ui.add(w.sheet, t) }
+    let box = Ui.later(Ui.framed(Run.alloc(flipped_class()), rect(0.0, 0.0, PAGE, 10.0)))
+    if !g.bare {
+        Ui.layered(box, 1)
+        if Ui.layer(box) is .Some(l) {
+            Ui.fill(l, Ui.cg(shade(.Box, dark)))
+            Ui.round(l, 10.0)
+            Ui.border(l, 0.5)
+            Ui.border_color(l, Ui.cg(shade(.Line, dark)))
+        }
+    }
+    let b = Built { group: g.clone(), title, box, tall: 0.0, parts: [] }
+    for i in 0..g.rows.len() {
+        if i > 0 && !g.bare { Ui.add(box, slab(rect(0.0, b.tall, PAGE, 1.0), shade(.Line, dark), 0.0)) }
+        w.build_row(mut b, g.rows[i], view)
+    }
+    Ui.add(w.sheet, box)
+    b
+}
+
+priv fn flipped_class() -> blast.mac.base.Ref needs { Native } {
+    let found = Ui.find_class(c"BlastSheet")
+    assert found is .Some(_)
+    found ?? Ui.c_view()
+}
+
+priv const GAP: f64 = 8.0
+/// The mockup sets its lines this much further apart than macOS does.
+priv const LOOSE: f64 = 2.0
+
+priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, view: View) needs { Native } {
+    let dark = view.dark
+    let pad: f64 = if b.group.bare { 0.0 } else { 12.0 }
+    let (above, least): (f64, f64) = if b.group.bare { (0.0, 0.0) } else if b.group.tight { (5.0, 36.0) } else { (9.0, 44.0) }
+    let made: Vec<(blast.mac.base.Ref, Size)> = []
+    let (wide, tall): (f64, f64) = (0.0, 0.0)
+    let room = PAGE - pad * 2.0
+    for c in r.controls {
+        let one = w.build_control(mut b, c, view, if r.title.is_empty() { room } else { 220.0 })
+        wide += one.1.w + (if made.is_empty() { 0.0 } else { GAP })
+        tall = std.f64.max(tall, one.1.h)
+        made.push(one)
+    }
+    let left = room - (if made.is_empty() { 0.0 } else { wide + 14.0 })
+    let (name_h, detail_h): (f64, f64) = (0.0, 0.0)
+    let labels: Vec<(blast.mac.base.Ref, f64)> = []
+    if !r.title.is_empty() {
+        let l = words(r.title, 13.0, 0.0, ink(if r.quiet { .Quiet } else { .Text }, .Box, dark), true)
+        name_h = height_in(l, left + 4.0) + LOOSE
+        labels.push((l, name_h))
+    }
+    if !r.detail.is_empty() {
+        let l = words(r.detail, 12.0, 0.0, ink(.Quiet, .Box, dark), true)
+        detail_h = height_in(l, left + 4.0) + LOOSE
+        labels.push((l, detail_h))
+    }
+    let h = std.f64.max(least, std.f64.max(name_h + detail_h, tall) + above * 2.0)
+    let y = b.tall + (h - name_h - detail_h) / 2.0
+    for (l, one) in labels {
+        // A label keeps 2 points clear at each side.
+        Ui.set_frame(l, rect(pad - 2.0, y + LOOSE / 2.0, left + 4.0, one - LOOSE))
+        Ui.add(b.box, l)
+        y += one
+    }
+    let x = PAGE - pad - wide
+    for (c, size) in made {
+        Ui.add(b.box, c)
+        // macOS centers a switch in a frame that is wider than what is seen of it.
+        let spill = if size.w == SWITCH { (seen_size(c).w - SWITCH) / 2.0 } else { 0.0 }
+        Ui.set_frame(c, Ui.frame_for(c, rect(x - spill, b.tall + (h - size.h) / 2.0, size.w + spill * 2.0, size.h)))
+        x += size.w + GAP
+    }
+    b.tall += h
+    if r.say is .Some(s) { w.build_say(mut b, s, dark) }
+}
+
+/// The line under a row, at the right.
+priv fn Window.build_say(mut w: Window, mut b: Built, s: Say, dark: bool) needs { Native } {
+    let x = PAGE - 12.0
+    let tall: f64 = 0.0
+    if s.button is .Some(does) {
+        let button = push_button(does.title)
+        let size = seen_size(button)
+        x -= size.w
+        tall = size.h
+        Ui.set_frame(button, Ui.frame_for(button, rect(x, b.tall, size.w, size.h)))
+        let part = w.hook(button, does.id)
+        b.parts.push(move part)
+        Ui.add(b.box, button)
+        x -= 10.0
+    }
+    let l = words(s.text, 12.0, 0.0, shade(.Warn, dark), true)
+    // `NSTextAlignmentRight`.
+    Ui.align(l, 2)
+    let high = height_in(l, x - 12.0)
+    tall = std.f64.max(tall, high)
+    Ui.set_frame(l, rect(12.0, b.tall + (tall - high) / 2.0, x - 12.0, high))
+    Ui.add(b.box, l)
+    b.tall += tall + 9.0
+}
+
+priv fn push_button(title: str) -> blast.mac.base.Ref needs { Native } {
+    let c = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), rect(0.0, 0.0, 10.0, 10.0)))
+    Ui.set_title(c, ns(title))
+    // `NSBezelStylePush`.
+    Ui.bezel(c, 1)
+    c
+}
+
+/// The control and its size. The person can use it once it is hooked.
+priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, view: View, room: f64) -> (blast.mac.base.Ref, Size) needs { Native } {
+    let dark = view.dark
+    let none = rect(0.0, 0.0, 10.0, 10.0)
+    let (ref, says): (blast.mac.base.Ref, str) = match c {
+        .Switch { on, says, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_switch()), none))
+            // `NSControlSizeMini`, the one nearest to the mockup's, which System Settings uses too.
+            Ui.control_size(s, 2)
+            Ui.set_state(s, if on { 1 } else { 0 })
+            (s, says.clone())
+        }
+        .Segments { options, at, says, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_segments()), none))
+            Ui.segments(s, options.len().to_i64())
+            for i in 0..options.len() { Ui.segment(s, ns(options[i]), i.to_i64()) }
+            Ui.pick_segment(s, at.to_i64())
+            (s, says.clone())
+        }
+        .Choice { options, at, says, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_choice()), none))
+            for o in options { Ui.choice_item(s, ns(o)) }
+            Ui.choose(s, at.to_i64())
+            (s, says.clone())
+        }
+        .Slider { least, most, step, value, says, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_slider()), none))
+            Ui.least_value(s, least.to_f64())
+            Ui.most_value(s, most.to_f64())
+            Ui.set_value(s, value.to_f64())
+            let _ = step
+            (s, says.clone())
+        }
+        .Press { title, .. } | .Browse { title, .. } => (push_button(title), "")
+        .Quiet { title, says, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), none))
+            Ui.bordered(s, 0)
+            style_title(s, title, 13.0, 0.0, ink(.Quiet, .Box, dark), false, 0.0)
+            (s, says.clone())
+        }
+        .Keys { id, keys, says } => (keys_button(keys, view.recording == id, dark), if keys.is_empty() { "$says, none" } else { "$says, $keys" })
+        .Chip(t) => return chip(t, dark)
+        .State { text: t, good } => {
+            let l = words(t, 12.0, 0.23, shade(if good { .Good } else { .Warn }, dark), false)
+            return (l, Ui.fit(l))
+        }
+        .Code(t) => {
+            let l = words(t, 12.0, 0.0, ink(.Text, .Box, dark), false)
+            Ui.set_font(l, Ui.font_mono(Ui.c_font(), 12.0, 0.0))
+            let size = Ui.fit(l)
+            return (l, Size { w: std.f64.min(size.w, 230.0), h: size.h })
+        }
+        .Field { text: t, hint, says, tall, .. } => {
+            let s = Ui.later(Ui.framed(Run.alloc(Ui.c_text()), none))
+            // `NSTextFieldRoundedBezel`, which a field of several lines cannot have.
+            if !tall { Ui.bezel(s, 1); Ui.one_line(s, 1) }
+            Ui.set_text(s, ns(t))
+            Ui.hint(s, ns(hint))
+            Run.delegate(s, w.hand)
+            (s, says.clone())
+        }
+    }
+    let part = w.hook(ref, c.id())
+    b.parts.push(move part)
+    if !says.is_empty() { Ui.says(ref, ns(says)) }
+    let fit = seen_size(ref)
+    let size: Size = match c {
+        .Switch { .. } => Size { w: SWITCH, h: fit.h }
+        .Slider { .. } => Size { w: 120.0, h: fit.h }
+        .Keys { .. } => Size { w: std.f64.max(104.0, fit.w + 20.0), h: 26.0 }
+        .Field { wide, tall, .. } => Size { w: if wide { room } else { 220.0 }, h: if tall { 92.0 } else { std.f64.max(fit.h, 24.0) } }
+        _ => fit
+    }
+    (ref, size)
+}
+
+/// How wide a small switch is.
+priv const SWITCH: f64 = 36.0
+
+/// How large a control looks. Its frame can be larger, for a shadow or a ring.
+priv fn seen_size(c: blast.mac.base.Ref) -> Size needs { Native } {
+    let fit = Ui.fit(c)
+    let seen = Ui.seen_in(c, rect(0.0, 0.0, fit.w, fit.h))
+    Size { w: seen.w, h: seen.h }
+}
+
+/// A hotkey as the mockup shows it: a key cap, or a place for one, or waiting for the person with a blue ring.
+priv fn keys_button(keys: str, recording: bool, dark: bool) -> blast.mac.base.Ref needs { Native } {
+    let s = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), rect(0.0, 0.0, 10.0, 10.0)))
+    Ui.bordered(s, 0)
+    Ui.layered(s, 1)
+    let (title, weight, color, spread): (str, f64, Shade, f64) = if recording { ("Press keys…", 0.23, .Accent, 0.0) } else if keys.is_empty() { ("Record", 0.0, .Quiet, 0.0) } else { (keys.clone(), 0.23, .Text, 0.5) }
+    style_title(s, title, 12.5, weight, ink(color, .Field, dark), false, spread)
+    if Ui.layer(s) is .Some(l) {
+        Ui.fill(l, Ui.cg(shade(.Field, dark)))
+        Ui.round(l, 7.0)
+        Ui.border(l, if recording { 2.0 } else { 0.5 })
+        Ui.border_color(l, Ui.cg(shade(if recording { .Accent } else { .Ring }, dark)))
+    }
+    s
+}
+
+priv fn chip(t: str, dark: bool) -> (blast.mac.base.Ref, Size) needs { Native } {
+    let l = words(t, 12.0, 0.23, ink(.Text, .Box, dark), false)
+    Ui.set_font(l, Ui.font_mono(Ui.c_font(), 12.0, 0.23))
+    let fit = Ui.fit(l)
+    let v = slab(rect(0.0, 0.0, fit.w + 10.0, 21.0), shade(.Picked, dark), 5.0)
+    Ui.set_frame(l, rect(5.0, (21.0 - fit.h) / 2.0, fit.w, fit.h))
+    Ui.add(v, l)
+    (v, Size { w: fit.w + 10.0, h: 21.0 })
+}
+
+/// Changes what the controls of a group show. What the person has just done is there already.
+priv fn Window.bring_up_to_date(w: Window, mut b: Built, g: Group) needs { Native } {
+    for r in g.rows {
+        for c in r.controls {
+            let .Some(i) = b.parts.find_index({ p => p.id == c.id() }) else { continue }
+            let ref = b.parts[i].ref
+            match c {
+                .Switch { on, .. } => if (Ui.state(ref) != 0) != on { Ui.set_state(ref, if on { 1 } else { 0 }) }
+                .Segments { at, .. } => if Ui.picked_segment(ref) != at.to_i64() { Ui.pick_segment(ref, at.to_i64()) }
+                .Choice { at, .. } => if Ui.chosen(ref) != at.to_i64() { Ui.choose(ref, at.to_i64()) }
+                .Slider { value, .. } => if Ui.value(ref) != value.to_f64() { Ui.set_value(ref, value.to_f64()) }
+                .Field { text: t, .. } => if (blast.mac.base.text_of(Ui.text(ref)) ?? "") != t { Ui.set_text(ref, ns(t)) }
+                _ => {}
+            }
+        }
+    }
+    b.group = g.clone()
+}
+
+// ---- the keyboard
+
+/// The control with the keyboard. A text box lends it to its editor.
+priv fn Window.focused_id(w: Window) -> str needs { Native } {
+    let .Some(now) = Ui.focused(w.window) else { return "" }
+    for p in w.tabs { if p.ref == now { return p.id.clone() } }
+    for b in w.built { for p in b.parts { if p.ref == now || Ui.is_view(now, Run.selector(c"isDescendantOf:")) != 0 && Ui.inside(now, p.ref) != 0 { return p.id.clone() } } }
+    ""
+}
+
+pub fn Window.part(w: Window, id: str) -> Option<blast.mac.base.Ref> {
+    for b in w.built { for p in b.parts { if p.id == id { return .Some(p.ref) } } }
+    .None
+}
+
+priv fn Window.focus_on(w: Window, id: str) needs { Native } {
+    let .Some(ref) = w.part(id) else { return }
+    let _ = Ui.focus(w.window, .Some(ref))
+    // Text that comes back is not to be typed over.
+    if Ui.editor(ref) is .Some(e) { Ui.to_end(e, .None) }
+}
+
+/// `NSEventModifierFlag`.
+priv const SHIFT: u64 = 1 << 17
+priv const CONTROL: u64 = 1 << 18
+priv const OPTION: u64 = 1 << 19
+priv const COMMAND: u64 = 1 << 20
+/// `NSEventType`.
+priv const MOUSE_DOWN: u64 = 1
+priv const KEY_DOWN: u64 = 10
+
+/// Waits until the person does something, or `seconds` are over, or `wake_window` was called. Then nothing may
+/// have happened.
+pub fn Window.next(mut w: Window, seconds: Option<f64>) -> Vec<Input> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let until = match seconds { .Some(s) => Ui.soon(Ui.c_date(), s), .None => Ui.never(Ui.c_date()) }
+    let out: Vec<Input> = []
+    if Ui.next(w.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1) is .Some(e) { if !w.takes(e, mut out) { Ui.send(w.app, e) } }
+    for note in w.notes() { if w.input_of(note) is .Some(i) { out.push(move i) } }
+    out
+}
+
+/// Whether `e` is a key that means something to the window itself. While it waits for a hotkey, all of them do.
+priv fn Window.takes(w: Window, e: blast.mac.base.Ref, mut out: Vec<Input>) -> bool needs { Native } {
+    let .Some(view) = w.view else { return false }
+    let kind = Ui.kind(e)
+    if kind == MOUSE_DOWN {
+        if !view.recording.is_empty() { out.push(.Gave(view.recording.clone())) }
+        return false
+    }
+    if kind != KEY_DOWN { return false }
+    let (code, mods) = (Ui.key_code(e).to_u32(), Ui.mods(e))
+    if !view.recording.is_empty() {
+        // Escape alone.
+        if code == 53 && mods & (COMMAND | OPTION | CONTROL) == 0 { out.push(.Gave(view.recording.clone())); return true }
+        out.push(.Recorded { id: view.recording.clone(), code, control: mods & CONTROL != 0, option: mods & OPTION != 0, shift: mods & SHIFT != 0, command: mods & COMMAND != 0 })
+        return true
+    }
+    // ⌘1 to ⌘9 are the pages, and the arrows go through them.
+    if mods & COMMAND != 0 && mods & (OPTION | CONTROL | SHIFT) == 0 {
+        for i in 0..NUMBERS.len() { if NUMBERS[i] == code && i + 1 < view.tabs.len() { out.push(.Tab(i)); return true } }
+        return false
+    }
+    if (code == 125 || code == 126) && w.focused_id().starts_with("tab:") {
+        let pages = view.tabs.len() - 1
+        out.push(.Tab(if code == 125 { std.num.min(view.at + 1, pages - 1) } else { view.at - std.num.min(view.at, 1) }))
+        return true
+    }
+    false
+}
+
+/// Where 1 to 9 sit.
+priv const NUMBERS: [u32; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+
+/// What a note means.
+priv fn Window.input_of(w: Window, note: (u64, i64)) -> Option<Input> needs { Native } {
+    let (what, tag) = note
+    if what == CLOSED { return .Some(.Closed) }
+    for i in 0..w.tabs.len() { if w.tabs[i].tag == tag { return .Some(.Tab(i)) } }
+    let .Some(view) = w.view else { return .None }
+    for b in w.built {
+        let .Some(i) = b.parts.find_index({ p => p.tag == tag }) else { continue }
+        let (id, ref) = (b.parts[i].id.clone(), b.parts[i].ref)
+        for r in b.group.rows {
+            for c in r.controls {
+                if c.id() != id { continue }
+                return match c {
+                    .Switch { .. } => .Some(.Switched { id, on: Ui.state(ref) != 0 })
+                    .Segments { .. } => .Some(.Chosen { id, at: std.num.max(Ui.picked_segment(ref), 0).to_u64() })
+                    .Choice { .. } => .Some(.Chosen { id, at: std.num.max(Ui.chosen(ref), 0).to_u64() })
+                    .Slider { least, step, .. } => {
+                        let steps = ((Ui.value(ref) - least.to_f64()) / step.to_f64() + 0.5).to_u64()
+                        .Some(.Slid { id, value: least + steps * step })
+                    }
+                    .Browse { apps, .. } => match w.browse(apps) { .Some(path) => .Some(.Picked { id, path }), .None => .None }
+                    .Field { .. } => if what == ENTERED { .Some(.Entered(id)) } else if what == TYPED { .Some(.Typed { id, text: blast.mac.base.text_of(Ui.text(ref)) ?? "" }) } else { .None }
+                    _ => .Some(.Pressed(id))
+                }
+            }
+        }
+        // The button of what is said under a row.
+        return .Some(.Pressed(id))
+    }
+    let _ = view
+    .None
+}
+
+/// macOS's own panel for choosing a folder or an app. `None` when the person thinks better of it.
+priv fn Window.browse(w: Window, apps: bool) -> Option<str> needs { Native } {
+    if w.stage == .Away { return .None }
+    let p = Ui.open_panel(Ui.c_open())
+    Ui.takes_folders(p, if apps { 0 } else { 1 })
+    Ui.takes_files(p, if apps { 1 } else { 0 })
+    if apps {
+        let kinds = Ui.later(Run.init(Run.alloc(Ui.c_array())))
+        Ui.push(kinds, ns("app"))
+        Ui.takes(p, kinds)
+        Ui.begins_in(p, Ui.url(Ui.c_url(), ns("/Applications")))
+    }
+    // `NSModalResponseOK`.
+    if Ui.ask(p) != 1 { return .None }
+    match Ui.answer(p) { .Some(u) => blast.mac.base.text_of(Ui.path(u)), .None => .None }
+}
+
+// ---- pictures
+
+/// The window as a PNG, two pixels to a point, in the colors a display shows.
+pub fn Window.picture(w: Window) -> Option<Vec<u8>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    // The frame, with the three buttons.
+    let all = Ui.above(Ui.content(w.window)) ?? Ui.content(w.window)
+    Ui.lay_out(all)
+    Ui.display(w.window)
+    let at = Ui.bounds(all)
+    let .Some(layer) = Ui.layer(all) else { return .None }
+    let space = Ui.space(ns("kCGColorSpaceSRGB"))
+    defer blast.mac.base.Cf.release(space)
+    let .Some(c) = Ui.canvas(.None, (at.w * 2.0).to_u64(), (at.h * 2.0).to_u64(), 8, 0, space, 0x2002) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    Ui.scale(c, 2.0, 2.0)
+    Ui.render(layer, c)
+    let .Some(picture) = Ui.picture_of(c) else { return .None }
+    defer blast.mac.base.Cf.release(picture)
+    let bitmap = Ui.later(Ui.bitmap_of(Run.alloc(Ui.c_bitmap()), picture))
+    // `NSBitmapImageFileTypePNG`.
+    let .Some(data) = Ui.file_of(bitmap, 4, Ui.later(Run.init(Run.alloc(Ui.c_dict())))) else { return .None }
+    let .Some(from) = Run.data_bytes(data) else { return .None }
+    let n = Run.data_length(data)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = blast.mac.base.Cf.get(mut out.items.slice_mut(0, n), from, n) }
+    .Some(out)
+}
+
+/// Makes the window tall enough for its whole page, for a picture.
+pub fn Window.fit_page(w: Window) needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let tall = std.f64.max(TALL, Ui.frame(w.sheet).h)
+    Ui.content_size(w.window, Size { w: WIDE, h: tall })
+}

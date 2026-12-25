@@ -1,0 +1,236 @@
+/// What a worker does for the settings window: how things are on this Mac, and the few files that the window
+/// writes besides the settings. Nothing in here makes macOS ask the person anything, except where it says so.
+namespace blast
+
+/// How things are. Read again and again while the window is open, since the person may change them elsewhere.
+@derive(Eq)
+pub struct Facts {
+    pub accessibility: bool = false
+    pub full_disk: bool = false
+    pub clipboard: blast.mac.clipboard.Access = .NotAsked
+    pub tabs: blast.mac.browser.Permission = .NotRunning
+    pub login: blast.mac.login.State = .Off
+    pub links: Vec<blast.extend.Link> = []
+    /// File, name and keyword.
+    pub snippets: Vec<(str, str, str)> = []
+    pub plugins: Vec<PluginFacts> = []
+    /// Plugins with a mistake in them, by name, with the first one.
+    pub broken: Vec<(str, str)> = []
+    pub layouts: Vec<blast.windows.Layout> = []
+    /// How large the file index is, and when it was written, in seconds since 1970.
+    pub index: Option<(u64, u64)> = .None
+}
+
+@derive(Eq)
+pub struct PluginFacts { pub id: str, pub name: str, pub detail: str, pub asks: Vec<str> }
+
+pub enum SettingsJob {
+    Facts
+    Permits
+    /// Only the window's own input makes one.
+    Allow(Allowance)
+    /// Opening at login. macOS keeps it.
+    Login(bool)
+    /// Has macOS ask about Ardia.
+    AskTabs
+    AddLink(blast.extend.Link)
+    DropLink(str)
+    AddSnippet { name: str, keyword: str, text: str }
+    SaveLayout(str)
+    DropLayout(str)
+    /// Everything that was copied, but what is pinned.
+    ClearClips
+    DropIndex
+    /// Opens the settings file, a snippet or the layouts in a text editor, a folder in Finder, or a page of
+    /// System Settings.
+    OpenPlace { what: str, name: str }
+    /// For the window's own worker.
+    Show(blast.mac.settings.Order)
+}
+
+pub enum SettingsDone {
+    Facts(Facts)
+    Permits(Permits)
+    /// A file was written, or why it was not.
+    Wrote(Result<str, Trouble>)
+    /// The person did something in the window.
+    Input(blast.mac.settings.Input)
+    /// The window is open, and nothing has happened for a second.
+    Quiet
+}
+
+/// Where the snippets are: with what blast itself keeps, as the snippet screen has them.
+pub fn snippet_files(folder: str) -> str { "$folder/Snippets" }
+pub fn layouts_path(root: str) -> str { "$root/layouts.json" }
+priv fn index_file(folder: str) -> str { "$folder/files.index" }
+priv fn clips_folder(folder: str) -> str { "$folder/clips" }
+
+pub fn read_facts(desk: Desk) -> Facts needs { Hands, blast.mac.base.Cf, std.sys.Fs } {
+    let f = Facts {}
+    // A test knows nothing of the person's Mac, and only of its own files.
+    if !desk.apart {
+        f.accessibility = blast.mac.access.Access.allowed()
+        f.full_disk = can_read_all(desk.home)
+        f.clipboard = blast.mac.clipboard.Board.general().access()
+        f.tabs = blast.mac.browser.permission()
+        f.login = blast.mac.login.state()
+    }
+    let folders = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() }
+    f.links = blast.extend.read_links("links.json", blast.extend.read_text(folders.links(), 1_048_576) ?? "[]").0
+    let s = blast.texts.Snippets.open(snippet_files(desk.folder))
+    for i in 0..s.all.len() { f.snippets.push((s.row(i.to_u32()).key["snippet:".len()..].clone(), s.all[i].name.clone(), s.all[i].keyword.clone())) }
+    for place in [folders.plugins(), desk.plugins.clone()] {
+        let (good, faults) = blast.extend.list_plugins(place)
+        for p in good {
+            // The person's own copy goes before the one that blast brings.
+            if f.plugins.any({ q => q.id == p.id }) { continue }
+            f.plugins.push(PluginFacts { id: p.id.clone(), name: p.name.clone(), detail: p.detail.clone(), asks: p.asks(blast.extend.read_preferences(folders, p)) })
+        }
+        for x in faults {
+            let id = std.path.file_name(std.path.parent(x.file) ?? "") ?? x.file
+            if !f.broken.any({ b => b.0 == id }) { f.broken.push((id, x.what.clone())) }
+        }
+    }
+    f.layouts = read_layouts(desk.root)
+    let stat = try std.sys.Fs.stat(index_file(desk.folder))
+    if stat is .Ok(st) { f.index = .Some((st.len, std.num.max(st.modified.ns / 1_000_000_000, 0).to_u64())) }
+    f
+}
+
+/// Whether macOS gives blast Full Disk Access. It has no call for that, and never asks about it. The list of
+/// permissions is a file that only an app with it can open. Nothing in the file is read.
+priv fn can_read_all(home: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open("$home/Library/Application Support/com.apple.TCC/TCC.db", .Read)
+    match move opened { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+pub fn read_layouts(root: str) -> Vec<blast.windows.Layout> needs { std.sys.Fs } { blast.windows.layouts_from(blast.extend.read_text(layouts_path(root), 1_048_576) ?? "[]") ?? [] }
+
+/// Does `job`, unless it is one for the window's own worker.
+pub fn work_settings(move job: SettingsJob, desk: Desk, displays: [blast.windows.Display]) -> SettingsDone
+    needs { Hands, blast.mac.base.Cf, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move job {
+        .Facts | .Show(_) => .Facts(read_facts(desk))
+        .Permits => .Permits(read_permits(desk.root, desk.home))
+        .Allow(what) => match move (try allow(desk.root, desk.home, desk.plugins, what)) { .Ok(p) => .Permits(move p), .Err(why) => .Wrote(.Err(why)) }
+        .Login(on) => .Wrote(try { blast.mac.login.set(on)?; Result.Ok("") } catch { blast.mac.login.Refused { why } => .Err(Trouble { text: "$why." }) })
+        .AskTabs => { let _ = blast.mac.browser.ask_permission(); .Facts(read_facts(desk)) }
+        .AddLink(l) => .Wrote(try add_link(desk, l))
+        .DropLink(name) => .Wrote(try drop_link(desk, name))
+        .AddSnippet { name, keyword, text } => .Wrote(try add_snippet(desk, name, keyword, text))
+        .SaveLayout(name) => .Wrote(try save_layout(desk, name, displays))
+        .DropLayout(name) => .Wrote(try drop_layout(desk, name))
+        .OpenPlace { what, name } => .Wrote(try open_place(desk, what, name))
+        .ClearClips => .Wrote(try clear_clips(desk))
+        .DropIndex => .Wrote(try { if std.sys.Fs.exists(index_file(desk.folder))? { std.sys.Fs.remove(index_file(desk.folder))? }; Result.Ok("") } catch { std.sys.IoError { .. } => .Err(Trouble { text: "blast can’t remove its old file index." }) })
+    }
+}
+
+priv fn link_values(desk: Desk) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Trouble } {
+    let path = (blast.extend.Folders { root: desk.root.clone(), home: "" }).links()
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let read: Option<std.json.Value> = try std.json.decode<std.json.Value>(blast.extend.read_text(path, 1_048_576) ?? "")
+    if read is .Some(.List(all)) { return [all[i].clone() for i in 0..all.len()] }
+    fail Trouble { text: "links.json has a mistake in it, so blast leaves it alone. `blast config check` names it." }
+}
+
+priv fn save_links(desk: Desk, all: Vec<std.json.Value>) needs { std.sys.Fs } fails { Trouble } {
+    let path = (blast.extend.Folders { root: desk.root.clone(), home: "" }).links()
+    let text = std.json.format_pretty(std.json.encode(all)) ?? "[]"
+    try { save_file(path, "$text\n")? } catch { std.sys.IoError { .. } => fail Trouble { text: "blast can’t write $path." } }
+}
+
+priv fn name_in(v: std.json.Value) -> str { if v.get_view("name") is .Some(n) && n is .Str(t) { t.clone() } else { "" } }
+
+/// Adds a quicklink, if it reads as one and nothing else has its name or keyword.
+pub fn add_link(desk: Desk, l: blast.extend.Link) -> str needs { std.sys.Fs } fails { Trouble } {
+    let all = link_values(desk)?
+    let o = std.json.object()
+    o.push("name", .Str(l.name.clone()))
+    if !l.keyword.is_empty() { o.push("keyword", .Str(l.keyword.clone())) }
+    o.push("target", .Str(l.target.clone()))
+    all.push(std.json.ObjectBuilder.finish(move o))
+    let (_, faults) = blast.extend.read_links("links.json", std.json.encode(all))
+    let before = blast.extend.read_links("links.json", std.json.encode(link_values(desk)?)).1.len()
+    if faults.len() > before { fail Trouble { text: sentence("${faults[faults.len() - 1].what}. ${faults[faults.len() - 1].fix}") } }
+    save_links(desk, all)?
+    ""
+}
+
+priv fn drop_link(desk: Desk, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let all = link_values(desk)?
+    all.retain { v => name_in(v) != name }
+    save_links(desk, all)?
+    ""
+}
+
+priv fn add_snippet(desk: Desk, name: str, keyword: str, text: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let s = blast.texts.Snippets.open(snippet_files(desk.folder))
+    try { let _ = s.add(name, keyword, text)? } catch {
+        blast.texts.BadSnippet { why } => fail Trouble { text: why }
+        std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." }
+    }
+    ""
+}
+
+priv fn write_layouts(desk: Desk, all: Vec<blast.windows.Layout>) needs { std.sys.Fs } fails { Trouble } {
+    let path = layouts_path(desk.root)
+    try { save_file(path, "${blast.windows.layouts_text(all)?}\n")? } catch {
+        blast.windows.BadLayouts { why } => fail Trouble { text: sentence(why) }
+        std.sys.IoError { .. } => fail Trouble { text: "blast can’t write $path." }
+    }
+}
+
+/// Saves the windows as they are, in place of a layout with the same name.
+priv fn save_layout(desk: Desk, name: str, displays: [blast.windows.Display]) -> str needs { blast.mac.access.Access, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let new = try { blast.mac.access.save_layout(name, displays, desk.gap)? } catch { why => fail window_trouble(why) }
+    if new.spots.is_empty() { fail Trouble { text: "No window is open here, so there is nothing to save." } }
+    let all = read_layouts(desk.root)
+    match all.find_index({ l => l.name == name }) { .Some(i) => all[i] = move new, .None => all.push(move new) }
+    write_layouts(desk, all)?
+    name.clone()
+}
+
+priv fn drop_layout(desk: Desk, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let all = read_layouts(desk.root)
+    all.retain { l => l.name != name }
+    write_layouts(desk, all)?
+    ""
+}
+
+/// Only while nothing else has the history open. The clipboard screen's own worker does it otherwise.
+priv fn clear_clips(desk: Desk) -> str needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    try {
+        if !std.sys.Fs.exists(clips_folder(desk.folder))? { return "" }
+        let s = blast.clips.open(clips_folder(desk.folder), blast.clips.Limits {}, std.time.wall_ns() / 1_000_000)?
+        s.clear()?
+    } catch { std.sys.IoError { .. } => fail Trouble { text: "blast can’t clear the clipboard history." } }
+    ""
+}
+
+/// Opens what a button of the window leads to.
+priv fn open_place(desk: Desk, what: str, name: str) -> str needs { blast.mac.apps.Machine, std.sys.Fs } fails { Trouble } {
+    let folders = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() }
+    try {
+        let file: str = match what {
+            "text" => { make_config(desk.root)?; settings_path(desk.root) }
+            "snippet" => "${snippet_files(desk.folder)}/$name"
+            "layouts" => layouts_path(desk.root)
+            "reveal" => {
+                folders.make()?
+                blast.mac.apps.open(if name == "plugins" { folders.plugins() } else { folders.scripts() })?
+                return ""
+            }
+            _ => {
+                blast.mac.apps.open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_$name")?
+                return ""
+            }
+        }
+        // Not every Mac has an app for .toml files, and every Mac has one for text.
+        let _ = blast.mac.apps.Machine.make(.Run { program: "/usr/bin/open", args: ["-t", file] })?
+        ""
+    } catch {
+        std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." }
+        blast.mac.apps.Refused { why } => fail Trouble { text: sentence(why) }
+    }
+}

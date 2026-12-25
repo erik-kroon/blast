@@ -1,0 +1,47 @@
+/// Using the controls of a window that is off every display, for tests: the real control is clicked, chosen or
+/// typed into, and everything after that is what happens when a person does it.
+namespace blast.mac.settings
+
+/// `how` is `on` or `off` for a switch, the place of a choice, a number for a slider, the text of a field, or
+/// `code control option shift command` for a hotkey, whose control has been pressed before.
+pub fn Window.use_control(w: Window, id: str, how: str) needs { Native } {
+    if w.stage != .Away { return }
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if id == "key" { w.press_key(how); return }
+    if id.starts_with("tab:") { for t in w.tabs { if t.id == id { Ui.click(t.ref, .None) } }; return }
+    let .Some(view) = w.view else { return }
+    let .Some(ref) = w.part(id) else { return }
+    for g in view.groups {
+        for r in g.rows {
+            for c in r.controls {
+                if c.id() != id { continue }
+                match c {
+                    .Switch { .. } => if (Ui.state(ref) != 0) != (how == "on") { Ui.click(ref, .None) }
+                    .Segments { .. } => { Ui.pick_segment(ref, std.num.parse_i64(how) ?? 0); w.act(ref) }
+                    .Choice { .. } => { Ui.choose(ref, std.num.parse_i64(how) ?? 0); w.act(ref) }
+                    .Slider { .. } => { Ui.set_value(ref, std.num.parse_f64(how) ?? 0.0); w.act(ref) }
+                    .Field { .. } => {
+                        let _ = Ui.focus(w.window, .Some(ref))
+                        if Ui.editor(ref) is .Some(e) { Ui.select_all(e, .None); Ui.insert(e, ns(how)) }
+                    }
+                    _ => Ui.click(ref, .None)
+                }
+                return
+            }
+        }
+    }
+    Ui.click(ref, .None)
+}
+
+/// Has a control tell its target, as it does once the person has chosen.
+priv fn Window.act(w: Window, ref: blast.mac.base.Ref) needs { Native } { let _ = Ui.send_action(ref, Run.selector(c"blastActed:"), .Some(w.hand)) }
+
+/// Puts a key in this program's own queue. No other program sees it.
+priv fn Window.press_key(w: Window, how: str) needs { Native } {
+    let parts = how.split(" ")
+    let mods: u64 = 0
+    for (name, bit) in [("control", CONTROL), ("option", OPTION), ("shift", SHIFT), ("command", COMMAND)] { if parts.contains(name) { mods |= bit } }
+    let code = (std.num.parse_u64(parts[0]) ?? 0).to_u16()
+    if Ui.key_event(Run.c_event(), KEY_DOWN, blast.mac.base.Point { x: 0.0, y: 0.0 }, mods, 0.0, 0, .None, ns("x"), ns("x"), 0, code) is .Some(e) { Run.post(w.app, e, 0) }
+}

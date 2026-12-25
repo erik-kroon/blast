@@ -1,0 +1,129 @@
+/// What the settings window shows, and what the person did in it, as plain data. The window knows nothing of
+/// blast: it draws a `View` with macOS's own controls and answers with `Input`s, which carry the `id` of a
+/// control. Both cross a pipe as JSON, one to a line.
+namespace blast.mac.settings
+
+@derive(Eq, std.Json)
+pub struct View {
+    pub dark: bool
+    pub tabs: Vec<Tab>
+    /// The tab that is open.
+    pub at: u64
+    pub title: str
+    /// A sentence under the title.
+    pub lead: str = ""
+    pub groups: Vec<Group> = []
+    /// The control that waits for a hotkey. Keys then go to it and nowhere else.
+    pub recording: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Tab {
+    pub name: str
+    /// SVG path data in a 24 by 24 box: stroked, and filled.
+    pub lines: str
+    pub solid: str = ""
+    /// `0xRRGGBB`
+    pub color: u32
+    /// Something on it needs the person.
+    pub dot: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Group {
+    pub title: str = ""
+    pub rows: Vec<Row>
+    /// Rows of one line each, closer together.
+    pub tight: bool = false
+    /// Without a box around it.
+    pub bare: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Row {
+    pub title: str
+    pub detail: str = ""
+    /// The title is drawn like a detail: "Add an alias".
+    pub quiet: bool = false
+    pub controls: Vec<Control> = []
+    /// Said under the row, about what the person just did, and what they can do about it.
+    pub say: Option<Say> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Say { pub text: str, pub button: Option<Button> = .None }
+
+@derive(Eq, std.Json)
+pub struct Button { pub id: str, pub title: str }
+
+@derive(Eq, std.Json)
+pub enum Control {
+    Switch { id: str, on: bool, says: str }
+    /// A few choices side by side.
+    Segments { id: str, options: Vec<str>, at: u64, says: str }
+    Choice { id: str, options: Vec<str>, at: u64, says: str }
+    Slider { id: str, least: u64, most: u64, step: u64, value: u64, says: str }
+    Press { id: str, title: str }
+    /// One without a box, for what is seldom used.
+    Quiet { id: str, title: str, says: str }
+    /// Has the person choose a folder or an app, and answers `Picked`.
+    Browse { id: str, title: str, apps: bool }
+    /// A hotkey. Without `keys` there is none.
+    Keys { id: str, keys: str, says: str }
+    /// A short text as it is typed.
+    Chip(str)
+    /// How something is: well, or not.
+    State { text: str, good: bool }
+    Code(str)
+    Field { id: str, text: str, hint: str, says: str, wide: bool, tall: bool }
+}
+
+@derive(Eq, std.Json)
+pub enum Input {
+    Tab(u64)
+    Switched { id: str, on: bool }
+    Chosen { id: str, at: u64 }
+    Slid { id: str, value: u64 }
+    Pressed(str)
+    Typed { id: str, text: str }
+    /// Return in a field.
+    Entered(str)
+    Picked { id: str, path: str }
+    /// A key that was pressed while the view asked for one. `code` is where it sits.
+    Recorded { id: str, code: u32, control: bool, option: bool, shift: bool, command: bool }
+    /// Escape, or a click elsewhere, while the view asked for a key.
+    Gave(str)
+    /// The window is closed.
+    Closed
+}
+
+/// The `id` of a control that has one.
+pub fn Control.id(c: Control) -> str {
+    match c {
+        .Switch { id, .. } | .Segments { id, .. } | .Choice { id, .. } | .Slider { id, .. } | .Press { id, .. } | .Quiet { id, .. } | .Browse { id, .. } | .Keys { id, .. } | .Field { id, .. } => id.clone()
+        .Chip(_) | .State { .. } | .Code(_) => ""
+    }
+}
+
+/// Whether `b` can take the place of `a` by changing what the same controls show.
+priv fn alike(a: Group, b: Group) -> bool {
+    if a.title != b.title || a.tight != b.tight || a.bare != b.bare || a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() {
+        let (x, y): (view Row, view Row) = (a.rows[i], b.rows[i])
+        if x.title != y.title || x.detail != y.detail || x.quiet != y.quiet || x.say != y.say || x.controls.len() != y.controls.len() { return false }
+        for j in 0..x.controls.len() { if !stays(x.controls[j], y.controls[j]) { return false } }
+    }
+    true
+}
+
+/// The same control, with another value at most. One whose size follows its text is not.
+priv fn stays(a: Control, b: Control) -> bool {
+    match (a, b) {
+        (.Switch { id: x, .. }, .Switch { id: y, .. }) => x == y
+        (.Segments { id: x, options: o, .. }, .Segments { id: y, options: p, .. }) => x == y && o == p
+        (.Choice { id: x, options: o, .. }, .Choice { id: y, options: p, .. }) => x == y && o == p
+        (.Slider { id: x, .. }, .Slider { id: y, .. }) => x == y
+        (.Field { id: x, hint: h, .. }, .Field { id: y, hint: k, .. }) => x == y && h == k
+        _ => a == b
+    }
+}

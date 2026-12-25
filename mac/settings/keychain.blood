@@ -1,0 +1,143 @@
+/// One secret of blast's in the person's keychain: the key that seals what they have allowed. Only the program
+/// that put it there may read it without a question from macOS, and macOS tells programs apart by their
+/// signature. So another program can neither read the key nor make a seal with it.
+namespace blast.mac.settings
+
+@target(os: "macos")
+pub shareable extern service Sec {
+    fn add(about: blast.mac.base.Ref, out: Option<blast.mac.base.Ref>) -> i32 = "SecItemAdd"
+    fn find(about: blast.mac.base.Ref, mut out: Option<blast.mac.base.Ref>) -> i32 = "SecItemCopyMatching"
+    fn drop(about: blast.mac.base.Ref) -> i32 = "SecItemDelete"
+    fn create(path: std.ffi.CStr, length: u32, @ptr word: [u8], ask: u8, access: Option<blast.mac.base.Ref>, mut out: Option<blast.mac.base.Ref>) -> i32 = "SecKeychainCreate"
+    fn open(path: std.ffi.CStr, mut out: Option<blast.mac.base.Ref>) -> i32 = "SecKeychainOpen"
+    fn unlock(chain: blast.mac.base.Ref, length: u32, @ptr word: [u8], with: u8) -> i32 = "SecKeychainUnlock"
+    fn remove(chain: blast.mac.base.Ref) -> i32 = "SecKeychainDelete"
+    fn new_data(a: Option<blast.mac.base.Ref>, bytes: [u8]) -> blast.mac.base.Ref = "CFDataCreate"
+    fn data_at(d: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CFDataGetBytePtr"
+    fn data_size(d: blast.mac.base.Ref) -> u64 = "CFDataGetLength"
+    @objc_class("NSMutableDictionary") fn dicts() -> blast.mac.base.Ref
+    @objc_class("NSArray") fn lists() -> blast.mac.base.Ref
+    @objc_class("NSNumber") fn numbers() -> blast.mac.base.Ref
+    @objc("dictionary") fn dict(c: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("arrayWithObject:") fn list(c: blast.mac.base.Ref, one: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("numberWithBool:") fn truth(c: blast.mac.base.Ref, yes: u8) -> blast.mac.base.Ref
+    @objc("setObject:forKey:") fn set(d: blast.mac.base.Ref, value: blast.mac.base.Ref, key: blast.mac.base.Ref)
+}
+
+/// The keychain did not do it. `code` is macOS's `OSStatus`.
+@derive(Copy, Eq, Show)
+pub struct NoKeychain { pub code: i32 }
+
+pub fn NoKeychain.says(n: NoKeychain) -> str {
+    match n.code {
+        REFUSED | CANCELLED => "macOS did not let blast use its key in the keychain. Allow it when macOS asks"
+        LOCKED => "The keychain is locked"
+        code => "The keychain did not answer (error $code)"
+    }
+}
+
+priv const NOT_FOUND: i32 = -25300
+priv const REFUSED: i32 = -25293
+priv const CANCELLED: i32 = -128
+priv const LOCKED: i32 = -25308
+
+/// Any worker. The first read by a build with another signature makes macOS ask the person.
+pub shareable service Keychain {
+    fn read() -> Option<Vec<u8>> fails { NoKeychain }
+    fn write(secret: [u8]) fails { NoKeychain }
+}
+
+/// The person's login keychain.
+pub layer Keychain.Login: Keychain needs { Sec, blast.mac.base.Cf } {
+    fn read() -> Option<Vec<u8>> fails { NoKeychain } { read_from(.None)? }
+    fn write(secret: [u8]) fails { NoKeychain } { write_to(.None, secret)? }
+}
+
+/// A keychain of a test's own, in the file at `path`. `drop_keychain` removes it.
+pub layer Keychain.File(move path: str): Keychain needs { Sec, blast.mac.base.Cf } {
+    fn read() -> Option<Vec<u8>> fails { NoKeychain } { let c = chain_at(path)?; defer blast.mac.base.Cf.release(c); read_from(.Some(c))? }
+    fn write(secret: [u8]) fails { NoKeychain } { let c = chain_at(path)?; defer blast.mac.base.Cf.release(c); write_to(.Some(c), secret)? }
+}
+
+/// A plain file at `path`, for a whole blast that runs as a test. It protects nothing.
+pub layer Keychain.Plain(move path: str): Keychain needs { std.sys.Fs } {
+    fn read() -> Option<Vec<u8>> fails { NoKeychain } { let read: Option<Vec<u8>> = try std.sys.Fs.read(path); read }
+    fn write(secret: [u8]) fails { NoKeychain } { std.sys.Fs.write(path, secret.to_vec()) catch { std.sys.IoError { .. } => fail NoKeychain { code: NOT_FOUND } } }
+}
+
+/// It guards nothing: whoever can read the file made the test.
+priv const TEST_WORD: [u8; 4] = b"test"
+
+priv fn chain_at(path: str) -> blast.mac.base.Ref needs { Sec } fails { NoKeychain } {
+    let out: Option<blast.mac.base.Ref> = .None
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail NoKeychain { code: NOT_FOUND } }
+        let code = Sec.create(file, 4, TEST_WORD, 0, .None, mut out)
+        // `errSecDuplicateKeychain`
+        if code == -25296 { code = Sec.open(file, mut out) }
+        if code != 0 { fail NoKeychain { code } }
+    }
+    let .Some(chain) = out else { fail NoKeychain { code: NOT_FOUND } }
+    let _ = Sec.unlock(chain, 4, TEST_WORD, 1)
+    chain
+}
+
+/// Deletes a test's keychain, its file and macOS's note of it.
+pub fn drop_keychain(path: str) -> bool needs { Sec, blast.mac.base.Cf } {
+    let .Ok(chain) = try chain_at(path) else { return false }
+    let gone = Sec.remove(chain) == 0
+    blast.mac.base.Cf.release(chain)
+    gone
+}
+
+/// What names the secret. The strings are the values of `kSecClass` and its kin.
+priv fn about(chain: Option<blast.mac.base.Ref>, looking: bool) -> blast.mac.base.Ref needs { Sec, blast.mac.base.Cf } {
+    let d = Sec.dict(Sec.dicts())
+    put_text(d, "class", "genp")
+    put_text(d, "svce", "app.blast.Blast")
+    put_text(d, "acct", "seal")
+    if chain is .Some(c) { if looking { put_value(d, "m_SearchList", Sec.list(Sec.lists(), c)) } else { put_value(d, "u_Keychain", c) } }
+    d
+}
+
+priv fn put_value(d: blast.mac.base.Ref, key: str, value: blast.mac.base.Ref) needs { Sec, blast.mac.base.Cf } {
+    let k = text(key)
+    Sec.set(d, value, k)
+    blast.mac.base.Cf.release(k)
+}
+
+priv fn put_text(d: blast.mac.base.Ref, key: str, value: str) needs { Sec, blast.mac.base.Cf } {
+    let v = text(value)
+    put_value(d, key, v)
+    blast.mac.base.Cf.release(v)
+}
+
+priv fn read_from(chain: Option<blast.mac.base.Ref>) -> Option<Vec<u8>> needs { Sec, blast.mac.base.Cf } fails { NoKeychain } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let d = about(chain, true)
+    put_value(d, "r_Data", Sec.truth(Sec.numbers(), 1))
+    let out: Option<blast.mac.base.Ref> = .None
+    let code = Sec.find(d, mut out)
+    if code == NOT_FOUND { return .None }
+    let .Some(data) = out else { fail NoKeychain { code } }
+    defer blast.mac.base.Cf.release(data)
+    let n = Sec.data_size(data)
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 && Sec.data_at(data) is .Some(from) { let _ = blast.mac.base.Cf.get(mut bytes.items.slice_mut(0, n), from, n) }
+    .Some(bytes)
+}
+
+priv fn write_to(chain: Option<blast.mac.base.Ref>, secret: [u8]) needs { Sec, blast.mac.base.Cf } fails { NoKeychain } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let _ = Sec.drop(about(chain, true))
+    let d = about(chain, false)
+    put_text(d, "labl", "blast")
+    put_text(d, "desc", "Seals what you allowed in blast's settings")
+    let data = Sec.new_data(.None, secret)
+    defer blast.mac.base.Cf.release(data)
+    put_value(d, "v_Data", data)
+    let code = Sec.add(d, .None)
+    if code != 0 { fail NoKeychain { code } }
+}

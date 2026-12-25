@@ -1,0 +1,322 @@
+/// The settings window as blast sees it: which page is open, what was just said, and what each control does. The
+/// window itself is another process that only draws and listens. What changes a setting changes the file, and
+/// the page follows once the file has.
+namespace blast
+
+pub struct Room {
+    /// The window is there.
+    pub open: bool = false
+    pub page: SettingsPage = .General
+    /// What the hotkeys page is searched for.
+    pub filter: str = ""
+    /// The control that waits for a hotkey. blast's own hotkeys rest meanwhile, or they would swallow it.
+    pub recording: str = ""
+    pub say: Option<Said> = .None
+    pub form: Option<SettingsForm> = .None
+    pub facts: Facts = Facts {}
+    /// Who has the keys that the person wants somewhere else: the row they want them for, and the keys.
+    priv take: Option<(str, str)> = .None
+    /// The control whose work a worker is doing, for what may have to be said about it.
+    priv asked: str = ""
+}
+
+/// Something said under the row that has the control `under`.
+@derive(Eq)
+pub struct Said { pub under: str, pub says: blast.mac.settings.Say }
+
+@derive(Copy, Eq)
+pub enum FormKind { Alias, Skip, Layout, Snippet, Link }
+
+/// What the person fills in before something new is saved.
+@derive(Eq)
+pub struct SettingsForm { pub kind: FormKind, pub values: Vec<(str, str)> = [], pub trouble: str = "" }
+
+/// Name, title and hint of each field.
+pub fn FormKind.fields(k: FormKind) -> Vec<(str, str, str)> {
+    match k {
+        .Alias => [("what", "App or command", "Google Chrome"), ("alias", "What you type for it", "ch")]
+        .Skip => [("skip", "Names to skip", "node_modules, .git, *.tmp")]
+        .Layout => [("name", "Name", "Coding")]
+        .Snippet => [("name", "Name", "Email signature"), ("keyword", "Keyword", ";sig"), ("text", "Text", "Kind regards,")]
+        .Link => [("name", "Name", "Google"), ("keyword", "Keyword", "g"), ("target", "Address or folder", "https://www.google.com/search?q={query}")]
+    }
+}
+
+pub fn FormKind.agree(k: FormKind) -> str { match k { .Alias | .Snippet | .Link => "Add", .Skip | .Layout => "Save" } }
+
+pub fn SettingsForm.value(f: SettingsForm, name: str) -> str {
+    for v in f.values { if v.0 == name { return v.1.clone() } }
+    ""
+}
+
+priv fn form_kind(name: str) -> FormKind { match name { "Alias" => .Alias, "Skip" => .Skip, "Layout" => .Layout, "Snippet" => .Snippet, _ => .Link } }
+
+/// Opens the window at the page called `page`, or where it was.
+pub fn Blast.open_settings(mut b: Blast, page: str) {
+    if b.is_open() { b.apply(.Hotkey) }
+    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p } }
+    b.room.open = true
+    b.jobs.push(.Settings(.Facts))
+    b.jobs.push(.Settings(.Show(.Open(b.settings_view(b.config.dark)))))
+}
+
+/// Hands the window what it is to show. The loop fills in whether that is dark.
+pub fn Blast.show_settings(mut b: Blast) { if b.room.open { b.jobs.push(.Settings(.Show(.Change(b.settings_view(b.config.dark))))) } }
+
+pub fn Blast.land_settings(mut b: Blast, move done: SettingsDone) {
+    match move done {
+        .Facts(f) => {
+            if f.layouts != b.room.facts.layouts { b.room.facts = f; b.list_commands() } else if f != b.room.facts { b.room.facts = f } else { return }
+            b.show_settings()
+        }
+        .Permits(p) => {
+            if p.trouble is .Some(why) { b.report(why) }
+            b.permits = move p
+            b.show_settings()
+        }
+        .Wrote(what) => {
+            match what {
+                .Ok(_) => { b.room.form = .None; b.room.say = .None }
+                .Err(why) => match b.room.form.clone() {
+                    .Some(f) => b.room.form = .Some(SettingsForm { trouble: why.text, ..f })
+                    .None => if b.room.open && !b.room.asked.is_empty() { b.say_under(b.room.asked.clone(), why.text, .None) } else { b.report(why.text) }
+                }
+            }
+            b.jobs.push(.Settings(.Facts))
+            b.show_settings()
+        }
+        .Input(i) => {
+            b.hear_settings(i)
+            // Every input is answered, whether or not it changed anything: the window's worker waits for that.
+            b.show_settings()
+        }
+        .Quiet => if b.room.open { b.jobs.push(.Settings(.Facts)) }
+    }
+}
+
+/// Says something under the row of the control `under`.
+priv fn Blast.say_under(mut b: Blast, under: str, text: str, move button: Option<blast.mac.settings.Button>) { b.room.say = .Some(Said { under: under.clone(), says: blast.mac.settings.Say { text: text.clone(), button } }) }
+
+priv fn Blast.stop_recording(mut b: Blast) {
+    if !b.room.recording.is_empty() { b.config.rebind = true }
+    b.room.recording = ""
+}
+
+priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
+    match input {
+        .Tab(at) => {
+            b.stop_recording()
+            b.room.say = .None
+            b.room.form = .None
+            if at < PAGES.len() { b.room.page = PAGES[at]; b.jobs.push(.Settings(.Facts)) } else { b.jobs.push(.Settings(.OpenPlace { what: "text", name: "" })) }
+        }
+        .Switched { id, on } => { b.room.say = .None; b.switch(id, on) }
+        .Chosen { id, at } => {
+            let (table, name) = setting_in(id)
+            let all = b.choices(table, name)
+            if at < all.len() { b.change([edit_setting(table, name, all[at].0)]) }
+        }
+        .Slid { id, value } => { let (table, name) = setting_in(id); b.change([edit_setting(table, name, .Whole(value.to_i64()))]) }
+        .Typed { id, text } => if id == "filter" { b.room.filter = text.clone() } else { b.fill_field(id, text) }
+        .Entered(id) => if id.starts_with("field:") { b.finish_form() }
+        .Pressed(id) => b.press_in_settings(id)
+        .Picked { id, path } => b.take_path(id, path)
+        .Recorded { id, code, control, option, shift, command } => b.take_keys(id, b.name_of(blast.mac.panel.Chord { code, control, option, shift, command }))
+        .Gave(_) => b.stop_recording()
+        .Closed => {
+            b.stop_recording()
+            b.room = Room { page: b.room.page, facts: b.room.facts.clone() }
+        }
+    }
+}
+
+/// `windows` and `gap` in `set:windows.gap`.
+priv fn setting_in(id: str) -> (str, str) {
+    match (try id["set:".len()..].split_once(".")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => ("", "") }
+}
+
+priv fn Blast.switch(mut b: Blast, id: str, on: bool) {
+    if id.starts_with("set:") {
+        let (table, name) = setting_in(id)
+        b.change([edit_setting(table, name, .Flag(on))])
+        return
+    }
+    b.room.asked = id.clone()
+    if id.starts_with("plugin:") {
+        let plugin = id["plugin:".len()..].clone()
+        // Exactly what the page shows, whatever the plugin's file says by now.
+        for p in b.room.facts.plugins { if p.id == plugin { b.jobs.push(.Settings(.Allow(.Plugin { id: plugin.clone(), asks: p.asks.clone(), on }))) } }
+    }
+    match id {
+        "login" => b.jobs.push(.Settings(.Login(on)))
+        "expand" => b.jobs.push(.Settings(.Allow(.Expand(on))))
+        "allow-clipboard" => b.jobs.push(.Settings(.Allow(.Clipboard(on))))
+        _ => {}
+    }
+}
+
+priv fn Blast.press_in_settings(mut b: Blast, id: str) {
+    let (what, rest): (str, str) = match (try id.split_once(":")) { .Ok(c) => (c.before.clone(), c.after.clone()), .Err(_) => (id.clone(), "") }
+    match what {
+        "keys" => {
+            let again = b.room.recording == id
+            b.stop_recording()
+            b.room.say = .None
+            if !again { b.room.recording = id.clone(); b.config.rebind = true }
+            return
+        }
+        "take" => { b.take_over(); return }
+        "forget" => if rest == "yes" { b.forget_all() } else { b.ask_under("forget", "This can’t be undone.", "Forget"); return }
+        "clips" => if rest == "yes" { b.jobs.push(.Settings(.ClearClips)) } else { b.ask_under("clips", "This can’t be undone.", "Clear"); return }
+        "form" => match rest {
+            "no" => b.room.form = .None
+            "ok" => { b.finish_form(); return }
+            kind => { let k = form_kind(kind); b.room.form = .Some(SettingsForm { kind: k, values: if k == .Skip { [("skip", std.text.join(b.settings.skip, ", "))] } else { [] } }) }
+        }
+        "clear" => b.change([edit_hotkey(rest, "")])
+        "alias-drop" => b.change([edit_item(rest, "alias", .None)])
+        "folder-drop" => b.change_list("files", "folders", rest, false)
+        "never-drop" => b.change_list("clipboard", "never", rest, false)
+        "index" => b.jobs.push(.Settings(.DropIndex))
+        "layout-drop" => b.jobs.push(.Settings(.DropLayout(rest)))
+        "link-drop" => b.jobs.push(.Settings(.DropLink(rest)))
+        "layouts" | "snippet" | "reveal" | "open" => { b.room.asked = id.clone(); b.jobs.push(.Settings(.OpenPlace { what, name: rest })) }
+        "ask-tabs" => b.jobs.push(.Settings(.AskTabs))
+        _ => {}
+    }
+    b.stop_recording()
+    b.room.say = .None
+}
+
+/// Asks once more, under the button that was pressed.
+priv fn Blast.ask_under(mut b: Blast, id: str, text: str, agree: str) { b.say_under(id, text, .Some(blast.mac.settings.Button { id: "$id:yes", title: agree.clone() })) }
+
+/// Adds an entry to a list of the settings, or takes it out.
+priv fn Blast.change_list(mut b: Blast, table: str, name: str, entry: str, add: bool) {
+    let .List(all) = b.settings.get(table, name) else { return }
+    let new = [v.clone() for v in all if v != blast.toml.Value.Text(entry.clone())]
+    if add { new.push(.Text(entry.clone())) }
+    b.change([edit_setting(table, name, .List(move new))])
+}
+
+// ---- hotkeys
+
+/// The signs of a chord as the person's keyboard names its key, or nothing for a key that no hotkey can have.
+pub fn Blast.name_of(b: Blast, c: blast.mac.panel.Chord) -> str {
+    let key = ""
+    for (code, name) in b.config.keys { if code == c.code { key = name.clone() } }
+    if key.is_empty() { key = place_name(c.code) }
+    if key.is_empty() { return "" }
+    "${if c.control { "⌃" } else { "" }}${if c.option { "⌥" } else { "" }}${if c.shift { "⇧" } else { "" }}${if c.command { "⌘" } else { "" }}$key"
+}
+
+/// The person pressed `keys` for the control `id`.
+priv fn Blast.take_keys(mut b: Blast, id: str, keys: str) {
+    if b.room.recording != id { return }
+    let key = id["keys:".len()..].clone()
+    b.stop_recording()
+    if keys.is_empty() { b.say_under(id, "blast can’t use that key.", .None); return }
+    if unfit_keys(keys) is .Some(why) { b.say_under(id, why, .None); return }
+    if b.settings.keys_of(key) == keys { return }
+    let shown = spaced_keys(keys)
+    for h in b.settings.hotkeys {
+        if h.keys != keys || h.key == key { continue }
+        // Nothing can take the one that opens blast.
+        if h.key == OPEN { b.say_under(id, "$shown opens blast. Change that one first.", .None); return }
+        b.room.take = .Some((key.clone(), keys.clone()))
+        b.say_under(id, "$shown is used by ${b.line_for(h.key).row.title}.", .Some(blast.mac.settings.Button { id: "take", title: "Use it here" }))
+        return
+    }
+    b.change([edit_hotkey(key, keys)])
+}
+
+/// Moves the keys from the row that has them to the one that the person wants them for.
+priv fn Blast.take_over(mut b: Blast) {
+    let .Some((key, keys)) = std.mem.take(mut b.room.take) else { return }
+    let edits: Vec<Edit> = []
+    for h in b.settings.hotkeys { if h.keys == keys && h.key != key && h.key != OPEN { edits.push(edit_hotkey(h.key, "")) } }
+    edits.push(edit_hotkey(key, keys))
+    b.room.say = .None
+    b.change(move edits)
+}
+
+// ---- forms
+
+priv fn Blast.fill_field(mut b: Blast, id: str, text: str) {
+    let .Some(f) = std.mem.take(mut b.room.form) else { return }
+    let name = id["field:".len()..].clone()
+    f.values.retain { v => v.0 != name }
+    f.values.push((name, text.clone()))
+    f.trouble = ""
+    b.room.form = .Some(move f)
+}
+
+/// What `typed` means as the target of an alias: its key and its name. Both are empty when nothing is called that.
+pub fn Blast.alias_target(b: Blast, typed: str) -> (str, str) {
+    if typed.trim_view().is_empty() { return ("", "") }
+    let low = std.text.lower(typed.trim())
+    let best: Option<u64> = .None
+    let all = b.nameable(true)
+    for i in 0..all.len() {
+        let name = std.text.lower(all[i].1)
+        if name == low { return all[i].clone() }
+        if best is .None && name.starts_with(low) { best = .Some(i) }
+    }
+    match best { .Some(i) => all[i].clone(), .None => ("", "Nothing is called that") }
+}
+
+priv fn Blast.finish_form(mut b: Blast) {
+    let .Some(f) = b.room.form.clone() else { return }
+    let trouble: str = match f.kind {
+        .Alias => {
+            let (key, _) = b.alias_target(f.value("what"))
+            let typed = f.value("alias").trim()
+            if key.is_empty() { "Write the name of an app or a command." }
+            else if typed.is_empty() || typed.contains(" ") { "An alias is one word." }
+            else if b.settings.aliases.find_index({ a => a.typed == typed && a.key != key }) is .Some(i) { "“$typed” is the alias of ${b.line_for(b.settings.aliases[i].key).row.title} already." }
+            else { b.change([edit_item(key, "alias", .Some(typed))]); b.room.form = .None; "" }
+        }
+        .Skip => {
+            let names: Vec<blast.toml.Value> = []
+            for part in f.value("skip").split(",") { if !part.trim().is_empty() { names.push(.Text(part.trim())) } }
+            b.change([edit_setting("files", "skip", .List(move names))])
+            b.room.form = .None
+            ""
+        }
+        .Layout => if f.value("name").trim().is_empty() { "Give the layout a name." } else { b.jobs.push(.Settings(.SaveLayout(f.value("name").trim()))); "" }
+        .Snippet => { b.jobs.push(.Settings(.AddSnippet { name: f.value("name"), keyword: f.value("keyword"), text: f.value("text") })); "" }
+        .Link => { b.jobs.push(.Settings(.AddLink(blast.extend.Link { name: f.value("name").trim(), keyword: f.value("keyword").trim(), target: f.value("target").trim() }))); "" }
+    }
+    if !trouble.is_empty() { b.room.form = .Some(SettingsForm { trouble, ..f }) }
+}
+
+/// A folder or an app that the person chose in macOS's own panel.
+priv fn Blast.take_path(mut b: Blast, id: str, path: str) {
+    if id == "folder-add" {
+        let folder = if path == b.config.home { "~" } else if path.starts_with("${b.config.home}/") { "~${path[b.config.home.len()..]}" } else { path.clone() }
+        b.change_list("files", "folders", folder, true)
+        return
+    }
+    let .Some(app) = b.app_id_at(path) else { b.say_under(id, "blast doesn’t know that app.", .None); return }
+    b.change_list("clipboard", "never", app, true)
+}
+
+// ---- what blast knows of apps
+
+pub fn Blast.apps_and_panes(b: Blast) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in b.apps { out.push((blast.core.key_of(.App, a.key), a.name.clone())) }
+    for p in b.panes { out.push((blast.core.key_of(.Pane, p.key), p.name.clone())) }
+    out
+}
+
+/// The name of the app with this ID, or the ID when it is not on this Mac.
+pub fn Blast.app_called(b: Blast, id: str) -> str {
+    for a in b.apps { if a.id == .Some(id.clone()) { return a.name.clone() } }
+    id.clone()
+}
+
+priv fn Blast.app_id_at(b: Blast, path: str) -> Option<str> {
+    for a in b.apps { if a.path == path { return a.id.clone() } }
+    .None
+}

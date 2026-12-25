@@ -1,0 +1,161 @@
+/// The settings window without a window: a test does what the person does, and reads the page and the jobs.
+namespace blast
+
+priv fn at_page(page: str) -> Blast {
+    let b = loaded()
+    b.config.keys = [(0u32, "A"), (9, "V"), (40, "K")]
+    b.config.home = "/Users/someone"
+    b.open_settings(page)
+    b.jobs = []
+    b
+}
+
+priv fn does(mut b: Blast, input: blast.mac.settings.Input) { b.land_settings(.Input(input.clone())) }
+
+/// The edits that were asked for, as `path=value`.
+priv fn edits(mut b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in std.mem.take(mut b.jobs) {
+        if j is .ChangeConfig(all) { for e in all { out.push("${std.text.join(e.path, "/")}=${match e.value { .Some(v) => v.text(), .None => "" }}") } }
+    }
+    out
+}
+
+/// What is said under the rows of the page.
+priv fn said_there(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in b.settings_view(false).groups { for r in g.rows { if r.say is .Some(s) { out.push("${s.text}${match s.button { .Some(x) => " [${x.title}]", .None => "" }}") } } }
+    out
+}
+
+priv fn press_keys(mut b: Blast, id: str, code: u32, option: bool) {
+    does(mut b, .Pressed(id.clone()))
+    assert b.settings_view(false).recording == id
+    does(mut b, .Recorded { id: id.clone(), code, control: false, option, shift: false, command: false })
+    assert b.settings_view(false).recording.is_empty()
+}
+
+test "every page has its rows, and every control an id of its own" {
+    let b = at_page("general")
+    for p in PAGES {
+        b.room.page = p
+        let v = b.settings_view(true)
+        assert v.title == p.name() && v.groups.len() > 0 && v.tabs.len() == 10
+        let seen: Set<str> = []
+        for g in v.groups { for r in g.rows { for c in r.controls { if !c.id().is_empty() && !c.id().starts_with("layouts") { assert seen.insert(c.id()) } } } }
+    }
+}
+
+test "every setting of the file has a control, and it changes that setting" {
+    let b = at_page("general")
+    let found: Set<str> = []
+    b.config.themes = [NamedTheme { name: "ember", theme: blast.mac.panel.DARK }]
+    for p in PAGES { b.room.page = p; for g in b.settings_view(true).groups { for r in g.rows { for c in r.controls { let _ = found.insert(c.id()) } } } }
+    for s in settings_table() {
+        let own: str = match "${s.table}.${s.name}" { "files.folders" => "folder-add", "files.skip" => "form:Skip", "clipboard.never" => "never-add", _ => "set:${s.table}.${s.name}" }
+        assert found.contains(own)
+    }
+    does(mut b, .Switched { id: "set:windows.cycle", on: false })
+    does(mut b, .Slid { id: "set:windows.gap", value: 12 })
+    does(mut b, .Chosen { id: "set:look.appearance", at: 1 })
+    does(mut b, .Picked { id: "folder-add", path: "/Users/someone/code" })
+    assert edits(mut b) == ["windows/cycle=false", "windows/gap=12", "look/appearance=\"dark\"", "files/folders=[\"~\", \"~/code\"]"]
+}
+
+test "a hotkey is recorded, and blast's own rest meanwhile" {
+    let b = at_page("hotkeys")
+    b.config.rebind = false
+    press_keys(mut b, "keys:cmd:window.top-half", 40, true)
+    assert edits(mut b) == ["items/window.top-half/hotkey=\"option+k\""] && b.config.rebind
+}
+
+test "a plain letter is refused, and blast's own hotkey is nobody else's" {
+    let b = at_page("hotkeys")
+    press_keys(mut b, "keys:cmd:window.top-half", 40, false)
+    assert said_there(b) == ["Add ⌘, ⌥ or ⌃, so normal typing still works."] && edits(mut b).is_empty()
+    press_keys(mut b, "keys:cmd:window.top-half", 49, true)
+    assert said_there(b) == ["⌥ Space opens blast. Change that one first."] && edits(mut b).is_empty()
+    // It can be changed, and there is no way to clear it.
+    let ids: Vec<str> = []
+    for g in b.settings_view(false).groups { for r in g.rows { for c in r.controls { ids.push(c.id()) } } }
+    assert ids.contains("keys:cmd:blast.show") && !ids.contains("clear:cmd:blast.show") && ids.contains("clear:cmd:window.center")
+}
+
+test "a clash is named, and the keys move only when the person says so" {
+    let b = at_page("hotkeys")
+    press_keys(mut b, "keys:cmd:window.top-half", 9, true)
+    assert said_there(b) == ["⌥ V is used by Clipboard History. [Use it here]"] && edits(mut b).is_empty()
+    does(mut b, .Pressed("take"))
+    assert edits(mut b) == ["items/open.clipboard/hotkey=\"none\"", "items/window.top-half/hotkey=\"option+v\""]
+}
+
+test "Escape, another page or a closed window ends a recording" {
+    for how in [blast.mac.settings.Input.Gave("keys:cmd:blast.show"), .Tab(2), .Closed] {
+        let b = at_page("general")
+        does(mut b, .Pressed("keys:cmd:blast.show"))
+        b.config.rebind = false
+        does(mut b, how)
+        assert b.room.recording.is_empty() && b.config.rebind
+    }
+}
+
+test "what cannot be undone is asked once more" {
+    let b = at_page("search")
+    b.find.history.learn("p", "app:com.test.Pen", b.secs())
+    does(mut b, .Pressed("forget"))
+    assert said_there(b) == ["This can’t be undone. [Forget]"]
+    assert b.is_learned(blast.find.Query.new("p"), "app:com.test.Pen")
+    does(mut b, .Pressed("forget:yes"))
+    assert !b.is_learned(blast.find.Query.new("p"), "app:com.test.Pen") && said_there(b).is_empty()
+}
+
+test "an alias names what it is for before it is added" {
+    let b = at_page("search")
+    does(mut b, .Pressed("form:Alias"))
+    does(mut b, .Typed { id: "field:what", text: "pe" })
+    assert b.alias_target("pe") == ("app:com.test.Pen", "Pen") && b.alias_target("zzz").0.is_empty()
+    does(mut b, .Pressed("form:ok"))
+    assert said_there(b) == ["An alias is one word."]
+    does(mut b, .Typed { id: "field:alias", text: "pp" })
+    b.jobs = []
+    does(mut b, .Entered("field:alias"))
+    assert edits(mut b) == ["items/app:com.test.Pen/alias=\"pp\""] && b.room.form is .None
+}
+
+test "only the window asks for a permission, and for exactly what it showed" {
+    let b = at_page("extensions")
+    b.land_settings(.Facts(Facts { plugins: [PluginFacts { id: "news", name: "News", detail: "", asks: ["open", "copy"] }] }))
+    b.jobs = []
+    does(mut b, .Switched { id: "plugin:news", on: true })
+    does(mut b, .Switched { id: "expand", on: true })
+    let asked: Vec<Allowance> = []
+    for j in b.jobs { if j is .Settings(.Allow(what)) { asked.push(what.clone()) } }
+    assert asked == [Allowance.Plugin { id: "news", asks: ["open", "copy"], on: true }, .Expand(true)]
+    // No command and no hotkey leads there.
+    b.jobs = []
+    for c in blast.core.commands() { b.press(b.line_for("cmd:${c.id}"), .Run) }
+    assert !b.jobs.any({ j => j is .Settings(.Allow(_)) })
+}
+
+test "what went wrong is said where it was asked for" {
+    let b = at_page("general")
+    does(mut b, .Switched { id: "login", on: true })
+    b.land_settings(.Wrote(.Err(Trouble { text: "macOS did not add blast." })))
+    assert said_there(b) == ["macOS did not add blast."]
+    b.config.unbound = [("⌥Space", "Another app has it.")]
+    b.room.say = .None
+    assert said_there(b) == ["Another app has it."]
+}
+
+test "each missing permission leads to its own place" {
+    let b = at_page("permissions")
+    b.land_settings(.Facts(Facts { clipboard: .Denied, tabs: .Refused }))
+    b.jobs = []
+    for id in ["Accessibility", "AllFiles", "Pasteboard", "Automation"] { does(mut b, .Pressed("open:$id")) }
+    let places: Vec<str> = []
+    for j in b.jobs { if j is .Settings(.OpenPlace { name, .. }) { places.push(name.clone()) } }
+    assert places == ["Accessibility", "AllFiles", "Pasteboard", "Automation"]
+    b.land_settings(.Facts(Facts { accessibility: true, full_disk: true, clipboard: .Allowed, tabs: .Allowed }))
+    assert !b.needs_permission()
+    for g in b.settings_view(false).groups { for r in g.rows { assert r.controls.len() == 1 } }
+}
