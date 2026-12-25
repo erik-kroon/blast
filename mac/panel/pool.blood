@@ -29,10 +29,7 @@ priv fn new_pool(scale: f64) -> Pool { Pool { all: [], scale } }
 priv fn free_surface(mut p: Pool) -> Option<u64> needs { Native } {
     for i in 0..p.all.len() {
         if p.last == .Some(i) || Mac.in_use(p.all[i].shared) != 0 { continue }
-        if p.all[i].spare {
-            let _ = Mac.purgeable(p.all[i].shared, KEEP, .None)
-            p.all[i].spare = false
-        }
+        let _ = take_back(mut p, i)
         return .Some(i)
     }
     if p.all.len() == SURFACES { return .None }
@@ -60,19 +57,32 @@ priv fn new_surface(scale: f64) -> Option<Surface> needs { Native } {
     }
 }
 
-/// Lets macOS take back the memory of every surface but the one shown last: 5 MB each at 2x. A hidden
-/// window needs no other, and a surface is cleared before it is drawn on again.
+/// Lets macOS take back the memory of every surface when it runs short: 5 MB each at 2x. Nobody sees a hidden
+/// window. The picture that the next show needs is almost always still there, and `has_last` finds out.
 priv fn spare_surfaces(mut p: Pool) needs { Native } {
     for i in 0..p.all.len() {
-        if p.last == .Some(i) || p.all[i].spare { continue }
-        let _ = Mac.purgeable(p.all[i].shared, MAY_GO, .None)
+        if p.all[i].spare { continue }
+        let was: u32 = 0
+        let _ = Mac.purgeable(p.all[i].shared, MAY_GO, mut was)
         p.all[i].spare = true
     }
+}
+
+/// Keeps the surface shown last from now on. False when macOS has taken what was on it, and it must be drawn anew.
+priv fn has_last(mut p: Pool) -> bool needs { Native } { match p.last { .Some(i) => take_back(mut p, i), .None => false } }
+
+/// Keeps surface `i` from now on. False when what was on it is gone.
+priv fn take_back(mut p: Pool, i: u64) -> bool needs { Native } {
+    if !p.all[i].spare { return true }
+    p.all[i].spare = false
+    let was: u32 = EMPTY
+    Mac.purgeable(p.all[i].shared, KEEP, mut was) == 0 && was != EMPTY
 }
 
 /// `IOSurfacePurgeabilityState`.
 priv const KEEP: u32 = 0
 priv const MAY_GO: u32 = 1
+priv const EMPTY: u32 = 2
 
 /// Draws `page` on surface `i`. The panel's ground covers what was there, except outside its round corners.
 priv fn draw_on(p: Pool, i: u64, page: Page, theme: Theme, mut kept: Pictures) needs { Native } {
