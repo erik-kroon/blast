@@ -1,0 +1,197 @@
+/// The cheapest way to lay typed letters over a name.
+///
+/// The letters fall into pieces, each a stretch of the name typed without a gap. Stepping over
+/// spaces and punctuation from the end of one word to the start of the next does not end a piece. A
+/// piece costs nothing at the start of the name and more elsewhere (the constants below), and the
+/// cost of a match is the least that any split into pieces comes to.
+///
+/// `fit` follows every way at once: for each letter typed, in order, the set of places where the letters
+/// so far can end. A set is one u64 for a name of up to 64 bytes, so a name costs a few instructions a letter.
+namespace blast.find
+
+/// The first piece starts a later word: "chrome" in "Google Chrome". So do initials, however many: "vsc".
+priv const LATER: u8 = 1
+/// Each further piece that starts a word: "vs|code".
+priv const HOP: u8 = 2
+/// Each further piece inside the word of the one before, with only vowels left out between: "chr|m".
+/// That is how people shorten a word.
+priv const VOWELS: u8 = 2
+/// The same with any other letters left out: "sl|k".
+priv const SKIP: u8 = 5
+/// Several words, each starting a word of the name, in another order: "code visual".
+priv const ANY_ORDER: u8 = 4
+/// All of it in one piece that starts inside a word: "fari" in "Safari". It takes three letters: one or two
+/// are in nearly every name.
+priv const INSIDE: u8 = 5
+/// The most a match may cost, which lets letters be left out in four places.
+priv const MOST: u8 = 25
+priv const NO_MATCH: u8 = 200
+
+@derive(Copy, Eq, Show)
+priv struct Found {
+    cost: u8 = NO_MATCH
+    /// All of the name was typed, or all but its ending: "readme" for "README.md".
+    whole: bool = false
+    /// The last letter typed ends a word.
+    end: bool = false
+    /// Bit `i` says that word `i` of what was typed starts a word here.
+    begun: u64 = 0
+}
+
+@inline
+priv fn find(name: [u8], q: Query) -> Found {
+    if q.letters.is_empty() { return Found { cost: 0 } }
+    if name.is_empty() { return Found {} }
+    fit_name(name, q)
+}
+
+/// The places that follow `s` with nothing but gaps between.
+@inline(always)
+priv fn onward<S: Set + std.Copy>(s: S, gaps: S) -> S {
+    let next = s.later()
+    next.or(next.and(gaps).flood(gaps))
+}
+
+/// The places after those of `s` and in the same word.
+@inline(always)
+priv fn rest_of_word<S: Set + std.Copy>(s: S, inner: S) -> S { s.later().and(inner).flood(inner).and(inner) }
+
+/// How many letters' places are kept. Those of later letters are found again when they are needed.
+priv const KEPT: u64 = 8
+
+@inline(always)
+priv fn placed<S: Set + std.Copy, T: Bytes<S>>(name: T, kept: [S; 8], typed: [u8], i: u64) -> S {
+    if i < KEPT { kept[i] } else { name.places(typed[i]) }
+}
+
+@inline(always)
+priv fn fit<S: Set + std.Copy, T: Bytes<S>>(name: T, marks: Marks<S>, q: Query) -> Found {
+    let typed = q.letters.view_of()
+    let n = typed.len()
+    let (gaps, inner) = (marks.gaps, marks.inner)
+    // A gap that was typed counts as a word.
+    let starts = marks.letters.less(inner).or(gaps)
+
+    // Most names that have the letters do not have them in an order that counts. That takes one pass to
+    // see: `ways` is where the letters so far can end, in any pieces, and `mid` with nothing between them.
+    let here: S = name.places(typed[0])
+    let kept: [S; 8] = [here; 8]
+    let (mid, ways) = (here, here.and(starts))
+    for i in 1..n {
+        here = name.places(typed[i])
+        if i < KEPT { kept[i] = here }
+        mid = mid.later().and(here)
+        // Going on past a gap ends at the start of a word too, so the last two are all there is.
+        ways = (if name.goes_on(typed[i]) { ways.later() } else { ways.after().and(starts).or(rest_of_word(ways, inner)) }).and(here)
+    }
+    if ways.is_empty() && q.spaced == 0 && (mid.is_empty() || !q.inside) { return Found {} }
+    found(name, marks, kept, mid, !ways.is_empty(), q)
+}
+
+/// The rest of `fit`, for a name that has the letters in order. `split` says whether some split into pieces
+/// gets to the last letter.
+priv fn found<S: Set + std.Copy, T: Bytes<S>>(name: T, marks: Marks<S>, kept: [S; 8], mid: S, split: bool, q: Query) -> Found {
+    let typed = q.letters.view_of()
+    let n = typed.len()
+    let (gaps, inner) = (marks.gaps, marks.inner)
+    let starts = marks.letters.less(inner).or(gaps)
+    let ends = starts.earlier().or(marks.last)
+    // The front of ".gitignore" is its dot, and also its g.
+    let front = marks.letters.lowest().or(marks.first)
+    if !split && q.spaced == 0 { return Found { cost: INSIDE, end: !mid.and(ends).is_empty() } }
+
+    // Where the letters so far can end in one piece: from the front, and from the start of any word.
+    let (run, late) = (kept[0].and(front), kept[0].and(starts))
+    // Bit `i` of `begun` says that word `i` of what was typed starts a word here. `word_ends` is where
+    // the one being typed can end.
+    let (begun, word, word_ends): (u64, u64, S) = (0, 0, late)
+    for i in 1..n {
+        let here = placed(name, kept, typed, i)
+        if name.goes_on(typed[i]) {
+            run = run.later().and(here)
+            late = late.later().and(here)
+            word_ends = word_ends.later().and(here)
+            continue
+        }
+        if q.spaced >> i & 1 == 0 {
+            word_ends = onward(word_ends, gaps).and(here)
+        } else {
+            here = here.and(starts)
+            if !word_ends.is_empty() { begun |= 1u64 << word }
+            word += 1
+            word_ends = here
+        }
+        run = onward(run, gaps).and(here)
+        late = onward(late, gaps).and(here)
+    }
+    if !word_ends.is_empty() { begun |= 1u64 << word }
+
+    if !run.is_empty() { return Found { cost: 0, whole: is_whole(name, run, marks.letters, gaps), end: !run.and(ends).is_empty(), begun } }
+    if n > 1 { late = late.or(initials(name, kept, typed, marks.letters.less(inner))) }
+    if !late.is_empty() { return Found { cost: LATER, end: !late.and(ends).is_empty(), begun } }
+    if n == 1 { return Found {} }
+    let (cost, set) = if split { least(name, kept, q, front, gaps, inner, starts) } else { (NO_MATCH, front.less(front)) }
+    if q.inside && cost >= INSIDE && !mid.is_empty() {
+        set = if cost == INSIDE { set.or(mid) } else { mid }
+        cost = INSIDE
+    }
+    if cost > ANY_ORDER && word > 0 && begun == std.u64.MAX >> (63 - word) { return Found { cost: ANY_ORDER, begun } }
+    Found { cost, end: !set.and(ends).is_empty(), begun }
+}
+
+/// Whether nothing is left of the name after the first place of `run` but punctuation, or its ending.
+priv fn is_whole<S: Set + std.Copy, T: Bytes<S>>(name: T, run: S, letters: S, gaps: S) -> bool {
+    let left = run.after()
+    if letters.and(left).is_empty() { return true }
+    let dots: S = name.places('.').and(left)
+    if dots.is_empty() { return false }
+    let ending = dots.highest().after()
+    letters.and(left).less(ending).is_empty() && gaps.and(ending).is_empty()
+}
+
+/// The place of the last letter when letter `i` starts word `i` of the name, for all of them.
+@inline
+priv fn initials<S: Set + std.Copy, T: Bytes<S>>(name: T, kept: [S; 8], typed: [u8], words: S) -> S {
+    let (left, one) = (words, words)
+    for i in 0..typed.len() {
+        one = left.lowest().and(placed(name, kept, typed, i))
+        if one.is_empty() { return one }
+        left = left.less(one)
+    }
+    one
+}
+
+/// The least cost of any split into pieces, and where the last letter can then end.
+priv fn least<S: Set + std.Copy, T: Bytes<S>>(name: T, kept: [S; 8], q: Query, front: S, gaps: S, inner: S, starts: S) -> (u8, S) {
+    let typed = q.letters.view_of()
+    let none = front.less(front)
+    // Where the letters so far can end, by what that costs. Costs over `MOST` are written, and never read.
+    let ways: [S; 32] = [none; 32]
+    ways[0] = kept[0].and(front)
+    ways[LATER] = kept[0].and(starts).less(front)
+    let soft = name.places('a').or(name.places('e')).or(name.places('i')).or(name.places('o')).or(name.places('u')).and(inner)
+    let most: u8 = LATER
+    for i in 1..typed.len() {
+        let here = placed(name, kept, typed, i)
+        if name.goes_on(typed[i]) {
+            for way in mut ways { way = way.later().and(here) }
+            continue
+        }
+        let spaced = q.spaced >> i & 1 != 0
+        // From the highest cost down, because a way is only ever added to a higher cost than its own.
+        let cost = most + 1
+        while cost > 0 {
+            cost -= 1
+            let way = ways[cost & 31]
+            let on = onward(way, gaps).and(here)
+            ways[cost & 31] = if spaced { on.and(starts) } else { on }
+            ways[(cost + HOP) & 31] = ways[(cost + HOP) & 31].or(way.after().and(starts).and(here))
+            if !spaced { ways[(cost + VOWELS) & 31] = ways[(cost + VOWELS) & 31].or(onward(way, soft).and(inner).and(here)) }
+            // A space typed where the name has none costs as much as a letter left out.
+            ways[(cost + SKIP) & 31] = ways[(cost + SKIP) & 31].or(if spaced { on } else { rest_of_word(way, inner).and(here) })
+        }
+        most = std.num.min(most + SKIP, MOST)
+    }
+    for cost in 0..most + 1 { if !ways[cost & 31].is_empty() { return (cost, ways[cost & 31]) } }
+    (NO_MATCH, none)
+}

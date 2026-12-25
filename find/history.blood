@@ -1,0 +1,174 @@
+/// What was picked for what was typed, how often and how lately. It fades with time.
+///
+/// Every `now` is in seconds since 1970, read once by the caller. A `query` is as it was typed.
+namespace blast.find
+
+/// A pick counts for half as much after this long: 14 days.
+priv const HALF_LIFE: u64 = 1_209_600
+/// What was picked for something has faded when an eighth of a pick is left. One pick lasts six weeks,
+/// and a habit a few months.
+priv const LASTS: u64 = 3 * HALF_LIFE
+/// More picks than 1,024 at once count as that many.
+priv const MOST_AHEAD: u64 = 10 * HALF_LIFE
+
+/// All the picks of one result for one thing typed.
+priv struct Pick {
+    /// As `Query.text`.
+    query: str
+    /// When these picks count for exactly one: later the more there are, and nothing has to be updated as
+    /// time passes. `FORGOTTEN` when the person took this result back for this query.
+    even: u64
+    /// When the last one was.
+    last: u64
+}
+
+priv const FORGOTTEN: u64 = 0
+
+pub struct History {
+    /// By the key of the result.
+    priv picks: Map<str, Vec<Pick>>
+    /// Kinds whose picks are never kept.
+    priv private: Vec<blast.core.Kind>
+}
+
+priv fn Pick.is_live(p: Pick, now: u64) -> bool { p.even != FORGOTTEN && now < p.even + LASTS }
+
+/// How many picks these count for. They count for nothing once faded.
+priv fn Pick.weight(p: Pick, now: u64) -> f64 {
+    if p.is_live(now) { std.f64.exp2((p.even.to_f64() - now.to_f64()) / HALF_LIFE.to_f64()) } else { 0.0 }
+}
+
+pub fn History.new() -> History { History { picks: [], private: [] } }
+
+/// Records that `key` was picked for `query`. It is then first for `query`, unless something has that alias.
+pub fn History.learn(mut h: History, query: str, key: str, now: u64) {
+    if is_private(h.private, key) { return }
+    let (text, picks) = (typed(query), h.picks.take_or_default(key))
+    let before: f64 = 0.0
+    for p in picks { if p.query == text { before = p.weight(now) } }
+    let ahead = std.num.min((std.f64.log2(before + 1.0) * HALF_LIFE.to_f64()).to_u64(), MOST_AHEAD)
+    put_pick(mut picks, Pick { query: move text, even: now + ahead, last: now })
+    h.picks.insert(key.clone(), move picks)
+}
+
+/// Adds `pick` in place of the one for the same query.
+priv fn put_pick(mut picks: Vec<Pick>, move pick: Pick) {
+    picks.retain { p => p.query != pick.query }
+    picks.push(move pick)
+}
+
+/// Forgets that `key` was picked for `query`. Picks for longer queries stay, but stop lifting it for this one.
+pub fn History.forget(mut h: History, query: str, key: str) {
+    let (text, picks) = (typed(query), h.picks.take_or_default(key))
+    put_pick(mut picks, Pick { query: move text, even: FORGOTTEN, last: 0 })
+    h.picks.insert(key.clone(), move picks)
+}
+
+/// Forgets every pick of `key`.
+pub fn History.forget_key(mut h: History, key: str) { let _ = h.picks.shift_remove(key) }
+
+/// Forgets everything.
+pub fn History.clear(mut h: History) { h.picks.clear() }
+
+/// Whether picks of `kind` are never kept. Saying so forgets those that were.
+priv fn set_private(mut h: History, kind: blast.core.Kind, private: bool) {
+    h.private.retain { k => k != kind }
+    if !private { return }
+    h.private.push(kind)
+    let kinds = h.private.clone()
+    h.picks.retain { key, _ => !is_private(kinds, key) }
+}
+
+priv fn is_private(kinds: [blast.core.Kind], key: str) -> bool {
+    for kind in kinds { if key.starts_with(blast.core.key_of(kind, "")) { return true } }
+    false
+}
+
+priv fn typed(query: str) -> str { std.text.from_utf8_lossy(Query.new(query).text) }
+
+/// `score` with rules 2, 4, 5 and 7 applied for what was learned about `key`. A score of 0 stays 0
+/// unless `key` was picked for exactly this query.
+pub fn History.raise(h: History, query: Query, key: str, score: u32, now: u64) -> u32 {
+    let step = score >> 28
+    if step == ALIAS { return score }
+    let .Some(picks) = h.picks.get_view(key) else { return score }
+    let (weight, on_the_way, forgotten): (f64, bool, bool) = (0.0, false, false)
+    for p in picks.view_of() {
+        let text: [u8] = p.query
+        if text.eq(query.text) {
+            if p.is_live(now) { return PICKED << 28 | LATEST - std.num.min(since(p.last, now), LATEST.to_u64()).to_u32() }
+            forgotten = p.even == FORGOTTEN
+        } else if !query.text.is_empty() && text.starts_with(query.text) && p.is_live(now) { on_the_way = true }
+        weight += p.weight(now)
+    }
+    if score == 0 || weight == 0.0 { return score }
+    // From an eighth of a pick to 1,024 of them, evenly in half-lives.
+    let used = 1 + std.num.clamp((std.f64.log2(weight) + 3.0) * 254.0 / 13.0, 0.0, 254.0).to_u32()
+    if on_the_way && !forgotten && step < WHOLE { return ON_THE_WAY << 28 | CLOSEST | NAMED | used << USED_AT | score & BELOW_USED }
+    let closer = if step == PLAIN && score & CLOSEST != CLOSEST { score + CLOSER } else { score }
+    closer | used << USED_AT
+}
+
+/// The lower 28 bits, which hold how lately something was picked, to the second, for eight years.
+priv const LATEST: u32 = 0xfff_ffff
+
+priv fn since(then: u64, now: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+/// The keys that rules 2 and 4 lift for `query`, best first. A source that hands over only its best
+/// few adds these, so that one it left out can still go first.
+pub fn History.recall(h: History, query: Query, now: u64) -> Vec<str> {
+    let found: Vec<(u32, str)> = []
+    let least = ON_THE_WAY << 28
+    h.picks.for_each { key, _ =>
+        let score = h.raise(query, key, PLAIN << 28, now)
+        if score >= least { found.push((score, key.clone())) }
+    }
+    found.sort_by { (a: (u32, str), b: (u32, str)) -> Ordering => b.0.cmp(a.0) }
+    [f.1.clone() for f in found]
+}
+
+/// Everything learned that has not faded, a pick a line: when it counts for one, when it last happened, the
+/// key and what was typed, with tabs between.
+pub fn History.write(h: History, now: u64) -> str {
+    let out = ""
+    h.picks.for_each { key, picks =>
+        for p in picks {
+            if p.is_live(now) || p.even == FORGOTTEN && is_needed(p, picks, now) { out.push("${p.even}\t${p.last}\t${escaped(key)}\t${p.query}\n") }
+        }
+    }
+    out
+}
+
+/// Whether a forgotten query still holds back a longer one that has not faded.
+priv fn is_needed(p: Pick, picks: [Pick], now: u64) -> bool {
+    for longer in picks { if longer.is_live(now) && longer.query.starts_with(p.query) { return true } }
+    false
+}
+
+/// Adds what `write` wrote. A line that is not one of its lines is skipped, and a pick from the future, which
+/// only a wrong clock makes, counts as one from now.
+pub fn History.read(mut h: History, text: str, now: u64) {
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 4 || parts[2].is_empty() { continue }
+        let (even, last) = try { (std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?) } catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        let key = unescaped(parts[2])
+        if is_private(h.private, key) { continue }
+        let picks = h.picks.take_or_default(key)
+        put_pick(mut picks, Pick { query: typed(parts[3]), even: std.num.min(even, now + MOST_AHEAD), last: std.num.min(last, now) })
+        h.picks.insert(move key, move picks)
+    }
+}
+
+/// A path may hold a tab or a line break.
+priv fn escaped(key: str) -> str { key.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n") }
+
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let slash = false
+    for c in text.chars() {
+        if slash { out.push(if c == 't' { "\t" } else if c == 'n' { "\n" } else { "\\" }) } else if c != '\\' { out.push_char(c) }
+        slash = !slash && c == '\\'
+    }
+    out
+}

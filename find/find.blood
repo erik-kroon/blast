@@ -1,38 +1,81 @@
-/// The matcher that every source ranks names with.
+/// Finds and ranks names by a few typed letters. No I/O and no clock.
+///
+/// The rules, first to last. A later rule only decides between results that every earlier one leaves
+/// equal. A score is these rules written into one number, from its top bits down, so results of
+/// different sources can be sorted together by score alone.
+///
+/// 1. Its alias is exactly what was typed.
+/// 2. It was picked for exactly what was typed, and that has not faded. The latest pick goes first.
+/// 3. What was typed is its whole name. Punctuation, and an ending such as ".md", may be left off.
+///    For a file this is part of rule 5 instead.
+/// 4. It was picked for something longer that begins with what was typed, and that has not faded.
+/// 5. The lowest cost. The typed letters fall into pieces, each found in the name without a gap:
+///      0  one piece from the front of the name or of the alias
+///      1  one piece from the start of a later word, or initials: "chrome", "vsc"
+///     +2  each further piece that starts a word: "vs|code"
+///     +2  each further piece in the same word, when only vowels were left out: "chr|m"
+///     +5  each further piece in the same word otherwise: "sl|k"
+///      2  a whole word of its other words, and 3 for the start of one
+///      4  several words typed, each starting a word of its name or its other words, in any order
+///      5  one piece of three letters or more from inside a word: "fari"
+///     +1  it is a command: there are many, and each is wanted less often than an app
+///     -1  it was picked lately, for anything
+///      5  the whole name of a file, and 6 more than the above for any other match of a file
+/// 6. Its name matched, not its other words.
+/// 7. It is picked more, counting recent picks for more.
+/// 8. The last letter typed ends a word of its name.
+/// 9. Its kind: app, settings page, command, script, link, snippet, anything else, file.
+/// 10. The shorter name.
+/// 11. The alphabet, and then the key. `Index` applies this one. It is not in the score.
+///
+/// Letters may be left out only of a word that was begun, and in four places at most. A name that would
+/// need more is no match.
 namespace blast.find
 
-/// Text as it is compared: lowercase, with a bit for each letter or digit it holds.
-pub struct Query { pub text: Vec<u8>, pub mask: u64 }
+/// Which of rules 1 to 4 places a result, and `PLAIN` when only the later ones do. Bits 28 and up.
+priv const PLAIN: u32 = 1
+priv const ON_THE_WAY: u32 = 2
+priv const WHOLE: u32 = 3
+priv const PICKED: u32 = 4
+priv const ALIAS: u32 = 5
 
-pub fn Query.new(text: str) -> Query {
-    let out: Vec<u8> = Vec.with_capacity(text.len())
-    for i in 0..text.len() { out.push(fold(text.byte(i))) }
-    let mask = mask_of(out)
-    Query { text: move out, mask }
+/// What a match of a file costs over the same match of anything else, and what its whole name costs.
+priv const FILE: u8 = 6
+priv const WHOLE_FILE: u8 = 5
+
+/// The rules for one result, but for what was learned about it. `History.raise` adds that.
+@derive(Copy)
+priv struct Rank {
+    /// `ALIAS`, `WHOLE` or `PLAIN`.
+    step: u32 = PLAIN
+    /// 31 at most.
+    cost: u8
+    named: bool = true
+    end: bool = false
+    /// 0 for a file, to 15.
+    kind: u8 = 0
+    len: u64
 }
 
-@inline pub fn fold(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+/// Where each rule is in a score. The cost is kept as what is left of 31, five bits of it.
+priv const CLOSER: u32 = 1 << 23
+priv const CLOSEST: u32 = 31 << 23
+priv const NAMED: u32 = 1 << 22
+/// Eight bits: 0 for never picked.
+priv const USED_AT: u32 = 14
+priv const BELOW_USED: u32 = (1 << 14) - 1
+priv const END: u32 = 1 << 13
+priv const KIND_AT: u32 = 9
 
-/// A name can match only when it has every bit of the query's mask.
-pub fn mask_of(text: [u8]) -> u64 {
-    let m: u64 = 0
-    for raw in text {
-        let c = fold(raw)
-        let at: u8 = if c >= 'a' && c <= 'z' { c - 'a' } else if c >= '0' && c <= '9' { 26 + c - '0' } else { 36 + c % 28 }
-        m |= 1u64 << at.to_u64()
-    }
-    m
+@inline
+priv fn score_of(r: Rank) -> u32 {
+    r.step << 28 | CLOSEST - r.cost.to_u32() * CLOSER | (if r.named { NAMED } else { 0 }) | (if r.end { END } else { 0 }) | r.kind.to_u32() << KIND_AT | 255 - std.num.min(r.len, 255).to_u32()
 }
 
-/// How well `name` answers `query`: more is better, 0 is no match. Unit U3 replaces this first version.
+/// How well the file name `name` answers `query`: more is better, 0 is no match. The file index
+/// ranks with this alone. `History.raise` then adds what was learned about the best of them.
 pub fn score(name: [u8], query: Query) -> u32 {
-    let (at, total, last): (u64, u32, u64) = (0, 0, 0)
-    for c in query.text {
-        while at < name.len() && fold(name[at]) != c { at += 1 }
-        if at == name.len() { return 0 }
-        total += if at == 0 { 12 } else if last == at { 6 } else { 1 }
-        at += 1
-        last = at
-    }
-    total * 256 + 255 - std.num.min(name.len(), 255).to_u32()
+    let f = find(name, query)
+    if f.cost == NO_MATCH { return 0 }
+    score_of(Rank { cost: if f.whole { WHOLE_FILE } else { FILE + f.cost }, end: f.end, len: name.len() })
 }

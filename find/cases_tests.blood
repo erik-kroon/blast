@@ -1,0 +1,91 @@
+/// Runs every case of `cases.txt`.
+namespace blast.find
+
+priv struct Candidate { kind: blast.core.Kind, title: str, words: str, alias: Option<str>, unwanted: bool }
+
+priv struct Case { line: u64, typed: str, candidates: Vec<Candidate> }
+
+/// The kind called `name` in the file, which is the word before the colon in a key.
+priv fn kind_called(name: str) -> Option<blast.core.Kind> {
+    for k in blast.core.KINDS { if k.name() == name { return .Some(k) } }
+    .None
+}
+
+/// `line` as a candidate, or `.None` when it is not one.
+priv fn candidate(line: str) -> Option<Candidate> {
+    let parts = line.split("|")
+    let name = std.text.split_once(parts[0], " ") catch { NotFound { .. } => return .None }
+    let unwanted = name.before == "no"
+    if unwanted { name = std.text.split_once(name.after, " ") catch { NotFound { .. } => return .None } }
+    let .Some(kind) = kind_called(name.before) else { return .None }
+    let words: str = if parts.len() > 1 { std.text.trim(parts[1]) } else { "" }
+    let alias: Option<str> = if parts.len() > 2 { .Some(std.text.trim(parts[2])) } else { .None }
+    .Some(Candidate { kind, title: std.text.trim(name.after), words, alias, unwanted })
+}
+
+priv fn cases(text: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.starts_with("> ") {
+            let typed: str = line[2..].clone()
+            if typed.starts_with("\"") { typed = typed.replace("\"", "") }
+            out.push(Case { line: number, typed: move typed, candidates: [] })
+        } else if !line.is_empty() && !line.starts_with("#") {
+            let .Some(c) = candidate(line) else { assert "line $number is not a candidate: $line" == ""; continue }
+            let last = out.len() - 1
+            out[last].candidates.push(move c)
+        }
+    }
+    out
+}
+
+/// What is found for `c`, best first, each with its score. Files are scored alone and the rest through an
+/// index, then all are sorted by score, as the main screen does.
+priv fn ranked(c: Case, backwards: bool) -> Vec<(u32, u64)> {
+    let (x, query, out): (Index, Query, Vec<(u32, u64)>) = (Index.new(), Query.new(c.typed), [])
+    let order = [if backwards { c.candidates.len() - 1 - i } else { i } for i in 0..c.candidates.len()]
+    for kind in blast.core.KINDS {
+        let mine = [i for i in order if c.candidates[i].kind == kind]
+        if kind == .File {
+            for i in mine {
+                let name = c.candidates[i].title
+                let s = if mask_of(name) & query.mask == query.mask { score(name, query) } else { 0 }
+                assert s == score(name, query)
+                if s > 0 { out.push((s, i)) }
+            }
+            continue
+        }
+        let entries: Vec<Entry> = []
+        for i in mine { entries.push(Entry { key: "${kind.name()}:$i", title: c.candidates[i].title.clone(), words: c.candidates[i].words.clone(), alias: c.candidates[i].alias.clone() }) }
+        x.put(kind, move entries)
+    }
+    for hit in x.search(query, 0, 99) {
+        if x.row(hit) is .Some(row) { out.push((hit.score, std.num.parse_u64(row.key.split(":")[1]) ?? 99)) }
+    }
+    out.sort_by { (a: (u32, u64), b: (u32, u64)) -> Ordering => b.0.cmp(a.0) }
+    out
+}
+
+test "every case in cases.txt puts the expected candidate first" {
+    provide { std.sys.Host } {
+        let all = cases(std.sys.Fs.read_text("find/cases.txt")?)
+        assert all.len() > 100
+        let wrong: Vec<str> = []
+        for c in all {
+            for backwards in [false, true] {
+                let found = ranked(c, backwards)
+                let wanted = !c.candidates[0].unwanted
+                if wanted && (found.is_empty() || found[0].1 != 0) {
+                    let first: str = if found.is_empty() { "nothing" } else { c.candidates[found[0].1].title.clone() }
+                    wrong.push("line ${c.line}: ${c.typed} puts $first first")
+                }
+                // Not first by the luck of the order they came in.
+                if wanted && found.len() > 1 && found[0].0 == found[1].0 && c.candidates[0].kind == .File { wrong.push("line ${c.line}: ${c.typed} is a tie") }
+                for f in found { if c.candidates[f.1].unwanted { wrong.push("line ${c.line}: ${c.typed} finds ${c.candidates[f.1].title}") } }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

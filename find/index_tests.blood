@@ -1,0 +1,233 @@
+/// The index and what it learns, through what the main screen calls.
+namespace blast.find
+
+priv const DAY: u64 = 86_400
+priv const NOW: u64 = 1_800_000_000
+
+priv fn app(title: str) -> Entry { Entry { key: "app:$title", title: title.clone() } }
+
+/// Apps that all start with a C, so that only the later rules tell them apart for `c`.
+priv fn some_apps() -> Index {
+    let x = Index.new()
+    x.put(.App, [app("Calendar"), app("Calculator"), app("Chess"), app("Clock"), app("Google Chrome")])
+    x
+}
+
+priv fn titles(x: Index, query: str, now: u64) -> Vec<str> {
+    [(match x.row(hit) { .Some(r) => r.title.clone(), .None => "?" }) for hit in x.search(Query.new(query), now, 99)]
+}
+
+priv fn first(x: Index, query: str, now: u64) -> str {
+    let all = titles(x, query, now)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+test "a row has the key, the title and the kind of its entry" {
+    let x = some_apps()
+    let hits = x.search(Query.new("chess"), NOW, 9)
+    assert hits.len() == 1
+    assert hits[0].at == 2
+    assert x.row(hits[0]) is .Some(r) && r.key == "app:Chess" && r.title == "Chess" && r.kind == blast.core.Kind.App
+    assert x.row(blast.core.Hit { kind: .File, at: 0, score: 1 }) is .None
+    assert x.row(blast.core.Hit { kind: .App, at: 99, score: 1 }) is .None
+}
+
+test "replacing a kind replaces all of it and nothing else" {
+    let x = some_apps()
+    x.put(.Command, [Entry { key: "cmd:center", title: "Center" }])
+    x.put(.App, [app("Console")])
+    assert titles(x, "c", NOW) == ["Console", "Center"]
+    x.put(.App, [])
+    assert titles(x, "c", NOW) == ["Center"]
+}
+
+test "the limit keeps the best" {
+    let x = some_apps()
+    assert x.search(Query.new("c"), NOW, 2).len() == 2
+    assert x.search(Query.new("c"), NOW, 2) == x.search(Query.new("c"), NOW, 99).slice(0, 2)
+}
+
+test "picking a result for c makes it first for c" {
+    for title in ["Calendar", "Calculator", "Chess", "Clock", "Google Chrome"] {
+        let x = some_apps()
+        x.history.learn("c", "app:$title", NOW)
+        assert first(x, "c", NOW) == title
+        assert first(x, "C ", NOW + DAY) == title
+    }
+}
+
+test "the latest pick is first, even after many of another" {
+    let x = some_apps()
+    for i in 0..20u64 { x.history.learn("c", "app:Clock", NOW + i) }
+    x.history.learn("c", "app:Chess", NOW + 20)
+    assert titles(x, "c", NOW + 21).slice(0, 2) == ["Chess", "Clock"]
+}
+
+test "a pick for something longer lifts a result on the way to it" {
+    let x = some_apps()
+    x.history.learn("chr", "app:Google Chrome", NOW)
+    assert first(x, "c", NOW) == "Google Chrome"
+    assert first(x, "ch", NOW) == "Google Chrome"
+    x.history.learn("c", "app:Clock", NOW)
+    assert titles(x, "c", NOW).slice(0, 2) == ["Clock", "Google Chrome"]
+}
+
+test "a whole name goes before a pick for something longer" {
+    let x = Index.new()
+    x.put(.App, [app("Mail"), app("Mailplane")])
+    x.history.learn("mailp", "app:Mailplane", NOW)
+    assert first(x, "mail", NOW) == "Mail"
+    assert first(x, "mai", NOW) == "Mailplane"
+}
+
+test "what is picked more goes first among equals, whatever it was picked for" {
+    let x = some_apps()
+    x.history.learn("chess", "app:Chess", NOW)
+    for _ in 0..3u64 { x.history.learn("clock", "app:Clock", NOW) }
+    assert titles(x, "", NOW).slice(0, 2) == ["Clock", "Chess"]
+    x.history.learn("time", "app:Calculator", NOW)
+    assert first(x, "ca", NOW) == "Calculator"
+}
+
+test "no pick goes before an exact alias" {
+    let x = Index.new()
+    x.put(.App, [app("Calendar"), Entry { key: "app:Cursor", title: "Cursor", alias: .Some("c") }])
+    for _ in 0..50u64 { x.history.learn("c", "app:Calendar", NOW) }
+    assert titles(x, "c", NOW) == ["Cursor", "Calendar"]
+}
+
+test "one pick lasts six weeks, and a habit longer" {
+    let x = some_apps()
+    x.history.learn("c", "app:Clock", NOW)
+    assert first(x, "c", NOW + 41 * DAY) == "Clock"
+    assert first(x, "c", NOW + 43 * DAY) == "Chess"
+    for _ in 0..8u64 { x.history.learn("c", "app:Clock", NOW) }
+    assert first(x, "c", NOW + 80 * DAY) == "Clock"
+    assert first(x, "c", NOW + 400 * DAY) == "Chess"
+}
+
+test "an old habit gives way to a new one" {
+    let x = some_apps()
+    for _ in 0..5u64 { x.history.learn("clock", "app:Clock", NOW) }
+    for _ in 0..2u64 { x.history.learn("chess", "app:Chess", NOW + 60 * DAY) }
+    assert titles(x, "", NOW + 60 * DAY).slice(0, 2) == ["Chess", "Clock"]
+}
+
+test "a file is lifted by the same picks" {
+    let h = History.new()
+    let q = Query.new("read")
+    let (one, two) = (score("readme.md", q), score("reader.rs", q))
+    h.learn("read", "file:/a/reader.rs", NOW)
+    assert h.raise(q, "file:/a/readme.md", one, NOW) == one
+    assert h.raise(q, "file:/a/reader.rs", two, NOW) > one
+    // Even when the file index did not hand it over.
+    assert h.raise(q, "file:/a/reader.rs", 0, NOW) == h.raise(q, "file:/a/reader.rs", two, NOW)
+    assert h.recall(q, NOW) == ["file:/a/reader.rs"]
+    assert h.recall(Query.new("x"), NOW).is_empty()
+}
+
+test "recall lists exact picks, the latest first, then those on the way" {
+    let h = History.new()
+    h.learn("re", "file:/way", NOW)
+    h.learn("r", "file:/old", NOW)
+    h.learn("r", "file:/new", NOW + 1)
+    assert h.recall(Query.new("r"), NOW + 1) == ["file:/new", "file:/old", "file:/way"]
+}
+
+test "one result can be forgotten for one query" {
+    let x = some_apps()
+    x.history.learn("c", "app:Clock", NOW)
+    x.history.learn("cl", "app:Clock", NOW)
+    x.history.learn("c", "app:Chess", NOW)
+    x.history.forget("C", "app:Clock")
+    assert first(x, "c", NOW) == "Chess"
+    assert x.history.recall(Query.new("c"), NOW) == ["app:Chess"]
+    assert x.history.recall(Query.new("cl"), NOW) == ["app:Clock"]
+    // It stays forgotten after a restart, and until it is picked again.
+    let h = History.new()
+    h.read(x.history.write(NOW), NOW)
+    assert h.recall(Query.new("c"), NOW) == ["app:Chess"]
+    h.learn("c", "app:Clock", NOW + 1)
+    assert h.recall(Query.new("c"), NOW + 1) == ["app:Clock", "app:Chess"]
+}
+
+test "one result can be forgotten for every query, and everything can" {
+    let h = History.new()
+    h.learn("c", "app:Clock", NOW)
+    h.learn("cl", "app:Clock", NOW)
+    h.learn("c", "app:Chess", NOW)
+    h.forget_key("app:Clock")
+    assert h.recall(Query.new("c"), NOW) == ["app:Chess"]
+    assert !h.write(NOW).contains("Clock")
+    h.clear()
+    assert h.write(NOW) == ""
+}
+
+test "nothing about a private source is learned or written" {
+    let x = some_apps()
+    x.put(.Window, [Entry { key: "window:secret plan", title: "Secret plan" }], .Private)
+    assert first(x, "secret", NOW) == "Secret plan"
+    x.history.learn("secret", "window:secret plan", NOW)
+    // Nor is one that went away before its pick arrived.
+    x.history.learn("gone", "window:gone", NOW)
+    x.history.learn("c", "app:Clock", NOW)
+    assert x.history.recall(Query.new("secret"), NOW).is_empty()
+    let text = x.history.write(NOW)
+    assert text.contains("app:Clock")
+    assert !text.contains("secret") && !text.contains("gone") && !text.contains("window")
+    // Nor does a text from before bring one back.
+    x.history.read("$NOW\t$NOW\twindow:secret plan\tsecret\n", NOW)
+    assert x.history.write(NOW) == text
+}
+
+test "a source that becomes private has its picks forgotten" {
+    let h = History.new()
+    h.learn("p", "window:plan", NOW)
+    let x = Index.new()
+    x.history.read(h.write(NOW), NOW)
+    assert x.history.write(NOW).contains("window:plan")
+    x.put(.Window, [], .Private)
+    assert x.history.write(NOW) == ""
+}
+
+test "a history read back is the one that was written" {
+    let h = History.new()
+    h.learn("c", "app:Clock", NOW - 9 * DAY)
+    h.learn("c", "app:Clock", NOW - DAY)
+    h.learn("C  d", "file:/a\tb\\n/new\nline", NOW)
+    h.learn("old", "app:Old", NOW - 90 * DAY)
+    let text = h.write(NOW)
+    let again = History.new()
+    again.read(text, NOW)
+    assert again.write(NOW) == text
+    assert again.recall(Query.new("c d"), NOW) == ["file:/a\tb\\n/new\nline"]
+    // What has faded is not written.
+    assert !text.contains("Old")
+}
+
+test "a damaged history keeps the lines that can be read" {
+    let h = History.new()
+    h.learn("c", "app:Clock", NOW)
+    let text = h.write(NOW)
+    let again = History.new()
+    again.read("\n\t\t\t\nnot a line\n12\tx\tapp:A\tq\n$text-1\t5\tapp:B\tq\n99", NOW)
+    assert again.write(NOW) == text
+}
+
+test "a pick from a wrong clock does not stay first for years" {
+    let h = History.new()
+    let far = NOW + 9000 * DAY
+    h.read("$far\t$far\tapp:Clock\tc\n", NOW)
+    h.learn("c", "app:Chess", NOW + 1)
+    assert h.recall(Query.new("c"), NOW + 1) == ["app:Chess", "app:Clock"]
+}
+
+test "other words find an entry, and a title goes first when both match as well" {
+    let x = Index.new()
+    x.put(.Command, [Entry { key: "cmd:capture", title: "Capture Text", words: "ocr read recognize" }, Entry { key: "cmd:log", title: "Medical OCR Log" }])
+    assert titles(x, "ocr", NOW) == ["Medical OCR Log", "Capture Text"]
+    x.put(.Command, [Entry { key: "cmd:capture", title: "Capture Text", words: "ocr read recognize" }])
+    assert titles(x, "ocr", NOW) == ["Capture Text"]
+    assert titles(x, "rec", NOW) == ["Capture Text"]
+    assert titles(x, "text read", NOW) == ["Capture Text"]
+}

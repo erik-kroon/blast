@@ -1,0 +1,261 @@
+/// The matcher against a slow one that tries every way to lay the letters over the name.
+namespace blast.find
+
+/// A name folded and laid out, a byte to a place.
+priv struct Table { bytes: [u8; 256] = [0; 256], parts: [Part; 256] = [.Gap; 256], len: u64 = 0 }
+
+priv fn table_of(name: [u8]) -> Table {
+    let l = Table {}
+    let r = Reader {}
+    let used = name[..std.num.min(name.len(), ROOM)]
+    while r.at < used.len() {
+        let g = read(mut r, used)
+        if l.len + g.count.to_u64() > ROOM { break }
+        for i in 0..g.count {
+            l.bytes[l.len] = (g.bytes >> (i * 8)).to_u8()
+            l.parts[l.len] = if i > 0 && g.part is .Start { .Inner } else { g.part }
+            l.len += 1
+        }
+    }
+    l
+}
+
+/// The ways the letters so far can end at a place: the least cost of any split into pieces, and which
+/// pieces do it alone.
+@derive(Copy)
+priv struct Cell {
+    cost: u8 = NO_MATCH
+    /// One piece from the front, one from the start of any word, and one from anywhere
+    /// with nothing between its letters.
+    run: bool = false
+    late: bool = false
+    mid: bool = false
+    /// The word being typed, in one piece from the start of a word.
+    word: bool = false
+}
+
+priv fn Cell.or(a: Cell, b: Cell) -> Cell {
+    Cell { cost: std.num.min(a.cost, b.cost), run: a.run || b.run, late: a.late || b.late, mid: a.mid || b.mid, word: a.word || b.word }
+}
+
+@inline priv fn plus(cost: u8, more: u8) -> u8 { std.num.min(cost + more, NO_MATCH) }
+
+/// What `find` finds, the plain way: a table with a row for each letter and a column for each place.
+priv fn walk(name: [u8], q: Query) -> Found {
+    let laid = table_of(name)
+    let (len, n) = (laid.len, q.letters.len())
+    if len == 0 { return Found {} }
+    let row: [Cell; 256] = [Cell {}; 256]
+    let (begun, word): (u64, u64) = (0, 0)
+    for i in 0..n {
+        let c = q.letters[i]
+        let spaced = q.spaced >> i & 1 != 0
+        // Of the row before: what ends just before this place but for gaps, anywhere before it, before it in
+        // the same word, and with only vowels between.
+        let (near, best, in_word, past_vowels): (Cell, u8, u8, u8) = (Cell {}, NO_MATCH, NO_MATCH, NO_MATCH)
+        let (lettered, starts_word) = (false, false)
+        let row_before = Cell {}
+        for at in 0..len {
+            let part = laid.parts[at]
+            let (gap, start) = (part is .Gap, !(part is .Inner))
+            let front = at == 0 || !gap && !lettered
+            lettered = lettered || !gap
+            if start { in_word = NO_MATCH }
+            let cell = Cell {}
+            if laid.bytes[at] != c {} else if c & 0xc0 == 0x80 {
+                // The rest of a character follows its first byte.
+                if at > 0 && i > 0 { cell = near }
+            } else if i == 0 {
+                cell = Cell { cost: if front { 0 } else if start { LATER } else { NO_MATCH }, run: front, late: start, mid: true, word: start }
+            } else {
+                if !spaced || start { cell = near } else { cell.cost = plus(near.cost, SKIP) }
+                if spaced { cell.word = start }
+                cell.mid = at > 0 && row_before.mid
+                if start { cell.cost = std.num.min(cell.cost, plus(best, HOP)) } else if !spaced { cell.cost = std.num.min(cell.cost, std.num.min(plus(in_word, SKIP), plus(past_vowels, VOWELS))) }
+            }
+            let before = row[at]
+            row[at] = cell
+            row_before = before
+            starts_word = starts_word || cell.word
+            best = std.num.min(best, before.cost)
+            in_word = std.num.min(in_word, before.cost)
+            past_vowels = if !start && is_vowel(laid.bytes[at]) { std.num.min(past_vowels, before.cost) } else { before.cost }
+            near = if gap && c & 0xc0 != 0x80 { near.or(before) } else { before }
+        }
+        if i + 1 == n || q.spaced >> (i + 1) & 1 != 0 {
+            if starts_word { begun |= 1u64 << word }
+            word += 1
+        }
+    }
+    let (found, inside) = (Found { begun }, Found { cost: INSIDE, begun })
+    let has_inside = false
+    let last_initial = laid.initials(q)
+    for at in 0..len {
+        let cell = row[at]
+        let end = at + 1 == len || !(laid.parts[at + 1] is .Inner)
+        let cost = if cell.run { 0 } else if cell.late || last_initial == .Some(at) { LATER } else { cell.cost }
+        found = better(found, cost, end)
+        if cell.run && laid.is_whole(at) { found.whole = true }
+        if cell.mid && q.inside {
+            has_inside = true
+            inside = better(inside, INSIDE, end)
+        }
+    }
+    if found.cost > MOST { found = Found { begun } }
+    if has_inside { found = if found.cost > INSIDE { inside } else { better(found, INSIDE, inside.end) } }
+    if found.cost > ANY_ORDER && word > 1 && begun == std.u64.MAX >> (64 - word) { return Found { cost: ANY_ORDER, begun } }
+    found
+}
+
+/// `f`, or the match at `cost` if that is less. Of two that cost the same, one that ends a word is better.
+priv fn better(f: Found, cost: u8, end: bool) -> Found {
+    if cost < f.cost { Found { cost, end, ..f } } else if cost == f.cost { Found { end: f.end || end, ..f } } else { f }
+}
+
+/// The place of the last letter when letter `i` starts word `i` of the name, for all of them.
+priv fn Table.initials(l: Table, q: Query) -> Option<u64> {
+    let i: u64 = 0
+    for at in 0..l.len {
+        if !(l.parts[at] is .Start) { continue }
+        if l.bytes[at] != q.letters[i] { return .None }
+        i += 1
+        if i == q.letters.len() { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether nothing is left of the name after place `last` but punctuation, or its ending.
+priv fn Table.is_whole(l: Table, last: u64) -> bool {
+    let (dot, letters): (bool, bool) = (false, false)
+    for at in last + 1..l.len {
+        if !(l.parts[at] is .Gap) {
+            letters = true
+            if !dot { return false }
+        } else if letters { return false } else { dot = l.bytes[at] == '.' }
+    }
+    true
+}
+
+/// The least cost of letters `i..` when letter `i - 1` is at `last`, by trying every place for each.
+priv fn try_all(l: Table, q: Query, i: u64, last: u64) -> u8 {
+    if i == q.letters.len() { return 0 }
+    let spaced = q.spaced >> i & 1 != 0
+    let (best, only_gaps, same_word, only_vowels): (u8, bool, bool, bool) = (NO_MATCH, true, true, true)
+    for at in last + 1..l.len {
+        let start = !(l.parts[at] is .Inner)
+        if start { same_word = false }
+        if l.bytes[at] == q.letters[i] {
+            let piece = if only_gaps && (start || !spaced) { 0 } else if start { HOP } else if same_word && only_vowels && !spaced { VOWELS } else if only_gaps || same_word && !spaced { SKIP } else { NO_MATCH }
+            if piece != NO_MATCH { best = std.num.min(best, plus(piece, try_all(l, q, i + 1, at))) }
+        }
+        if !(l.parts[at] is .Gap) { only_gaps = false }
+        if !is_vowel(l.bytes[at]) { only_vowels = false }
+    }
+    best
+}
+
+priv fn is_vowel(c: u8) -> bool { c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' }
+
+/// Whether letters `i..to` are at `at` and on, with nothing but gaps between.
+priv fn in_one_piece(l: Table, q: Query, i: u64, to: u64, at: u64) -> bool {
+    if l.bytes[at] != q.letters[i] { return false }
+    if i + 1 == to { return true }
+    for next in at + 1..l.len {
+        let start = !(l.parts[next] is .Inner)
+        if (start || q.spaced >> (i + 1) & 1 == 0) && in_one_piece(l, q, i + 1, to, next) { return true }
+        if !(l.parts[next] is .Gap) { return false }
+    }
+    false
+}
+
+priv fn cost_slowly(l: Table, q: Query) -> u8 {
+    let n = q.letters.len()
+    let (best, inside, lettered): (u8, bool, bool) = (NO_MATCH, false, false)
+    for at in 0..l.len {
+        let (gap, start) = (l.parts[at] is .Gap, !(l.parts[at] is .Inner))
+        let front = at == 0 || !gap && !lettered
+        if !gap { lettered = true }
+        if l.bytes[at] != q.letters[0] { continue }
+        if front { best = std.num.min(best, try_all(l, q, 1, at)) } else if start { best = std.num.min(best, plus(try_all(l, q, 1, at), LATER)) }
+        inside = inside || q.inside && at + n <= l.len && l.bytes[at..at + n].eq(q.letters)
+    }
+    let starts = [at for at in 0..l.len if l.parts[at] is .Start]
+    let initials = starts.len() >= n
+    for i in 0..n { initials = initials && l.bytes[starts[i]] == q.letters[i] }
+    if initials { best = std.num.min(best, LATER) }
+    if best > MOST { best = NO_MATCH }
+    // Every word typed starts a word of the name.
+    let (from, all): (u64, bool) = (0, true)
+    for i in 1..n + 1 {
+        if i < n && q.spaced >> i & 1 == 0 { continue }
+        let found = false
+        for at in 0..l.len { found = found || !(l.parts[at] is .Inner) && in_one_piece(l, q, from, i, at) }
+        all = all && found
+        from = i
+    }
+    if all && q.spaced != 0 { best = std.num.min(best, ANY_ORDER) }
+    if inside { best = std.num.min(best, INSIDE) }
+    best
+}
+
+@overflow(wrap)
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    (state >> 20) % below
+}
+
+/// Few letters, so that they repeat and a name has many near misses.
+priv fn some_text(mut state: u64, most: u64, of: [str]) -> str {
+    let out: str = ""
+    for _ in 0..1 + random(mut state, most) { out.push(of[random(mut state, of.len())]) }
+    out
+}
+
+priv const NAME: [str; 12] = ["a", "b", "c", "a", "b", "A", "B", "C", "1", ".", "_", " "]
+priv const TYPED: [str; 8] = ["a", "b", "c", "a", "b", "1", ".", " "]
+priv const WIDE: [str; 12] = ["a", "b", "é", "É", "ß", "s", "微", "信", "🔥", "🎉", ".", " "]
+
+test "the fast matcher and the table both find the least cost there is" (seed: u64) {
+    let (state, matches): (u64, u64) = (seed * 7919 + 1, 0)
+    for _ in 0..800u64 {
+        let (name, typed) = (some_text(mut state, 18, NAME), some_text(mut state, 6, TYPED))
+        let q = Query.new(typed)
+        if q.letters.is_empty() { continue }
+        let slow = cost_slowly(table_of(name), q)
+        let (table, fast) = (walk(name, q), find(name, q))
+        if table.cost != slow || fast != table { assert "$name / $typed: slow $slow, table $table, fast $fast" == "" }
+        if slow != NO_MATCH { matches += 1 }
+    }
+    assert matches > 50
+}
+
+test "names of every length agree, whichever way they are loaded" (seed: u64) {
+    let (state, matches): (u64, u64) = (seed * 104729 + 1, 0)
+    for i in 0..300u64 {
+        // Up to 32, 64 and 256 bytes are each loaded in their own way, and what is past 256 is left out.
+        let (name, typed) = (some_text(mut state, if i % 3 == 0 { 300 } else { 70 }, NAME), some_text(mut state, 12, TYPED))
+        let q = Query.new(typed)
+        if q.letters.is_empty() { continue }
+        let (table, fast) = (walk(name, q), find(name, q))
+        if fast != table { assert "$name / $typed: table $table, fast $fast" == "" }
+        if table.cost != NO_MATCH && mask_of(name) & q.mask != q.mask { assert "the mask of $name hides $typed" == "" }
+        if table.cost != NO_MATCH { matches += 1 }
+    }
+    assert matches > 50
+}
+
+test "characters of several bytes match whole or not at all" (seed: u64) {
+    let state = seed * 15485863 + 1
+    for _ in 0..400u64 {
+        let (name, typed) = (some_text(mut state, 9, WIDE), some_text(mut state, 3, WIDE))
+        let q = Query.new(typed)
+        if q.letters.is_empty() { continue }
+        let table = walk(name, q)
+        if find(name, q) != table { assert "$name / $typed: table $table, found ${find(name, q)}" == "" }
+        if table.cost == NO_MATCH { continue }
+        for c in ["微", "信", "🔥", "🎉"] { if typed.contains(c) && !name.contains(c) { assert "$name has no $c but $typed matched" == "" } }
+        assert mask_of(name) & q.mask == q.mask
+    }
+}
