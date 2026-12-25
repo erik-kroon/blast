@@ -15,6 +15,8 @@ struct World {
     now: Instant
     /// The query's own nodes; the grammar's are in `g`.
     query: view Tree
+    /// How numbers are written in the answer.
+    marks: Marks = Marks {}
 }
 
 /// A name a reading sees besides the grammar's: a phrase's hole, a parameter or a `let`.
@@ -124,7 +126,9 @@ fn World.name(w: World, mut run: Run, at: u32, depth0: u32) -> Value fails { Wro
             run.visiting.push(at)
             let found = try w.any(mut run, value.view_of(), 0, depth)
             run.visiting.truncate(open)
-            found?
+            let v = found?
+            if n.entry is .Unit { zero, .. } && !zero.is_empty() && v is .Quantity(q) { return .Quantity(Quantity { num: q.num.clone(), dims: q.dims, scale: at + 1 }) }
+            v
         }
         .Prefixed { factor, of } => {
             let v = w.name(mut run, of, depth)?
@@ -220,10 +224,16 @@ fn World.eval(w: World, mut run: Run, e: u32, scope: u32, depth: u32) -> Value f
             v
         }
         .Beside { a, b } => {
-            if w.offset(run, b, scope) is .Some(n) { return w.absolute(mut run, a, n, scope, depth)? }
             let x = w.eval(mut run, a, scope, depth)?
             let y = w.eval(mut run, b, scope, depth)?
+            if y is .Quantity(q) && q.scale > 0 { return w.absolute(mut run, x, q, depth)? }
             w.operate(.Multiply, move x, move y)?
+        }
+        .Joined { a, b } => {
+            let x = w.eval(mut run, a, scope, depth)?
+            let y = w.eval(mut run, b, scope, depth)?
+            if x.kind() == .Number || y.kind() == .Number { fail Wrong.Said("only amounts with units can stand side by side") }
+            w.operate(.Add, move x, move y)?
         }
         .To { a, b, label } => w.convert(mut run, a, b, Typed { span: label, in_query: e & QUERY != 0 }, scope, depth)?
         .Call { callee, from, len } => {
@@ -265,28 +275,15 @@ fn World.decide(w: World, mut run: Run, op: BinOp, a: u32, b: u32, scope: u32, d
     y
 }
 
-/// The unit `e` names, when its zero isn't the dimension's (`°C`).
-fn World.offset(w: World, run: Run, e: u32, scope: u32) -> Option<u32> {
-    let .Name { sym, .. } = w.tree(e).nodes[e & (QUERY - 1)] else { return .None }
-    if run.look(scope, sym) > 0 { return .None }
-    let n = w.meaning(sym)
-    if n == NOTHING { return .None }
-    if w.g.names[n].entry is .Unit { zero, .. } { if !zero.is_empty() { return .Some(n) } }
-    .None
-}
-
-/// Where zero of an offset unit sits.
-fn World.zero_of(w: World, mut run: Run, n: u32, depth: u32) -> Num fails { Wrong } {
-    let .Unit { zero, .. } = w.g.names[n].entry else { return Num.int(0) }
+/// Where zero of the unit `q` sits.
+fn World.zero_of(w: World, mut run: Run, q: Quantity, depth: u32) -> Num fails { Wrong } {
+    let .Unit { zero, .. } = w.g.names[q.scale - 1].entry else { return Num.int(0) }
     w.any(mut run, zero.view_of(), 0, depth)?.as_quantity("a unit's zero")?.num
 }
 
-/// `a °C`: an absolute temperature.
-fn World.absolute(w: World, mut run: Run, a: u32, n: u32, scope: u32, depth: u32) -> Value fails { Wrong } {
-    let x = w.eval(mut run, a, scope, depth)?.as_number("a temperature")?
-    let scale = w.name(mut run, n, depth)?.as_quantity("a unit")?
-    let zero = w.zero_of(mut run, n, depth)?
-    .Quantity(Quantity { num: x.mul(scale.num)?.add(zero)?, dims: scale.dims })
+/// `x` degrees of the unit `scale`: an absolute temperature.
+fn World.absolute(w: World, mut run: Run, x: Value, scale: Quantity, depth: u32) -> Value fails { Wrong } {
+    .Quantity(Quantity { num: x.as_number("a temperature")?.mul(scale.num)?.add(w.zero_of(mut run, scale, depth)?)?, dims: scale.dims })
 }
 
 fn World.phrase(w: World, mut run: Run, id: u32, holes: [u32], in_query: bool, scope: u32, depth: u32) -> Value fails { Wrong } {
@@ -311,19 +308,15 @@ fn World.convert(w: World, mut run: Run, a: u32, b: u32, typed: Typed, scope: u3
     let left = w.eval(mut run, a, scope, depth)?
     let right = w.eval(mut run, b, scope, depth)?
     if right is .Function(f) { return w.apply(mut run, f, [left], depth)? }
+    let zero: Option<Num> = if right is .Quantity(q) && q.scale > 0 { .Some(w.zero_of(mut run, q, depth)?) } else { .None }
     let from = left.as_quantity("to")?
     let target = right.as_quantity("to")?
     if from.dims != target.dims { fail Wrong.Mismatch { doing: .Convert, a: from.dims, b: target.dims } }
     if target.num.is_zero() { fail Wrong.Said("divide by zero") }
     let label = typed
-    let zero: Option<Num> = .None
     if w.tree(b).nodes[b & (QUERY - 1)] is .Name { sym, .. } {
         let at = run.look(scope, sym)
-        if at > 0 {
-            if run.frames[at - 1].typed is .Some(t) { label = t }
-        } else if w.offset(run, b, scope) is .Some(n) {
-            zero = .Some(w.zero_of(mut run, n, depth)?)
-        }
+        if at > 0 && run.frames[at - 1].typed is .Some(t) { label = t }
     }
     let written = if label.in_query { w.query.text(label.span) } else { w.g.tree.text(label.span) }
     run.shown.push(Shown { label: written, factor: target.num, zero })

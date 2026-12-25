@@ -2,7 +2,8 @@
 /// each span once (kept per rule and span, as a chart parser does). A span keeps at most `CAP`.
 ///
 /// Loosest first: `let`, `if`, lambdas and phrases, `to`, `or`, `and`, `not`, comparisons, `+ -`,
-/// `* / mod`, a number beside its unit (`5 m`, tighter than `/`, so `100 km / 2 h` is 50 km/h),
+/// `* / mod`, a number beside its unit (`5 m`, tighter than `/`, so `100 km / 2 h` is 50 km/h) and
+/// such amounts side by side (`5 ft 11 in`),
 /// unary minus, `^` (right to left, so `-3 ^ 2` is -9), calls, then atoms.
 namespace blast.calc
 
@@ -45,7 +46,7 @@ struct Parser {
 }
 
 /// Every reading of the tokens of `tree` from `base` on as one expression, best first: most phrase
-/// words, then fewest phrases, then first found.
+/// words, then fewest phrases, then one that ends in `to`, then first found.
 priv fn readings(mut tree: Tree, base: u64, patterns: view [Phrase], move phrases: Vec<u32>) -> Vec<u32> {
     let n = tree.tokens.len() - base
     if n == 0 || n > LONGEST { return [] }
@@ -57,21 +58,31 @@ priv fn readings(mut tree: Tree, base: u64, patterns: view [Phrase], move phrase
     let out = p.found.slice(all.from.to_u64(), (all.from + all.len).to_u64())
     let Parser { tree: read, .. } = move p
     tree = read
-    // By insertion, which keeps equals in the order found; there are at most `CAP`.
-    for i in 1..out.len() {
+    tree.rank(mut out, 0)
+    out
+}
+
+/// Puts the readings from `from` on in order, best first. By insertion, which keeps equals in the order found; there
+/// are a few dozen at most.
+fn Tree.rank(t: Tree, mut found: Vec<u32>, from: u64) {
+    for i in from + 1..found.len() {
         let j = i
-        while j > 0 && tree.outranks(out[j], out[j - 1]) {
-            out.swap(j, j - 1)
+        while j > from && t.outranks(found[j], found[j - 1]) {
+            found.swap(j, j - 1)
             j -= 1
         }
     }
-    out
 }
 
 fn Tree.outranks(t: Tree, a: u32, b: u32) -> bool {
     let (x, y) = (t.score(a), t.score(b))
-    x.words > y.words || (x.words == y.words && x.phrases < y.phrases)
+    if x.words != y.words { return x.words > y.words }
+    if x.phrases != y.phrases { return x.phrases < y.phrases }
+    // `to` is about all that comes before it: `half of 5 ft 10 in to cm` is an answer in cm.
+    t.turns_into(a) && !t.turns_into(b)
 }
+
+fn Tree.turns_into(t: Tree, e: u32) -> bool { t.nodes[e & (QUERY - 1)] is .To { .. } }
 
 @inline
 fn Parser.mark(p: Parser, i: u64) -> Mark { if i < p.n { p.tree.tokens[p.base + i].mark } else { .Nothing } }
@@ -80,6 +91,8 @@ fn Parser.mark(p: Parser, i: u64) -> Mark { if i < p.n { p.tree.tokens[p.base + 
 fn Parser.is(p: Parser, i: u64, m: Mark) -> bool { p.mark(i) == m }
 @inline
 fn Parser.is_name(p: Parser, i: u64) -> bool { i < p.n && p.tree.tokens[p.base + i].is_name() }
+@inline
+fn Parser.is_number(p: Parser, i: u64) -> bool { i < p.n && p.tree.tokens[p.base + i].tok is .Num(_) }
 @inline
 fn Parser.span(p: Parser, i: u64, j: u64) -> Span { Span { from: (p.base + i).to_u32(), to: (p.base + j).to_u32() } }
 
@@ -96,6 +109,8 @@ fn Parser.read(mut p: Parser, patterns: view [Phrase], rule: Rule, i: u64, j: u6
     p.memo[entry] = Found { from: 0, len: 0 }
     let start = p.open.len()
     p.work_out(patterns, rule, i, j, start)
+    // Of too many, the best stay and not the first.
+    if p.open.len() - start > CAP { p.tree.rank(mut p.open, start) }
     let len = std.num.min(p.open.len() - start, CAP)
     let from = p.found.len().to_u32()
     for k in start..start + len { p.found.push(p.open[k]) }
@@ -160,15 +175,17 @@ fn Parser.work_out(mut p: Parser, patterns: view [Phrase], rule: Rule, i: u64, j
             p.also(patterns, .Unary, i, j)
             // A name follows (`5 m`, `2 cups`, `3 kg m`).
             for k in i + 1..j {
-                if !p.is_name(k) { continue }
+                // A number after a unit begins the next amount (`5 ft 11 in`).
+                let joins = k > i + 1 && p.is_number(k) && p.is_name(k - 1) && p.is_number(k - 2) && p.is_name(j - 1)
+                if !p.is_name(k) && !joins { continue }
                 let left = p.read(patterns, .Beside, i, k)
                 if left.len == 0 { continue }
-                let right = p.read(patterns, .Power, k, j)
+                let right = p.read(patterns, if joins { .Beside } else { .Power }, k, j)
                 for x in 0..left.len {
                     for y in 0..right.len {
                         if p.full(start) { return }
                         let (a, b) = (p.nth(left, x), p.nth(right, y))
-                        p.add(.Beside { a, b }, p.tree.score(a).and(p.tree.score(b)))
+                        p.add(if joins { .Joined { a, b } } else { .Beside { a, b } }, p.tree.score(a).and(p.tree.score(b)))
                     }
                 }
             }
