@@ -38,7 +38,7 @@ Ask before you change what a key does, hide something that was visible, or chang
 
 - `blast.core.update` decides what needs a yes from the person (`asks_first`). A package that acts, acts at once, so nothing but an `Effect.Do` may call it.
 - Blood only. No C, Objective-C, or Swift in the repository.
-- You may adapt MIT code from Blood Type and Psychoscript. Add the notice to `THIRD-PARTY.md`.
+- You may adapt MIT code from Blood Type and Psychoscript. Name the project and its license in a comment beside the code. There is no `THIRD-PARTY.md`, and Erik does not want one: do not add it.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause). Do not open their source.
 - blast moves files to the Trash and never deletes a file that belongs to the user.
 - `blast.core.update` performs nothing. Anything that waits happens on a worker, and its result comes back as an event.

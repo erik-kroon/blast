@@ -100,7 +100,7 @@ Each folder is one Blood package with one owner per wave.
 ### Rules for every unit
 
 - Blood 0.0.19 only. No C, Objective-C, or Swift files.
-- Code may be adapted from Blood Type and Psychoscript, which are MIT. Copy their notices into `THIRD-PARTY.md`.
+- Code may be adapted from Blood Type and Psychoscript, which are MIT. Name them in a comment beside the code.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
 - Files that blast removes go to the Trash. blast never deletes a user's file.
 - A shell command runs only when the query starts with `>`, or from a command the user saved.
@@ -127,7 +127,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U1 Workspace and core
 
 - [x] Needs: nothing
-- [x] Edits: `workspace.blood`, every `package.blood`, `core/`, `AGENTS.md`, `THIRD-PARTY.md`
+- [x] Edits: `workspace.blood`, every `package.blood`, `core/`, `AGENTS.md`
 - [x] Builds: the types above, `update`, the command table, and every package that wave 1 fills
 - [x] Result: `blast help` lists every command from the table
 - [x] Unit: every kind has verbs, an old `turn` is dropped, Escape goes back one step from every phase, and command names are unique
