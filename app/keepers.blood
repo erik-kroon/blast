@@ -1,5 +1,6 @@
 /// The workers of the tool screens: one that finds files and one that follows their changes, one that keeps the
-/// clipboard's history, one that watches for copies, and one that reads the processes. They have lanes of their own, because each holds
+/// clipboard's history, one that watches for copies, one that reads the processes, and one that
+/// finds out what takes the space. They have lanes of their own, because each holds
 /// something between its jobs.
 namespace blast
 
@@ -8,6 +9,7 @@ pub linear struct Keepers {
     priv follows: std.sync.Channel<FollowJob>
     pub copies: std.sync.Channel<ClipJob>
     pub gauges: std.sync.Channel<ProcJob>
+    pub surveys: std.sync.Channel<SpaceJob>
     pub extras: std.sync.Channel<ExtraWork>
     /// What the watcher is to keep. Closed when it is to stop.
     pub rules: std.sync.Channel<ClipRules>
@@ -21,7 +23,7 @@ pub fn Keepers.new() -> Keepers {
     let finds: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
     let follows: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
     let copies: std.sync.Channel<ClipJob> = std.sync.Channel.unbounded()
-    Keepers { finder: finds.sink(), follower: follows.sink(), keeper: copies.sink(), gauges: std.sync.Channel.unbounded(), rules: std.sync.Channel.unbounded(), extras: std.sync.Channel.unbounded(), finds: move finds, follows: move follows, copies: move copies }
+    Keepers { finder: finds.sink(), follower: follows.sink(), keeper: copies.sink(), gauges: std.sync.Channel.unbounded(), surveys: std.sync.Channel.unbounded(), rules: std.sync.Channel.unbounded(), extras: std.sync.Channel.unbounded(), finds: move finds, follows: move follows, copies: move copies }
 }
 
 /// The clipboard that blast watches and pastes from, or none when macOS keeps it out of reach. A test has one
@@ -37,7 +39,7 @@ priv fn Running.own_board(mut r: Running) -> Vec<blast.mac.clipboard.Board> need
 /// Plays `part` with these workers at their places, and stops them after it.
 pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepers, done: std.sync.Sink<Done>, at: Place) -> bool
     needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, blast.mac.settings.Keychain, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let Keepers { finds, follows, copies, gauges, rules, extras, finder, follower, keeper } = move k
+    let Keepers { finds, follows, copies, gauges, surveys, rules, extras, finder, follower, keeper } = move k
     let boards = r.own_board()
     let from: Option<str> = match r.stand { .Some(s) => .Some(s.app.clone()), .None => .None }
     let (home, folder) = (at.home.clone(), at.folder.clone())
@@ -50,6 +52,8 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
     let whose = std.sys.Fs.resolve(home) ?? home.clone()
     // What the keeper borrows of the clipboard is not for the watcher.
     let lent = std.sync.Shared.new_mutex<blast.mac.clipboard.Lent>(blast.mac.clipboard.Lent {})
+    // Apps lie beside the home folder. Those of this Mac are no test's business.
+    let beside_home: Vec<str> = if at.apart { [] } else { ["/Applications"] }
     let good = false
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -59,6 +63,7 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
         all.push_linear(fork { serve_clips(copies, done, boards, folder, clips.limits, lent) })
         all.push_linear(fork { serve_copies(rules, clips, boards, from, keeper, done, folder, lent) })
         all.push_linear(fork { serve_gauge(gauges, done, home, at.apart) })
+        all.push_linear(fork { serve_space(surveys, done, whose, beside_home) })
         good = play(part, mut r, lanes)
         // Closed, each stops once it has done what it was given.
         std.sync.Sink.close(finder)
@@ -66,6 +71,7 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
         std.sync.Sink.close(keeper)
         std.sync.Channel.close(rules)
         std.sync.Channel.close(gauges)
+        std.sync.Channel.close(surveys)
         std.sync.Channel.close(extras)
         all.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
@@ -79,6 +85,7 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
     std.sync.Channel.release(move copies)
     std.sync.Channel.release(move rules)
     std.sync.Channel.release(move gauges)
+    std.sync.Channel.release(move surveys)
     std.sync.Sink.release(move news)
     std.sync.Channel.release(move extras)
     good
@@ -106,4 +113,4 @@ pub fn Running.wait_for_rows(mut r: Running, lanes: Lanes) needs { blast.mac.acc
     }
 }
 
-priv fn Job.only_asks(j: Job) -> bool { j is .Files(.Find(_)) | .Clips(.Find(_)) | .Notes(.List(_)) | .Procs(.Open | .Mac | .Look | .Ask) }
+priv fn Job.only_asks(j: Job) -> bool { j is .Files(.Find(_)) | .Clips(.Find(_)) | .Notes(.List(_)) | .Procs(.Open | .Mac | .Look | .Ask) | .Space(.Open | .Look { .. }) }

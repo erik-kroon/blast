@@ -49,12 +49,14 @@ pub enum Job {
     /// For the gauge: `serve_gauge`.
     Procs(ProcJob)
     /// How much of the startup disk is free. macOS takes its time to say.
-    Space
+    Free
     /// Which processes have the file at a path open.
     WhoHas { path: str, turn: u64 }
     /// Which of the processes that blast paused still stand still.
     Paused
     Remove(RemoveJob)
+    /// For the surveyor: `serve_space`.
+    Space(SpaceJob)
     /// For the worker behind what the person adds: `serve_extras`.
     Extra(ExtraJob)
     /// Which apps can open the file at a path.
@@ -101,6 +103,8 @@ pub enum Act {
     /// Shows a file as Finder does for Space.
     QuickLook(str)
     Trash(Vec<str>)
+    /// The same from Disk Space, unless a program has one of them open.
+    Clear(Vec<str>)
     PutBack(Vec<blast.mac.trash.Moved>)
     /// The process that was picked, and with `force` its helpers after it.
     /// Has the app quit first when it `quits`.
@@ -159,10 +163,11 @@ pub enum Done {
     Files(FileDone)
     Clips(ClipDone)
     Procs(ProcDone)
-    Space(Option<blast.procs.Space>)
+    Free(Option<blast.procs.Space>)
     Holders { path: str, turn: u64, pids: Vec<u32> }
     Paused(Vec<Paused>)
     Remove(RemoveDone)
+    Space(SpaceDone)
     Extra(ExtraDone)
 }
 
@@ -221,7 +226,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Switches { .. } | .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Space | .WhoHas { .. } | .Remove(_) | .Extra(_) | .Define(_) => .Hands
+        .Switches { .. } | .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Free | .WhoHas { .. } | .Remove(_) | .Space(_) | .Extra(_) | .Define(_) => .Hands
         .Fetch => .Net
         .Peek(_) | .Rest => .Peek
     }
@@ -258,7 +263,7 @@ pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folde
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
     blast.mac.login.Login.Live, blast.mac.login.Mac, blast.mac.typing.Permit.Live, blast.mac.typing.Mac, blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Naps, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc,
-    blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, blast.procs.Kernel, blast.procs.Power, blast.procs.Apps, blast.procs.Registry, blast.procs.Links, blast.procs.Cores, blast.procs.Volumes, blast.files.Mac
+    blast.space.Disk, blast.space.Programs, blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, blast.procs.Kernel, blast.procs.Power, blast.procs.Apps, blast.procs.Registry, blast.procs.Links, blast.procs.Cores, blast.procs.Volumes, blast.files.Mac
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
@@ -312,16 +317,17 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         }
         .Peek(what) => .Peeked(peek(move what, desk.home))
         .Do { act: .Trash(paths), key } => .Binned { key, out: blast.mac.trash.trash(paths) }
+        .Do { act: .Clear(paths), key } => .Space(.Moved { key, out: try clear_out(paths, desk) })
         .Do { act: .PutBack(moved), .. } => .Restored(blast.mac.trash.put_back(moved))
         .Do { act: .Uninstall { app, paths, quits }, .. } => .Remove(.Moved(try quit_and_trash(app, paths, quits, LEAVE_NS)))
         .Remove(what) => .Remove(look_through(move what, desk.home, desk.program))
         .Do { act: .End { name, targets, force }, key } => .Did { key, said: try end_process(name, targets, force) }
         .Do { act: .Pause { what, on }, key } => .Did { key, said: try pause_or_go_on(desk.folder, what, on) }
         .Paused => .Paused(still_paused(desk.folder))
-        .Space => .Space(blast.procs.space())
+        .Free => .Free(blast.procs.space())
         .WhoHas { path, turn } => .Holders { pids: blast.procs.holders(path), path, turn }
         // Workers with lanes of their own do these.
-        .Files(_) => .Files(.Changed)
+        .Files(_) | .Space(_) => .Files(.Changed)
         .Clips(_) | .Procs(_) => .Clips(.Changed)
         .Extra(_) => .Extra(.Handed)
         // `blast.mac.browser.work` does these, on a worker of its own.
@@ -390,7 +396,7 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
             do_act(page, board, mut desk, displays)?
         }
         // `work` does these, as more than a sentence comes of them.
-        .Trash(_) | .PutBack(_) | .End { .. } | .Pause { .. } | .Uninstall { .. } => ""
+        .Trash(_) | .Clear(_) | .PutBack(_) | .End { .. } | .Pause { .. } | .Uninstall { .. } => ""
     }
 }
 

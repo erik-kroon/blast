@@ -1,0 +1,95 @@
+/// What really comes free when some folders go. A file that shares its blocks with copies elsewhere gives nothing back
+/// until the last of them is gone, so the size of a folder says too much: twenty checkouts that were made from one store of
+/// packages hold it twenty-one times, and all but nothing comes free with nineteen of them.
+///
+/// Only the files in places that can be cleared are kept here, and of small ones a sample, since there can be millions.
+/// Every number that comes of it is one that holds: what is not certain to come free is not counted.
+namespace blast.space
+
+/// How many shared files are remembered at most, and how many of their copies.
+priv const MOST_GROUPS: u64 = 16_384
+priv const MOST_COPIES: u64 = 131_072
+
+/// Files with the same blocks: what they take, how many there are on the whole disk, and the last of those in `copies`.
+@derive(Copy)
+priv struct Group { id: u64, bytes: u64, names: u32, last: u32 }
+
+@derive(Copy)
+priv struct Copies { group: u32, place: u32, count: u32, before: u32 }
+
+priv const NONE: u32 = 0xffff_ffff
+
+pub struct Shares {
+    priv groups: Vec<Group> = []
+    priv copies: Vec<Copies> = []
+    priv known: Map<u64, u32>
+    /// Of the files under `large`, one in so many is remembered and counts for all of them.
+    priv every: u64 = 1
+    priv large: u64 = 1_000_000
+}
+
+pub fn Shares.new() -> Shares { Shares { known: Map.new() } }
+
+priv fn Shares.takes(s: Shares, id: u64, bytes: u64) -> bool { bytes >= s.large || std.hash.mix64(id) % s.every == 0 }
+
+/// Notes a file in `place` whose blocks have `names` names. `bytes` is all that they take.
+pub fn Shares.add(mut s: Shares, place: u32, id: u64, bytes: u64, names: u32) {
+    if !s.takes(id, bytes) { return }
+    let g: u32 = match s.known.lookup(id) {
+        .Some(g) => g
+        .None => {
+            let g = s.groups.len().to_u32()
+            s.groups.push(Group { id, bytes, names, last: NONE })
+            s.known.insert(id, g)
+            g
+        }
+    }
+    let at = g.to_u64()
+    // A name can have been added while blast looked. Then all of them are needed.
+    s.groups[at].names = std.num.max(s.groups[at].names, names)
+    let last = s.groups[at].last
+    if last != NONE && s.copies[last.to_u64()].place == place { s.copies[last.to_u64()].count += 1; return }
+    s.groups[at].last = s.copies.len().to_u32()
+    s.copies.push(Copies { group: g, place, count: 1, before: last })
+    if s.groups.len() > MOST_GROUPS || s.copies.len() > MOST_COPIES { s.thin(MOST_GROUPS / 2, MOST_COPIES / 2) }
+}
+
+/// Remembers fewer of the small files, and once that is not enough, fewer large ones.
+fn Shares.thin(mut s: Shares, groups: u64, copies: u64) {
+    while s.groups.len() > groups || s.copies.len() > copies {
+        if s.every < 1 << 20 { s.every *= 2 } else { s.large *= 4 }
+        let old = std.mem.replace(mut s, Shares { known: Map.new(), every: s.every, large: s.large })
+        let to: Vec<u32> = Vec.with_capacity(old.groups.len())
+        for g in old.groups {
+            if !s.takes(g.id, g.bytes) { to.push(NONE); continue }
+            to.push(s.groups.len().to_u32())
+            s.known.insert(g.id, s.groups.len().to_u32())
+            s.groups.push(Group { last: NONE, ..g })
+        }
+        for c in old.copies {
+            let g = to[c.group.to_u64()]
+            if g == NONE { continue }
+            s.copies.push(Copies { group: g, before: s.groups[g.to_u64()].last, ..c })
+            s.groups[g.to_u64()].last = s.copies.len().to_u32() - 1
+        }
+    }
+}
+
+/// What comes free of the shared files: for each place when it goes alone, and for each of `kinds` when all places of that
+/// kind go. `kind_of` says which kind a place is, or nothing for one that stays.
+pub fn Shares.free(s: Shares, places: u64, kinds: u64, kind_of: u32 -> Option<u64>) -> (Vec<u64>, Vec<u64>) {
+    let (alone, together, here): (Vec<u64>, Vec<u64>, Vec<u32>) = (Vec.filled(places, 0), Vec.filled(kinds, 0), Vec.filled(kinds, 0))
+    for g in s.groups {
+        let counts = if g.bytes >= s.large { g.bytes } else { g.bytes * s.every }
+        let at = g.last
+        // Nearly always one place, or one entry for each.
+        while at != NONE {
+            let c = s.copies[at.to_u64()]
+            if c.count >= g.names { alone[c.place.to_u64()] += counts }
+            if kind_of(c.place) is .Some(k) { here[k] += c.count }
+            at = c.before
+        }
+        for k in 0..kinds { if here[k] >= g.names { together[k] += counts }; here[k] = 0 }
+    }
+    (alone, together)
+}

@@ -1,0 +1,72 @@
+/// Reading the disk for a `Survey`, on a few threads that stay out of the way: macOS serves everybody else's files first,
+/// nothing is fetched from the cloud, and no file is noted as having been looked at.
+namespace blast.space
+
+/// More of them help little, as they share a disk, and they would take the processor from whoever works.
+pub const THREADS: u64 = 4
+
+/// `sys/resource.h`: a thread's own say in how macOS treats its files.
+priv const THREAD: i32 = 1
+priv const DISK_USE: i32 = 0
+priv const ACCESS_TIMES: i32 = 2
+priv const UTILITY: i32 = 4
+
+/// Has this thread's reading wait for that of others, or no longer. A thread can go on to other work after this.
+priv fn stay_behind(yes: bool) needs { blast.files.Policy } {
+    let _ = blast.files.never_download(.Thread)
+    let _ = blast.files.Policy.set(DISK_USE, THREAD, if yes { UTILITY } else { 0 })
+    let _ = blast.files.Policy.set(ACCESS_TIMES, THREAD, if yes { 1 } else { 0 })
+}
+
+/// What the threads share: the tree, and whether they are to stop.
+priv struct Shared { survey: Survey, stop: bool = false }
+
+/// Reads folders until all are read, it is `end` on the clock of `std.perf`, or something waits in `calls`: whoever goes
+/// into a folder must not wait for the others. Each thread reads one at least.
+pub fn Survey.work<T: ?Discard + std.Portable>(mut s: Survey, end: u64, calls: std.sync.Channel<T>) needs { Disk, blast.files.Policy, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let desk = std.sync.Shared.new_mutex(Shared { survey: std.mem.replace(mut s, Survey.sizes_of([], 0)) })
+    scope {
+        let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 1..THREADS { others.push_linear(fork { help(desk.share(), end) }) }
+        read_some(desk) { => std.perf.now_ns() >= end || calls.len() > 0 }
+        others.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    match move std.sync.Shared.try_unwrap_mutex(move desk) {
+        .Ok(d) => { let Shared { survey, .. } = move d; s = move survey }
+        // Nobody else has it any more.
+        .Err(d) => std.sync.Shared.release_mutex(move d)
+    }
+    if s.is_done() { s.tidy(MOST_KEPT / 2); s.pack() }
+}
+
+priv fn help(move desk: std.sync.Shared<std.sync.Mutex<Shared>>, end: u64) needs { Disk, blast.files.Policy, std.os.Libc, std.sys.Clock } {
+    read_some(desk) { => std.perf.now_ns() >= end }
+    std.sync.Shared.release_mutex(move desk)
+}
+
+/// What one thread does. The first that has `enough` stops them all.
+priv fn read_some(desk: std.sync.Shared<std.sync.Mutex<Shared>>, enough: () -> bool) needs { Disk, blast.files.Policy, std.os.Libc, std.sys.Clock } {
+    stay_behind(true)
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let (done, any): (Option<(Errand, Listing)>, bool) = (.None, false)
+    loop {
+        let halt = any && enough()
+        let last = std.mem.take(mut done)
+        let (next, over) = std.sync.Shared.with_mutex(desk) { mut d =>
+            if move last is .Some(l) { let (e, listing) = move l; d.survey.take_in(e, move listing) }
+            if halt { d.stop = true }
+            let next: Option<Errand> = if d.stop { .None } else { d.survey.next() }
+            (next, d.stop || d.survey.is_done())
+        }
+        any = true
+        match move next {
+            .Some(e) => { let l = e.read(mut buf); done = .Some((move e, move l)) }
+            .None => {
+                if over { break }
+                // The others are reading, and there may be more in what they find.
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    stay_behind(false)
+}

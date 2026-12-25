@@ -37,6 +37,7 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
 | **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
 | **This Mac** | Why it is slow, hot, loud or offline: CPU, memory, disk, network, battery and heat, each with its last ten minutes. Type `cpu`, `my ip` or `uptime` for a quick answer. |
+| **Disk space** | See what takes the space, biggest first, as a list and a map. Above it is what is safe to clear, because it is made again by itself: caches, build files, packages of projects at rest. It all goes to the Trash, and you can put it back. |
 | **Processes and ports** | See what uses your CPU, memory and disk, and quit it or pause it. Type `:3000` to find what is holding that port, and `quit safari` to quit an app. |
 | **Menus** | Search every menu item of the app in front, and the icons in your menu bar. |
 | **Calculator** | Math, units, currencies, dates and time zones, answered as you type and written the way your Mac writes numbers. |

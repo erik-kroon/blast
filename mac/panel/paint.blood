@@ -130,7 +130,7 @@ struct Pictures { shade: Option<Shade> = .None, all: Vec<Stored> = [] }
 priv struct Stored { what: What, w: f64, h: f64, round: f64, scale: f64, picture: blast.mac.base.Ref }
 
 @derive(Eq)
-priv enum What { Burn(Burn), Plate(Plate) }
+priv enum What { Burn(Burn), Plate(Plate), Map { cells: Vec<Cell>, ink: Color } }
 
 /// How many it holds. Each layout has a row, an action and a tile or two, and a picture takes up to 0.4 MB.
 priv const MOST_KEPT: u64 = 8
@@ -139,9 +139,17 @@ priv const MOST_KEPT: u64 = 8
 fn Pictures.picture(mut k: Pictures, what: What, at: blast.mac.base.Rect, round: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
     for s in k.all { if s.w == at.w && s.h == at.h && s.round == round && s.scale == scale && s.what == what { return .Some(s.picture) } }
     let .Some(picture) = store(what, at.w, at.h, round, scale) else { return .None }
+    // A map is large, and the last one is not seen again soon.
+    if what is .Map { .. } { k.drop_maps() }
     if k.all.len() >= MOST_KEPT { if (try k.all.remove(0)) is .Ok(old) { blast.mac.base.Cf.release(old.picture) } }
     k.all.push(Stored { what: what.clone(), w: at.w, h: at.h, round, scale, picture })
     .Some(picture)
+}
+
+/// Lets go of a map that no longer shows.
+priv fn Pictures.drop_maps(mut k: Pictures) needs { Native } {
+    for s in k.all { if s.what is .Map { .. } { blast.mac.base.Cf.release(s.picture) } }
+    k.all.retain { s => !(s.what is .Map { .. }) }
 }
 
 priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
@@ -151,6 +159,7 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     Mac.clip(c)
     match what {
         .Burn(b) => paint_burn(c, b, w * scale, h * scale, scale)
+        .Map { cells, ink } => paint_cells(c, cells, ink, (h * scale + 0.5).to_u64(), scale)
         .Plate(p) => {
             let parts: [f64; 8] = [p.top.r, p.top.g, p.top.b, p.top.a, p.bottom.r, p.bottom.g, p.bottom.b, p.bottom.a]
             Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, h * scale), point(0.0, 0.0), 0)
@@ -274,6 +283,7 @@ priv fn paint(c: blast.mac.base.Ref, p: Page, theme: Theme, scale: f64, mut kept
     Mac.scale(c, scale, scale)
     if under != 0.0 { Mac.shift(c, 0.0, -under) }
     for mark in p.marks { paint_mark(mut b, mark, mut kept) }
+    if !p.marks.any({ m => m is .Map { .. } }) { kept.drop_maps() }
     Mac.restore(c)
 }
 
@@ -318,6 +328,7 @@ priv fn paint_mark(mut b: Brush, mark: Mark, mut kept: Pictures) needs { Native 
             Mac.draw_picture(c, r, picture)
             Mac.restore(c)
         }
+        .Map { at, cells } => { let r = placed(at, scale); if kept.picture(.Map { cells: cells.clone(), ink: b.ink(.Ink) }, r, 0.0, scale) is .Some(picture) { b.lay(r, picture) } }
         .Drawing { at, wide, shape, tint } => paint_shape(c, at, wide, shape, b.ink(tint))
         .Graph { at, past } => {
             let r = placed(at, scale)

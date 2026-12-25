@@ -9,8 +9,6 @@ namespace blast
 
 /// The command that opens it.
 pub const THIS_MAC: str = "open.this-mac"
-/// Disk Space, a screen of its own.
-priv const DISK_SPACE: str = "open.disk"
 
 pub fn vitals_commands() -> Vec<blast.core.Command> { [own_command(THIS_MAC, "This Mac", "system activity monitor stats cpu memory network battery temperature fan slow hot")] }
 
@@ -107,7 +105,7 @@ pub fn Blast.open_this_mac(mut b: Blast, at: Option<blast.procs.Vital> = .None) 
     b.apply(.Typed { text: "", pick: match at { .Some(v) => vital_key(v), .None => "" } })
 }
 
-priv fn Blast.read_this_mac(mut b: Blast) { b.jobs.push(.Procs(.Mac)); b.jobs.push(.Space) }
+priv fn Blast.read_this_mac(mut b: Blast) { b.jobs.push(.Procs(.Mac)); b.jobs.push(.Free) }
 
 /// Another screen comes, by a row or a key from here. `blast.core.update` has left a spot on the trail by now.
 pub fn Blast.go_on_from_this_mac(mut b: Blast) {
@@ -431,15 +429,13 @@ pub fn Blast.vital_verbs(b: Blast, key: str) -> Vec<(blast.core.Verb, str)> {
     match v {
         _ if !here => out.push((.Run, "Show More"))
         .Cpu | .Memory | .Battery | .Heat => out.push((.Run, "See What Uses It"))
-        .Disk => { out.push((.Run, if b.has_disk_space() { "Open Disk Space" } else { "Search Files" })); out.push((.Open, "See What Uses It")) }
+        .Disk => { out.push((.Run, "Open Disk Space")); out.push((.Open, "See What Uses It")) }
         .Network => {}
     }
     out.push((.Copy, if v == .Network { "Copy Address" } else { "Copy Reading" }))
     out.push((.Place, if b.settings.bar_shows == .Some(v) { "Take Out of the Menu Bar" } else { "Show in the Menu Bar" }))
     out
 }
-
-priv fn Blast.has_disk_space(b: Blast) -> bool { b.commands.any({ c => c.id == DISK_SPACE }) }
 
 pub fn Blast.do_vital(mut b: Blast, verb: blast.core.Verb, line: Line) {
     let .Some(v) = vital_of(line.row.key) else { b.start(.Copy(line.gives.clone()), verb, line); return }
@@ -455,7 +451,7 @@ pub fn Blast.do_vital(mut b: Blast, verb: blast.core.Verb, line: Line) {
         }
         // In the main search the row leads to the screen.
         _ if !b.mac.open => b.open_this_mac(.Some(v))
-        .Run if v == .Disk => if b.has_disk_space() { b.press(b.line_for(blast.core.key_of(.Command, DISK_SPACE)), .Run) } else { b.apply(.Go { screen: .Files }) }
+        .Run if v == .Disk => b.apply(.Go { screen: .Disk })
         _ => b.go_on_to_processes(match v { .Memory => .Memory, .Disk => .Disk, _ => .Cpu })
     }
 }
@@ -465,7 +461,7 @@ priv fn Blast.vital_copied(b: Blast, v: blast.procs.Vital) -> str {
     let .Some(t) = b.mac.told else { return "" }
     match v {
         .Network => match t.behind.link { .Some(l) => l.address.clone(), .None => "" }
-        .Disk => match b.mac.space { .Some(s) => "${size_text(s.free)} free of ${size_text(s.size)}", .None => "" }
+        .Disk => b.free_text()
         _ => match b.mac.reading(v) { .Some(n) => if v == .Memory { "${b.vital_text(v, n)} of ${memory_text(t.now.installed)}" } else { b.vital_text(v, n) }, .None => "" }
     }
 }
@@ -482,9 +478,10 @@ pub fn Blast.fact_line(mut b: Blast, f: Fact) -> Option<Line> {
     if !b.is_open() { return .None }
     if b.mac.asked != b.state.turn {
         b.mac.asked = b.state.turn
-        b.jobs.push(.Procs(.Ask))
-        if f == Fact.Of(.Disk) { b.jobs.push(.Space) }
+        b.jobs.push(if f == Fact.Of(.Disk) { .Free } else { .Procs(.Ask) })
     }
+    // Disk Space has a row of its own, which says how much is free: `free_text`.
+    if f == Fact.Of(.Disk) { return .None }
     // A Return that is early waits for the row to say something.
     if b.mac.told is .None { b.awaits = .Some(b.state.turn) }
     let told = b.mac.told is .Some(_)
@@ -493,7 +490,6 @@ pub fn Blast.fact_line(mut b: Blast, f: Fact) -> Option<Line> {
             // This Mac has none, and has said so. The sensors are asked last.
             if b.mac.told is .Some(t) && !b.mac.has(v) && (v != .Heat || t.behind.fans is .Some(_)) { return .None }
             let (title, detail): (str, str) = match v {
-                .Disk => match b.mac.space { .Some(s) => ("${size_text(s.free)} free", "of ${size_text(s.size)}"), .None => ("Disk space", COMING) }
                 .Network => if b.mac.reading(v) is .Some(_) && b.mac.told is .Some(t) {
                     let r = t.rates()
                     if r.up > r.down { ("${rate_text(r.up)} up", "${rate_text(r.down)} down, ${b.plain_line(v)}") } else { ("${rate_text(r.down)} down", "${rate_text(r.up)} up, ${b.plain_line(v)}") }
@@ -512,6 +508,9 @@ pub fn Blast.fact_line(mut b: Blast, f: Fact) -> Option<Line> {
     let gives: str = if f is .Of(_) || detail.is_empty() || detail == COMING { "" } else { title.clone() }
     .Some(Line { row: blast.core.Row { kind: .Command, key, title, detail, side: if f is .Of(_) { "This Mac" } else { "" } }, art: .Drawn(tile.icon()), gives, learned: false })
 }
+
+/// `236 GB free of 926 GB`, once that was asked.
+pub fn Blast.free_text(b: Blast) -> str { match b.mac.space { .Some(s) => "${size_text(s.free)} free of ${size_text(s.size)}", .None => "" } }
 
 /// What stands after the answer: what it is of, or the plain line.
 priv fn Blast.beside_answer(b: Blast, v: blast.procs.Vital) -> str {
@@ -535,7 +534,7 @@ pub fn Blast.land_checkup(mut b: Blast, move told: Checkup) {
     if b.awaits is .Some(_) && b.asks_this_mac() { b.answered() } else { b.renew_this_mac() }
 }
 
-pub fn Blast.land_space(mut b: Blast, space: Option<blast.procs.Space>) {
+pub fn Blast.land_free(mut b: Blast, space: Option<blast.procs.Space>) {
     if space is .Some(_) { b.mac.space = space }
     b.renew_this_mac()
 }

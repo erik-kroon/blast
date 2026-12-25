@@ -1,0 +1,54 @@
+namespace blast.mac.panel
+
+priv fn apart(a: blast.mac.base.Rect, b: blast.mac.base.Rect) -> bool { a.x + a.w <= b.x + 0.001 || b.x + b.w <= a.x + 0.001 || a.y + a.h <= b.y + 0.001 || b.y + b.h <= a.y + 0.001 }
+
+test "each part has its share of the room, inside it, and none lies on another" {
+    let r = std.rand.seeded(2)
+    for (w, h) in [(300.0f64, 160.0f64), (90.0, 400.0), (5.0, 5.0)] {
+        for n in [1u64, 2, 7, 40] {
+            let weights: Vec<f64> = [(1 + r.below(1000)).to_f64() for _ in 0..n]
+            weights.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+            let sum: f64 = 0.0
+            for x in weights { sum += x }
+            let all = squarified(weights, rect(10.0, 20.0, w, h))
+            assert all.len() == n
+            for i in 0..n {
+                let a = all[i]
+                assert (a.w * a.h - weights[i] / sum * w * h).abs() < 0.01 * w * h
+                assert a.x >= 9.999 && a.y >= 19.999 && a.x + a.w <= 10.001 + w && a.y + a.h <= 20.001 + h
+                for j in 0..i { assert apart(a, all[j]) }
+            }
+        }
+    }
+}
+
+test "parts come out near to squares, and those without weight have no room" {
+    let all = squarified([6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0], rect(0.0, 0.0, 6.0, 4.0))
+    // The example of the paper: no part is more than three times as long as it is wide.
+    for a in all { assert std.f64.max(a.w / a.h, a.h / a.w) < 3.01 }
+    let none = squarified([5.0, 0.0, 0.0], rect(0.0, 0.0, 10.0, 10.0))
+    assert none.len() == 3 && (none[0].w - 10.0).abs() < 0.001 && none[1].w * none[1].h == 0.0
+    assert squarified([], rect(0.0, 0.0, 1.0, 1.0)).is_empty() && squarified([0.0], rect(0.0, 0.0, 9.0, 9.0)).len() == 1
+}
+
+priv fn mapped(tall: f64) -> Vec<Cell> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (s, p) = (new_setter(), Page { marks: [], spots: [], field: rect(0.0, 0.0, 0.0, 0.0) })
+    p.put_map(mut s, "121 GB", "code, 1.4 million files", [Plot { title: "part $i", side: "$i GB", weight: (20 - i).to_f64() } for i in 0..12u64], "It comes back by itself.", rect(300.0, 70.0, 342.0, tall))
+    free_setter(move s)
+    for m in p.marks { if m is .Map { cells, .. } { return cells.clone() } }
+    []
+}
+
+test "no dot lies behind a name, and small rooms have no map at all" {
+    provide { Native } {
+        let cells = mapped(220.0)
+        assert cells.len() == 12 && cells[0].tone == 1.0 && cells[0].name_w > 10 && cells[0].name_h > 10
+        for c in cells { assert c.x + c.w <= 171 && c.name_w <= c.w && c.name_h <= c.h && (c.name_w > 0) == (c.name_h > 0) }
+        for i in 1..12u64 { assert cells[i].tone < cells[i - 1].tone }
+        // What weighs the same looks the same, and the lightest is still there.
+        assert tone_of(1.0) == 1.0 && tone_of(0.25) == 0.5 && tone_of(0.000_001) == 0.125
+        assert mapped(70.0).is_empty()
+    }
+}
