@@ -1,18 +1,26 @@
 /// The gauge: the one worker that reads which processes run and how the Mac is doing.
 ///
-/// While a screen shows them it reads once a second. Else it keeps one reading every five seconds, for the graphs of This Mac
-/// and the menu bar, and nothing at all when the person wants neither or the display sleeps.
+/// How busy a process is can only be told from two readings. So the first is taken when blast opens, long before anybody can
+/// have chosen a screen, and a screen gets its rows once and for all: no list is handed on whose order would not last.
+///
+/// While a screen shows them it reads once a second. Hidden, it keeps one reading of the Mac every five seconds, for the graphs
+/// of This Mac and the menu bar, and nothing at all when the person wants neither or the display sleeps.
 ///
 /// macOS could move that wait to save power, by a lower rank for this thread or a timer policy. Both were tried, and with either
 /// the thread is among the last to run on a Mac that has too much to do. That is when people ask, so it has neither.
 namespace blast
 
+@derive(Copy)
 pub enum ProcJob {
+    /// blast opened, or closed.
+    Awake(bool)
     /// The screen of the processes shows.
     Open
+    /// The screen of the ports does, which waits for no second reading.
+    Ports
     /// This Mac shows: the processes, and how the Mac is.
     Mac
-    /// Neither does any more.
+    /// None of them does any more.
     Close
     /// Read the processes once, for the main list.
     Look
@@ -38,23 +46,58 @@ pub struct Keeping {
     pub bar: Option<blast.procs.Vital> = .None
 }
 
-priv struct Gauge {
+/// Who looks at the processes.
+@derive(Copy, Eq)
+pub enum Watcher { Nobody, Processes, Ports, Mac }
+
+pub struct Gauge {
     watch: blast.procs.Watch
     vitals: blast.procs.Vitals
     keeping: Keeping = Keeping {}
-    /// This Mac shows, and not only the processes.
-    mac: bool = false
+    watcher: Watcher = .Nobody
+    /// blast is open.
+    awake: bool = false
     /// When the processes are to be read next.
     due: u64 = 0
+    /// The last list, for a screen that opens before the next, and when it was read.
+    list: Option<blast.procs.List> = .None
+    read: u64 = 0
     /// What the menu bar shows now.
     shown: str = ""
 }
 
+/// How often the processes are read while a screen shows them, and while blast is open and none does. Then it is only for the
+/// next one to have something to compare with, and what a process did a while ago is not what it does now.
+priv const LOOK_NS: u64 = 1_000_000_000
+priv const AWAKE_NS: u64 = 5_000_000_000
+
+/// Whether the processes are read at all.
+priv fn Gauge.reads(g: Gauge) -> bool { g.awake || g.watcher != .Nobody }
+
 /// How many nanoseconds to wait for the next thing to do, if there is one.
-priv fn Gauge.wait(g: Gauge) -> Option<u64> needs { blast.procs.Kernel } {
-    let list: Option<u64> = if g.watch.next() is .Some(_) { .Some(g.due - std.num.min(g.vitals.now(), g.due)) } else { .None }
+pub fn Gauge.wait(g: Gauge) -> Option<u64> needs { blast.procs.Kernel } {
+    let list: Option<u64> = if g.reads() { .Some(g.due - std.num.min(g.vitals.now(), g.due)) } else { .None }
     let beat: Option<u64> = if g.keeping.past || g.keeping.bar is .Some(_) { .Some(g.vitals.next()) } else { .None }
     match list { .Some(a) => match beat { .Some(b) => .Some(std.num.min(a, b)), .None => list }, .None => beat }
+}
+
+/// Reads the processes, and keeps them for whoever comes next.
+priv fn Gauge.read_list(mut g: Gauge) -> blast.procs.List needs { blast.procs.Kernel, blast.procs.Power, blast.mac.base.Cf, std.tasks.Tasks } {
+    let list = g.watch.read()
+    g.list = .Some(list.clone())
+    g.read = g.vitals.now()
+    list
+}
+
+priv fn Gauge.let_go(mut g: Gauge) { g.watch.forget(); g.list = .None }
+
+/// Gives a screen that opens the last list, if that is from this second and has all that an order needs. If not, the next
+/// reading comes as soon as it tells what goes by the second.
+priv fn Gauge.hurry(mut g: Gauge, done: std.sync.Sink<Done>, home: str) needs { blast.procs.Kernel, blast.mac.panel.Native } {
+    if g.list is .Some(l) && l.rates && g.vitals.now() < g.read + LOOK_NS {
+        hand_back(done, .Procs(.Listed { list: l.clone(), home: home.clone() }))
+        g.due = g.read + LOOK_NS
+    } else { g.due = g.vitals.now() + (g.watch.wait() ?? 0) }
 }
 
 /// Does what it is asked, and what is due, until its lane closes. In a test, which is `apart`, no address is read.
@@ -77,25 +120,33 @@ pub fn serve_gauge(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, h
     }
 }
 
-priv fn Gauge.take(mut g: Gauge, job: ProcJob, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+pub fn Gauge.take(mut g: Gauge, job: ProcJob, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
     match job {
-        .Open => {
-            // From This Mac the reading goes on, and the use of the processor is known already.
-            if !g.mac { g.watch.close() }
-            g.mac = false
-            g.watch.open()
-            g.due = 0
+        .Awake(on) => {
+            g.awake = on
+            if on { g.due = g.vitals.now() } else if g.watcher == .Nobody { g.let_go() }
+        }
+        .Open => { g.watcher = .Processes; g.hurry(done, home) }
+        .Ports => {
+            if g.list is .Some(l) { hand_back(done, .Procs(.Listed { list: l.clone(), home: home.clone() })) }
+            g.watcher = .Ports
+            g.due = g.vitals.now()
         }
         .Mac => {
-            g.watch.close()
-            g.watch.open()
-            g.mac = true
-            g.due = 0
-            // The ten minutes are here, and reading the processes takes a while.
+            g.watcher = .Mac
+            g.hurry(done, home)
+            // The ten minutes are here, and the processes come after.
             let _ = g.tell_checkup(done, apart, { => true })
         }
-        .Close => { g.watch.close(); g.mac = false }
-        .Look => if g.watch.next() is .None { g.watch.open(); g.tell_processes(done, home); g.watch.close() }
+        .Close => {
+            g.watcher = .Nobody
+            if g.awake { g.due = g.vitals.now() + AWAKE_NS } else { g.let_go() }
+        }
+        .Look => {
+            let list = g.read_list()
+            hand_back(done, .Procs(.Listed { list, home: home.clone() }))
+            if !g.reads() { g.let_go() }
+        }
         .Ask => {
             let rates = g.tell_checkup(done, apart, { => true })
             // Nobody has looked for a while, and one look says nothing of a rate.
@@ -115,21 +166,20 @@ priv fn Gauge.take(mut g: Gauge, job: ProcJob, jobs: std.sync.Channel<ProcJob>, 
 /// How long after a first look a second one has something to say.
 priv const SECOND_LOOK_MS: i64 = 250
 
-priv fn Gauge.do_what_is_due(mut g: Gauge, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
+pub fn Gauge.do_what_is_due(mut g: Gauge, jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, home: str, apart: bool) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
     if (g.keeping.past || g.keeping.bar is .Some(_)) && g.vitals.next() == 0 {
         let _ = g.vitals.beat({ => jobs.len() > 0 })
         // For the menu bar alone no past is kept.
         if !g.keeping.past { g.vitals.forget() }
         g.tell_bar(done)
     }
-    if g.watch.next() is .None || g.vitals.now() < g.due { return }
-    g.tell_processes(done, home)
-    if g.mac { let _ = g.tell_checkup(done, apart, { => jobs.len() > 0 }) }
-    g.due = g.vitals.now() + (g.watch.next() ?? 0)
-}
-
-priv fn Gauge.tell_processes(mut g: Gauge, done: std.sync.Sink<Done>, home: str) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
-    if g.watch.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
+    if !g.reads() || g.vitals.now() < g.due { return }
+    let list = g.read_list()
+    // Without rates its order would be another one a moment later. Ports have no such order.
+    let good = list.rates || g.watcher == .Ports
+    if good && g.watcher != .Nobody { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
+    if g.watcher == .Mac { let _ = g.tell_checkup(done, apart, { => jobs.len() > 0 }) }
+    if g.watcher == .Nobody { g.due = g.vitals.now() + AWAKE_NS } else if good { g.due = g.vitals.now() + LOOK_NS } else { g.due = g.vitals.now() + (g.watch.wait() ?? 0) }
 }
 
 /// Says how the Mac is, and nothing of its sensors when somebody `waits`. False when nothing is known of its rates yet.

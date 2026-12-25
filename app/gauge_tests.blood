@@ -1,0 +1,50 @@
+/// When the gauge reads the processes, and what it hands on. It reads those of this Mac, and none is named here.
+namespace blast
+
+/// The lists that came until now: whether each says how busy a process is.
+priv fn lists_told(done: std.sync.Channel<Done>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    while move done.try_recv() is .Ok(d) { if move d is .Procs(p) { if move p is .Listed { list, .. } { out.push(list.rates) } } }
+    out
+}
+
+/// Does all that is due until nothing is for `ms`.
+priv fn let_run(mut g: Gauge, jobs: std.sync.Channel<ProcJob>, to: std.sync.Sink<Done>, ms: u64) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks, std.sys.Clock } {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while g.wait() is .Some(ns) && std.perf.now_ns() + ns < end {
+        std.sys.Clock.sleep(std.time.nanos(ns))
+        g.do_what_is_due(jobs, to, "/h", true)
+    }
+}
+
+test "a screen gets no list before its order would last, one at once when there is one, and nothing is read while blast is hidden" {
+    provide { std.sys.Host, blast.mac.settings.Native, Hands, std.tasks.PoolTasks } {
+        let (jobs, done): (std.sync.Channel<ProcJob>, std.sync.Channel<Done>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        let to = done.sink()
+        let g = Gauge { watch: blast.procs.Watch.new(), vitals: blast.procs.Vitals.new() }
+        assert g.wait() is .None
+        // Straight to the processes by their hotkey: one reading is not enough, and it is not shown.
+        g.take(.Awake(true), jobs, to, "/h", true)
+        g.take(.Open, jobs, to, "/h", true)
+        g.do_what_is_due(jobs, to, "/h", true)
+        let too_soon = lists_told(done)
+        let_run(mut g, jobs, to, 600)
+        let first = lists_told(done)
+        // Away and back again within the second.
+        g.take(.Close, jobs, to, "/h", true)
+        let resting = g.wait()
+        g.take(.Open, jobs, to, "/h", true)
+        let back = lists_told(done)
+        g.take(.Close, jobs, to, "/h", true)
+        g.take(.Ports, jobs, to, "/h", true)
+        let ports = lists_told(done)
+        g.take(.Close, jobs, to, "/h", true)
+        g.take(.Awake(false), jobs, to, "/h", true)
+        assert too_soon.is_empty() && first == [true] && back == [true] && ports.len() == 1
+        assert resting is .Some(ns) && ns > 4_000_000_000
+        assert g.wait() is .None && g.list is .None && g.watch.wait() is .None
+        std.sync.Sink.release(move to)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}

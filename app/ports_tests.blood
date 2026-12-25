@@ -1,0 +1,122 @@
+/// The screen of the ports with a made-up list. Nothing here looks at what listens.
+namespace blast
+
+/// A program that the person started, or one that belongs to macOS.
+priv fn listening(pid: u32, name: str, own: bool, move ports: Vec<u16>) -> blast.procs.Process {
+    let p = proc(pid, name, .None, 10)
+    if !own { p.path = "/System/Library/$name" }
+    p.folder = "/h/code/$name-shop"
+    p.ports = move ports
+    p
+}
+
+priv fn some_ports() -> Vec<blast.procs.Process> { [listening(1, "macos", false, [7000, 5000]), listening(2, "node", true, [5173, 3000]), listening(3, "ruby", true, [4000])] }
+
+priv fn in_ports(move all: Vec<blast.procs.Process>) -> Blast {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Ports })
+    land_list(mut b, move all)
+    b.jobs = []
+    b
+}
+
+/// The rows by their groups, as one reads them.
+priv fn ports_seen(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.view().groups { for i in s.items { out.push("${s.title}: ${i.lead} ${i.row.title}${if i.row.side.is_empty() { "" } else { ", ${i.row.side}" }}") } }
+    out
+}
+
+test "Ports lists what listens by number, the person's own servers first" {
+    let b = in_ports(some_ports())
+    assert ports_seen(b) == ["Your servers: 3000 node", "Your servers: 4000 ruby", "Your servers: 5173 node", "macOS and apps: 5000 macos", "macOS and apps: 7000 macos"]
+    assert b.page.rows()[0].detail == "~/code/node-shop" && b.view().crumb == "Ports"
+    // There is one order, and how busy they are is not told here.
+    assert !b.view().actions.any({ a => a.title.starts_with("Sort") }) && b.view().groups.all({ s => s.items.all({ i => i.figures.is_empty() }) })
+}
+
+test "a number or a name finds a port, and no other number does" {
+    let b = in_ports(some_ports())
+    for (typed, found) in [("5", "5173 5000"), (":50", "5000"), ("node", "3000 5173"), ("ruby-shop", "4000"), ("1", "")] {
+        type_text(mut b, "")
+        type_text(mut b, typed)
+        let leads: Vec<str> = []
+        for s in b.view().groups { for i in s.items { leads.push(i.lead.clone()) } }
+        assert "$typed: ${std.text.join(leads, " ")}" == "$typed: $found"
+    }
+    assert b.view().empty == "Nothing is listening on port 1"
+    type_text(mut b, "")
+    type_text(mut b, "zebra")
+    assert b.view().empty == "Nothing called “zebra” is listening"
+}
+
+test "the rows of Ports are there with the first list and stay: new ones join below, and one that is gone says so" {
+    let b = in_ports(some_ports())
+    hit_down(mut b)
+    let all = some_ports()
+    let _ = all.remove(1)?
+    all.push(listening(9, "deno", true, [80]))
+    land_list(mut b, move all)
+    assert ports_seen(b) == ["Your servers: 3000 node, Free now", "Your servers: 4000 ruby", "Your servers: 5173 node, Free now", "macOS and apps: 5000 macos", "macOS and apps: 7000 macos", "Just started: 80 deno"]
+    assert b.view().picked == 1
+}
+
+test "Return frees a port once one has said yes, and the question names both" {
+    let b = in_ports(some_ports())
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.view().ask is .Some(q) && q.text == "Quit “node”, which listens on 3000?" && q.agree == "Quit"
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["quit node, 1 of them"]
+    // By force it asks once, as everywhere.
+    let c = in_ports(some_ports())
+    let _ = c.hear(.Chord("⌘⌫"))
+    assert acts(c).is_empty() && c.view().ask is .Some(q) && q.agree == "Force Quit"
+    let _ = c.hear(.Key(.Return))
+    assert acts(c).len() == 1
+}
+
+test "a port opens in the browser and its address is copied" {
+    for (keys, act) in [("⌘↵", "open http://localhost:3000"), ("⌘C", "copy “http://localhost:3000”")] {
+        let b = in_ports(some_ports())
+        assert b.hear(.Chord(keys.clone())) && acts(b) == [act.clone()]
+    }
+}
+
+test "a key stands beside the first action that has it, and no other" {
+    let b = in_ports(some_ports())
+    let .Some(line) = b.picked() else { assert false; return }
+    let all = b.can_do(line.to_owned())
+    assert std.text.join(["${c.action.title} ${c.action.keys}" for c in all], ", ") == "Free the Port ↵, Open in the Browser ⌘↵, Copy Address ⌘C, Force Quit ⌘⌫, Pause ⌘⇧P, Copy PID , Show in Finder "
+}
+
+test "beside a port stands what listens, since when, and its command without what could be a secret" {
+    let all = some_ports()
+    all[1].runs = "vite"
+    all[1].path = "/h/bin/node"
+    all[1].started = (NOW / 1000 - 7_500_000_000).to_u64()
+    let b = in_ports(move all)
+    let facts: Vec<str> = match b.view().layout { .Split { preview } => ["${f.name}: ${f.value}" for f in preview.facts], _ => [] }
+    assert facts == ["Address: localhost:3000", "Command: ~/bin/node vite", "Folder: ~/code/node-shop", "Runs for: 2 h 5 min"]
+}
+
+test "Ports and Processes are two commands, and each is found by its own words" {
+    let b = ready()
+    open_it(mut b)
+    for (typed, title) in [("ports", "Ports"), ("port", "Ports"), ("localhost", "Ports"), ("servers", "Ports"), ("listening", "Ports"), ("processes", "Processes"), ("kill", "Processes")] {
+        type_text(mut b, typed)
+        assert "$typed: ${b.page.rows()[0].title}" == "$typed: $title"
+        type_text(mut b, "")
+    }
+}
+
+test "from `:3000` in the main search → leads on, and ← comes back to it" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "ports")
+    way(mut b, .Right)
+    assert b.on(.Ports) && b.jobs.any({ j => j is .Procs(.Ports) })
+    land_list(mut b, some_ports())
+    way(mut b, .Left)
+    assert b.on(.Search) && b.view().query == "ports" && b.jobs.any({ j => j is .Procs(.Close) })
+}

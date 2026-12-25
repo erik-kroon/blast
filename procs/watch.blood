@@ -1,4 +1,4 @@
-/// Refreshing the list while the screen is open, and the totals for the whole Mac.
+/// Reading the list again and again, and the totals for the whole Mac.
 namespace blast.procs
 
 @derive(Copy, Eq)
@@ -29,15 +29,16 @@ priv struct Past {
 /// What a program was found to run. A process can become another program and keep its number and its start.
 priv struct Running { started: u64, name: str, runs: str }
 
-/// Holds what one refresh needs from the one before. It starts no thread and no timer: the caller waits
-/// for `next` and then calls `refresh` on a worker.
+/// Holds what one reading needs from the one before. It starts no thread and no timer: the gauge calls it when it is time.
+///
+/// Whatever goes by the second is told from two readings, and `Watch.wait` says when the next one has something to tell.
 pub struct Watch {
-    priv shown: bool = false
     priv rounds: u64 = 0
+    /// When the last reading was, in `Kernel.ticks`.
     priv at: u64 = 0
     priv past: Map<u32, Past> = Map.new()
-    /// What those run that only run others. macOS is slow to say, so this stays while the screen is closed, for as long as they
-    /// are there.
+    /// What those run that only run others. macOS is slow to say, so each is asked for once, and this stays when the rest is let
+    /// go, for as long as they are there.
     priv running: Map<u32, Running> = Map.new()
     /// Ticks of all cores together, busy and altogether.
     priv busy: u64 = 0
@@ -47,24 +48,21 @@ pub struct Watch {
     priv table: Vec<u8> = []
 }
 
-/// The second refresh comes soon, as CPU can only be told from two.
-priv const FIRST_WAIT: u64 = 300_000_000
-priv const WAIT: u64 = 1_000_000_000
+/// Two readings that are closer than this are too few ticks to tell how busy a process is.
+priv const APART_NS: u64 = 250_000_000
 /// Of `Kernel.ticks`, on Apple silicon.
 priv const TICKS_A_SECOND: f64 = 24_000_000.0
 
 pub fn Watch.new() -> Watch { Watch {} }
 
-/// The screen opened.
-pub fn Watch.open(mut w: Watch) { w.shown = true }
+/// Lets go of the last reading, so that the next one is a first again.
+pub fn Watch.forget(mut w: Watch) { w = Watch { host: w.host, running: std.mem.replace(mut w.running, Map.new()) } }
 
-/// The screen closed: nothing more is read, and nothing is kept but what was slow to find out.
-pub fn Watch.close(mut w: Watch) { w = Watch { host: w.host, running: std.mem.replace(mut w.running, Map.new()) } }
-
-/// How many nanoseconds to wait before the next refresh. `None` while the screen is closed.
-pub fn Watch.next(w: Watch) -> Option<u64> {
-    if !w.shown { return .None }
-    .Some(if w.rounds == 0 { 0 } else if w.rounds == 1 { FIRST_WAIT } else { WAIT })
+/// How many nanoseconds to wait until another reading tells what goes by the second. `None` when there is none to compare it with.
+pub fn Watch.wait(w: Watch) -> Option<u64> needs { Kernel } {
+    if w.rounds == 0 { return .None }
+    let since = (Kernel.ticks() - w.at) * 125 / 3
+    .Some(APART_NS - std.num.min(since, APART_NS))
 }
 
 /// A process as the kernel's table has it, with what the refresh before knew.
@@ -92,11 +90,11 @@ priv fn read_some(seen: [Seen], share: (u64, u64), own: str) -> Vec<Read> needs 
     out
 }
 
-/// Reads everything once, on a few cores. `None`, with nothing read, while the screen is closed.
-pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.mac.base.Cf, std.tasks.Tasks } {
-    if !w.shown { return .None }
+/// Reads everything once, on a few cores.
+pub fn Watch.read(mut w: Watch) -> List needs { Kernel, Power, blast.mac.base.Cf, std.tasks.Tasks } {
     let now = Kernel.ticks()
     let elapsed = now - w.at
+    let rates = w.rounds > 0 && elapsed >= APART_NS * 3 / 125
     let me = Kernel.user()
     let own = own_program()
     let before = std.mem.take(mut w.past)
@@ -120,18 +118,15 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
         if past.name.is_empty() { past.name = name_of(e.pid, past.path, past.short, mut room) }
         let runs = ""
         if is_runner(past.name) {
-            let found: Option<Running> = match running.remove(e.pid) { .Some(r) if r.started == e.started && r.name == past.name => .Some(r), _ => .None }
-            // The first rows do not wait for this. A moment later it is there.
-            if found is .None && w.rounds > 0 {
-                let words = words_of(e.pid, MOST_WORDS, mut room)
-                found = .Some(Running { started: e.started, name: past.name.clone(), runs: if words.is_empty() { "" } else { run_by(past.name, words[1..]) } })
-            }
-            if found is .Some(r) { runs = r.runs.clone(); w.running.insert(e.pid, r.clone()) }
+            let known: Option<Running> = running.remove(e.pid)
+            let r = match known { .Some(k) if k.started == e.started && k.name == past.name => k.clone(), _ => found_running(e, past.name, mut room) }
+            runs = r.runs.clone()
+            w.running.insert(e.pid, r)
         }
         let (cpu, disk): (Option<f64>, Option<f64>) = (.None, .None)
         if now_read.used is .Some(u) {
             // One that is new since then did all its work since then.
-            if w.rounds > 0 && elapsed > 0 {
+            if rates {
                 cpu = .Some(percent(gained(u.ticks, past.used), elapsed))
                 // What it read before anybody looked is not from this second.
                 if past.used > 0 { disk = .Some(gained(u.disk, past.moved).to_f64() * TICKS_A_SECOND / elapsed.to_f64()) }
@@ -156,7 +151,13 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
     let totals = w.totals()
     w.at = now
     w.rounds += 1
-    .Some(List { all, totals })
+    List { all, totals, rates }
+}
+
+/// What the process at `e`, which goes by `name`, runs.
+priv fn found_running(e: Entry, name: str, mut room: Vec<u8>) -> Running needs { Kernel } {
+    let words = words_of(e.pid, MOST_WORDS, mut room)
+    Running { started: e.started, runs: if words.is_empty() { "" } else { run_by(name, words[1..]) }, name: name.clone() }
 }
 
 /// `past`, if it is about the process that started then.

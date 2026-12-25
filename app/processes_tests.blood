@@ -11,29 +11,30 @@ priv fn land_list(mut b: Blast, move all: Vec<blast.procs.Process>) { b.land(.Pr
 
 priv fn titles(b: Blast) -> Vec<str> { [r.title.clone() for r in b.page.rows()] }
 
-/// blast on the processes screen, long after CPU was measured.
+/// blast on the processes screen, with its rows.
 priv fn in_procs(move all: Vec<blast.procs.Process>) -> Blast {
     let b = ready()
     b.apply(.Go { screen: .Processes })
     land_list(mut b, move all)
-    b.now += SETTLING * 4
     b.jobs = []
     b
 }
 
 test "processes are read only while their screen shows" {
     let b = ready()
-    open_it(mut b)
-    assert !b.jobs.any({ j => j is .Procs(_) })
+    let _ = b.hear(.Hotkey(1))
+    // The reading to compare the first one with, long before anybody can have come here.
+    assert b.jobs.filter({ j => j is .Procs(_) }).len() == 1 && b.jobs.any({ j => j is .Procs(.Awake(true)) })
+    b.jobs = []
     b.apply(.Go { screen: .Processes })
-    assert b.jobs.any({ j => j is .Procs(.Open) }) && b.view().empty == "Looking at what’s running…"
+    assert b.jobs.any({ j => j is .Procs(.Open) }) && b.view().empty == "Reading…"
     b.jobs = []
     let _ = b.hear(.Key(.Escape))
     assert b.jobs.any({ j => j is .Procs(.Close) }) && b.on(.Search)
     b.apply(.Go { screen: .Processes })
     b.jobs = []
     let _ = b.hear(.Left)
-    assert b.jobs.any({ j => j is .Procs(.Close) }) && !b.is_open()
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && b.jobs.any({ j => j is .Procs(.Awake(false)) }) && !b.is_open()
     // One that was on its way is let go.
     land_list(mut b, [proc(5, "late", .Some(1.0), 1)])
     assert b.procs.list is .None
@@ -63,32 +64,64 @@ test "typing or sorting puts the rows in order again" {
     assert b.view().groups[0].title == "By memory" && b.view().actions.any({ a => a.title == "Sort by Disk Use" })
 }
 
-test "once CPU is known the first order is made again, and a key already on its way does nothing" {
+/// The rows as one sees them: which, in what order, and what kind of words each has.
+priv fn rows_seen(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.view().groups { for i in s.items { out.push("${s.title}: ${i.row.title}, ${i.row.detail}, ${std.text.join([if f.ends_with("%") { "%" } else if f.is_empty() { "nothing" } else { "size" } for f in i.figures], " and ")}") } }
+    out
+}
+
+test "the first list that shows and the one a second later are the same when nothing changed" {
+    for busiest in [blast.procs.Order.Cpu, .Memory, .Disk] {
+        let b = ready()
+        b.settings.busiest = busiest
+        let _ = b.hear(.Hotkey(1))
+        b.now += 1_000_000_000
+        b.apply(.Go { screen: .Processes })
+        // Until there is one that lasts there are no rows at all, and what is being waited for is said only when it takes long.
+        assert b.page.len() == 0
+        b.note_wait()
+        assert b.view().early
+        let all: Vec<blast.procs.Process> = [proc(1, "big", .Some(1.0), 900), proc(2, "busy", .Some(80.0), 5), proc(3, "between", .Some(9.0), 40)]
+        for p in mut all { p.disk = .Some(p.pid.to_f64() * 1e6); p.whole.disk = p.disk }
+        land_list(mut b, all.clone())
+        let first = rows_seen(b)
+        assert first.len() == 3
+        // Two readings are never quite the same, and other numbers are no other order.
+        for p in mut all { p.whole.cpu = .Some(10.0 - (p.whole.cpu ?? 0.0) / 10.0) }
+        b.now += 1_000_000_000
+        land_list(mut b, move all)
+        assert rows_seen(b) == first
+    }
+}
+
+test "while the first list is on its way, blast says so only once it takes long enough to see" {
     let b = ready()
     b.apply(.Go { screen: .Processes })
-    land_list(mut b, [proc(1, "big", .None, 90), proc(2, "busy", .None, 5)])
-    assert titles(b) == ["big", "busy"] && b.view().groups[0].title == "By memory"
-    b.now += 300_000_000
-    land_list(mut b, [proc(1, "big", .Some(1.0), 90), proc(2, "busy", .Some(80.0), 5)])
-    assert titles(b) == ["busy", "big"] && b.view().picked == 0 && b.view().groups[0].title == "By CPU"
-    b.jobs = []
-    for input in [blast.mac.panel.Input.Key(.Return), .Chord("⌘1"), .Chord("⌘⌫"), .Click { on: .Item(0), twice: true }] {
-        let _ = b.hear(input)
-        assert acts(b).is_empty() && b.view().count.contains("just changed")
-    }
-    b.now += SETTLING + 1
+    b.note_wait()
+    b.now += 100_000_000
+    assert b.view().early && b.nap() is .Some(_)
+    b.now += 60_000_000
+    assert !b.view().early && b.view().empty == "Reading…"
+    // No letter waits for it: only the first few milliseconds belong to the frame.
+    assert !b.expects_rows()
+    land_list(mut b, [proc(1, "a", .Some(1.0), 1)])
+    assert titles(b) == ["a"]
+}
+
+test "a Return is about the row one sees, from the first moment" {
+    let b = in_procs([proc(1, "big", .Some(1.0), 90), proc(2, "busy", .Some(80.0), 5)])
     let _ = b.hear(.Key(.Return))
     assert acts(b) == ["quit busy, 1 of them"]
 }
 
-test "whoever has touched the list keeps its order" {
-    let b = ready()
-    b.apply(.Go { screen: .Processes })
-    land_list(mut b, [proc(1, "big", .None, 90), proc(2, "busy", .None, 5)])
-    let _ = b.hear(.Key(.Down))
-    land_list(mut b, [proc(1, "big", .Some(1.0), 90), proc(2, "busy", .Some(80.0), 5)])
-    assert titles(b) == ["big", "busy"] && b.picked() is .Some(l) && l.row.title == "busy"
-    assert b.view().groups[0].title == "By memory"
+test "figures stand in columns, and a number that grows leaves the words alone" {
+    let b = in_procs([proc(1, "a", .Some(9.0), 999), proc(2, "b", .Some(1.0), 5)])
+    assert b.view().groups[0].items[0].figures == ["9%", "999 MB"]
+    land_list(mut b, [proc(1, "a", .Some(120.0), 1229), proc(2, "b", .Some(1.0), 5)])
+    assert b.view().groups[0].items[0].figures == ["120%", "1.2 GB"] && b.page.rows()[0].side == "120%  ·  1.2 GB"
+    land_list(mut b, [proc(2, "b", .Some(1.0), 5)])
+    assert b.view().groups[0].items[0].figures.is_empty() && b.page.rows()[0].side == "Ended"
 }
 
 test "a port or a number finds the one process, and nothing says what was not found" {
@@ -97,7 +130,7 @@ test "a port or a number finds the one process, and nothing says what was not fo
     server.whole.ports = [3000]
     let b = in_procs([server, proc(7, "other", .Some(1.0), 10)])
     type_text(mut b, ":3000")
-    assert titles(b) == ["node"] && b.page.rows()[0].detail == "port 3000" && b.view().count == "1 result"
+    assert titles(b) == ["node"] && !b.page.rows()[0].detail.contains("3000") && b.view().count == "1 result"
     type_text(mut b, "48")
     assert titles(b) == ["node"]
     type_text(mut b, ":4000")

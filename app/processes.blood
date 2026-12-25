@@ -1,30 +1,25 @@
-/// Processes and ports. A worker, the gauge, reads them once a second while the screen is open and not at all
-/// after that: `gauge.blood`.
+/// The processes: what runs, how busy it is, and ending or pausing it. A worker reads them: `gauge.blood`.
 ///
-/// Return ends what it is on, so no refresh may move a row. The order is made when the person asks: when the
-/// screen opens, as they type, and when they sort. Until then each refresh brings the rows up to date where
-/// they stand, marks those that ended, and puts new ones below. What goes by the second can only be told from two
-/// readings, so the first order, by memory, is made again once it is known, unless the person has touched anything by then.
+/// Return ends what it is on, so no refresh may move a row. The order is made when the person asks: when the screen opens, as
+/// they type, and when they sort. The first list that comes has all that an order needs, so it is made once. After that each
+/// refresh brings the rows up to date where they stand, marks those that ended, and puts new ones below.
 namespace blast
 
-/// What the main thread knows of processes.
+/// What the main thread knows of processes, for their screen and for that of the ports.
 pub struct Procs {
     pub list: Option<blast.procs.List> = .None
     /// The main list has asked for them since blast opened.
     pub asked: bool = false
     pub home: str = ""
-    /// The order the person wants, and the one the rows on the screen are in: by memory until the other is known.
+    /// The order the person wants.
     pub order: blast.procs.Order = .Cpu
-    priv shown: blast.procs.Order = .Cpu
     /// Only those that have a file open.
     priv only: Option<Holding> = .None
-    /// The person has done something since the screen opened.
-    priv touched: bool = false
-    /// When the rows last changed places without anybody asking.
-    priv moved_at: i64 = 0
+    /// When the screen opened, in nanoseconds since 1970.
+    pub since: i64 = 0
 }
 
-pub fn Procs.new(order: blast.procs.Order = .Cpu) -> Procs { Procs { order } }
+pub fn Procs.new(order: blast.procs.Order = .Cpu, since: i64 = 0) -> Procs { Procs { order, since } }
 
 /// Who has a file open.
 priv struct Holding { file: str, pids: Vec<u32> }
@@ -35,28 +30,17 @@ priv const ORDERS: [(blast.procs.Order, str, str); 3] = [(.Cpu, "By CPU", "Sort 
 priv fn place_in_orders(o: blast.procs.Order) -> u64 { ORDERS.find_index({ all => all.0 == o }) ?? 0 }
 priv fn order_after(o: blast.procs.Order) -> (blast.procs.Order, str, str) { ORDERS[(place_in_orders(o) + 1) % ORDERS.len()].clone() }
 
-/// A key that was on its way when the rows changed places was meant for the row that was there before. It takes
-/// a person at least this long to see the new order.
-priv const SETTLING: i64 = 500_000_000
-
 /// Every plain program has this one's icon.
 priv const PROGRAM_ICON: str = "/usr/bin/true"
 
-pub fn Blast.fill_procs(mut b: Blast, query: str) -> Page {
-    b.procs.shown = if b.procs.knows(b.procs.order) { b.procs.order } else { .Memory }
-    b.procs_page(query)
-}
-
-/// Whether the list says enough to be put in the order `o`.
-priv fn Procs.knows(p: Procs, o: blast.procs.Order) -> bool {
-    match o { .Memory | .Name => true, .Cpu => p.list is .Some(l) && l.all.any({ one => one.cpu is .Some(_) }), .Disk => p.list is .Some(l) && l.all.any({ one => one.disk is .Some(_) }) }
-}
+/// Said while the first list is on its way, if that takes long enough to see.
+pub const READING: str = "Reading…"
 
 pub fn Blast.procs_page(b: Blast, query: str) -> Page {
-    let out = Page { crumb: "Processes", hint: "Name, PID or :port" }
+    let out = Page { crumb: "Processes", hint: "Name or PID" }
     if b.procs.only is .Some(o) { out.crumb = "Has “${o.file}” Open" }
-    let .Some(list) = b.procs.list else { out.empty = "Looking at what’s running…"; return out }
-    let lines = [b.procs.line(list, h.at) for h in list.find(query, b.procs.shown) if b.procs.belongs(list, h.at)]
+    let .Some(list) = b.procs.list else { out.empty = READING.clone(); return out }
+    let lines = [b.procs.line(list, h.at) for h in list.find(query, b.procs.order) if b.procs.belongs(list, h.at)]
     let n = lines.len()
     if n == 0 {
         out.empty = match blast.procs.Ask.parse(query) {
@@ -66,7 +50,7 @@ pub fn Blast.procs_page(b: Blast, query: str) -> Page {
             .All if b.procs.only is .Some(_) => "Nothing has it open any more"
             _ => "No process is called “${query.trim()}”"
         }
-    } else { out.sections.push(Section { title: ORDERS[place_in_orders(b.procs.shown)].1.clone(), lines: move lines }) }
+    } else { out.sections.push(Section { title: ORDERS[place_in_orders(b.procs.order)].1.clone(), lines: move lines }) }
     out.count = b.procs.count_text(query, n)
     out
 }
@@ -91,11 +75,14 @@ priv fn Procs.count_text(p: Procs, query: str, found: u64) -> str {
 pub fn Procs.line(p: Procs, list: blast.procs.List, at: u32) -> Line {
     let one = list.all[at.to_u64()]
     let row = list.row(at, p.home)
-    let first: str = if p.shown == .Disk { match one.whole.disk { .Some(n) => rate_text(n), .None => "" } } else { row.side.clone() }
-    row.side = if first.is_empty() { memory_text(one.whole.memory) } else { "$first  ·  ${memory_text(one.whole.memory)}" }
+    let first: str = if p.order == .Disk { match one.whole.disk { .Some(n) => rate_text(n), .None => "" } } else { row.side.clone() }
+    let memory = memory_text(one.whole.memory)
+    // In columns, or the words of a row would jump with every number that gets a digit more.
+    let figures: Vec<str> = [first.clone(), memory.clone()]
+    row.side = if first.is_empty() { memory } else { "$first  ·  $memory" }
     // A helper has its app's bundle too, and is not that app.
     let art: Art = match one.app { .Some(bundle) => .Of(bundle.clone()), .None => .Of(PROGRAM_ICON) }
-    Line { row, art, learned: false, called: [(blast.core.Verb.Sort, order_after(p.shown).2)] }
+    Line { row, art, figures, learned: false, called: [(blast.core.Verb.Sort, order_after(p.order).2)] }
 }
 
 pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
@@ -111,7 +98,7 @@ pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
         b.renew_this_mac()
         return
     }
-    if !b.on(.Processes) {
+    if !b.on(.Processes) && !b.on(.Ports) {
         // For the main list, which may be back by the time it is needed.
         if !b.procs.asked { return }
         let known = b.procs.list is .Some(_)
@@ -126,15 +113,14 @@ pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
     b.procs.list = .Some(list)
     b.procs.home = home
     let query = b.query_now() ?? ""
-    let resort = b.procs.shown != b.procs.order && !b.procs.touched && b.procs.knows(b.procs.order)
-    if first || resort {
-        let before = [r.key.clone() for r in b.page.rows()]
-        b.page = b.fill_procs(query)
-        if !first && [r.key.clone() for r in b.page.rows()] != before { b.procs.moved_at = b.now }
+    let fresh = if b.on(.Ports) { b.ports_page(query) } else { b.procs_page(query) }
+    if first {
+        b.page = move fresh
         // Nobody has picked anything yet, so the pick stays at the top.
         b.state.answered = false
     } else {
-        let fresh = b.procs_page(query)
+        // Above them stands which are the person's own. What is new goes below all of that, and says that it is.
+        if b.on(.Ports) { for s in mut fresh.sections { s.title = "Just started" } }
         b.renew_rows(move fresh)
     }
     let turn = b.state.turn
@@ -147,10 +133,11 @@ pub fn Blast.renew_rows(mut b: Blast, move fresh: Page) {
     for s in mut b.page.sections {
         for l in mut s.lines {
             if l.row.kind != .Process || fresh.place_of(l.row.key) is .Some(_) { continue }
+            if port_in(l.row.key) is .Some(_) { l.row.side = "Free now"; continue }
             let place: Option<u32> = match b.procs.list { .Some(list) => match blast.procs.Target.parse(id_of(l.row.key)) { .Some(t) => list.place(t), .None => .None }, .None => .None }
             match place {
-                .Some(at) => if b.procs.list is .Some(list) { l.row = b.procs.line(list, at).row }
-                .None => { l.row.side = "Ended"; l.row.detail = "" }
+                .Some(at) => if b.procs.list is .Some(list) { let now = b.procs.line(list, at); l.row = now.row.clone(); l.figures = now.figures.clone() }
+                .None => { l.row.side = "Ended"; l.row.detail = ""; l.figures = [] }
             }
         }
     }
@@ -160,27 +147,14 @@ pub fn Blast.renew_rows(mut b: Blast, move fresh: Page) {
     b.page.empty = empty
 }
 
-/// Notes that the person did something, and holds back what they meant for a row that has just moved away.
-pub fn Blast.take_process_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
-    let acts = match input {
-        .Key(.Return) => true
-        .Click { on, twice } => twice || !(on is .Item(_) | .Menu)
-        .Chord(name) => b.whose(name, false) is .Row(_) | .Window(.Row(_))
-        _ => false
-    }
-    if input is .Key(_) | .Click { .. } | .Chord(_) { b.procs.touched = true }
-    if !acts || b.page.len() == 0 || b.now - b.procs.moved_at > SETTLING { return false }
-    b.said = "The order has just changed. Press again if it’s still the one"
-    true
-}
-
 pub fn Blast.do_process(mut b: Blast, verb: blast.core.Verb, line: Line) {
     if verb == .Sort {
-        b.procs.order = order_after(b.procs.shown).0
+        b.procs.order = order_after(b.procs.order).0
         b.apply(.Typed { text: b.query_now() ?? "" })
         return
     }
     if verb == PAUSE { b.pause_line(line); return }
+    if port_in(line.row.key) is .Some(port) && b.do_port(verb, line, port) { return }
     let .Some(target) = blast.procs.Target.parse(id_of(line.row.key)) else { return }
     let place: Option<u32> = match b.procs.list { .Some(l) => l.place(target), .None => .None }
     match verb {
@@ -192,7 +166,7 @@ pub fn Blast.do_process(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.start(.Reveal(path), verb, line)
         }
         _ => {
-            // `:3000` asks who has the port, and not to end it. On their own screen, and after `quit`, Return is meant.
+            // On their own screen, and after `quit`, Return is meant.
             if !b.on(.Processes) && verb == .Quit && line.first is .None && !line.sure { b.confirm("Quit “${line.row.title}”?", verb, line); return }
             // Ended at once, an app takes its helpers with it.
             let targets: Vec<blast.procs.Target> = [target]

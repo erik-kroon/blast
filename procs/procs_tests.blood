@@ -126,10 +126,32 @@ test "a row says what tells it from the next" {
     let l = editor()
     let home = "/Users/me"
     let node = l.row(4, home)
-    assert node == blast.core.Row { kind: .Process, key: "proc:205-205", title: "node", detail: "ports 3000, 5173, ~/code/shop", side: "84%" }
-    assert l.row(0, home).detail == "3 processes, port 30001"
-    assert l.row(2, home).detail == "part of Ink Well, port 30001"
+    assert node == blast.core.Row { kind: .Process, key: "proc:205-205", title: "node", detail: "~/code/shop", side: "84%" }
+    assert l.row(0, home).detail == "3 processes"
+    assert l.row(2, home).detail == "part of Ink Well"
     assert l.row(3, home).side == ""
+}
+
+priv fn told_ports(l: List) -> Vec<str> { ["${o.port} ${l.all[o.at.to_u64()].name}${if o.own { ", own" } else { "" }}" for o in l.listeners()] }
+
+test "every port is there once, by number, with who listens and whose it is" {
+    let l = editor()
+    assert told_ports(l) == ["3000 node, own", "5173 node, own", "30001 Ink Helper"]
+    // A server and the copies it made of itself share a port. Another program on the same port is another row.
+    let copy = l.all[4].clone()
+    copy.pid = 999
+    l.all.push(move copy)
+    l.all[3].ports = [3000]
+    l.all[3].path = "/System/Library/thing"
+    assert told_ports(l) == ["3000 zsh", "3000 node, own", "5173 node, own", "30001 Ink Helper"]
+}
+
+test "the command of a process says no more than what it runs" {
+    let p = editor().all[4].clone()
+    p.path = "/Users/me/bin/node"
+    assert p.command("/Users/me") == "~/bin/node"
+    p.runs = "vite"
+    assert p.command("/Users/me") == "~/bin/node vite"
 }
 
 // Whom to signal.
@@ -137,6 +159,8 @@ test "a row says what tells it from the next" {
 test "a key names one process for good" {
     let t = Target { pid: 48213, started: 1_766_650_000_123_456 }
     assert Target.parse(t.id()) == .Some(t)
+    // A row of Ports adds its port.
+    assert Target.parse("${t.id()}/3000") == .Some(t)
     for bad in ["", "48213", "-1-5", "0-5", "4294967296-5", "a-b", "1-2-3"] { assert Target.parse(bad) is .None }
 }
 
@@ -240,10 +264,9 @@ test "blast won't end itself, and never process 1" {
 /// `t` in a list that was refreshed twice, a moment apart.
 priv fn seen(t: Target) -> Option<(Process, Totals)> needs { std.sys.Clock, Kernel, Power, blast.mac.base.Cf, std.tasks.Tasks } {
     let w = Watch.new()
-    w.open()
-    let _ = w.refresh()
+    let _ = w.read()
     wait_ms(300)
-    let .Some(l) = w.refresh() else { return .None }
+    let l = w.read()
     let .Some(at) = l.place(t) else { return .None }
     if l.place(target_of(std.os.current_pid())) is .Some(_) { return .None }
     .Some((l.all[at.to_u64()].clone(), l.totals))
@@ -274,32 +297,34 @@ test "a process that becomes another program goes by its new name" {
         let child = start("/bin/sh", ["-c", "sleep 0.4; exec /bin/sleep 30"])?
         let t = target_of(child.pid())
         let w = Watch.new()
-        w.open()
-        let first = name_in(w.refresh(), t)
+        let first = name_in(w.read(), t)
         wait_ms(700)
-        let second = name_in(w.refresh(), t)
+        let second = name_in(w.read(), t)
         let _ = finish(move child)?
         // macOS runs `sh` as another shell.
         assert first.ends_with("sh") && second == "sleep"
     }
 }
 
-priv fn name_in(got: Option<List>, t: Target) -> str {
-    let .Some(l) = got else { return "" }
+priv fn name_in(l: List, t: Target) -> str {
     match l.place(t) { .Some(at) => l.all[at.to_u64()].name.clone(), .None => "" }
 }
 
-test "nothing is read or waited for while the screen is closed" {
+test "a reading says whether it can tell what goes by the second, and when the next one can" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let w = Watch.new()
-        assert w.next() is .None && w.refresh() is .None
-        w.open()
-        assert w.next() == .Some(0)
-        assert w.refresh() is .Some(_)
-        assert w.next() == .Some(FIRST_WAIT)
-        w.close()
-        assert w.next() is .None && w.refresh() is .None
-        assert w.table.is_empty() && w.past.len() == 0
+        // With nothing to compare it with there is nothing to wait for.
+        assert w.wait() is .None
+        assert !w.read().rates
+        assert w.wait() is .Some(ns) && ns > 0 && ns <= 250_000_000
+        // Too few ticks went by to tell how busy anything is.
+        let soon = w.read()
+        assert !soon.rates && soon.all.all({ p => p.cpu is .None && p.disk is .None })
+        wait_ms(260)
+        assert w.wait() == .Some(0)
+        assert w.read().rates
+        w.forget()
+        assert w.wait() is .None && w.table.is_empty() && w.past.len() == 0
     }
 }
 
@@ -387,15 +412,17 @@ test "what a script runs is known a moment after the first rows, and at once the
         let w = Watch.new()
         let titles: Vec<str> = []
         for _ in 0..2u64 {
-            w.open()
-            for _ in 0..2u64 { titles.push(match w.refresh() { .Some(l) => match l.place(t) { .Some(at) => l.all[at.to_u64()].title(), .None => "" }, .None => "" }) }
-            w.close()
+            for _ in 0..2u64 {
+                let l = w.read()
+                titles.push(match l.place(t) { .Some(at) => l.all[at.to_u64()].title(), .None => "" })
+            }
+            // What it runs stays known when the rest is let go.
+            w.forget()
         }
         let _ = finish(move child)?
         // Once it has ended, nothing of it stays.
-        w.open()
-        let _ = w.refresh()
-        assert titles == ["bash", "bash, wait.sh", "bash, wait.sh", "bash, wait.sh"] && !w.running.contains(t.pid)
+        let _ = w.read()
+        assert titles == ["bash, wait.sh", "bash, wait.sh", "bash, wait.sh", "bash, wait.sh"] && !w.running.contains(t.pid)
     }
 }
 
