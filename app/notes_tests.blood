@@ -199,3 +199,53 @@ test "a new note that was left is offered again by its name, and goes with a not
         assert !b.has_draft("note:Old.md") && b.has_draft("note.new")
     }
 }
+
+test "the main search finds a note by its name from the start, and opens it without its screen" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = notes_in(temp.path())
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(std.path.join(folder, "Garden.md"), "Plant the beans in May.\n")?
+        let (b, desk) = (ready(), Desk.new("/no-home", temp.path(), 8.0))
+        b.jobs.push(.Notes(.Names))
+        file_away(mut b, desk)
+        open_it(mut b)
+        type_text(mut b, "gard")
+        assert b.view().item(0) is .Some(i) && i.row.title == "Garden" && i.row.side == "Note" && b.notes is .None
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["open ${std.path.join(folder, "Garden.md")}"] && !b.find.history.write(1_800_000_000).contains("Garden")
+        // One that is new since is there at the next opening, and the same names change nothing.
+        std.sys.write_text(std.path.join(folder, "Gardeners.md"), "Ann\n")?
+        b.jobs = []
+        let _ = b.hear(.Hotkey(1))
+        file_away(mut b, desk)
+        type_text(mut b, "gard")
+        assert keys_shown(b)[..2].to_vec() == ["note:Garden.md", "note:Gardeners.md"]
+        // Turned off, they are nowhere in the search.
+        b.wear(settings_from("[search]\nnotes = false\n"))
+        assert !keys_shown(b).any({ k => k.starts_with("note:") })
+    }
+}
+
+test "a note goes to the Trash from the main search, and is not found after" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Garden.md", "beans\n")])?
+        b.apply(.Go { screen: .Search })
+        type_text(mut b, "garden")
+        assert keys_shown(b)[0] == "note:Garden.md"
+        b.land(.Notes(.Trashed { key: "note:Garden.md", left: .Ok(list_notes("/no-such-folder")) }))
+        assert !keys_shown(b).any({ k => k.starts_with("note:") })
+    }
+}
+
+test "blast's Notes says that it is blast's where an app has the same name" {
+    let b = ready()
+    b.land(.Listed { apps: [app("Notes")], panes: [] })
+    open_it(mut b)
+    type_text(mut b, "notes")
+    let said: Vec<(str, str)> = [(r.key.clone(), r.detail.clone()) for r in b.page.rows() if r.title == "Notes"]
+    assert said.contains(("cmd:open.notes", "in blast")) && said.contains(("app:com.test.Notes", ""))
+}

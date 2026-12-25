@@ -3,6 +3,8 @@
 namespace blast
 
 pub enum NoteJob {
+    /// Which notes there are, for the main search. Nothing in them is read.
+    Names
     /// `opening` counts how often blast has opened.
     Read { opening: u64 }
     /// `note buy milk`: one more line in the inbox.
@@ -15,6 +17,7 @@ pub enum NoteJob {
 }
 
 pub enum NoteDone {
+    Named(Titles)
     Listed { opening: u64, all: Result<NoteList, str> }
     Added { key: str, trouble: Option<Trouble> }
     Fetched { key: str, copy: bool, note: Result<blast.texts.Note, Trouble> }
@@ -26,6 +29,11 @@ pub enum NoteDone {
 
 /// The notes, and when each last changed, in the same order.
 pub struct NoteList { pub notes: blast.texts.Notes, pub whens: Vec<When> }
+
+/// Which notes there are, newest change first, by their files in `folder`. Known from the start, as apps are: what is in
+/// them is read once their screen opens, and forgotten when blast closes.
+@derive(Eq)
+pub struct Titles { pub folder: str = "", pub files: Vec<str> = [] }
 
 /// The row that makes a new one, and the one that adds a line to the inbox.
 pub const NEW_NOTE: str = "note.new"
@@ -49,6 +57,7 @@ priv fn list_notes(folder: str) -> NoteList needs { std.sys.Fs, std.sys.Clock } 
 pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
     let folder = notes_in(desk.folder)
     match job {
+        .Names => .Named(Titles { files: blast.texts.note_files(folder), folder })
         .Read { opening } => .Listed { opening, all: match unread(folder) { .Some(why) => .Err(why), .None => .Ok(list_notes(folder)) } }
         .Add { line, key } => {
             let notes = blast.texts.Notes.open(folder)
@@ -84,10 +93,14 @@ pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.
 
 pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
     match move done {
-        .Listed { opening, all } => if opening == b.opening && b.is_open() { b.put_notes(all) }
+        .Named(titles) => b.put_titles(titles)
+        .Listed { opening, all } => {
+            if all is .Ok(l) { b.put_titles(titles_of(l)) }
+            if opening == b.opening && b.is_open() { b.put_notes(all) }
+        }
         .Added { key, trouble } => {
             let doing = b.done_with(key)
-            if trouble is .Some(why) { b.tell(why, doing) }
+            match trouble { .Some(why) => b.tell(why, doing), .None => b.jobs.push(.Notes(.Names)) }
         }
         .Fetched { key, copy, note } => {
             let doing = b.done_with(key)
@@ -100,6 +113,7 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
         }
         .Saved { form, all, id, beside } => {
             b.form_done(form)
+            b.put_titles(titles_of(all))
             if !b.is_open() { return }
             b.put_notes(.Ok(all))
             let key = blast.core.key_of(.Note, id)
@@ -113,8 +127,12 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
             let doing = b.done_with(key)
             if left is .Ok(_) { b.drafts.retain { d => d.form.id != key } }
             match left {
-                .Ok(all) => if b.is_open() {
+                .Ok(all) => {
+                    b.put_titles(titles_of(all))
+                    if !b.is_open() { return }
                     b.put_notes(.Ok(all))
+                    // Rows only ever join while one looks, but this one the person took away.
+                    b.answer_again()
                     b.said = "Moved to the Trash"
                 }
                 .Err(why) => b.tell(why, doing)
@@ -126,6 +144,30 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
 priv fn Blast.put_notes(mut b: Blast, move all: Result<NoteList, str>) {
     b.notes = .Some(all)
     if b.state.phase is .Shown { screen: .Notes, .. } { b.answer_again() } else if b.settings.pins_note() { b.catch_up() }
+}
+
+priv fn titles_of(l: NoteList) -> Titles { Titles { folder: l.notes.folder.clone(), files: l.notes.files() } }
+
+/// Takes in which notes there are now. Asked again at every opening, and mostly the same.
+pub fn Blast.put_titles(mut b: Blast, move titles: Titles) {
+    if titles == b.titles { return }
+    b.titles = move titles
+    b.index_notes()
+    b.catch_up()
+}
+
+/// Puts their names where the main search finds them. No history keeps which was picked: a title is the person's own words.
+pub fn Blast.index_notes(mut b: Blast) {
+    let entries: Vec<blast.find.Entry> = []
+    if b.settings.find_notes { for file in b.titles.files { entries.push(b.entry(blast.core.key_of(.Note, file), blast.texts.note_name(file), "")) } }
+    b.find.put(.Note, move entries, .Private)
+}
+
+/// A note among results of every kind, by its file.
+pub fn Blast.titled_note(b: Blast, file: str) -> Line {
+    let key = blast.core.key_of(.Note, file)
+    let keys = b.settings.keys_of(key)
+    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Note, title: blast.texts.note_name(file), side: if keys.is_empty() { "Note" } else { keys }, key }, art: .Drawn(Tile.Note.icon()), learned: false }
 }
 
 pub fn Blast.fill_notes(mut b: Blast, query: str) -> Page {
@@ -155,14 +197,15 @@ pub fn Blast.note_preview(b: Blast, key: str) -> blast.mac.panel.Preview {
     blast.mac.panel.Preview { body: .Text(if text.trim_view().is_empty() { "Nothing in it yet" } else { text }), facts }
 }
 
-/// Not learned: a title is the person's own words, and notes are not in the main search.
+/// Not learned: a title is the person's own words.
 priv fn note_line(l: NoteList, at: u32, query: str) -> Line {
     Line { row: blast.core.Row { side: l.whens[at].day.clone(), ..l.notes.row(at, query) }, art: .Drawn(Tile.Note.icon()), learned: false }
 }
 
 pub fn Blast.note_line_for(b: Blast, key: str) -> Option<Line> {
-    let .Some(.Ok(l)) = b.notes else { return .None }
-    match l.notes.find(id_of(key)) { .Some(at) => .Some(note_line(l, at, "")), .None => .None }
+    let file = id_of(key)
+    if b.notes is .Some(.Ok(l)) && l.notes.find(file) is .Some(at) { return .Some(note_line(l, at, "")) }
+    if b.titles.files.contains(file) { .Some(b.titled_note(file)) } else { .None }
 }
 
 /// `note buy milk` as a row that adds the line.
@@ -198,9 +241,8 @@ pub fn Blast.do_note(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.expect(verb, line)
             b.jobs.push(.Notes(.Trash { id, key }))
         }
-        _ => match b.notes {
-            .Some(.Ok(l)) => { let path = std.path.join(l.notes.folder, id); b.start(.Open(path), verb, line) }
-            _ => b.tell(Trouble { text: "That note isn’t there any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
+        _ => if b.titles.files.contains(id) { b.start(.Open(std.path.join(b.titles.folder, id)), verb, line) } else {
+            b.tell(Trouble { text: "That note isn’t there any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
         }
     }
 }
