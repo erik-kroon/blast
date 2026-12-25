@@ -8,20 +8,28 @@ priv const ACTED: u64 = 0
 priv const TYPED: u64 = 1
 priv const ENTERED: u64 = 2
 priv const CLOSED: u64 = 3
+/// The person asked macOS for something else in Accessibility.
+priv const NEEDS: u64 = 4
 
-priv fn made_class(super: blast.mac.base.Ref, name: std.ffi.CStr) -> blast.mac.base.Ref needs { Run } {
+/// The class called `name`, made from `super` the first time it is asked for. `fill` gives it its methods.
+priv fn own_class(super: blast.mac.base.Ref, name: std.ffi.CStr, fill: blast.mac.base.Ref -> ()) -> blast.mac.base.Ref needs { Run, Ui } {
+    if Ui.find_class(name) is .Some(class) { return class }
     let made = Run.class_new(super, name, 0)
     assert made is .Some(_)
-    made ?? super
+    let class = made ?? super
+    fill(class)
+    Run.class_ready(class)
+    class
 }
 
 priv fn new_hand() -> blast.mac.base.Ref needs { Run, Ui, blast.mac.base.Cf } {
-    let class = made_class(Run.c_object(), c"BlastHand")
-    let _ = Run.class_pick(class, Run.selector(c"blastActed:"), Ui.acted_work(), c"v@:@")
-    let _ = Run.class_pick(class, Run.selector(c"controlTextDidChange:"), Ui.typed_work(), c"v@:@")
-    let _ = Run.class_pick(class, Run.selector(c"windowWillClose:"), Ui.closed_work(), c"v@:@")
-    let _ = Ui.class_command(class, Run.selector(c"control:textView:doCommandBySelector:"), Ui.command_work(), c"B@:@@:")
-    Run.class_ready(class)
+    let class = own_class(Run.c_object(), c"BlastHand") { made =>
+        let _ = Run.class_pick(made, Run.selector(c"blastActed:"), Ui.acted_work(), c"v@:@")
+        let _ = Run.class_pick(made, Run.selector(c"controlTextDidChange:"), Ui.typed_work(), c"v@:@")
+        let _ = Run.class_pick(made, Run.selector(c"windowWillClose:"), Ui.closed_work(), c"v@:@")
+        let _ = Run.class_pick(made, Run.selector(c"blastNeeds:"), Ui.needs_work(), c"v@:@")
+        let _ = Ui.class_command(made, Run.selector(c"control:textView:doCommandBySelector:"), Ui.command_work(), c"B@:@@:")
+    }
     let hand = Run.create(class, 8 + NOTES * 16)
     assert hand is .Some(_)
     let h = hand ?? class
@@ -66,6 +74,10 @@ pub fn Window.notes(w: Window) -> Vec<(u64, i64)> needs { Run, blast.mac.base.Cf
 @c_fn("blast_settings_yes")
 pub fn on_yes(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 1 }
 
+/// A picture in front of a control lets every click through.
+@c_fn("blast_settings_nobody")
+pub fn on_nobody(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _at: blast.mac.base.Point) -> Option<blast.mac.base.Ref> { .None }
+
 /// Whether the Tab key stops at a card: at the one of its group that takes the keyboard now.
 @c_fn("blast_settings_stop")
 pub fn on_stop(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 {
@@ -92,6 +104,11 @@ pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>
 @c_fn("blast_settings_closed")
 pub fn on_closed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _about: Option<blast.mac.base.Ref>) {
     if me is .Some(hand) { provide { Run, blast.mac.base.Cf } { note(hand, CLOSED, 0) } }
+}
+
+@c_fn("blast_settings_needs")
+pub fn on_needs(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _about: Option<blast.mac.base.Ref>) {
+    if me is .Some(hand) { provide { Run, blast.mac.base.Cf } { note(hand, NEEDS, 0) } }
 }
 
 /// A field asks before it acts on a key. Return in one of several lines begins a new line, and in any other it is

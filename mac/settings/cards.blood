@@ -3,8 +3,22 @@
 /// buttons.
 namespace blast.mac.settings
 
-/// The picture of a card without its check, kept so that choosing another draws nothing again. `dark` is the window.
-priv struct CardPicture { id: str, picture: blast.mac.base.Ref, round: f64, dark: bool }
+/// The picture of a card without its check, kept so that choosing another draws nothing again.
+priv struct CardPicture {
+    id: str
+    name: str
+    picture: blast.mac.base.Ref
+    round: f64
+    chosen: bool
+    /// It is blank as yet, and will be drawn when the person does nothing for a moment.
+    waits: bool = false
+}
+
+/// A picture that was drawn once, for the next time the person comes to its page.
+priv struct Drawn { shows: Shows, sample: Sample, w: f64, picture: blast.mac.base.Ref }
+priv const MOST_DRAWN: u64 = 80
+/// How long the pictures of a page may take before the page is shown without the rest of them.
+priv const PICTURES_NS: u64 = 6_000_000
 
 /// How a kind of card is laid out: how many are in a row, and the size of a picture in points.
 @derive(Copy)
@@ -12,8 +26,8 @@ priv struct Cut { across: u64, w: f64, h: f64, round: f64 }
 
 priv const THEMES: Cut = Cut { across: 3, w: 136.0, h: 92.0, round: 7.0 }
 priv const ICONS: Cut = Cut { across: 4, w: 60.0, h: 60.0, round: 16.0 }
-/// A row at its real size: a wide one made small would be too fine to tell the shapes apart.
-priv const STRIPS: Cut = Cut { across: 2, w: 216.0, h: 50.0, round: 9.0 }
+/// Only where a row comes apart, with its dots as large as they are.
+priv const STRIPS: Cut = Cut { across: 3, w: 141.0, h: 30.0, round: 7.0 }
 
 /// Between two cards, under a picture, and the height of a name.
 priv const APART: f64 = 8.0
@@ -32,7 +46,7 @@ priv fn cut_of(cards: [Card]) -> Cut {
 }
 
 /// A row that holds nothing but cards. Its detail goes under them.
-fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { Native } {
+fn Window.build_cards(mut w: Window, mut b: Built, r: Row, room_seen: f64) needs { Native } {
     let .Cards { id, cards, at, says, sample } = r.controls[0] else { return }
     let cut = cut_of(cards)
     let room = PAGE - 24.0
@@ -56,61 +70,59 @@ fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { N
         Ui.hugs(s, 1)
         // `NSLineBreakByTruncatingTail`.
         Ui.breaks(s, 4)
-        if picture_for(c, cut, sample, dark) is .Some(picture) { b.pictures.push(CardPicture { id: "$id#$i", picture, round: cut.round, dark }) }
+        // One that cannot be seen yet can wait, and so can one that would hold up the page.
+        let waits = !w.has_drawn(c, cut, sample) && (std.perf.now_ns() >= w.due || b.tall + place.y >= room_seen)
+        let drawn = if waits { blast.mac.panel.blank_picture(w.colors.surface, cut.w, cut.h) } else { w.picture_for(c, cut, sample) }
+        if drawn is .Some(picture) { b.pictures.push(CardPicture { id: "$id#$i", name: c.name.clone(), picture, round: cut.round, chosen: i == at, waits }) }
         let heard = spoken(s)
         Ui.role(heard, ns("AXRadioButton"))
         Ui.says(heard, ns(if c.shows is .Mistake { "${c.name}, has a mistake" } else { c.name.clone() }))
         let part = w.hook(s, "$id#$i")
         b.parts.push(move part)
-        show_card(b, id, i, c.name, i == at, w.marked == "$id#$i")
+        if b.pictures.len() > 0 && b.pictures[b.pictures.len() - 1].id == "$id#$i" { show_card(b, b.pictures.len() - 1, w.colors, w.marked) }
         Ui.refuse(s, if i == at { 0 } else { 1 })
         Ui.add(all, s)
     }
     Ui.add(b.box, all)
     b.tall += high + 22.0
     if !r.detail.is_empty() {
-        let l = words(r.detail, 12.0, 0.0, ink(.Quiet, .Box, dark), true)
+        let l = w.label(mut b.worn, r.detail, 12.0, 0.0, .Quiet, true)
         let h = height_in(l, room + 4.0)
         Ui.set_frame(l, rect(10.0, b.tall - 2.0, room + 4.0, h))
         Ui.add(b.box, l)
         b.tall += h + 8.0
     }
-    if r.say is .Some(s) { w.build_say(mut b, s, dark) }
+    if r.say is .Some(s) { w.build_say(mut b, s) }
 }
 
-/// Draws the card at `i` of the group `id` as chosen or not and with the keyboard or not, and tells VoiceOver.
-priv fn show_card(b: Built, id: str, i: u64, name: str, chosen: bool, focused: bool) needs { Native } {
-    let own = "$id#$i"
-    let .Some(part) = b.parts.find_index({ p => p.id == own }) else { return }
-    let ref = b.parts[part].ref
-    Ui.worth(spoken(ref), Ui.whole(Ui.c_number(), if chosen { 1 } else { 0 }))
-    let .Some(k) = b.pictures.find_index({ p => p.id == own }) else { return }
+/// Draws the card with the picture `k` as chosen or not and with the keyboard or not, and tells VoiceOver. `marked` is the
+/// one that has the keyboard.
+priv fn show_card(b: Built, k: u64, c: Colors, marked: str) needs { Native } {
     let p: view CardPicture = b.pictures[k]
-    style_title(ref, name, 12.0, if chosen { 0.23 } else { 0.0 }, ink(.Text, .Box, p.dark), false, 0.0)
-    if blast.mac.panel.card_picture(p.picture, p.round, if chosen { .Some(chosen_color(p.dark)) } else { .None }, if focused { .Some(tint(.Accent, p.dark)) } else { .None }) is .Some((picture, wide, high)) {
+    let .Some(part) = b.parts.find_index({ x => x.id == p.id }) else { return }
+    let ref = b.parts[part].ref
+    Ui.worth(spoken(ref), Ui.whole(Ui.c_number(), if p.chosen { 1 } else { 0 }))
+    style_title(ref, p.name, 12.0, if p.chosen { 0.23 } else { 0.0 }, ns_color(c.text), 0.0)
+    if blast.mac.panel.card_picture(p.picture, p.round, if p.chosen { .Some(c.chosen) } else { .None }, if marked == p.id { .Some(c.focus) } else { .None }) is .Some((picture, wide, high)) {
         Run.set_image(ref, Ui.later(Ui.image(Run.alloc(Run.c_image()), picture, Size { w: wide, h: high })))
         blast.mac.base.Cf.release(picture)
     }
 }
 
-/// blast's own quiet red, in which its window frames what has the keyboard.
-priv fn chosen_color(dark: bool) -> blast.mac.panel.Color {
-    let t = if dark { blast.mac.panel.DARK } else { blast.mac.panel.LIGHT }
-    t.focus ?? t.accent
-}
-
 /// Changes only the pictures that are other ones now, and moves the check to the card that is chosen now.
-fn Window.bring_cards_up_to_date(w: Window, mut b: Built, new: Control) needs { Native } {
+fn Window.bring_cards_up_to_date(mut w: Window, mut b: Built, new: Control) needs { Native } {
     let .Cards { id, cards, at, sample, .. } = new else { return }
     let (was, shown, rows): (u64, Vec<Shows>, Sample) = match control_in(b.group, id) { .Some(.Cards { at: o, cards: c, sample: s, .. }) => (o, [x.shows.clone() for x in c], s.clone()), _ => return }
     for i in 0..cards.len() {
         let own = "$id#$i"
-        let other = shown[i] != cards[i].shows || rows != sample && cards[i].shows is .Theme(_) | .Row(_)
-        if other && b.pictures.find_index({ p => p.id == own }) is .Some(k) && picture_for(cards[i], cut_of(cards), sample, b.pictures[k].dark) is .Some(picture) {
+        let .Some(k) = b.pictures.find_index({ p => p.id == own }) else { continue }
+        let other = shown[i] != cards[i].shows || rows != sample && cards[i].shows is .Theme(_)
+        if other && w.picture_for(cards[i], cut_of(cards), sample) is .Some(picture) {
             blast.mac.base.Cf.release(b.pictures[k].picture)
             b.pictures[k].picture = picture
+            b.pictures[k].waits = false
         }
-        if other || (i == at) != (i == was) { show_card(b, id, i, cards[i].name, i == at, w.marked == own) }
+        if other || (i == at) != (i == was) { b.pictures[k].chosen = i == at; show_card(b, k, w.colors, w.marked) }
     }
     // Whoever comes back with the Tab key comes to the chosen one, unless they are among the cards now.
     if was != at && !w.focused_id().starts_with("$id#") { for p in b.parts { if p.id.starts_with("$id#") { Ui.refuse(p.ref, if p.id == "$id#$at" { 0 } else { 1 }) } } }
@@ -121,31 +133,65 @@ priv fn control_in(g: Group, id: str) -> Option<Control> {
     .None
 }
 
-/// The picture of a card without its frame and check. The caller releases it.
-priv fn picture_for(c: Card, cut: Cut, sample: Sample, dark: bool) -> Option<blast.mac.base.Ref> needs { Native } {
-    let view = sample_view(sample)
-    match c.shows {
-        .Icon(name) => blast.mac.panel.bare_icon(blast.icon.named(name) ?? blast.icon.DEFAULT, (cut.w * 2.0).to_u32())
-        .Theme(theme) => blast.mac.panel.small_panel(view, theme, cut.w, cut.h)
-        .Row(theme) => match view.item(0) { .Some(row) => blast.mac.panel.small_row(row, theme, cut.w, cut.h), .None => .None }
-        .Mistake => blast.mac.panel.mistake_picture("Has a mistake", tint(.Warn, dark), tint(.Text, dark), cut.w, cut.h)
+/// Draws the pictures of `b` that wait, until it is `end`.
+fn Window.fill_cards(mut w: Window, mut b: Built, end: Option<u64>) needs { Native } {
+    for k in 0..b.pictures.len() {
+        if !b.pictures[k].waits { continue }
+        if end is .Some(e) && std.perf.now_ns() >= e { return }
+        let .Some((group, i)) = place_in(b.pictures[k].id) else { continue }
+        let .Some(.Cards { cards, sample, .. }) = control_in(b.group, group) else { continue }
+        b.pictures[k].waits = false
+        if w.picture_for(cards[i], cut_of(cards), sample) is .Some(picture) {
+            blast.mac.base.Cf.release(b.pictures[k].picture)
+            b.pictures[k].picture = picture
+            show_card(b, k, w.colors, w.marked)
+        }
     }
 }
 
-/// Has the card with the keyboard show it, and the one before no longer.
-fn Window.mark_focus(mut w: Window) needs { Native } {
-    let now = w.focused_id()
-    if place_in(now) is .None { now = "" }
+/// Draws one of blast's icons that the next page may want. False when they are all there.
+fn Window.draw_ahead(mut w: Window) -> bool needs { Native } {
+    for n in blast.icon.NAMES {
+        let c = Card { name: "", shows: .Icon(n.id()) }
+        if w.has_drawn(c, ICONS, Sample {}) { continue }
+        if w.picture_for(c, ICONS, Sample {}) is .Some(p) { blast.mac.base.Cf.release(p) }
+        return true
+    }
+    false
+}
+
+/// What of a page's sample shows in a card.
+priv fn sample_in(c: Card, sample: Sample) -> Sample { if c.shows is .Theme(_) { sample.clone() } else { Sample {} } }
+
+priv fn Window.has_drawn(w: Window, c: Card, cut: Cut, sample: Sample) -> bool {
+    if c.shows is .Mistake { return true }
+    let own = sample_in(c, sample)
+    w.drawn.any({ d => d.shows == c.shows && d.w == cut.w && d.sample == own })
+}
+
+/// The picture of a card without its frame and check. The caller releases it.
+fn Window.picture_for(mut w: Window, c: Card, cut: Cut, sample: Sample) -> Option<blast.mac.base.Ref> needs { Native } {
+    if c.shows is .Mistake { return blast.mac.panel.mistake_picture("Has a mistake", w.colors.warn, w.colors.text, cut.w, cut.h) }
+    let own = sample_in(c, sample)
+    for d in w.drawn { if d.shows == c.shows && d.w == cut.w && d.sample == own { return .Some(blast.mac.base.Cf.retain(d.picture)) } }
+    let made: Option<blast.mac.base.Ref> = match c.shows {
+        .Icon(name) => blast.mac.panel.bare_icon(blast.icon.named(name) ?? blast.icon.DEFAULT, (cut.w * 2.0).to_u32())
+        .Theme(theme) => blast.mac.panel.small_panel(sample_view(sample), theme, cut.w, cut.h)
+        .Row(theme) => blast.mac.panel.small_row(theme, cut.w, cut.h)
+        .Mistake => .None
+    }
+    let .Some(picture) = made else { return .None }
+    if w.drawn.len() >= MOST_DRAWN { if (try w.drawn.remove(0)) is .Ok(old) { blast.mac.base.Cf.release(old.picture) } }
+    w.drawn.push(Drawn { shows: c.shows.clone(), sample: move own, w: cut.w, picture: blast.mac.base.Cf.retain(picture) })
+    .Some(picture)
+}
+
+/// Has the card called `id` show that it has the keyboard, and the one before no longer. Any other control is no card.
+fn Window.mark_card(mut w: Window, id: str) needs { Native } {
+    let now: str = if place_in(id) is .Some(_) { id.clone() } else { "" }
     if now == w.marked { return }
     let was = std.mem.replace(mut w.marked, now.clone())
-    for own in [was, now] {
-        let .Some((id, i)) = place_in(own) else { continue }
-        for b in w.built {
-            for r in b.group.rows {
-                for c in r.controls { if c is .Cards { id: group, cards, at, .. } && group == id && i < cards.len() { show_card(b, id, i, cards[i].name, i == at, own == w.marked) } }
-            }
-        }
-    }
+    for b in w.built { for k in 0..b.pictures.len() { if b.pictures[k].id == was || b.pictures[k].id == now { show_card(b, k, w.colors, w.marked) } } }
 }
 
 /// Makes the card `id` the one of its group that takes the keyboard.
@@ -167,7 +213,7 @@ priv fn card_beside(code: u32, at: u64, count: u64, across: u64) -> Option<u64> 
 }
 
 /// A key while a card has the keyboard. False when it means nothing to cards.
-fn Window.takes_for_card(w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
+fn Window.takes_for_card(mut w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
     let .Some((group, at)) = place_in(w.focused_id()) else { return false }
     // Space, Return and Enter.
     if code is 49 | 36 | 76 { out.push(.Chosen { id: group, at }); return true }

@@ -1,0 +1,82 @@
+/// Which color each view has, and what for. So the window can put on another theme in place, and nothing in it is built
+/// again: it does not flash, and scrolling, the keyboard and what is being typed stay as they are.
+namespace blast.mac.settings
+
+struct Worn { ref: blast.mac.base.Ref, as_what: Wears }
+
+@derive(Eq)
+priv enum Wears {
+    /// The letters of a label.
+    Words(Shade)
+    /// The title of a button.
+    Title { text: str, size: f64, weight: f64, shade: Shade, spread: f64 }
+    Ground(Shade)
+    /// A box with a thin line around it.
+    Boxed { ground: Shade, line: Shade }
+    /// The letters of a field, and its hint.
+    Typed(str)
+}
+
+priv fn ns_color(c: blast.mac.panel.Color) -> blast.mac.base.Ref needs { Native } { Ui.color(Ui.c_color(), c.r, c.g, c.b, c.a) }
+
+fn Worn.put_on(w: Worn, c: Colors) needs { Native } {
+    match w.as_what {
+        .Words(s) => Ui.text_color(w.ref, ns_color(c.of(s)))
+        .Title { text: t, size, weight, shade, spread } => style_title(w.ref, t, size, weight, ns_color(c.of(shade)), spread)
+        .Ground(s) => if Ui.layer(w.ref) is .Some(l) { Ui.fill(l, Ui.cg(ns_color(c.of(s)))) }
+        .Boxed { ground, line } => if Ui.layer(w.ref) is .Some(l) { Ui.fill(l, Ui.cg(ns_color(c.of(ground)))); Ui.border_color(l, Ui.cg(ns_color(c.of(line)))) }
+        .Typed(hint) => {
+            Ui.text_color(w.ref, ns_color(c.text))
+            Ui.styled_hint(w.ref, styled_text(hint, 13.0, 0.0, ns_color(c.hint), 0.0))
+        }
+    }
+}
+
+priv fn styled_text(text: str, size: f64, weight: f64, color: blast.mac.base.Ref, spread: f64) -> blast.mac.base.Ref needs { Native } {
+    let look = Ui.later(Run.init(Run.alloc(Ui.c_dict())))
+    Ui.put(look, Ui.font(Ui.c_font(), size, weight), ns("NSFont"))
+    Ui.put(look, color, ns("NSColor"))
+    if spread != 0.0 { Ui.put(look, Ui.number(Ui.c_number(), spread), ns("NSKern")) }
+    Ui.later(Ui.styled(.None, ns(text), look))
+}
+
+/// Gives a button a title with a style of its own.
+priv fn style_title(b: blast.mac.base.Ref, title: str, size: f64, weight: f64, color: blast.mac.base.Ref, spread: f64) needs { Native } { Ui.styled_title(b, styled_text(title, size, weight, color, spread)) }
+
+/// What the person has asked of macOS now.
+pub fn needs_now() -> Needs needs { Native } {
+    let mac = Ui.mac(Ui.c_space())
+    Needs { contrast: Ui.wants_contrast(mac) != 0, still: Ui.wants_still(mac) != 0, unhued: Ui.wants_marks(mac) != 0 }
+}
+
+/// Goes by other needs from now on.
+pub fn Window.serve(mut w: Window, needs: Needs) needs { Native } {
+    if needs == w.needs { return }
+    w.needs = needs
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(view) = w.view else { return }
+    w.put_on(colors_for(view, needs))
+}
+
+priv fn colors_for(v: View, needs: Needs) -> Colors { match v.theme { .Some(t) => colors_of(t, needs), .None => macos_colors(v.dark) } }
+
+/// Puts `colors` on everything that is there.
+fn Window.put_on(mut w: Window, move colors: Colors) needs { Native } {
+    w.colors = move colors
+    let c: view Colors = w.colors
+    Ui.background(w.window, ns_color(c.ground))
+    if Ui.layer(w.ring) is .Some(l) { Ui.border_color(l, Ui.cg(ns_color(c.focus))) }
+    for x in w.worn { x.put_on(c) }
+    for x in w.heads { x.put_on(c) }
+    for b in w.built { for x in b.worn { x.put_on(c) } }
+    w.show_tabs()
+    for b in mut w.built {
+        for x in mut b.covers { x.good = false; x.paint(mut w.painter, w.colors, std.perf.now_ns()) }
+        for i in 0..b.pictures.len() { show_card(b, i, w.colors, w.marked) }
+    }
+    let about: Vec<AboutBox> = []
+    for b in w.built { about.append_cloned(b.about) }
+    for x in about { w.show_about(x) }
+    w.show_boxes(true)
+}
