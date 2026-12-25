@@ -1,0 +1,145 @@
+/// Cards: pictures side by side, with a name under each and a check on the chosen one. The Tab key takes a group of
+/// them as one control. The arrows go from one to the next, and Space or Return picks. For VoiceOver they are radio
+/// buttons.
+namespace blast.mac.settings
+
+/// The picture of a card without its check, kept so that choosing another draws nothing again. `dark` is the window.
+priv struct CardPicture { id: str, picture: blast.mac.base.Ref, round: f64, dark: bool }
+
+/// How a kind of card is laid out: how many are in a row, and the size of a picture in points.
+@derive(Copy)
+priv struct Cut { across: u64, w: f64, h: f64, round: f64 }
+
+priv const THEMES: Cut = Cut { across: 3, w: 136.0, h: 92.0, round: 7.0 }
+priv const ICONS: Cut = Cut { across: 4, w: 60.0, h: 60.0, round: 16.0 }
+
+/// Between two cards, under a picture, and the height of a name.
+priv const APART: f64 = 8.0
+priv const NAME: f64 = 20.0
+
+/// `set:look.icon` and 3 in `set:look.icon#3`.
+priv fn place_in(id: str) -> Option<(str, u64)> {
+    let .Ok(cut) = try id.rsplit_once("#") else { return .None }
+    let at: Option<u64> = try std.num.parse_u64(cut.after)
+    match at { .Some(n) => .Some((cut.before.clone(), n)), .None => .None }
+}
+
+priv fn cut_of(cards: [Card]) -> Cut { if cards.len() > 0 && cards[0].shows is .Icon(_) { ICONS } else { THEMES } }
+
+/// A row that holds nothing but cards. Its detail goes under them.
+fn Window.build_cards(mut w: Window, mut b: Built, r: Row, dark: bool) needs { Native } {
+    let .Cards { id, cards, at, says, sample } = r.controls[0] else { return }
+    let cut = cut_of(cards)
+    let room = PAGE - 24.0
+    let (wide, tall) = ((room - APART * (cut.across - 1).to_f64()) / cut.across.to_f64(), cut.h + blast.mac.panel.CARD_EDGE * 2.0 + NAME)
+    let rows = (cards.len() + cut.across - 1) / cut.across
+    let high = rows.to_f64() * (tall + APART) - APART
+    let all = Ui.later(Ui.framed(Run.alloc(flipped_class()), rect(12.0, b.tall + 12.0, room, high)))
+    Ui.role(all, ns("AXRadioGroup"))
+    Ui.spoken(all, 1)
+    Ui.says(all, ns(says))
+    let class = Ui.find_class(c"BlastCard") ?? Ui.c_button()
+    let view = sample_view(sample)
+    for i in 0..cards.len() {
+        let c: view Card = cards[i]
+        let place = rect((i % cut.across).to_f64() * (wide + APART), (i / cut.across).to_f64() * (tall + APART), wide, tall)
+        let s = Ui.later(Ui.framed(Run.alloc(class), place))
+        Ui.bordered(s, 0)
+        // `NSImageAbove`.
+        Ui.image_at(s, 5)
+        Ui.hugs(s, 1)
+        // `NSLineBreakByTruncatingTail`.
+        Ui.breaks(s, 4)
+        let made: Option<blast.mac.base.Ref> = match c.shows {
+            .Icon(name) => blast.mac.panel.bare_icon(blast.icon.named(name) ?? blast.icon.DEFAULT, (cut.w * 2.0).to_u32())
+            .Theme(theme) => blast.mac.panel.small_panel(view, theme, cut.w, cut.h)
+            .Mistake => blast.mac.panel.mistake_picture("Has a mistake", tint(.Warn, dark), tint(.Text, dark), cut.w, cut.h)
+        }
+        if made is .Some(picture) { b.pictures.push(CardPicture { id: "$id#$i", picture, round: cut.round, dark }) }
+        let heard = spoken(s)
+        Ui.role(heard, ns("AXRadioButton"))
+        Ui.says(heard, ns(if c.shows is .Mistake { "${c.name}, has a mistake" } else { c.name.clone() }))
+        let part = w.hook(s, "$id#$i")
+        b.parts.push(move part)
+        show_card(b, id, i, c.name, i == at)
+        Ui.refuse(s, if i == at { 0 } else { 1 })
+        Ui.add(all, s)
+    }
+    Ui.add(b.box, all)
+    b.tall += high + 22.0
+    if !r.detail.is_empty() {
+        let l = words(r.detail, 12.0, 0.0, ink(.Quiet, .Box, dark), true)
+        let h = height_in(l, room + 4.0)
+        Ui.set_frame(l, rect(10.0, b.tall - 2.0, room + 4.0, h))
+        Ui.add(b.box, l)
+        b.tall += h + 8.0
+    }
+    if r.say is .Some(s) { w.build_say(mut b, s, dark) }
+}
+
+/// Draws the card at `i` of the group `id` as chosen or not, and tells VoiceOver.
+priv fn show_card(b: Built, id: str, i: u64, name: str, chosen: bool) needs { Native } {
+    let own = "$id#$i"
+    let .Some(part) = b.parts.find_index({ p => p.id == own }) else { return }
+    let ref = b.parts[part].ref
+    Ui.worth(spoken(ref), Ui.whole(Ui.c_number(), if chosen { 1 } else { 0 }))
+    let .Some(k) = b.pictures.find_index({ p => p.id == own }) else { return }
+    let p: view CardPicture = b.pictures[k]
+    style_title(ref, name, 12.0, if chosen { 0.3 } else { 0.0 }, ink(.Text, .Box, p.dark), false, 0.0)
+    if blast.mac.panel.card_picture(p.picture, p.round, if chosen { .Some(tint(.Accent, p.dark)) } else { .None }) is .Some((picture, wide, high)) {
+        Run.set_image(ref, Ui.later(Ui.image(Run.alloc(Run.c_image()), picture, Size { w: wide, h: high })))
+        blast.mac.base.Cf.release(picture)
+    }
+}
+
+/// Moves the check to the card at `at`, if it is not there.
+fn Window.choose_card(w: Window, b: Built, id: str, at: u64) needs { Native } {
+    for r in b.group.rows {
+        for c in r.controls {
+            let .Cards { id: own, cards, at: was, .. } = c else { continue }
+            if own != id || was == at { continue }
+            if was < cards.len() { show_card(b, id, was, cards[was].name, false) }
+            if at < cards.len() { show_card(b, id, at, cards[at].name, true) }
+            // Whoever comes back with the Tab key comes to the chosen one, unless they are among the cards now.
+            if !w.focused_id().starts_with("$id#") { w.stop_at("$id#$at") }
+        }
+    }
+}
+
+/// Makes the card `id` the one of its group that takes the keyboard.
+fn Window.stop_at(w: Window, id: str) needs { Native } {
+    let .Some((group, _)) = place_in(id) else { return }
+    for b in w.built { for p in b.parts { if p.id.starts_with("$group#") { Ui.refuse(p.ref, if p.id == id { 0 } else { 1 }) } } }
+}
+
+/// A key while a card has the keyboard. False when it means nothing to cards.
+fn Window.takes_for_card(w: Window, code: u32, mut out: Vec<Input>) -> bool needs { Native } {
+    let .Some((group, at)) = place_in(w.focused_id()) else { return false }
+    // Space, Return and Enter.
+    if code is 49 | 36 | 76 { out.push(.Chosen { id: group, at }); return true }
+    let .Some((count, across)) = w.cards_in(group) else { return false }
+    let to: u64 = match code {
+        123 => at - std.num.min(at, 1)
+        124 => std.num.min(at + 1, count - 1)
+        125 => if at + across < count { at + across } else { at }
+        126 => if at >= across { at - across } else { at }
+        _ => return false
+    }
+    w.focus_on("$group#$to")
+    if w.part("$group#$to") is .Some(ref) { let _ = Ui.reveal(ref, Ui.bounds(ref)) }
+    // Focus may have moved within a page that has not been drawn again.
+    Ui.key_loop(w.window)
+    true
+}
+
+/// How many cards the group `id` has, and how many of them are in a row.
+priv fn Window.cards_in(w: Window, id: str) -> Option<(u64, u64)> {
+    for b in w.built { for r in b.group.rows { for c in r.controls { if c is .Cards { id: own, cards, .. } && own == id { return .Some((cards.len(), cut_of(cards).across)) } } } }
+    .None
+}
+
+/// What the pictures of themes show, as blast's own window has it.
+priv fn sample_view(s: Sample) -> blast.mac.panel.View {
+    let items = [blast.mac.panel.Item { row: blast.core.Row { kind: .Command, key: "", title: r.title.clone(), detail: "", side: r.keys.clone() }, icon: .Tile { shape: blast.mac.panel.Shape { lines: r.lines.clone(), solid: r.solid.clone() }, color: r.color }, keys: !r.keys.is_empty() } for r in s.rows]
+    blast.mac.panel.View { hint: s.hint.clone(), groups: [blast.mac.panel.Group { title: s.title.clone(), items: move items }] }
+}

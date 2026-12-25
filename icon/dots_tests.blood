@@ -1,0 +1,64 @@
+/// Holds the drawing to the dots of the agreed `icon.js`, which are written down in `dots.txt`.
+namespace blast.icon
+
+/// The cells of a line of `dots.txt`.
+priv fn unpacked(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    let all: [u8] = text
+    for c in all {
+        if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64(); continue }
+        for _ in 0..std.num.max(n, 1) { out.push(c - 'a') }
+        n = 0
+    }
+    out
+}
+
+priv fn hex(n: u32) -> str {
+    let out = ""
+    for i in 0..6u32 { let d = (n >> ((5 - i) * 4) & 15).to_u64(); out.push("0123456789abcdef"[d..d + 1]) }
+    out
+}
+
+test "every icon has the dots of the agreed drawing at every size" {
+    provide { std.sys.SystemFs } {
+        let (seen, wrong): (u64, Vec<str>) = (0, [])
+        for line in std.sys.Fs.read_text("icon/dots.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let p = line.split("|")
+            let (px, dot) = (std.num.parse_u64(p[1])?.to_u32(), std.num.parse_u64(p[2])?.to_u32())
+            let d = match named(p[0]) { .Some(name) => draw(name, px), .None => draw_bar(px) }
+            let cells = unpacked(p[6])
+            let off: u64 = 0
+            for i in 0..std.num.min(cells.len(), d.cells.len()) { if cells[i] != d.cells[i] { off += 1 } }
+            let inks = std.text.join([hex(i) for i in d.inks], " ")
+            if off > 0 || cells.len() != d.cells.len() || d.dot != dot || "${d.across}" != p[3] || "${d.from}" != p[4] || inks != (if p[0] == "bar" { "000000" } else { p[5] }) { wrong.push("${p[0]} at $px: $off dots differ") }
+            seen += 1
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert seen == 7 * 17 + 2
+    }
+}
+
+test "a large icon is 64 dots wide" { for px in [512u32, 824, 1024] { assert draw(.Red, px).across == 64 } }
+
+test "the app icon keeps the margin of macOS's own icons" {
+    // What Calculator's icon measures at these sizes.
+    for (px, body) in [(16u32, 12u32), (32, 26), (64, 52), (128, 102), (256, 206), (512, 412), (1024, 824)] { assert body_in(px) == body }
+}
+
+test "a small icon is drawn anew, with every dot a whole pixel" {
+    for px in [16u32, 32] { let d = draw(.Red, px); assert d.dot == 1 && d.from == 0 && d.across == px.to_u64() }
+}
+
+test "every icon can be told from the others at 16 pixels" {
+    for a in NAMES {
+        for b in NAMES { if a != b { let (x, y) = (draw(a, 16), draw(b, 16)); assert x.cells != y.cells || x.inks != y.inks || a.ground() != b.ground() } }
+    }
+}
+
+test "an icon is found by the name in the settings file, and by no other" {
+    assert [n.id() for n in NAMES] == ["red", "red-lit", "mark", "core", "comic", "glow", "paper"]
+    for n in NAMES { assert named(n.id()) == .Some(n) }
+    assert named("Red") is .None && named("") is .None && named("glow") == .Some(DEFAULT)
+}

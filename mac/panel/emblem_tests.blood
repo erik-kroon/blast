@@ -1,0 +1,57 @@
+namespace blast.mac.panel
+
+/// The pixels of `picture`, blue first, from the top. It is drawn at its own size.
+priv fn pixels_in(picture: blast.mac.base.Ref) -> Vec<u8> needs { Native } {
+    let (w, h) = (Mac.picture_w(picture), Mac.picture_h(picture))
+    let .Some(c) = new_canvas(.None, w, h, w * 4) else { return [] }
+    defer blast.mac.base.Cf.release(c)
+    Mac.draw_picture(c, rect(0.0, 0.0, w.to_f64(), h.to_f64()), picture)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    if Mac.pixels_of(c) is .Some(from) { let _ = blast.mac.base.Cf.get(mut out.items.slice_mut(0, w * h * 4), from, w * h * 4) }
+    out
+}
+
+priv fn drawn(name: blast.icon.Name, px: u32) -> Vec<u8> needs { Native } {
+    let .Some(picture) = app_icon(name, px) else { return [] }
+    defer blast.mac.base.Cf.release(picture)
+    pixels_in(picture)
+}
+
+test "the app icon has its dots on whole pixels, inside an empty margin" {
+    provide { Native } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        for px in [16u32, 32, 128, 256] {
+            let (all, d) = (drawn(.Red, px), blast.icon.draw(.Red, blast.icon.body_in(px)))
+            assert all.len() == px.to_u64() * px.to_u64() * 4
+            let edge = ((px - d.size) / 2).to_u64()
+            let (inside, wrong): (u64, u64) = (0, 0)
+            for y in 0..px.to_u64() {
+                for x in 0..px.to_u64() {
+                    let at = (y * px.to_u64() + x) * 4
+                    let body = x >= edge && y >= edge && x < px.to_u64() - edge && y < px.to_u64() - edge
+                    if !body { if all[at + 3] != 0 { wrong += 1 }; continue }
+                    // Off the round corners, a pixel is either the ink or the ground.
+                    let (i, j) = (((x - edge).to_i64() - d.from).to_u64() / d.dot.to_u64(), ((y - edge).to_i64() - d.from).to_u64() / d.dot.to_u64())
+                    let ink = d.cells[j * d.across + i] == 1
+                    if all[at + 3] == 255 { inside += 1; if ink != (all[at] == 0xea && all[at + 1] == 0xf1 && all[at + 2] == 0xff) { wrong += 1 } }
+                }
+            }
+            assert wrong == 0 && inside > d.size.to_u64() * d.size.to_u64() * 8 / 10
+        }
+    }
+}
+
+test "the icon of the menu bar is one color, and only its shape counts" {
+    provide { Native } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        for px in [18u32, 36] {
+            let .Some(picture) = bar_icon(px) else { assert false; return }
+            let all = pixels_in(picture)
+            blast.mac.base.Cf.release(picture)
+            let d = blast.icon.draw_bar(px)
+            for i in 0..d.cells.len() { assert all[i * 4] == 0 && all[i * 4 + 1] == 0 && all[i * 4 + 2] == 0 && (all[i * 4 + 3] == 255) == (d.cells[i] == 1) && all[i * 4 + 3] is 0 | 255 }
+        }
+    }
+}
