@@ -1,0 +1,172 @@
+/// Emoji and symbols, side by side: the ones used last first, then all of them under their groups. The arrow
+/// keys go in every direction, and the name of the picked one stands at the bottom.
+namespace blast
+
+pub enum EmojiJob {
+    /// Read the table, the ones used last and the skin tone.
+    Open
+    /// Put one first among those used last.
+    Used(str)
+    /// Keep the skin tone.
+    Tone(blast.texts.Tone)
+    /// Make their pictures, for rows this tall.
+    Draw { glyphs: Vec<str>, rows: blast.mac.panel.Density }
+}
+
+pub enum EmojiDone {
+    /// `trouble` is why something could not be kept. The emoji work without it.
+    Ready { all: blast.texts.Emojis, trouble: Option<str> }
+    Kept(Option<str>)
+    /// One without a color of its own has no picture, and is drawn as text.
+    Drawn { rows: blast.mac.panel.Density, made: Vec<(str, Option<blast.mac.base.Ref>)> }
+}
+
+/// A search shows this many at most: ten lines, which is more than anyone reads.
+priv const MOST_FOUND: u64 = 120
+
+priv fn used_path(folder: str) -> str { std.path.join(folder, "emoji.txt") }
+priv fn tone_path(folder: str) -> str { std.path.join(folder, "emoji-tone.txt") }
+
+/// Does `job` on a worker.
+pub fn work_emoji(job: EmojiJob, folder: str) -> EmojiDone needs { std.sys.Fs, std.os.Libc, blast.mac.panel.Native } {
+    match job {
+        .Open => .Ready { all: open_emoji(folder), trouble: .None }
+        .Used(glyph) => {
+            let all = open_emoji(folder)
+            let .Some(at) = all.find(glyph) else { return .Ready { all, trouble: .None } }
+            let trouble: Option<str> = match (try all.used(at)) { .Ok(_) => .None, .Err(why) => .Some("blast can’t keep which emoji you used. ${disk_says(why.kind)}") }
+            .Ready { all, trouble }
+        }
+        .Tone(tone) => .Kept(match (try std.os.save_atomic(tone_path(folder), tone.name())) { .Ok(_) => .None, .Err(_) => .Some("blast can’t keep the skin tone, so it is back to the old one after a restart.") })
+        .Draw { glyphs, rows } => {
+            let pictures = blast.mac.panel.glyph_pictures(glyphs, rows)
+            .Drawn { rows, made: [(glyphs[i].clone(), pictures[i]) for i in 0..glyphs.len()] }
+        }
+    }
+}
+
+priv fn open_emoji(folder: str) -> blast.texts.Emojis needs { std.sys.Fs } {
+    let name = (std.sys.Fs.read_text(tone_path(folder)) ?? "").trim()
+    let tone = blast.texts.TONES[blast.texts.TONES.find_index({ t => t.name() == name }) ?? 0]
+    blast.texts.Emojis.open(used_path(folder), tone)
+}
+
+pub fn Blast.land_emoji(mut b: Blast, move done: EmojiDone) {
+    let trouble: Option<str> = match move done {
+        .Ready { all, trouble } => {
+            b.emoji = .Some(all)
+            if b.state.phase is .Shown { screen: .Emoji, .. } { b.answer_again() }
+            trouble
+        }
+        .Kept(trouble) => trouble
+        .Drawn { rows, made } => {
+            for (glyph, picture) in move made {
+                if rows == b.glyphs_for { b.glyphs.insert(glyph, picture) } else if picture is .Some(p) { b.pictures.gone.push(p) }
+            }
+            if !b.is_open() { b.drop_glyphs() }
+            .None
+        }
+    }
+    if trouble is .Some(why) { b.report(why) }
+}
+
+pub fn Blast.fill_emoji(mut b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Emoji", hint: "Name or feeling", grid: true }
+    let .Some(e) = b.emoji else {
+        if !b.emoji_asked { b.emoji_asked = true; b.jobs.push(.Emoji(.Open)) }
+        out.empty = "Reading the emoji…"
+        return out
+    }
+    let hits = e.search(query)
+    b.want_glyphs()
+    let .Some(e) = b.emoji else { return out }
+    if !query.trim_view().is_empty() {
+        let lines = [emoji_line(e, h.at) for h in hits[..std.num.min(hits.len(), MOST_FOUND)]]
+        if lines.is_empty() { out.empty = "No emoji or symbol is called “${query.trim()}”." } else { out.sections.push(Section { title: "Results", lines: move lines }) }
+        return out
+    }
+    let recent = e.recent.len()
+    for i in 0..hits.len() {
+        let title: str = if i < recent { "Used lately" } else { e.group(hits[i].at) }
+        let last = out.sections.len()
+        if last == 0 || out.sections[last - 1].title != title { out.sections.push(Section { title, lines: [] }) }
+        out.sections[out.sections.len() - 1].lines.push(emoji_line(e, hits[i].at))
+    }
+    out
+}
+
+/// How many pictures one job makes, so that the first screenful is soon there, and how many stay when blast
+/// closes, so that it is there at once the next time. The rest take 30 MB, and are made in a third of a second.
+priv const AT_ONCE: u64 = 84
+
+/// Has a worker make the pictures that are not here yet, those at the top first.
+priv fn Blast.want_glyphs(mut b: Blast) {
+    let .Some(e) = b.emoji else { return }
+    if b.glyphs_for != b.settings.rows {
+        b.keep_glyphs([])
+        b.glyphs_for = b.settings.rows
+        b.glyphs_asked = .None
+    }
+    if b.glyphs_asked == .Some(e.tone) { return }
+    b.glyphs_asked = .Some(e.tone)
+    let missing: Vec<str> = []
+    for h in e.search("") {
+        let glyph = e.glyph(h.at)
+        if !b.glyphs.contains(glyph) { missing.push(glyph) }
+    }
+    let from: u64 = 0
+    while from < missing.len() {
+        let to = std.num.min(from + AT_ONCE, missing.len())
+        b.jobs.push(.Emoji(.Draw { glyphs: missing.slice(from, to), rows: b.settings.rows }))
+        from = to
+    }
+}
+
+/// Lets go of all but the first screenful once blast is closed.
+pub fn Blast.drop_glyphs(mut b: Blast) {
+    b.glyphs_asked = .None
+    let .Some(e) = b.emoji else { return }
+    let stay: Set<str> = []
+    for h in e.search("")[..std.num.min(AT_ONCE, e.len())] { let _ = stay.insert(e.glyph(h.at)) }
+    b.keep_glyphs(stay)
+}
+
+/// The others are released once the window has drawn without them.
+priv fn Blast.keep_glyphs(mut b: Blast, stay: Set<str>) {
+    let gone: Vec<blast.mac.base.Ref> = []
+    b.glyphs.for_each { glyph, p => if !stay.contains(glyph) && p is .Some(picture) { gone.push(picture) } }
+    b.glyphs.retain { glyph, _ => stay.contains(glyph) }
+    b.pictures.gone.append_move(move gone)
+}
+
+/// Not learned: which emoji someone uses is kept in its own short list, and nowhere else.
+priv fn emoji_line(e: blast.texts.Emojis, at: u32) -> Line {
+    let row = e.row(at)
+    Line { art: .Drawn(.Glyph(row.side.clone())), gives: row.side.clone(), row: blast.core.Row { side: "", ..row }, learned: false }
+}
+
+/// What an arrow does over a grid. Nothing when the key is not one, or the actions menu has the arrows.
+pub fn Blast.step_in_grid(b: Blast, input: blast.mac.panel.Input) -> Option<i64> {
+    let .Key(key) = input else { return .None }
+    let .Shown { picked, menu: .None, .. } = b.state.phase else { return .None }
+    if !b.page.grid || !(key is .Up | .Down | .Left | .Right | .PageUp | .PageDown) { return .None }
+    let sizes = [s.lines.len() for s in b.page.sections]
+    .Some(blast.mac.panel.grid_step(sizes, blast.mac.panel.grid_across(b.settings.rows), picked, key))
+}
+
+pub fn Blast.do_emoji(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    if verb != .Tone {
+        b.jobs.push(.Emoji(.Used(id_of(line.row.key))))
+        b.start(if verb == .Copy { .Copy(line.gives.clone()) } else { .Paste(line.gives.clone()) }, verb, line)
+        return
+    }
+    let .Some(e) = std.mem.take(mut b.emoji) else { return }
+    let at = blast.texts.TONES.find_index({ t => t == e.tone }) ?? 0
+    e.tone = blast.texts.TONES[(at + 1) % blast.texts.TONES.len()]
+    b.jobs.push(.Emoji(.Tone(e.tone)))
+    let words: str = e.tone.name().replace("-", " ")
+    b.emoji = .Some(e)
+    // The same ones in the same places, so the pick stays where it is.
+    b.answer_again()
+    b.said = "Skin tone: $words"
+}

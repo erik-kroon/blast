@@ -102,8 +102,9 @@ fn Page.put_grid(mut p: Page, v: View, mut s: Setter, scroll: Scroll) needs { Na
 priv fn Page.put_cell(mut p: Page, item: Item, mut s: Setter, c: Cells, at: blast.mac.base.Rect, n: u64, picked: bool) needs { Native } {
     p.spots.push((at, .Item(n)))
     if picked { p.marks.push(.Box { at, round: c.round, tint: .Picked }) }
-    let edge = (at.w - c.glyph) / 2.0
-    p.put_icon(item.icon, mut s, rect(at.x + edge, at.y + edge, c.glyph, c.glyph), 0.62)
+    // A picture was made with the room around it.
+    let edge = (at.w - c.glyph) / 2.0 - (if item.icon is .Picture(_) { GLYPH_ROOM } else { 0.0 })
+    p.put_icon(item.icon, mut s, rect(at.x + edge, at.y + edge, at.w - edge * 2.0, at.h - edge * 2.0), 0.62)
 }
 
 /// A glyph with its middle in the middle of `at`.
@@ -111,4 +112,38 @@ fn Page.put_glyph(mut p: Page, glyph: str, mut s: Setter, at: blast.mac.base.Rec
     let face: Face = if at.w >= 30.0 { .Glyph } else { .SmallGlyph }
     let words = one_line(mut s, glyph, face)
     p.say(words, s, face, .Text, at.x + (at.w - words.width) / 2.0, at.y + at.h / 2.0)
+}
+
+/// Around the glyph in its picture, since some reach a little past their size.
+priv const GLYPH_ROOM: f64 = 1.0
+
+/// `glyphs` as `CGImage`s of the size a grid draws them, for a 2x display. Drawing an emoji as text takes 30
+/// times as long, and far longer the first time. One without a color of its own, such as an arrow, has none
+/// here: it is drawn in the theme's. Any thread may call it. The caller releases them, once no view holds them.
+pub fn glyph_pictures(glyphs: [str], rows: Density) -> Vec<Option<blast.mac.base.Ref>> needs { Native } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let c = cells_for(rows)
+    let (s, side) = (new_setter(), c.glyph + GLYPH_ROOM * 2.0)
+    let out: Vec<Option<blast.mac.base.Ref>> = [glyph_picture(g, mut s, c.face, side) for g in glyphs]
+    free_setter(move s)
+    out
+}
+
+priv fn glyph_picture(glyph: str, mut s: Setter, face: Face, side: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let px = (side * 2.0).to_u64()
+    let .Some(canvas) = new_canvas(.None, px, px, 0) else { return .None }
+    defer blast.mac.base.Cf.release(canvas)
+    Mac.scale(canvas, 2.0, 2.0)
+    // Black, so that only a glyph with colors of its own leaves any.
+    fill_with(canvas, rgb(0, 1.0))
+    let words = one_line(mut s, glyph, face)
+    Mac.text_at(canvas, (side - words.width) / 2.0, side / 2.0 - s.drops[slot_of(face)])
+    Mac.draw_line(words.line, canvas)
+    let .Some(from) = Mac.pixels_of(canvas) else { return .None }
+    let n = Mac.stride_of(canvas) * px
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    let _ = blast.mac.base.Cf.get(mut bytes[0..n], from, n)
+    for i in 0..n / 4 { if bytes[i * 4] | bytes[i * 4 + 1] | bytes[i * 4 + 2] != 0 { return Mac.picture_of(canvas) } }
+    .None
 }
