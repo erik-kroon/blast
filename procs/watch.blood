@@ -37,7 +37,6 @@ pub struct Watch {
     priv load: Option<f64> = .None
     priv host: u32 = 0
     priv table: Vec<u8> = []
-    priv files: Vec<u8> = []
 }
 
 /// The second refresh comes soon, as CPU can only be told from two.
@@ -58,8 +57,33 @@ pub fn Watch.next(w: Watch) -> Option<u64> {
     .Some(if w.rounds == 0 { 0 } else if w.rounds == 1 { FIRST_WAIT } else { WAIT })
 }
 
-/// Reads everything once. `None`, with nothing read, while the screen is closed.
-pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.mac.base.Cf } {
+/// A process as the kernel's table has it, with what the refresh before knew.
+priv struct Seen { entry: Entry, short: str, past: Past }
+
+/// What only the process itself can be asked for.
+priv struct Read { entry: Entry, past: Past, used: Option<(u64, u64)>, folder: str, ports: Vec<u16>, coalition: u64 }
+
+/// How many threads share the reading.
+priv const HANDS: u64 = 4
+
+/// Asks the kernel about the processes from `share.0` to `share.1`, and leaves out the parts of blast. A name
+/// that is not known yet stays empty.
+priv fn read_some(seen: [Seen], share: (u64, u64), own: str) -> Vec<Read> needs { Kernel } {
+    let out: Vec<Read> = Vec.with_capacity(share.1 - share.0)
+    let files: Vec<u8> = Vec.zeroed_u8(1024 * FILE)
+    for i in share.0..share.1 {
+        let s: view Seen = seen[i]
+        let (past, pid) = (s.past.clone(), s.entry.pid)
+        // Asking for a path is the slowest question here.
+        if past.short != s.short || past.path.is_empty() { past.path = path_of(pid); past.name = ""; past.short = s.short.clone() }
+        if is_own(pid, past.path, own) { continue }
+        out.push(Read { entry: s.entry, past, used: usage_of(pid), folder: folder_of(pid), ports: ports_of(pid, mut files), coalition: coalition_of(pid) })
+    }
+    out
+}
+
+/// Reads everything once, on a few cores. `None`, with nothing read, while the screen is closed.
+pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.mac.base.Cf, std.tasks.Tasks } {
     if !w.shown { return .None }
     let now = Kernel.ticks()
     let elapsed = now - w.at
@@ -67,22 +91,24 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
     let own = own_program()
     let before = std.mem.take(mut w.past)
     let all: Vec<Process> = []
-    if w.files.is_empty() { w.files = Vec.zeroed_u8(1024 * FILE) }
+    let seen: Vec<Seen> = []
     for i in 0..read_all(mut w.table) {
         let e = entry_at(w.table, i * ENTRY)
         if e.ended || e.user != me || e.pid <= 1 { continue }
-        let short = short_name(w.table, i * ENTRY)
-        let past = known(before.remove(e.pid), e.started) ?? Past { started: e.started, used: 0, short: "", path: "", name: "" }
-        // Asking for a path is the slowest question here.
-        if past.short != short || past.path.is_empty() {
-            past.path = path_of(e.pid)
-            past.name = name_of(e.pid, past.path, short, mut w.files)
-            past.short = move short
-        }
-        if is_own(e.pid, past.path, own) { continue }
-        let used = usage_of(e.pid)
+        seen.push(Seen { entry: e, short: short_name(w.table, i * ENTRY), past: known(before.remove(e.pid), e.started) ?? Past { started: e.started, used: 0, short: "", path: "", name: "" } })
+    }
+    // Each question to the kernel takes a few microseconds, and there are thousands. More hands than this would
+    // each keep memory for it afterwards.
+    let shares: Vec<(u64, u64)> = [(seen.len() * i / HANDS, seen.len() * (i + 1) / HANDS) for i in 0..HANDS]
+    let read: Vec<Read> = []
+    for some in move std.tasks.par_map(shares, { share => read_some(seen, share, own) }) { read.append_move(move some) }
+    // Only a few names need this much room to look up, so it is found once and given back.
+    let room: Vec<u8> = []
+    for now_read in move read {
+        let (e, past) = (now_read.entry, now_read.past.clone())
+        if past.name.is_empty() { past.name = name_of(e.pid, past.path, past.short, mut room) }
         let cpu: Option<f64> = .None
-        if used is .Some(u) {
+        if now_read.used is .Some(u) {
             // One that is new since then did all its work since then.
             if w.rounds > 0 && elapsed > 0 { cpu = .Some(percent(u.0 - std.num.min(past.used, u.0), elapsed)) }
             past.used = u.0
@@ -90,10 +116,10 @@ pub fn Watch.refresh(mut w: Watch) -> Option<List> needs { Kernel, Power, blast.
         all.push(Process {
             pid: e.pid, parent: e.parent, started: e.started, cpu
             name: past.name.clone()
-            folder: folder_of(e.pid)
-            memory: match used { .Some(u) => u.1, .None => 0 }
-            ports: ports_of(e.pid, mut w.files)
-            coalition: coalition_of(e.pid)
+            folder: now_read.folder.clone()
+            memory: match now_read.used { .Some(u) => u.1, .None => 0 }
+            ports: now_read.ports.clone()
+            coalition: now_read.coalition
             path: past.path.clone()
         })
         w.past.insert(e.pid, move past)
