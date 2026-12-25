@@ -1,0 +1,85 @@
+/// The emoji screen, without its pictures.
+namespace blast
+
+/// On the emoji screen, with every emoji there.
+priv fn with_emoji() -> Blast needs { std.sys.Fs } {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Emoji })
+    assert b.view().empty == "Reading the emoji…" && b.jobs.any({ j => j is .Emoji(.Open) })
+    b.land(.Emoji(.Ready { all: blast.texts.Emojis.open("/nowhere/emoji.txt", .Default), trouble: .None }))
+    b.jobs = []
+    b
+}
+
+test "the arrows go over the grid in every direction, and the menu still has its own" {
+    provide { std.sys.MemFs } {
+        let b = with_emoji()
+        let across = blast.mac.panel.grid_across(.Roomy)
+        let _ = b.hear(.Key(.Right))
+        let _ = b.hear(.Key(.Down))
+        assert b.state.phase is .Shown { picked, .. } && picked == across + 1
+        let _ = b.hear(.Key(.Left))
+        let _ = b.hear(.Key(.Up))
+        assert b.state.phase is .Shown { picked: 0, .. }
+        let _ = b.hear(.Chord("⌘K"))
+        let _ = b.hear(.Key(.Down))
+        assert b.state.phase is .Shown { picked: 0, menu: .Some(1), .. }
+        assert b.view().layout is .Grid
+    }
+}
+
+test "Return pastes and another key copies, and both count as used" {
+    provide { std.sys.MemFs } {
+        for (key, want) in [("↵", "paste “❤️”"), ("⌘C", "copy “❤️”")] {
+            let b = with_emoji()
+            type_text(mut b, "red heart")
+            let _ = if key == "↵" { b.hear(.Key(.Return)) } else { b.hear(.Chord(key.clone())) }
+            assert acts(b) == [want.clone()] && !b.is_open()
+            assert b.jobs.any({ j => j is .Emoji(.Used(g)) && g == "❤️" })
+            // What someone feels is nobody's business, and not the history's either.
+            assert !b.find.history.write(1_800_000_000).contains("emoji")
+        }
+    }
+}
+
+test "the skin tone changes in place and is kept" {
+    provide { std.sys.MemFs } {
+        let b = with_emoji()
+        type_text(mut b, "waving hand")
+        let _ = b.hear(.Key(.Right))
+        let _ = b.hear(.Key(.Left))
+        assert b.view().item(0) is .Some(i) && i.icon == .Glyph("👋")
+        let _ = b.hear(.Chord("⌘T"))
+        assert b.is_open() && b.view().item(0) is .Some(i) && i.icon == .Glyph("👋🏻")
+        assert b.view().count == "Skin tone: light" && b.view().says
+        assert b.jobs.any({ j => j is .Emoji(.Tone(.Light)) })
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["paste “👋🏻”"]
+    }
+}
+
+test "nothing found is said, and a search shows no more than anyone reads" {
+    provide { std.sys.MemFs } {
+        let b = with_emoji()
+        type_text(mut b, "qqzzx")
+        assert b.view().len() == 0 && b.view().empty == "No emoji or symbol is called “qqzzx”."
+        type_text(mut b, "a")
+        assert b.view().len() == MOST_FOUND
+    }
+}
+
+test "what was used last is first the next time, in the tone that was picked" {
+    provide { std.sys.Host, std.os.Libc, blast.mac.panel.Native } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path().clone()
+        assert work_emoji(.Tone(.Dark), folder) is .Kept(.None)
+        for glyph in ["🎉", "👋", "🎉"] { assert work_emoji(.Used(glyph.clone()), folder) is .Ready { trouble: .None, .. } }
+        let .Ready { all, .. } = work_emoji(.Open, folder) else { assert false; return }
+        let first = all.search("")
+        assert all.glyph(first[0].at) == "🎉" && all.glyph(first[1].at) == "👋🏿"
+        // A folder that can't be written is reported, and the emoji are there all the same.
+        assert work_emoji(.Used("🎉"), "/dev/null/no") is .Ready { trouble: .Some(_), all: still } && still.len() == all.len()
+    }
+}

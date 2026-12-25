@@ -1,0 +1,57 @@
+/// What the screens over the person's own files share: where those files are, moving one to the Trash, and
+/// saying when it changed. Snippets and notes are ordinary text files that any program may change.
+namespace blast
+
+/// Both folders are in blast's own, beside what it learned.
+pub fn snippets_in(folder: str) -> str { std.path.join(folder, "Snippets") }
+pub fn notes_in(folder: str) -> str { std.path.join(folder, "Notes") }
+
+/// Why a folder can't be read, or nothing when it can. One that isn't there yet is only empty.
+pub fn unread(folder: str) -> Option<str> needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(folder)?; .None } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { .Some("blast can’t read its folder “${std.path.file_name(folder) ?? folder}”. ${disk_says(kind)}") }
+    }
+}
+
+/// What went wrong with a file, as a sentence.
+pub fn disk_says(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "macOS doesn’t allow it."
+        .NotFound => "It isn’t there any more."
+        .Other { code } => if code == std.os.ENOSPC { "The disk is full." } else if code == std.os.EROFS { "The disk can’t be written to." } else { "The disk answered with error $code." }
+        _ => "The disk didn’t allow it."
+    }
+}
+
+/// Moves one file to the Trash. blast's real files go to the person's; a folder of a test has a Trash of its
+/// own inside it, so that no test can fill theirs.
+pub fn throw_away(desk: Desk, path: str) needs { std.sys.Fs, blast.mac.trash.Bin, blast.mac.base.Cf } fails { Trouble } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let .Some(bin) = desk.bin else {
+        let out = blast.mac.trash.trash([path.clone()])
+        if !out.kept.is_empty() { fail Trouble { text: "“$name” is still where it was. ${sentence(out.kept[0].why)}" } }
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(bin)?
+        let (to, n): (str, u64) = (std.path.join(bin, name), 1)
+        while std.sys.Fs.exists(to)? { n += 1; to = std.path.join(bin, "$n $name") }
+        std.sys.Fs.rename(path, to)?
+    } catch { std.sys.IoError { kind, .. } => fail Trouble { text: "“$name” is still where it was. ${disk_says(kind)}" } }
+}
+
+/// A moment in words: `day` for the edge of a row, `Today`, and `full` for a preview, `Today, 10:42`.
+@derive(Eq, Show)
+pub struct When { pub day: str, pub full: str }
+
+pub fn when_of(at: std.time.DateTime, now: std.time.DateTime) -> When {
+    let days = std.time.days_from_civil(now.date) - std.time.days_from_civil(at.date)
+    let date = "${at.date.day.to_u64()} ${std.time.month_short(at.date.month)}"
+    let day: str = if days == 0 { "Today" } else if days == 1 { "Yesterday" } else if at.date.year == now.date.year { date } else { "$date ${at.date.year.to_i64()}" }
+    When { full: "$day, ${padded(at.time.hour.to_u64())}:${padded(at.time.minute.to_u64())}", day }
+}
+
+priv fn padded(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The start of a long text, as much as a preview can show.
+pub fn start_of(text: str) -> str { text[..text.floor_char_boundary(std.num.min(text.len(), 1500))].clone() }

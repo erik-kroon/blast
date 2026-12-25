@@ -1,0 +1,170 @@
+/// Forms and grids: where things go, what a click finds, and what VoiceOver hears.
+namespace blast.mac.panel
+
+priv fn field(id: str, title: str, kind: FieldKind) -> Field { Field { id: id.clone(), title: title.clone(), kind } }
+
+/// One of every kind, as a plugin could ask for.
+priv fn every_kind() -> Form {
+    Form {
+        id: "all", title: "New Snippet", text: "Two lines above the fields say what this is for.\nThey are as long as they have to be."
+        fields: [
+            Field { value: "Email sign-off", ..field("name", "Name", .Text) }
+            Field { hint: "Such as ;sig", ..field("keyword", "Keyword", .Text) }
+            Field { value: "abc", ..field("secret", "Password", .Secret) }
+            Field { options: ["Work", "Home", "Somewhere else"], value: "Home", ..field("place", "Place", .Choice) }
+            Field { value: "true", ..field("sure", "Keep it for later", .Check) }
+            Field { hint: "What it writes", ..field("text", "Text", .Area) }
+        ]
+        buttons: [Action { title: "Save", keys: "⌘↵" }]
+    }
+}
+
+priv fn laid_out(move f: Form, scroll: Scroll) -> Page needs { Native } {
+    let memory = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(memory)
+    let s = new_setter()
+    let page = arrange(View { form: .Some(f) }, mut s, scroll, true)
+    free_setter(move s)
+    page
+}
+
+priv fn spot_of(p: Page, spot: Spot) -> Option<blast.mac.base.Rect> {
+    for s in p.spots { if s.1 == spot { return .Some(s.0) } }
+    .None
+}
+
+test "every field of a form has a place, below the one before it and inside the panel" {
+    provide { Native } {
+        let p = laid_out(every_kind(), Scroll {})
+        let last = 0.0f64
+        for i in 0..6u64 {
+            let at = if i == 3 { spot_of(p, .Option { field: 3, at: 0 }) } else { spot_of(p, .Field(i)) }
+            let .Some(r) = at else { assert false; return }
+            assert r.y >= last && r.x >= FORM_SIDE && r.x + r.w <= WIDTH - FORM_SIDE + 0.01
+            last = r.y + r.h
+        }
+        // Only what macOS writes in gets a text field.
+        assert [b.0 for b in p.boxes] == [0u64, 1, 2, 5]
+        assert spot_of(p, .Button(0)) is .Some(_) && spot_of(p, .Cancel) is .Some(_)
+    }
+}
+
+test "a long text takes the room that is left, and never less than it needs" {
+    provide { Native } {
+        let few = Form { id: "n", title: "New Note", fields: [field("t", "Title", .Text), field("x", "Text", .Area)], buttons: [] }
+        let p = laid_out(few.clone(), Scroll {})
+        assert p.reach == 0.0
+        assert spot_of(p, .Field(1)) is .Some(r) && (r.y + r.h - (FORM.y + FORM.h - FORM_ABOVE)).abs() < 1.0
+        for i in 0..9u64 { few.fields.push(field("f$i", "Field $i", .Text)) }
+        let long = laid_out(few, Scroll {})
+        assert spot_of(long, .Field(1)) is .Some(r) && r.h == AREA
+        assert long.reach > 0.0
+    }
+}
+
+test "a form too long for the panel follows the field that has the keyboard" {
+    provide { Native } {
+        let f = Form { id: "long", title: "Long", fields: [field("f$i", "Field $i", if i % 4 == 0 { .Check } else { .Text }) for i in 0..20u64], buttons: [] }
+        let scroll = Scroll {}
+        for step in 0..39u64 {
+            f.focus = if step < 20 { step } else { 38 - step }
+            let p = laid_out(f.clone(), scroll)
+            assert spot_of(p, .Field(f.focus)) is .Some(r) && r.y >= FORM.y && r.y + r.h <= FORM.y + FORM.h
+            scroll.top = p.top
+        }
+        assert scroll.top == 0.0
+    }
+}
+
+test "long labels go above their fields, and options that do not fit go on the next line" {
+    provide { Native } {
+        let options: Vec<str> = ["Project number $i" for i in 0..12u64]
+        let f = Form { id: "x", title: "Start", fields: [Field { options, value: "Project number 3", ..field("p", "Which project should it work in from now on?", .Choice) }], buttons: [] }
+        let p = laid_out(f, Scroll {})
+        let .Some(first) = spot_of(p, .Option { field: 0, at: 0 }) else { assert false; return }
+        assert first.x == FORM_SIDE && first.y >= FORM.y + FORM_ABOVE + LABEL_ABOVE
+        for i in 1..12u64 {
+            let (.Some(a), .Some(b)) = (spot_of(p, .Option { field: 0, at: i - 1 }), spot_of(p, .Option { field: 0, at: i })) else { assert false; return }
+            assert if a.y == b.y { b.x >= a.x + a.w } else { b.x == FORM_SIDE && b.y >= a.y + a.h }
+            assert b.x + b.w <= WIDTH - FORM_SIDE + 0.01
+        }
+    }
+}
+
+test "VoiceOver hears what is wrong, and the fields that macOS does not describe" {
+    let f = every_kind()
+    assert spoken_form(f) == ""
+    f.focus = 3
+    assert spoken_form(f).starts_with("Place: Home")
+    f.focus = 4
+    assert spoken_form(f).starts_with("Keep it for later, ticked")
+    f.trouble = "Give the snippet a name."
+    assert spoken_pick(View { form: .Some(f) }) == "Give the snippet a name."
+}
+
+test "a question over a form leaves only its answers to click" {
+    provide { Native } {
+        let memory = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(memory)
+        let s = new_setter()
+        let v = View { form: .Some(every_kind()), ask: .Some(Question { text: "Really?", icon: .Color(0), agree: "Yes" }) }
+        let p = arrange(v, mut s, Scroll {}, false)
+        free_setter(move s)
+        assert [x.1 for x in p.spots] == [Spot.Cancel, .Agree]
+    }
+}
+
+priv fn grid_of(sizes: [u64], picked: u64, rows: Density) -> View {
+    let groups: Vec<Group> = [Group { title: "Group", items: [Item { row: blast.core.Row { kind: .Emoji, key: "emoji:$i", title: "Name $i" }, icon: .Glyph("🎉") } for i in 0..n] } for n in sizes]
+    View { layout: .Grid, rows, groups, picked, actions: [Action { title: "Paste", keys: "↵" }] }
+}
+
+test "the arrows go where the eye does, across groups and short lines" {
+    // Lines of 12: 0 to 11, 12 to 15 | 16 to 27, 28 to 39, 40.
+    let sizes = [16u64, 0, 25]
+    for (at, key, want) in [(0u64, Key.Down, 12u64), (5, .Down, 15), (13, .Down, 17), (15, .Down, 19), (17, .Up, 13), (27, .Up, 15), (30, .Down, 40), (40, .Down, 40), (40, .Up, 28), (3, .Up, 3), (0, .Right, 1), (16, .Left, 15), (0, .PageDown, 40), (40, .PageUp, 0)] {
+        assert "$at ${at.to_i64() + grid_step(sizes, 12, at, key)}" == "$at $want"
+    }
+}
+
+test "the picked cell stays in sight, and every cell is a whole number of points" {
+    provide { Native } {
+        for rows in [Density.Roomy, .Compact] {
+            let (scroll, at, sizes): (Scroll, u64, Vec<u64>) = (Scroll {}, 0, [16, 170, 380])
+            let across = grid_across(rows)
+            for step in 0..120u64 {
+                let memory = blast.mac.base.Cf.push()
+                defer blast.mac.base.Cf.pop(memory)
+                let s = new_setter()
+                let p = arrange(grid_of(sizes, at, rows), mut s, scroll, true)
+                free_setter(move s)
+                let .Some(r) = spot_of(p, .Item(at)) else { assert false; return }
+                assert r.y >= COLUMN.at.y && r.y + r.h <= COLUMN.at.y + COLUMN.at.h
+                assert r.w.floor() == r.w && r.x >= GRID_LEFT && r.x + r.w <= WIDTH - GRID_LEFT
+                scroll.top = p.top
+                at = (at.to_i64() + grid_step(sizes, across, at, if step < 60 { .Down } else { .Up })).to_u64()
+            }
+            assert at < across && scroll.top == 0.0
+        }
+    }
+}
+
+test "forms and grids draw in both themes" {
+    provide { Native } {
+        for theme in [DARK, LIGHT] {
+            assert snap(View { form: .Some(every_kind()) }, theme, 1.0) is .Some(_)
+            for rows in [Density.Roomy, .Compact] { assert snap(grid_of([16, 40], 3, rows), theme, 1.0) is .Some(_) }
+        }
+    }
+}
+
+test "an emoji becomes a picture, and a symbol without a color stays text" {
+    provide { Native } {
+        for rows in [Density.Roomy, .Compact] {
+            let made = glyph_pictures(["😀", "→", "👩🏽‍💻", "½"], rows)
+            assert made[0] is .Some(_) && made[1] is .None && made[2] is .Some(_) && made[3] is .None
+            let side = (cells_for(rows).glyph + GLYPH_ROOM * 2.0) * 2.0
+            for m in made { if m is .Some(p) { assert Mac.picture_w(p).to_f64() == side; blast.mac.base.Cf.release(p) } }
+        }
+    }
+}

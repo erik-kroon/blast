@@ -17,6 +17,7 @@ pub linear struct Lanes {
     priv icons: std.sync.Sink<Errand>
     priv eyes: std.sync.Sink<Errand>
     priv windows: std.sync.Sink<Errand>
+    priv menus: std.sync.Sink<Errand>
     priv hands: std.sync.Sink<Errand>
     priv net: std.sync.Sink<Errand>
     priv tabs: std.sync.Sink<blast.mac.browser.Job>
@@ -44,7 +45,7 @@ pub fn open(stage: blast.mac.panel.Stage, move stand: Option<Stand>) -> Running 
 }
 
 /// Waits for something to happen, at most `seconds`, and answers it. False if nothing did.
-pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let inputs = r.panel.next(seconds)
     r.blast.now = std.time.wall_ns()
     for input in inputs {
@@ -75,31 +76,41 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
 }
 
 /// Gives every job to its worker. The window is as it should be by now.
-priv fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys } {
+priv fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
     for job in move std.mem.take(mut r.blast.jobs) {
         if r.stand is .Some(_) && job.reaches_out() { r.stand_in(move job, lanes) } else { lanes.send(move job) }
     }
     let .Some(key) = std.mem.take(mut r.blast.pasting) else { return }
     if r.stand is .Some(_) { return }
     // Only the main thread may ask which key types a v.
-    let pressed = try blast.mac.clipboard.paste()
+    let back = std.mem.replace(mut r.blast.step_back, 0)
+    let pressed = try paste_and_step(back)
     let said: Result<str, Trouble> = match pressed { .Ok(_) => .Ok(""), .Err(why) => .Err(Trouble { text: why.why(), fix: if why is .NoAccess { .AllowWindows } else { .Again } }) }
     lanes.answer(.Did { key, said })
 }
 
+/// ⌘V, and the caret back to where a snippet wants it.
+priv fn paste_and_step(back: u64) needs { blast.mac.clipboard.Keys } fails { blast.mac.clipboard.Trouble } {
+    blast.mac.clipboard.paste()?
+    go_back(back)?
+}
+
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
-pub fn Job.reaches_out(j: Job) -> bool { j is .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch }
+pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch }
 
 /// Every channel is unbounded, so handing out a job never waits.
-priv fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access } {
+priv fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
     if job is .Tabs(what) { let _ = l.tabs.try_send(what.clone()); return }
+    // AppKit keeps the displays on this thread.
+    if job is .Menus(.Icons { turn, .. }) { job = .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }) }
+    if job is .Menus(.Press { choice, .. }) { job = .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }) }
     let lane = job.lane()
     let displays: Vec<blast.windows.Display> = if lane is .Windows { blast.mac.access.Access.displays() } else { [] }
     let _ = l.of(lane).try_send(Errand { job: move job, displays: move displays })
 }
 
 priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Sink<Errand> {
-    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Hands => l.hands, .Net => l.net }
+    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Menus => l.menus, .Hands => l.hands, .Net => l.net }
 }
 
 /// Puts an answer in the queue as a worker would.
@@ -109,7 +120,7 @@ pub fn Lanes.answer(l: Lanes, move done: Done) needs { blast.mac.panel.Native } 
 }
 
 /// Hands `done` to the main thread and wakes it.
-priv fn hand_back(to: std.sync.Sink<Done>, move done: Done) needs { blast.mac.panel.Native } {
+pub fn hand_back(to: std.sync.Sink<Done>, move done: Done) needs { blast.mac.panel.Native } {
     let _ = to.try_send(move done)
     blast.mac.panel.wake()
 }
@@ -120,17 +131,19 @@ priv fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.icons)
     std.sync.Sink.close(l.eyes)
     std.sync.Sink.close(l.windows)
+    std.sync.Sink.close(l.menus)
     std.sync.Sink.close(l.hands)
     std.sync.Sink.close(l.net)
     std.sync.Sink.close(l.tabs)
 }
 
 priv fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, hands, net, tabs, done } = move l
+    let Lanes { files, icons, eyes, windows, menus, hands, net, tabs, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
     std.sync.Sink.release(move windows)
+    std.sync.Sink.release(move menus)
     std.sync.Sink.release(move hands)
     std.sync.Sink.release(move net)
     std.sync.Sink.release(move tabs)
@@ -159,13 +172,15 @@ priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>) needs 
 }
 
 /// What the main thread does while the workers are there.
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Part {
     /// Serve the person until they quit.
     Serve
     /// Take the steps on standard input.
     Rehearse
     BenchKeys
+    BenchMenus
+    BenchScreens(str)
     BenchShow
     BenchReplay
 }
@@ -176,6 +191,8 @@ priv fn play(part: Part, mut r: Running, lanes: Lanes) -> bool
         .Serve => { serve_person(mut r, lanes); true }
         .Rehearse => { rehearse(mut r, lanes); true }
         .BenchKeys => bench_keys(mut r, lanes)
+        .BenchMenus => bench_menus(mut r, lanes)
+        .BenchScreens(only) => bench_screens(mut r, lanes, only)
         .BenchShow => bench_show(mut r, lanes)
         .BenchReplay => replay(mut r, lanes)
     }
@@ -188,10 +205,11 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let icons: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let eyes: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let windows: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
+    let menus: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let hands: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let net: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let tabs: std.sync.Channel<blast.mac.browser.Job> = std.sync.Channel.unbounded()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), hands: hands.sink(), net: net.sink(), tabs: tabs.sink(), done: std.sync.Channel.unbounded() }
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), tabs: tabs.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
     let gap = r.blast.settings.gap
     let watch = try blast.mac.apps.start_watch(at.home)
@@ -205,6 +223,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
         all.push_linear(fork { serve(icons, done, home, folder, gap) })
         all.push_linear(fork { serve(eyes, done, home, folder, gap) })
         all.push_linear(fork { serve(windows, done, home, folder, gap) })
+        all.push_linear(fork { serve(menus, done, home, folder, gap) })
         all.push_linear(fork { serve(net, done, home, folder, gap) })
         for _ in 0..HANDS { all.push_linear(fork { serve(hands, done, home, folder, gap) }) }
         all.push_linear(fork { serve_tabs(tabs, done) })
@@ -221,6 +240,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     std.sync.Channel.release(move icons)
     std.sync.Channel.release(move eyes)
     std.sync.Channel.release(move windows)
+    std.sync.Channel.release(move menus)
     std.sync.Channel.release(move hands)
     std.sync.Channel.release(move net)
     std.sync.Channel.release(move tabs)
@@ -251,7 +271,7 @@ pub fn start(home: str, trial: Option<str>) -> u8
     0
 }
 
-priv fn serve_person(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Process } {
+priv fn serve_person(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Process } {
     while !r.blast.quitting { let _ = turn(mut r, lanes, .None) }
     r.panel.unbind()
     // What was learned last is still on its way to the disk.

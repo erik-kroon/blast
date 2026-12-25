@@ -17,8 +17,26 @@ pub struct Blast {
     /// The person wants blast to end. It does once nothing is left to save.
     pub quitting: bool = false
     pub saving: u64 = 0
-    /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press.
+    /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press, and how
+    /// far the caret goes back after it.
     pub pasting: Option<str> = .None
+    pub step_back: u64 = 0
+
+    /// The form that is open, and those that were left with something in them.
+    pub form: Option<Filling> = .None
+    pub drafts: Vec<Filling> = []
+    pub emoji: Option<blast.texts.Emojis> = .None
+    pub emoji_asked: bool = false
+    /// The pictures of the emoji, while their screen shows, the skin tone they were asked for in, and the rows
+    /// they are the size of.
+    pub glyphs: Map<str, Option<blast.mac.base.Ref>>
+    pub glyphs_asked: Option<blast.texts.Tone> = .None
+    pub glyphs_for: blast.mac.panel.Density = .Roomy
+    pub snippets: Option<Result<blast.texts.Snippets, str>> = .None
+    /// Read when their screen opens, and dropped when blast closes. `notes_asked` is the opening they were asked for.
+    pub notes: Option<Result<NoteList, str>> = .None
+    pub notes_asked: u64 = 0
+    pub menus: MenuDesk = MenuDesk {}
 
     priv apps: Vec<blast.mac.apps.App> = []
     priv panes: Vec<blast.mac.apps.Pane> = []
@@ -65,10 +83,10 @@ pub struct Blast {
 priv struct Moving { app: str, window: blast.windows.WindowId }
 
 /// Something that was asked of a worker, to be asked again if it fails.
-priv struct Doing { verb: blast.core.Verb, line: Line, at: i64 }
+pub struct Doing { verb: blast.core.Verb, line: Line, at: i64 }
 
 /// Something that did not happen, shown over the rows until the person answers.
-priv struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
+pub struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
 
 /// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
 /// from whatever the person does by then.
@@ -78,13 +96,13 @@ priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
-    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words() }
+    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, glyphs: [], money: money_words() }
     // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
     b.find.put(.Tab, [], .Private)
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.Recall, .List, .Reckon]
+    b.jobs = [.Recall, .List, .Reckon, .Snippets(.Read)]
     b
 }
 
@@ -106,6 +124,12 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         _ => {}
     }
     if b.told is .Some(_) && b.answer_trouble(input) { return true }
+    if b.form is .Some(_) { return b.hear_form(input) }
+    if b.step_in_grid(input) is .Some(by) {
+        b.said = ""
+        b.apply(.Move { by })
+        return true
+    }
     if input is .Chord(name) && name == FORGET { b.forget(); return true }
     // One step back from moving a window is the search it was chosen in.
     if input is .Key(.Escape) && b.moving is .Some(_) && b.state.phase is .Shown { query, menu: .None, .. } && query.is_empty() {
@@ -164,6 +188,7 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
             .Show => b.opened()
             .Hide => b.closed()
             .Load { screen, query, turn } => {
+                b.leave_form()
                 b.page = b.fill(screen, query)
                 b.show_rows(turn)
             }
@@ -204,6 +229,8 @@ priv fn Blast.opened(mut b: Blast) {
     b.jobs.push(.Look { opening })
     b.jobs.push(.Front { opening })
     b.jobs.push(.Tabs(.List { turn: opening }))
+    // Someone may have changed one in an editor.
+    b.jobs.push(.Snippets(.Read))
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
     if !b.news.is_empty() {
@@ -221,6 +248,11 @@ priv fn Blast.closed(mut b: Blast) {
     b.held = ""
     b.said = ""
     b.told = .None
+    b.form = .None
+    b.drafts = []
+    b.notes = .None
+    b.drop_menus()
+    if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
     b.tabs = []
     b.find.put(.Tab, [], .Private)
     b.page = b.fill(.Search, "")
@@ -228,7 +260,7 @@ priv fn Blast.closed(mut b: Blast) {
 }
 
 /// Answers the question on the screen again, now that a source knows more. Nothing that shows moves.
-priv fn Blast.catch_up(mut b: Blast) {
+pub fn Blast.catch_up(mut b: Blast) {
     let (screen, query): (blast.core.Screen, str) = match b.state.phase {
         .Hidden => {
             b.page = b.fill(.Search, "")
@@ -309,6 +341,10 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             }
         }
         .Ready { key } => b.pasting = .Some(key)
+        .Emoji(what) => b.land_emoji(move what)
+        .Snippets(what) => b.land_snippets(move what)
+        .Notes(what) => b.land_notes(move what)
+        .Menus(what) => b.land_menus(move what)
     }
 }
 
@@ -408,7 +444,7 @@ priv fn plain_address(address: str) -> str {
 }
 
 /// The same question from the start, for when the person took something away and the rows may move.
-priv fn Blast.answer_again(mut b: Blast) {
+pub fn Blast.answer_again(mut b: Blast) {
     let .Shown { screen, query, .. } = b.state.phase.clone() else { return }
     b.page = b.fill(screen, query)
     let turn = b.state.turn
@@ -417,8 +453,14 @@ priv fn Blast.answer_again(mut b: Blast) {
     if b.state.phase is .Shown { picked, .. } && picked >= rows { b.apply(.Move { by: -1 }) }
 }
 
+/// Moves the pick to the row with `key`, if it shows.
+pub fn Blast.pick(mut b: Blast, key: str) {
+    let .Shown { picked, menu: .None, .. } = b.state.phase else { return }
+    if b.state.rows.find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() - picked.to_i64() }) }
+}
+
 /// Takes back that a worker was asked to do something to `key`.
-priv fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
+pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
     let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
     (try b.doing.swap_remove(i)).ok()
 }
@@ -439,7 +481,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
         .Key(.Return) | .Click { on: .Agree, .. } => {
             let .Some(told) = std.mem.take(mut b.told) else { return true }
             let line = match told.trouble.fix {
-                .Again => { b.press(told.line, told.verb); return true }
+                .Again | .Open => { b.press(told.line, told.verb); return true }
                 .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
                 .Automation => b.line_for(AUTOMATION)
                 .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")

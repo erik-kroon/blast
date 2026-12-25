@@ -1,0 +1,219 @@
+/// Notes: Markdown files that any editor can open. blast finds them, shows them, and has a small editor for a
+/// quick thought. Another program may write in the same file meanwhile, and then both versions are kept.
+namespace blast
+
+pub enum NoteJob {
+    /// `opening` counts how often blast has opened.
+    Read { opening: u64 }
+    /// `note buy milk`: one more line in the inbox.
+    Add { line: str, key: str }
+    /// Read one note again, to change it or to copy all of it.
+    Fetch { id: str, key: str, copy: bool }
+    Create { title: str, text: str, form: str }
+    Save { note: blast.texts.Note, text: str, form: str }
+    Trash { id: str, key: str }
+}
+
+pub enum NoteDone {
+    Listed { opening: u64, all: Result<NoteList, str> }
+    Added { key: str, trouble: Option<Trouble> }
+    Fetched { key: str, copy: bool, note: Result<blast.texts.Note, Trouble> }
+    /// `beside` is set when another program had changed the file, and this version went beside it.
+    Saved { form: str, all: NoteList, id: str, beside: bool }
+    NotSaved { form: str, why: str }
+    Trashed { key: str, left: Result<NoteList, Trouble> }
+}
+
+/// The notes, and when each last changed, in the same order.
+pub struct NoteList { pub notes: blast.texts.Notes, pub whens: Vec<When> }
+
+/// The row that makes a new one, and the one that adds a line to the inbox.
+pub const NEW_NOTE: str = "note.new"
+pub const ADD_NOTE: str = "note.add"
+
+/// As many rows as anyone scrolls through. The rest are found by typing.
+priv const MOST_NOTES: u64 = 200
+
+priv fn list_notes(folder: str) -> NoteList needs { std.sys.Fs, std.sys.Clock } {
+    let notes = blast.texts.Notes.open(folder)
+    let now = std.sys.Clock.wall()
+    let today = std.time.local(now) ?? std.time.utc(now)
+    let whens: Vec<When> = []
+    for i in 0..notes.len() {
+        let at = std.time.Timestamp { ns: notes.modified(i.to_u32()) }
+        whens.push(when_of(std.time.local(at) ?? std.time.utc(at), today))
+    }
+    NoteList { notes, whens }
+}
+
+/// Does `job` on a worker.
+pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
+    let folder = notes_in(desk.folder)
+    match job {
+        .Read { opening } => .Listed { opening, all: match unread(folder) { .Some(why) => .Err(why), .None => .Ok(list_notes(folder)) } }
+        .Add { line, key } => {
+            let notes = blast.texts.Notes.open(folder)
+            let done = try notes.append(blast.texts.INBOX, line)
+            .Added { key: key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(Trouble { text: "“$line” isn’t in your notes. ${disk_says(why.kind)}" }) } }
+        }
+        .Fetch { id, key, copy } => {
+            let notes = blast.texts.Notes.open(folder)
+            let note: Result<blast.texts.Note, Trouble> = match notes.find(id) {
+                .Some(at) => try { .Ok(notes.read(at)?) } catch {
+                    std.sys.IoError { kind, .. } => .Err(Trouble { text: "That note can’t be read. ${disk_says(kind)}" })
+                    std.Malformed { .. } => .Err(Trouble { text: "That note holds something that isn’t text, so blast leaves it alone." })
+                }
+                .None => .Err(Trouble { text: "That note isn’t there any more." })
+            }
+            .Fetched { key: key.clone(), copy, note }
+        }
+        .Create { title, text, form } => {
+            let notes = blast.texts.Notes.open(folder)
+            try { let made = notes.create(title, text)?; .Saved { form: form.clone(), all: list_notes(folder), id: std.path.file_name(made.path) ?? "", beside: false } } catch {
+                std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
+            }
+        }
+        .Save { note, text, form } => {
+            let now = note.clone()
+            try { let moved = now.save(text)?; .Saved { form: form.clone(), all: list_notes(folder), id: std.path.file_name(now.path) ?? "", beside: moved is .Some(_) } } catch {
+                std.sys.IoError { kind, .. } => .NotSaved { form: form.clone(), why: "It isn’t saved. ${disk_says(kind)}" }
+            }
+        }
+        .Trash { id, key } => .Trashed { key: key.clone(), left: try { throw_away(desk, std.path.join(folder, id))?; .Ok(list_notes(folder)) } catch { why => .Err(why) } }
+    }
+}
+
+pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
+    match move done {
+        .Listed { opening, all } => if opening == b.opening && b.is_open() { b.put_notes(all) }
+        .Added { key, trouble } => {
+            let doing = b.done_with(key)
+            if trouble is .Some(why) { b.tell(why, doing) }
+        }
+        .Fetched { key, copy, note } => {
+            let doing = b.done_with(key)
+            match note {
+                .Err(why) => b.tell(why, doing)
+                .Ok(n) => if copy {
+                    if doing is .Some(d) { b.start(.Copy(n.text.clone()), d.verb, d.line) }
+                } else if b.is_open() { b.open_form(note_form(key, n)) }
+            }
+        }
+        .Saved { form, all, id, beside } => {
+            b.form_done(form)
+            if !b.is_open() { return }
+            b.put_notes(.Ok(all))
+            let key = blast.core.key_of(.Note, id)
+            b.pick(key)
+            if !beside { b.said = "Saved"; return }
+            let line = b.line_for(key)
+            b.told = .Some(Told { trouble: Trouble { text: "Another program changed this note while you wrote. Both are kept, and yours is now “${line.row.title}”.", fix: .Open }, verb: .Open, line })
+        }
+        .NotSaved { form, why } => b.form_failed(form, why)
+        .Trashed { key, left } => {
+            let doing = b.done_with(key)
+            match left {
+                .Ok(all) => if b.is_open() {
+                    b.put_notes(.Ok(all))
+                    b.said = "Moved to the Trash"
+                }
+                .Err(why) => b.tell(why, doing)
+            }
+        }
+    }
+}
+
+priv fn Blast.put_notes(mut b: Blast, move all: Result<NoteList, str>) {
+    b.notes = .Some(all)
+    if b.state.phase is .Shown { screen: .Notes, .. } { b.answer_again() }
+}
+
+pub fn Blast.fill_notes(mut b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Notes", hint: "Title or words in it", split: true }
+    if b.notes is .None && b.notes_asked != b.opening {
+        b.notes_asked = b.opening
+        b.jobs.push(.Notes(.Read { opening: b.opening }))
+    }
+    if b.notes is .None { out.empty = "Reading your notes…" }
+    if b.notes is .Some(.Err(why)) { out.empty = why.clone() }
+    let .Some(.Ok(l)) = b.notes else { return out }
+    let (lines, hits): (Vec<Line>, Vec<blast.core.Hit>) = ([], l.notes.search(query))
+    for hit in hits[..std.num.min(hits.len(), MOST_NOTES)] { lines.push(note_line(l, hit.at, query)) }
+    let title: str = if hits.len() > MOST_NOTES { "Newest $MOST_NOTES of ${hits.len()}" } else if !lines.is_empty() { "Notes" } else if query.trim_view().is_empty() { "No notes yet" } else { "Nothing has “${query.trim()}” in it" }
+    out.sections.push(Section { title, lines: move lines })
+    out.sections.push(Section { title: "Add", lines: [new_line(NEW_NOTE, "New Note", query, .Note)] })
+    out
+}
+
+/// The note with a key, and when it changed.
+pub fn Blast.note_preview(b: Blast, key: str) -> blast.mac.panel.Preview {
+    let .Some(.Ok(l)) = b.notes else { return blast.mac.panel.Preview {} }
+    let .Some(at) = l.notes.find(id_of(key)) else { return blast.mac.panel.Preview {} }
+    let text = start_of(l.notes.text(at))
+    let facts: Vec<blast.mac.panel.Fact> = [blast.mac.panel.Fact { name: "Changed", value: l.whens[at].full.clone() }, blast.mac.panel.Fact { name: "File", value: id_of(key) }]
+    blast.mac.panel.Preview { body: .Text(if text.trim_view().is_empty() { "Nothing in it yet" } else { text }), facts }
+}
+
+/// Not learned: a title is the person's own words, and notes are not in the main search.
+priv fn note_line(l: NoteList, at: u32, query: str) -> Line {
+    Line { row: blast.core.Row { side: l.whens[at].day.clone(), ..l.notes.row(at, query) }, art: .Drawn(Tile.Note.icon()), learned: false }
+}
+
+pub fn Blast.note_line_for(b: Blast, key: str) -> Option<Line> {
+    let .Some(.Ok(l)) = b.notes else { return .None }
+    match l.notes.find(id_of(key)) { .Some(at) => .Some(note_line(l, at, "")), .None => .None }
+}
+
+/// `note buy milk` as a row that adds the line.
+pub fn quick_note(query: str) -> Option<Line> {
+    let low = query.trim_start().lower()
+    if !low.starts_with("note ") { return .None }
+    let line = query.trim_start()["note ".len()..].clone().trim()
+    if line.is_empty() { return .None }
+    .Some(Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ADD_NOTE), title: "Add “$line”", detail: "to the note ${blast.texts.INBOX}", side: "Note" }, art: .Drawn(Tile.Note.icon()), gives: line, learned: false })
+}
+
+pub fn Blast.add_note(mut b: Blast, line: Line) {
+    if b.is_open() { b.apply(.Hotkey) }
+    b.expect(.Run, line)
+    b.jobs.push(.Notes(.Add { line: line.gives.clone(), key: line.row.key.clone() }))
+}
+
+pub fn Blast.do_note(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let (id, key) = (id_of(line.row.key), line.row.key.clone())
+    match verb {
+        .New => b.new_note("")
+        .Edit => {
+            // One that was left half written goes on where it was, whatever the file says by now.
+            if b.has_draft(key) { b.open_form(note_form(key, blast.texts.Note { name: "", path: "", text: "" })); return }
+            b.expect(verb, line)
+            b.jobs.push(.Notes(.Fetch { id, key, copy: false }))
+        }
+        .Copy => {
+            b.expect(verb, line)
+            b.jobs.push(.Notes(.Fetch { id, key, copy: true }))
+        }
+        .Trash => {
+            b.expect(verb, line)
+            b.jobs.push(.Notes(.Trash { id, key }))
+        }
+        _ => match b.notes {
+            .Some(.Ok(l)) => { let path = std.path.join(l.notes.folder, id); b.start(.Open(path), verb, line) }
+            _ => b.tell(Trouble { text: "That note isn’t there any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
+        }
+    }
+}
+
+pub fn Blast.new_note(mut b: Blast, title: str) {
+    let fields: Vec<blast.mac.panel.Field> = [
+        blast.mac.panel.Field { id: "title", title: "Title", value: title.clone(), hint: "What you will look for" }
+        blast.mac.panel.Field { id: "text", title: "Text", kind: .Area, hint: "Markdown, if you like" }
+    ]
+    b.open_form(Filling { purpose: .NewNote, form: blast.mac.panel.Form { id: "note.new", title: "New Note", fields: move fields, focus: if title.is_empty() { 0 } else { 1 }, buttons: [blast.mac.panel.Action { title: "Save", keys: "⌘↵" }] }, needed: [0] })
+}
+
+/// The whole note in one field. Its file keeps its name.
+priv fn note_form(key: str, n: blast.texts.Note) -> Filling {
+    let form = blast.mac.panel.Form { id: key.clone(), title: n.name.clone(), fields: [blast.mac.panel.Field { id: "text", title: "", kind: .Area, value: n.text.clone(), hint: "Nothing in it yet" }], buttons: [blast.mac.panel.Action { title: "Save", keys: "⌘↵" }] }
+    Filling { purpose: .ChangeNote(n.clone()), form }
+}

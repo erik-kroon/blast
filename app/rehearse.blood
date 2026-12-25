@@ -14,6 +14,11 @@ pub struct Stand {
     pub tabs: Vec<blast.mac.browser.Tab> = []
     /// Why there are no tabs.
     pub no_tabs: Option<blast.mac.browser.Trouble> = .None
+    /// What is on the clipboard, for a snippet that wants it.
+    pub clipboard: str = ""
+    /// The front app's menu items, `File/Export` and a hotkey after a space, and the icons in the menu bar.
+    pub menus: Vec<str> = []
+    pub icons: Vec<str> = []
     /// What the next thing to do fails with.
     pub refuse: Option<str> = .None
     /// Answers wait in `late` while this is on.
@@ -37,6 +42,7 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             if std.mem.take(mut s.refuse) is .Some(why) { return .Did { key: key.clone(), said: .Err(Trouble { text: sentence(why) }) } }
             if !s.allowed && act is .Place { .. } { return .Did { key: key.clone(), said: .Err(NOT_ALLOWED) } }
             if act is .Paste(_) { return .Ready { key: key.clone() } }
+            if act is .Copy(text) { s.clipboard = text.clone() }
             .Did { key: key.clone(), said: .Ok(if act is .System(id) { "Done: $id" } else { "" }) }
         }
         .Look { opening } => {
@@ -59,9 +65,76 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             .AskPermission => { s.log.push("ask about Ardia"); .Permission(.Allowed) }
         })
         .Fetch => { s.log.push("download the rates"); .NotFetched }
+        .Snippets(what) => .Snippets(s.answer_snippet(what))
+        .Menus(what) => .Menus(s.answer_menu(what))
         // The rest is not reaching out, and a worker does it.
         _ => .Moved
     }
+}
+
+/// The day of every test.
+priv const TODAY: i64 = 1_798_195_320_000_000_000
+
+/// Fills in a snippet as the worker does, with the clipboard and the day of the test.
+priv fn Stand.answer_snippet(mut s: Stand, job: SnippetJob) -> SnippetDone {
+    match job {
+        .Write { text, selection, given, paste, key, form } => {
+            if std.mem.take(mut s.refuse) is .Some(why) { return .NotWritten { key: key.clone(), form: form.clone(), trouble: Trouble { text: sentence(why) } } }
+            let wants = blast.texts.wants(text)
+            if wants.clipboard { s.log.push("read the clipboard") }
+            if wants.clipboard && s.clipboard.is_empty() { return .NotWritten { key: key.clone(), form: form.clone(), trouble: Trouble { text: "There is no text on the clipboard. Copy some first." } } }
+            let made = blast.texts.expand(text, blast.texts.Values { now: std.time.utc(std.time.Timestamp { ns: TODAY }), clipboard: s.clipboard.clone(), selection: selection.clone(), arguments: given.clone() })
+            s.clipboard = made.text.clone()
+            s.log.push("${if paste { "paste" } else { "copy" }} “${made.text}”${if made.back is .Some(n) { ", then $n to the left" } else { "" }}")
+            .Written { key: key.clone(), form: form.clone(), back: made.back ?? 0, paste }
+        }
+        .Wait { key } => .Waited { key: key.clone() }
+        // A worker does the rest.
+        _ => .Listed(.Err("not a stand-in's work"))
+    }
+}
+
+priv fn Stand.answer_menu(mut s: Stand, job: MenuJob) -> MenuDone {
+    match job {
+        .Read { turn, app } => {
+            let name = match app { .Some(a) => a.name.clone(), .None => s.app.clone() }
+            .Read { turn, menus: if s.allowed { .Ok(made_up_menus(name, s.menus)) } else { .Err(menu_trouble(.NotAllowed, name)) } }
+        }
+        .Icons { turn, .. } => .Icons { turn, icons: if s.allowed { .Ok(made_up_icons(s.icons)) } else { .Err(menu_trouble(.NotAllowed, "")) } }
+        .Press { choice, .. } => {
+            let (key, title) = (choice.row.key.clone(), choice.row.title.clone())
+            if std.mem.take(mut s.refuse) is .Some(why) { return .Pressed { key, trouble: .Some(Trouble { text: sentence(why) }) } }
+            let there = if choice.menu.is_empty() { s.icons.contains(title) } else { made_up_menus(s.app, s.menus).all.any({ c => c.row.title == title && c.row.detail == choice.row.detail }) }
+            if !there { return .Pressed { key, trouble: .Some(menu_trouble(.Gone, title)) } }
+            s.log.push("choose ${if choice.menu.is_empty() { "" } else { "${choice.row.detail} › " }}$title")
+            .Pressed { key, trouble: .None }
+        }
+        .Drop(_) => .Dropped
+    }
+}
+
+/// `File/Export/PDF… ⇧⌘E` as an item. One that starts with `-` is switched off.
+pub fn made_up_menus(app: str, items: [str]) -> Choices {
+    let (all, off): (Vec<Choice>, Vec<str>) = ([], [])
+    for text in items {
+        let (rest, side): (str, str) = match (try text.split_once("  ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (text.clone(), "") }
+        let path = rest.split("/")
+        let title = path[path.len() - 1].clone()
+        if rest.starts_with("-") { off.push(title); continue }
+        let row = blast.core.Row { kind: .MenuItem, key: blast.core.key_of(.MenuItem, "test.app/$rest"), title, detail: std.text.join(path.slice(0, path.len() - 1), " › "), side }
+        all.push(Choice { row, menu: path[0].clone(), does: .MadeUp })
+    }
+    choices(app, "test.app", move all, off, false)
+}
+
+pub fn made_up_icons(names: [str]) -> Choices {
+    choices("", "", [Choice { row: blast.core.Row { kind: .MenuItem, key: blast.core.key_of(.MenuItem, "icon/$n"), title: n.clone(), detail: "$n Helper", side: "Menu bar" }, menu: "", does: .MadeUp } for n in names], [], false)
+}
+
+/// As many items as a large app has: Safari has about 2,800.
+pub fn large_menus(n: u64) -> Vec<str> {
+    let verbs = ["Export", "Open", "Close", "Show", "Insert", "Align", "Merge", "Convert", "Duplicate", "Reload"]
+    ["Menu ${i / 100}/${verbs[i % verbs.len()]} the ${if i % 3 == 0 { "selected" } else { "current" }} page $i${if i % 7 == 0 { "  ⌥⌘P" } else { "" }}" for i in 0..n]
 }
 
 priv fn Stand.lost(s: Stand, at: blast.mac.browser.At) -> Option<blast.mac.browser.Trouble> { if s.tabs.any({ t => t.at == at }) { .None } else { .Some(.Gone) } }
@@ -93,11 +166,15 @@ pub const HELP_STEPS: str = """
   open                    Press blast's own hotkey
   hotkey KEY              Press the hotkey of a row, such as cmd:window.left-half
   type TEXT               Type into the text box
-  press KEY...            up down left right pageup pagedown return escape tab delete, ⌘K, ⌘⇧C
+  press KEY...            up down left right pageup pagedown return escape tab backtab delete, ⌘K, ⌘⇧C
   hold ⌘|⌘⇧|nothing       Hold modifier keys, or let them go
   click N, double N       Click the row with that number
   in APP                  Which app is in front from the next opening on
   select TEXT             The text that is selected there
+  clip TEXT               What is on the clipboard, for a snippet that asks for it
+  menus A/B/C, ...        The items in the front app's menus. Two spaces before a hotkey, and - before one that
+                          is switched off. A number makes up that many
+  icons A, B, ...         The icons in the menu bar
   tabs N                  How many made-up tabs Ardia has
   no-tabs NotAsked|Slow   Why its tabs cannot be read
   refuse TEXT             The next thing to do fails, and says this
@@ -106,12 +183,15 @@ pub const HELP_STEPS: str = """
   crash                   Crash a worker
   first, rows, said, asks, did    Print the first row, all rows, the line at the bottom, the question, and what
                           would have been done
+  form                    Print the open form: its fields, which of them has the keyboard, and what is wrong
   snap OUT.png [light]    Draw what the window shows into a file
+  photo OUT.png           The same from the window itself, with macOS's own text fields in it
+  light, dark, compact, roomy
   wait SECONDS
 """
 
 /// Takes steps until the input ends.
-pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // Until the lists are in, a search would find nothing.
     load_all(mut r, lanes)
     while next_line() is .Some(line) {
@@ -125,7 +205,7 @@ pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, bl
 }
 
 /// Lets everything under way come to rest.
-priv fn settle(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn settle(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let quiet: u64 = 0
     while quiet < 2 { quiet = if turn(mut r, lanes, .Some(0.02)) { 0 } else { quiet + 1 } }
 }
@@ -151,6 +231,9 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
     match word {
         "in" => s.app = rest.clone()
         "select" => s.selection = if rest.is_empty() { .None } else { .Some(rest.clone()) }
+        "clip" => s.clipboard = rest.clone()
+        "menus" => s.menus = if (std.num.parse_u64(rest) ?? 0) > 0 { large_menus(std.num.parse_u64(rest) ?? 0) } else { rest.split(", ") }
+        "icons" => s.icons = rest.split(", ")
         "tabs" => { s.tabs = made_up_tabs(std.num.parse_u64(rest) ?? 0); s.no_tabs = .None }
         "no-tabs" => s.no_tabs = .Some(if rest == "Slow" { .Slow } else { .NotAsked })
         "refuse" => s.refuse = .Some(rest.clone())
@@ -185,14 +268,30 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
             let good = match blast.mac.panel.snap(v, theme, 2.0) { .Some(png) => (try std.sys.Fs.write(parts[0], png)) is .Ok(_), .None => false }
             if !good { out = "no picture" }
         }
+        "photo" => if !(r.panel.photo() is .Some(png) && (try std.sys.Fs.write(rest, png)) is .Ok(_)) { out = "no picture" }
+        "form" => out = form_text(v)
+        "light" => r.panel.wear(blast.mac.panel.LIGHT)
+        "dark" => r.panel.wear(blast.mac.panel.DARK)
+        "compact" => r.blast.settings.rows = .Compact
+        "roomy" => r.blast.settings.rows = .Roomy
         "wait" => {
             let end = std.perf.now_ns() + ((std.num.parse_f64(rest) ?? 0.0) * 1e9).to_u64()
             while std.perf.now_ns() < end { let _ = r.panel.next(.Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
         }
-        "in" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "in" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out
+}
+
+/// The open form: a line for each field, with a mark at the one that has the keyboard.
+priv fn form_text(v: blast.mac.panel.View) -> str {
+    let .Some(f) = v.form else { return "no form" }
+    let out: Vec<str> = ["[${f.title}]"]
+    for i in 0..f.fields.len() { out.push("${if i == f.focus { ">" } else { " " }} ${f.fields[i].title}: ${f.fields[i].value.replace("\n", "⏎")}") }
+    if !f.trouble.is_empty() { out.push("! ${f.trouble}") }
+    if !f.busy.is_empty() { out.push("… ${f.busy}") }
+    std.text.join(out, "\n")
 }
 
 /// Every row under its heading, with the picked one marked.
@@ -214,7 +313,8 @@ priv fn grouped(v: blast.mac.panel.View) -> str {
 }
 
 /// What macOS sends for the keys that are not letters, and where they sit.
-priv const KEYS: [(str, str, u16); 13] = [
+priv const KEYS: [(str, str, u16); 14] = [
+    ("backtab", "\u{19}", 48),
     ("up", "\u{f700}", 126), ("down", "\u{f701}", 125), ("left", "\u{f702}", 123), ("right", "\u{f703}", 124), ("pageup", "\u{f72c}", 116), ("pagedown", "\u{f72d}", 121)
     ("return", "\r", 36), ("escape", "\u{1b}", 53), ("tab", "\t", 48), ("delete", "\u{7f}", 51), ("↵", "\r", 36), ("⌫", "\u{7f}", 51), ("space", " ", 49)
 ]
