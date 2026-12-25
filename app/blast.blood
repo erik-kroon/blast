@@ -50,6 +50,8 @@ pub struct Blast {
     pub extras: Extras = Extras {}
 
     pub apps: Vec<blast.mac.apps.App> = []
+    pub folders: Vec<blast.mac.apps.Folder> = []
+    pub words: Words = Words {}
     priv panes: Vec<blast.mac.apps.Pane> = []
     priv commands: Vec<blast.core.Command> = []
     priv tabs: Vec<blast.mac.browser.Tab> = []
@@ -216,6 +218,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     if b.told is .Some(_) && b.answer_trouble(input) { return true }
     if b.form is .Some(_) { return b.hear_form(input) }
     if b.hear_layer(input) { return true }
+    if b.follow_path(input) { return true }
     if b.step_in_grid(input) is .Some(by) {
         b.said = ""
         b.apply(.Move { by, round: !b.held_down })
@@ -298,7 +301,9 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
                 if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
                 b.awaits = .None
-                b.page = b.fill(screen, query)
+                let page = b.fill(screen, query)
+                // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
+                if b.awaits is .None || screen != .Search { b.page = move page }
                 // The rows of a tool whose worker is still looking come with `answered`.
                 if b.awaits is .None { b.show_rows(turn) }
             }
@@ -377,6 +382,8 @@ priv fn Blast.closed(mut b: Blast) {
     b.close_forms()
     b.close_extras()
     b.noted.leave()
+    b.procs = Procs.new()
+    b.words = Words {}
     b.drop_beside()
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
@@ -399,6 +406,8 @@ pub fn Blast.catch_up(mut b: Blast) {
         }
         .Shown { screen, query, .. } | .Asking { screen, query, .. } => (screen, query.clone())
     }
+    // `answered` brings all that is known.
+    if b.awaits is .Some(_) { return }
     if b.layer() is .Some(_) { b.answer_again(); return }
     // A tool hears from its own worker.
     if b.tool_page(screen, query) is .Some(_) { return }
@@ -425,7 +434,11 @@ priv fn Blast.want_icon(mut b: Blast, path: str) {
 /// What a worker found or did.
 pub fn Blast.land(mut b: Blast, move done: Done) {
     match move done {
-        .Listed { apps, panes } => b.take_lists(move apps, move panes)
+        .Listed { apps, panes, folders } => {
+            if folders != b.folders { b.folders = move folders; b.put_folders() }
+            b.take_lists(move apps, move panes)
+        }
+        .Defined { word, says } => b.land_word(word, says)
         .Moved => b.jobs.push(.List)
         .Replaced => b.replaced = true
         .Recalled(text) => match text {
@@ -478,6 +491,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
             if b.answer_cli(key, said) { return }
+            if key.starts_with("proc:") && b.on(.Search) { b.jobs.push(.Procs(.Look)) }
             match said {
                 .Ok(words) => if b.is_open() { b.said = words.clone() }
                 .Err(why) => b.tell(why, doing)
@@ -549,6 +563,7 @@ pub fn Blast.put_panes(mut b: Blast) {
 pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
     b.commands.append_move(shelf_commands())
+    b.commands.append_move(page_commands())
     if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
@@ -556,6 +571,7 @@ pub fn Blast.list_commands(mut b: Blast) {
     if b.settings.find_commands {
         for c in b.commands {
             let e = b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)
+            if is_beside_tool(c.id) && !e.title.is_empty() { e.within = "blast" }
             // With all of a shelf in the search, a row for it would be one too many.
             entries.push(if shelf_called(c.id) is .Some(s) && b.settings.shows_of(s) == .All { blast.find.Entry { title: "", words: "", ..e } } else { e })
         }

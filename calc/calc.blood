@@ -7,6 +7,8 @@ pub struct Calculator {
     priv zones: Zones
     priv rates: Option<Rates>
     priv grammar: Grammar
+    /// How the person's Mac writes numbers.
+    priv marks: Marks
 }
 
 /// What answers a query.
@@ -23,10 +25,10 @@ pub struct Answer {
 }
 
 /// Builds the grammar, which takes a few milliseconds, so call it on a worker. Without rates, no
-/// currency has a name.
-pub fn Calculator.new(move zones: Zones, move rates: Option<Rates> = .None) -> Calculator {
+/// currency has a name. Questions are read and answers are written with `marks`.
+pub fn Calculator.new(move zones: Zones, move rates: Option<Rates> = .None, marks: Marks = Marks {}) -> Calculator {
     let grammar = Grammar.new(zones, rates)
-    Calculator { zones, rates, grammar }
+    Calculator { zones, rates, grammar, marks }
 }
 
 /// Answers with these rates from now on. As slow as `Calculator.new`.
@@ -40,16 +42,30 @@ pub fn Calculator.rates(c: Calculator) -> Option<view Rates> { if c.rates is .So
 
 /// The answer to `query`, or `.None` for words, names and lone numbers.
 pub fn Calculator.answer(c: Calculator, now: Instant, query: str) -> Option<Answer> {
-    let .Ok(tree) = move (try c.grammar.read_query(query)) else { return .None }
+    let .Ok(tree) = move (try c.read(query)) else { return .None }
     // One word or number is never a calculation; a phrase with no holes is.
     let phrases = c.grammar.phrases_in(tree.tokens.view_of())
     if phrases.is_empty() && tree.tokens.len() < 2 || c.grammar.hopeless(tree, phrases) { return .None }
     (try c.evaluate(now, mut tree, move phrases)).ok()
 }
 
+/// What `query` counts in, in lowercase, when it is an amount and nothing else: `km/h` for `5 km/h` and `$$` for `$$5`.
+pub fn Calculator.unit_alone(c: Calculator, query: str) -> Option<str> {
+    let .Ok(tree) = move (try c.read(query)) else { return .None }
+    let toks: view Vec<Token> = tree.tokens
+    let at: u64 = if toks.len() > 0 && toks[0].mark == .Minus { 1 } else { 0 }
+    if toks.len() < at + 2 || !(toks[at].tok is .Num(_)) { return .None }
+    let unit = ""
+    for i in at + 1..toks.len() {
+        if i > at + 1 && toks[i].spaced { return .None }
+        unit.push(toks[i].low)
+    }
+    .Some(unit)
+}
+
 /// The answer to `query`, or why it has none, for the command line.
 pub fn Calculator.ask(c: Calculator, now: Instant, query: str) -> Answer fails { Silence } {
-    let tree = match move (try c.grammar.read_query(query)) {
+    let tree = match move (try c.read(query)) {
         .Ok(t) => t
         .Err(e) => fail Silence.Unreadable(World.said(c.grammar, Tree {}, e))
     }

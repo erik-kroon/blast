@@ -9,7 +9,11 @@ namespace blast
 
 /// For the gauge.
 @derive(Copy)
-pub enum ProcJob { Open, Close }
+pub enum ProcJob {
+    Open, Close
+    /// Read them once, for the main list.
+    Look
+}
 
 pub enum ProcDone {
     /// `home` is what a row shows as `~`.
@@ -19,6 +23,8 @@ pub enum ProcDone {
 /// What the main thread knows of processes.
 pub struct Procs {
     pub list: Option<blast.procs.List> = .None
+    /// The main list has asked for them since blast opened.
+    pub asked: bool = false
     priv home: str = ""
     priv order: blast.procs.Order = .Cpu
     /// The rows on the screen are in the order of CPU, which was known when they were put in it.
@@ -84,7 +90,17 @@ pub fn Procs.line(p: Procs, list: blast.procs.List, at: u32) -> Line {
 
 pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
     let .Listed { list, home } = move done
-    if !b.on(.Processes) { return }
+    if !b.on(.Processes) {
+        // For the main list, which may be back by the time it is needed.
+        if !b.procs.asked { return }
+        let known = b.procs.list is .Some(_)
+        b.procs.list = .Some(list)
+        b.procs.home = home
+        if !b.on(.Search) { return }
+        // Read again after something was ended, the rows are to go. The first time they come.
+        if b.awaits is .Some(_) { b.answered() } else if known { b.answer_again() } else { b.catch_up() }
+        return
+    }
     let first = b.procs.list is .None
     b.procs.list = .Some(list)
     b.procs.home = home
@@ -161,6 +177,8 @@ pub fn Blast.do_process(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.start(.Reveal(path), verb, line)
         }
         _ => {
+            // `:3000` asks who has the port, and not to end it. On their own screen, and after `quit`, Return is meant.
+            if !b.on(.Processes) && verb == .Quit && line.first is .None && !line.sure { b.confirm("Quit “${line.row.title}”?", verb, line); return }
             // Ended at once, an app takes its helpers with it.
             let targets: Vec<blast.procs.Target> = [target]
             if verb == .ForceQuit && place is .Some(at) && b.procs.list is .Some(l) { targets = l.targets(at) }
@@ -203,11 +221,14 @@ pub fn serve_procs(jobs: std.sync.Channel<ProcJob>, done: std.sync.Sink<Done>, h
         match job {
             .Some(.Open) => { w.close(); w.open() }
             .Some(.Close) => w.close()
-            .None => {
-                let pool = blast.mac.base.Cf.push()
-                defer blast.mac.base.Cf.pop(pool)
-                if w.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
-            }
+            .Some(.Look) => if w.next() is .None { w.open(); tell_processes(mut w, done, home); w.close() }
+            .None => tell_processes(mut w, done, home)
         }
     }
+}
+
+priv fn tell_processes(mut w: blast.procs.Watch, done: std.sync.Sink<Done>, home: str) needs { Hands, blast.mac.panel.Native, std.tasks.Tasks } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if w.refresh() is .Some(list) { hand_back(done, .Procs(.Listed { list, home: home.clone() })) }
 }

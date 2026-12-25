@@ -4,7 +4,7 @@
 namespace blast
 
 pub enum Job {
-    /// List the apps and the settings pages.
+    /// List the apps, the settings pages and the folders that every Mac has.
     List
     /// Read what was learned.
     Recall
@@ -54,6 +54,8 @@ pub enum Job {
     Openers(str)
     /// Which files in these folders were opened lately.
     LastOpened { opening: u64, folders: Vec<str> }
+    /// What the dictionary says of a word.
+    Define(str)
     Peek(PeekJob)
     /// The window went: give memory back.
     Rest
@@ -68,6 +70,8 @@ pub enum Act {
     Open(str)
     Reveal(str)
     Quit { app: blast.mac.apps.App, force: bool }
+    /// Hides the app that runs as this process.
+    Hide(i32)
     /// A `system.*` command.
     System(str)
     /// A `window.*` command, to that window or to the one in front.
@@ -98,7 +102,9 @@ pub enum Act {
 }
 
 pub enum Done {
-    Listed { apps: Vec<blast.mac.apps.App>, panes: Vec<blast.mac.apps.Pane> }
+    Listed { apps: Vec<blast.mac.apps.App>, panes: Vec<blast.mac.apps.Pane>, folders: Vec<blast.mac.apps.Folder> = [] }
+    /// The start of its entry, or nothing when no dictionary has it.
+    Defined { word: str, says: str }
     /// The app folders changed.
     Moved
     /// What was learned, or why it cannot be read.
@@ -197,7 +203,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Extra(_) => .Hands
+        .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Extra(_) | .Define(_) => .Hands
         .Fetch => .Net
         .Peek(_) | .Rest => .Peek
     }
@@ -240,7 +246,8 @@ pub bundle Hands = {
 /// Does `job`. `displays` are the displays as the main thread last saw them.
 pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.panel.Native, blast.mac.settings.Keychain, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     match move job {
-        .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home) }
+        .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home), folders: blast.mac.apps.folders(desk.home) }
+        .Define(word) => .Defined { says: first_meaning(blast.mac.apps.definition(word) ?? ""), word }
         .Recall => .Recalled(recall(desk.folder))
         .Save(text) => .Saved(save(desk.folder, text))
         .Reply { to, reply } => { answer_on(to, reply); .Answered }
@@ -252,13 +259,15 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .ReadConfig => .Configured(.Ok(read_config(desk.root)))
         .ChangeConfig(edits) => .Configured(try change_config(desk.root, edits))
         .Reckon => {
-            let (calculator, at) = reckon(desk.folder)
-            .Reckoned { calculator, at, local: blast.mac.apps.own_region() }
+            let local = blast.mac.apps.own_region()
+            let (calculator, at) = reckon(desk.folder, local)
+            .Reckoned { calculator, at, local }
         }
         .Fetch => {
             if !fetch(desk.folder) { return .NotFetched }
-            let (calculator, at) = reckon(desk.folder)
-            .Reckoned { calculator, at, local: blast.mac.apps.own_region() }
+            let local = blast.mac.apps.own_region()
+            let (calculator, at) = reckon(desk.folder, local)
+            .Reckoned { calculator, at, local }
         }
         .Draw { path, px } => {
             if own_picture(path, px) is .Some(own) { return .Drawn { path, picture: .Some(own) } }
@@ -320,7 +329,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
 pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displays: [blast.windows.Display]) -> str
     needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
     match act {
-        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) | .OpenWith { .. } | .EditText(_) | .QuickLook(_) => {
+        .Open(_) | .Reveal(_) | .Quit { .. } | .Hide(_) | .System(_) | .OpenWith { .. } | .EditText(_) | .QuickLook(_) => {
             let said = try { ask_machine(act)? } catch {
                 blast.mac.apps.Refused { why } => fail Trouble { text: sentence(why), fix: if why.ends_with("Automation") { .Automation } else { .Again } }
                 Trouble { text, fix } => fail Trouble { text, fix }
@@ -377,6 +386,7 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
             if copies.is_empty() { fail Trouble { text: "${app.name} isn’t running." } }
             for one in copies { blast.mac.apps.quit(one, force)? }
         }
+        .Hide(pid) => { let _ = blast.mac.apps.Machine.make(.Hide { pid })? }
         .System(id) => return blast.mac.apps.run(id)?
         .OpenWith { app, path } => blast.mac.apps.open_with(app, path)?
         .EditText(path) => { let _ = blast.mac.apps.Machine.make(.Run { program: "/usr/bin/open", args: ["-t", path.clone()] })? }
