@@ -188,6 +188,7 @@ pub fn Act.words(a: Act) -> str {
         .Arrange(l) => "arrange ${l.name}"
         .Format { id, text } => "$id on ${match text { .Some(t) => "“$t”", .None => "the clipboard" }}"
         .Copy(text) => "copy “$text”"
+        .CopyFile(path) => "copy the file $path"
         .Paste(text) => "paste “$text”"
         .AllowWindows => "ask about Accessibility"
         .OpenWith { app, path } => "open $path with $app"
@@ -212,9 +213,11 @@ pub const HELP_STEPS: str = """
   open                    Press blast's own hotkey
   hotkey KEY              Press the hotkey of a row, such as cmd:window.left-half
   type TEXT               Type into the text box
-  press KEY...            up down left right pageup pagedown return escape tab backtab delete, ⌘K, ⌘⇧C
+  press KEY...            up down left right pageup pagedown home end return escape tab backtab delete fdelete, with
+                          ⌘ ⇧ ⌥ ⌃ before it: ⌘K, ⌘⇧C, ⌥delete, ⌃a. A * after it: the key is held down and comes again
+  caret                   Print what the text box says, where the caret is, and how much is selected from there
   hold ⌘|⌘⇧|nothing       Hold modifier keys, or let them go
-  click N, double N       Click the row with that number
+  click N, double N       Click the row with that number, or right N with the other button
   in APP                  Which app is in front from the next opening on
   folder PATH             The folder it shows, or none
   select TEXT             The text that is selected there
@@ -320,8 +323,10 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
             text.push_char(c)
             let _ = r.panel.replay(.Key { text })
         }
+        "caret" => out = match r.panel.caret() { .Some(c) => "“${c.text}” at ${c.at}, ${c.marked} selected", .None => "no text box has the keyboard" }
+        "right" => { let _ = r.blast.hear(.RightClick(.Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1))) }
         "press" => for name in rest.split(" ") { if !r.press_key(name) { out = "no key called $name" } }
-        "hold" => { let _ = r.panel.replay(.Held { command: rest.contains("⌘"), shift: rest.contains("⇧") }) }
+        "hold" => { let _ = r.panel.replay(.Held(held_in(rest))) }
         "click" | "double" => { let _ = r.blast.hear(.Click { on: .Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1), twice: word == "double" }) }
         "crash" => scope { std.tasks.Task.join_ok(fork { crash() }) }
         "settings" => r.blast.open_settings(rest)
@@ -343,7 +348,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "photo" => if !(r.panel.photo() is .Some(png) && (try std.sys.Fs.write(rest, png)) is .Ok(_)) { out = "no picture" }
         "form" => out = form_text(v)
         "paper" => out = paper_text(v)
-        "actions" => out = std.text.join(["${if v.menu == .Some(i) { ">" } else { " " }} ${v.actions[i].title} | ${v.actions[i].keys}" for i in 0..v.actions.len()], "\n")
+        "actions" => out = std.text.join(["${if v.menu is .Some(m) && m.left.get_cloned(m.at) == .Some(i) { ">" } else { " " }} ${v.actions[i].title} | ${v.actions[i].keys}" for i in 0..v.actions.len() if !(v.menu is .Some(m) && !m.left.contains(i))], "\n")
         "until" => {
             let end = std.perf.now_ns() + 6_000_000_000
             while !all_text(r.blast.view()).contains(rest) && std.perf.now_ns() < end { idle(mut r, lanes, 0.02) }
@@ -420,6 +425,9 @@ priv fn paper_text(v: blast.mac.panel.View) -> str {
 /// Everything that is written in the window.
 priv fn all_text(v: blast.mac.panel.View) -> str { "${rows_text(v)}\n${form_text(v)}\n${paper_text(v)}\n${v.count}\n${match v.ask { .Some(q) => q.text.clone(), .None => "" }}" }
 
+/// Which line the open menu points at.
+pub fn at_in_menu(v: blast.mac.panel.View) -> Option<u64> { match v.menu { .Some(m) => .Some(m.at), .None => .None } }
+
 /// Every row under its heading, with the picked one marked.
 priv fn rows_text(v: blast.mac.panel.View) -> str {
     if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${if v.len() == 0 { v.empty.clone() } else { "" }}\n${grouped(v)}" }
@@ -439,20 +447,31 @@ priv fn grouped(v: blast.mac.panel.View) -> str {
 }
 
 /// What macOS sends for the keys that are not letters, and where they sit.
-priv const KEYS: [(str, str, u16); 14] = [
+priv const KEYS: [(str, str, u16); 17] = [
+    ("home", "\u{f729}", 115), ("end", "\u{f72b}", 119), ("fdelete", "\u{f728}", 117)
     ("backtab", "\u{19}", 48),
     ("up", "\u{f700}", 126), ("down", "\u{f701}", 125), ("left", "\u{f702}", 123), ("right", "\u{f703}", 124), ("pageup", "\u{f72c}", 116), ("pagedown", "\u{f72d}", 121)
     ("return", "\r", 36), ("escape", "\u{1b}", 53), ("tab", "\t", 48), ("delete", "\u{7f}", 51), ("↵", "\r", 36), ("⌫", "\u{7f}", 51), ("space", " ", 49)
 ]
 
-/// Puts the key called `name` in the window's queue, `⌘` and `⇧` before it held.
-pub fn Running.press_key(r: Running, name: str) -> bool needs { blast.mac.panel.Native } {
-    let (rest, command, shift): (str, bool, bool) = (name.clone(), name.contains("⌘"), name.contains("⇧"))
-    rest = rest.replace("⌘", "").replace("⇧", "")
-    for (called, text, code) in KEYS { if called == rest { return r.panel.replay(.Key { text: text.clone(), code, command, shift }) } }
-    if !command { return false }
-    r.panel.replay(.Key { text: if shift { rest.clone() } else { rest.lower() }, command, shift })
+/// Which of `⌘⇧⌥⌃` are in `keys`.
+priv fn held_in(keys: str) -> blast.mac.panel.With { blast.mac.panel.With { command: keys.contains("⌘"), shift: keys.contains("⇧"), option: keys.contains("⌥"), control: keys.contains("⌃") } }
+
+/// The key called `name`, with what is before it held. With a `*` after it, it comes again because it is held down.
+pub fn key_replay(name: str) -> Option<blast.mac.panel.Replay> {
+    let (rest, with, again): (str, blast.mac.panel.With, bool) = (name.clone(), held_in(name), name.ends_with("*") && name.len() > 1)
+    for sign in ["⌘", "⇧", "⌥", "⌃"] { rest = rest.replace(sign, "") }
+    if again { rest = rest[..rest.len() - 1].clone() }
+    for (called, text, code) in KEYS { if called == rest { return .Some(.Key { text: text.clone(), code, with, again }) } }
+    if std.text.grapheme_count(rest) != 1 { return .None }
+    let plain: str = if with.shift { rest.clone() } else { rest.lower() }
+    // With ⌃ a letter types its place in the alphabet, and macOS goes by that.
+    let text: str = if with.control { let c = ""; c.push_char(std.text.Char((plain.lower().byte(0) & 31).to_u32())); c } else { plain.clone() }
+    .Some(.Key { text, with, plain, again })
 }
+
+/// Puts the key called `name` in the window's queue.
+pub fn Running.press_key(r: Running, name: str) -> bool needs { blast.mac.panel.Native } { match key_replay(name) { .Some(key) => r.panel.replay(key), .None => false } }
 
 /// Something impossible, as a fault in a worker would do.
 priv fn crash() -> () {

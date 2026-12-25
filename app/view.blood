@@ -3,28 +3,37 @@ namespace blast
 
 /// The view of `b`. While hidden it is the empty search, so the next show has nothing left to draw.
 pub fn Blast.view(b: Blast) -> blast.mac.panel.View {
-    let (query, picked, menu): (str, u64, Option<u64>) = match b.state.phase {
+    let (query, picked, menu): (str, u64, Option<blast.core.Menu>) = match b.state.phase {
         .Hidden => ("", 0, .None)
-        .Shown { query, picked, menu, .. } => (query.clone(), picked, menu)
+        .Shown { query, picked, menu, .. } => (query.clone(), picked, menu.clone())
         .Asking { query, picked, .. } => (query.clone(), picked, .None)
     }
     let groups: Vec<blast.mac.panel.Group> = Vec.with_capacity(b.page.sections.len())
     for s in b.page.sections {
         let items: Vec<blast.mac.panel.Item> = Vec.with_capacity(s.lines.len())
-        for l in s.lines { items.push(blast.mac.panel.Item { row: l.row.clone(), icon: b.icon_of(l.art), keys: l.keys, tick: l.tick }) }
+        for l in s.lines { items.push(blast.mac.panel.Item { row: l.row.clone(), icon: b.icon_of(l.art), keys: l.keys, tick: l.tick, drags: l.can_drag() }) }
         groups.push(blast.mac.panel.Group { title: s.title.clone(), items: move items })
     }
     let v = blast.mac.panel.View {
         layout: if b.page.grid { .Grid } else if b.page.beside || b.page.split || !b.page.previews.is_empty() { .Split { preview: b.preview_at(picked) } } else { .Column }
-        rows: b.settings.rows, height: b.settings.height, sits: b.settings.sits, crumb: b.page.crumb.clone(), query, hint: b.page.hint.clone(), picked, menu
+        rows: b.settings.rows, height: b.settings.height, sits: b.settings.sits, crumb: b.page.crumb.clone(), query, hint: b.page.hint.clone(), picked
         count: if b.said.is_empty() { b.page.count.clone() } else { b.said.clone() }
         groups: move groups, empty: b.why_empty(), more: b.page.more.clone(), telling: !b.said.is_empty()
         form: match b.form { .Some(f) => .Some(f.form.clone()), .None => .None }
     }
     if v.len() == 0 { v.sign = .Some(b.sign()) }
     if b.page.line(picked) is .Some(line) {
-        v.actions = b.actions_for(line)
-        name_held(mut v, picked, b.held)
+        let can = b.can_do(line)
+        if menu is .Some(m) {
+            let left = found_in(can, m.typed)
+            v.menu = .Some(blast.mac.panel.Menu { typed: m.typed.clone(), at: std.num.min(m.at, std.num.max(left.len(), 1) - 1), left })
+        }
+        v.actions = [c.action.clone() for c in can]
+        if b.shows_held() {
+            name_held(mut v, picked, b.held)
+            // What they do is about the rows, and nothing lies over those.
+            v.numbers = b.held == "⌘" && b.state.phase is .Shown { menu: .None, .. } && b.told is .None
+        }
         if b.state.phase is .Asking { verb, .. } && v.item(picked) is .Some(item) {
             let ask = question(verb, item)
             if verb == .TrashTicked { ask.text = b.ask_removal() }
@@ -81,6 +90,15 @@ priv fn Blast.preview_at(b: Blast, picked: u64) -> blast.mac.panel.Preview {
     let .Some(line) = b.page.line(picked) else { return blast.mac.panel.Preview {} }
     if b.page.beside { b.beside(line) } else { b.preview_of(line) }
 }
+
+/// How long a modifier has to be held before the rows say what it does for them, in nanoseconds. Whoever presses a chord
+/// is done by then, and sees nothing flicker.
+pub const HELD_LONG: i64 = 300_000_000
+
+priv fn Blast.shows_held(b: Blast) -> bool { b.held_since is .Some(at) && b.now - at >= HELD_LONG }
+
+/// When the rows begin to say it, in nanoseconds from now. Nothing when they do already, or nothing is held.
+pub fn Blast.held_wait(b: Blast) -> Option<i64> { match b.held_since { .Some(at) if b.now - at < HELD_LONG => .Some(at + HELD_LONG - b.now), _ => .None } }
 
 /// While a modifier is held, the picked row names what Return would do now.
 priv fn name_held(mut v: blast.mac.panel.View, picked: u64, held: str) {

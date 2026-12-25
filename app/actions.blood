@@ -2,15 +2,29 @@
 /// that need a yes.
 namespace blast
 
-/// What this person can do with a `kind`, in the order of `Ways.verbs`, so that a line's place is its verb's.
-pub fn actions(kind: blast.core.Kind, s: Settings) -> Vec<blast.mac.panel.Action> {
-    let out: Vec<blast.mac.panel.Action> = []
-    for verb in s.ways.verbs(kind) {
-        let (usual, _, harms) = wording(verb)
-        let title = own_wording(kind, verb) ?? usual
-        out.push(blast.mac.panel.Action { title, keys: if out.is_empty() { "↵" } else { s.key_for(verb) }, harms })
+/// One thing that can be done with a row: its line in the menu, and what it is.
+@derive(Eq)
+pub struct CanDo { pub action: blast.mac.panel.Action, pub verb: blast.core.Verb }
+
+/// The line for `verb` on a row of a `kind`. Return does the `first`.
+pub fn act_line(verb: blast.core.Verb, kind: blast.core.Kind, first: bool, s: Settings) -> CanDo {
+    let (usual, _, harms) = wording(verb)
+    CanDo { action: blast.mac.panel.Action { title: own_wording(kind, verb) ?? usual, keys: if first { "↵" } else { s.key_for(verb) }, harms }, verb }
+}
+
+/// The places of the actions that `typed` finds, the closest first, and in their usual order where it finds several equally
+/// well. A name is found as everywhere in blast, so `cp` is Copy Path.
+pub fn found_in(all: [CanDo], typed: str) -> Vec<u64> {
+    if typed.trim_view().is_empty() { return [i for i in 0..all.len()] }
+    let q = blast.find.Query.new(typed)
+    let hits: Vec<(u32, u64)> = []
+    for i in 0..all.len() {
+        // Whole steps only: what is below them ranks names of many things, such as the shorter one first.
+        let steps = blast.find.score(all[i].action.title, q) / blast.find.STEP
+        if steps > 0 { hits.push((steps, i)) }
     }
-    out
+    hits.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { x.1.cmp(y.1) } }
+    [h.1 for h in hits]
 }
 
 /// A verb's name, the keys that blast comes with where it is not the first, and whether it takes something away.
@@ -45,6 +59,15 @@ priv fn wording(verb: blast.core.Verb) -> (str, str, bool) {
         .Edit => ("Edit", "⌘E", false)
         .New => ("New", "⌘N", false)
         .Tone => ("Change Skin Tone", "⌘T", false)
+        .Stop => ("Stop", STOP, false)
+        .Again => ("Try Again", "", false)
+        .Forget => ("Forget It", FORGET, false)
+        .Permits => ("What It May Do…", "", false)
+        .TurnOff => ("Turn Off", "", false)
+        .ThrowAway => ("Throw It Away", "⌘⌫", true)
+        // The plugin names them. The second one of a row has the usual keys for that.
+        .Act(at) => ("", if at == 1 { "⌘↵" } else { "" }, false)
+        .Offer(_) => ("", "", false)
     }
 }
 
@@ -56,6 +79,10 @@ priv fn own_wording(kind: blast.core.Kind, verb: blast.core.Verb) -> Option<str>
         .Note if verb == .Edit => .Some("Edit Here")
         .Note if verb == .New => .Some("New Note")
         .Snippet if verb == .New => .Some("New Snippet")
+        // The clip is on the way to an app with Return.
+        .Clip if verb == .Copy => .Some("Copy Only")
+        .Link if verb == .Copy => .Some("Copy Link")
+        .Link if verb == .Edit => .Some("Edit Your Links")
         _ => .None
     }
 }
@@ -70,6 +97,7 @@ pub fn question(verb: blast.core.Verb, item: blast.mac.panel.Item) -> blast.mac.
         .Trash => ("Move “$title”$place to the Trash?", "Move to Trash", true)
         .TrashTicked => ("Move everything ticked to the Trash?", "Move to Trash", true)
         .Delete => ("Delete “$title” from blast for good?", "Delete", true)
+        .ThrowAway => ("Throw away ${if item.row.key.starts_with(DRAFT) { "what you wrote" } else { "“$title”" }}? Nothing brings it back.", "Throw It Away", true)
         .ForceQuit => ("Force “$title” to quit? What it hasn’t saved is lost.", "Force Quit", true)
         _ => match item.row.key {
             "cmd:system.restart" => ("Restart this Mac?", "Restart", false)

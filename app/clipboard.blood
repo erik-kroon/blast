@@ -23,6 +23,8 @@ pub enum ClipJob {
     /// What the format tools make of it.
     Formats { key: str }
     SaveSnippet { key: str }
+    /// The files of it, for whoever drags it into another app. A picture becomes one.
+    Lend { key: str }
     /// All of its text, for what `plugin` offers for it.
     Whole { key: str, plugin: str, run: str, title: str }
     /// What the settings say now. The watcher gets it too.
@@ -58,6 +60,7 @@ pub enum ClipDone {
     Loaded { key: str, preview: blast.mac.panel.Preview, bytes: Vec<u8> }
     Formats { key: str, lines: Vec<Line> }
     Whole { plugin: str, run: str, title: str, text: Option<str> }
+    Lent(Vec<str>)
 }
 
 /// One item under the format tools. Without `lines`, the tools still work.
@@ -174,6 +177,7 @@ pub fn Blast.land_clips(mut b: Blast, move done: ClipDone) {
             if here { b.answered() }
         }
         .Whole { plugin, run, title, text } => b.land_clip_text(plugin, run, title, text)
+        .Lent(paths) => b.giving = paths
     }
 }
 
@@ -244,6 +248,7 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
                 hand_back(done, .Clips(.Changed))
             }
             .Delete { key } => {
+                take_back(clips_folder(folder))
                 hand_back(done, .Did { said: try delete_clip(mut store, key), key })
                 hand_back(done, .Clips(.Changed))
             }
@@ -256,6 +261,7 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
                 } else { hand_back(done, .Did { key, said: match used { .Ok(_) => .Ok("Copied"), .Err(why) => .Err(why) } }) }
             }
             .Whole { key, plugin, run, title } => hand_back(done, .Clips(.Whole { text: clip_text(store, key), plugin, run, title }))
+            .Lend { key } => hand_back(done, .Clips(.Lent(lend(store, key, folder) ?? [])))
             .Formats { key } => hand_back(done, .Clips(.Formats { lines: formats_of(clip_text(store, key) ?? ""), key }))
             .SaveSnippet { key } => {
                 hand_back(done, .Did { said: try save_snippet(clip_text(store, key) ?? "", snippets_in(folder)), key })
@@ -267,6 +273,7 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
                 if (store.expire(now) ?? 0) > 0 { hand_back(done, .Clips(.Changed)) }
             }
             .Clear => {
+                take_back(clips_folder(folder))
                 hand_back(done, .Settings(.Wrote(if (try store.clear()) is .Ok(_) { .Ok("") } else { .Err(NOT_CLEARED) })))
                 hand_back(done, .Clips(.Changed))
             }
@@ -280,6 +287,7 @@ priv fn open_store(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, a
     loop {
         match move (try blast.clips.open(at, limits, now_ms())) {
             .Ok(s) => {
+                take_back(at)
                 hand_back(done, .Clips(.Changed))
                 return .Some(move s)
             }
@@ -452,6 +460,42 @@ priv fn image_bytes(s: blast.clips.Store, i: u64) -> Option<Vec<u8>> needs { std
     let .Some(pieces) = move read else { return .None }
     for piece in move pieces { for part in move piece { if part.form.is_image() { return .Some(move part.bytes) } } }
     .None
+}
+
+/// Where a picture that is dragged out lies as a file, inside the folder of the history. The next one takes its place,
+/// so nothing that was copied stays anywhere longer than the person wants.
+priv fn lent_folder(history: str) -> str { std.path.join(history, "lent") }
+
+priv fn take_back(history: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(lent_folder(history)) ?? [] { std.sys.Fs.remove(std.path.join(lent_folder(history), e.name)) ?? () }
+}
+
+/// The files that the item with `key` is, or a new one with its picture.
+priv fn lend(s: blast.clips.Store, key: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(i) = s.find(blast.clips.id_of(key) ?? 0) else { return [] }
+    if s.items[i].kind == .Files { return [p.clone() for p in (s.text(i) ?? "").split("\n") if p.starts_with("/")] }
+    let pieces: Vec<Vec<blast.clips.Part>> = s.load(i) ?? []
+    for piece in pieces {
+        for part in piece {
+            if part.form.ending() is .Some(ending) {
+                let at = lent_folder(clips_folder(folder))
+                take_back(clips_folder(folder))
+                if !std.sys.Fs.exists(at)? { std.sys.Fs.create_dir_mode(at, 0o700)? }
+                let path = std.path.join(at, lent_name(s.items[i].title, ending))
+                std.sys.Fs.write(path, part.bytes)?
+                return [path]
+            }
+        }
+    }
+    []
+}
+
+/// `Image 800 × 600.png`, or the name that the picture had, with the ending of what it is now.
+priv fn lent_name(title: str, ending: str) -> str {
+    let name = title.replace("/", "-").replace(":", "-").trim()
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    let stem: str = if dot > 0 && name.len() - dot <= 5 { name[..dot].clone() } else { name }
+    "${if stem.is_empty() { "Picture" } else { stem }}.$ending"
 }
 
 /// The middle of a copied image's thumbnail, as large as a square of it goes.

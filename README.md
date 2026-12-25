@@ -75,7 +75,11 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌥</kbd> <kbd>Space</kbd> | open blast |
 | <kbd>⌥</kbd> <kbd>V</kbd> | open the clipboard history |
 | <kbd>↵</kbd> | do the main thing |
-| <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do |
+| <kbd>⌘</kbd> <kbd>K</kbd> | see everything else you can do. Type to find one |
+| <kbd>⌘</kbd> <kbd>1</kbd> to <kbd>9</kbd> | do the main thing with that row. Hold <kbd>⌘</kbd> to see the numbers |
+| <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd>, <kbd>⌥</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | go to the last or the first row, and to the next group or the one before |
+| <kbd>Esc</kbd> | go one step back |
+| <kbd>⌘</kbd> <kbd>W</kbd> | close blast |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen |
 | <kbd>Tab</kbd> | look for files instead |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>←</kbd> or <kbd>→</kbd> | put the window on that half. Again makes it two thirds, then one third |
@@ -83,7 +87,9 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>C</kbd> | center |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌫</kbd> | put the window back where it was |
 
-These are the defaults. You can change each one in Settings, and give a hotkey to anything else that blast finds.
+While you type, the keys that edit text are the text's, as in every app. Go to a row with an arrow or a click, and they are the row's. The other mouse button opens the actions of a row, and files and copied pictures can be dragged out of theirs.
+
+These are the defaults. You can change the hotkeys and the keys of actions in Settings, and give a hotkey to anything else that blast finds.
 
 ## Speed
 
