@@ -22,7 +22,7 @@ pub fn probe_room(what: str, desk: Desk) -> Reply needs { Hands, blast.mac.setti
     b.land_settings(.Facts(read_facts(desk)))
     let c = Checked {}
     match what {
-        "check" => { check_voice(mut c, mut b); check_keys(mut c, mut b); check_text(mut c, mut b); check_pointer(mut c, mut b); check_wear(mut c, mut b); check_frame(mut c, mut b) }
+        "check" => { check_voice(mut c, mut b); check_keys(mut c, mut b); check_text(mut c, mut b); check_find(mut c, mut b); check_pointer(mut c, mut b); check_wear(mut c, mut b); check_frame(mut c, mut b) }
         "measure" => measure(mut c, mut b)
         "pictures" => draw_states(mut c, mut b, desk.folder)
         _ => return failure("missing-argument", "Say check, measure or pictures, and a folder.", "room-probe check /tmp/blast-room")
@@ -133,6 +133,45 @@ priv fn check_text(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Nati
     }
     c.note(wrong.is_empty(), "all ${TEXT_STEPS.len()} text keys do in a field what they do in every Mac app${if wrong.is_empty() { "" } else { ": ${std.text.join(wrong, "\n       ")}" }}")
     b.room.form = .None
+}
+
+/// The box over the pages by the keyboard alone, and a control that blast's own search leads to.
+priv fn check_find(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native } {
+    for look in [RoomLook.Dots, .Mac] {
+        b.settings.room_look = look
+        b.room = Room { page: .Windows, facts: b.room.facts.clone() }
+        let name = word_text(ROOM_LOOKS, look)
+        let w = open_at(b)
+        w.use_control("key", "3 command")
+        let _ = after(mut w)
+        c.note(w.focused_id() == FIND, "$name: ⌘F gives the box over the pages the keyboard")
+        w.use_control(FIND, "row")
+        c.note(after(mut w) == [blast.mac.settings.Input.Typed { id: FIND, text: "row" }], "$name: what is typed there is told")
+        b.room.find = "row"
+        w.draw(b.settings_view(true))
+        c.note(w.focused_id() == FIND && w.caret() is .Some((text, at, 0)) && text == "row" && at == 3, "$name: the box keeps the keyboard and its text while the page becomes what was found")
+        w.use_control("key", "125")
+        let _ = after(mut w)
+        let first = w.focused_id()
+        c.note(first.starts_with("set:"), "$name: ↓ goes on to what was found first: $first")
+        w.use_control("key", "53")
+        c.note(after(mut w) == [blast.mac.settings.Input.Typed { id: FIND, text: "" }], "$name: Escape clears the search")
+        b.room.find = ""
+        w.draw(b.settings_view(true))
+        w.use_control("key", "3 command")
+        let _ = after(mut w)
+        w.use_control("key", "53")
+        c.note(after(mut w).is_empty() && w.focused_id() == "tab:6", "$name: and once more goes back to the page: ${w.focused_id()}")
+        b.open_setting("set:look.settings")
+        w.draw(b.settings_view(true))
+        c.note(w.focused_id() == "set:look.settings" && w.scrolled() > 100.0, "$name: a setting at the end of a page is brought into sight and has the keyboard: ${w.focused_id()}, ${w.scrolled().to_u64()}")
+        let new = open_at(b)
+        c.note(new.focused_id() == "set:look.settings" && new.scrolled() > 100.0, "$name: in a window that has just opened too")
+        b.open_setting("set:look.dark")
+        w.draw(b.settings_view(true))
+        c.note(w.focused_id() == "set:look.dark#0", "$name: of pictures side by side, the chosen one has it: ${w.focused_id()}")
+    }
+    b.room = Room { facts: b.room.facts.clone() }
 }
 
 priv fn word_text(all: [(str, RoomLook, str)], look: RoomLook) -> str { match all.find_index({ w => w.1 == look }) { .Some(i) => all[i].2.clone(), .None => "" } }
@@ -281,6 +320,22 @@ priv fn measure(mut c: Checked, mut b: Blast) needs { blast.mac.settings.Native 
         passed.push(std.perf.now_ns() - begun)
     }
     told_times(mut c, "page Appearance for the first time", mut worked, mut passed, 16.0)
+    worked = []
+    passed = []
+    let found: Vec<u64> = []
+    for i in 0..100u64 {
+        b.room.find = ["h", "ho", "hot", "row", "row height", "clip"][i % 6].clone()
+        let (from, begun) = (w.settle(), std.perf.now_ns())
+        let v = b.settings_view(true)
+        found.push(w.settle() - from)
+        w.draw(move v)
+        worked.push(w.settle() - from)
+        passed.push(std.perf.now_ns() - begun)
+        rest(mut w)
+    }
+    c.note(at_part(mut found, 99) < 4.0, "of a letter in the search, finding takes blast ${ms(at_part(mut found, 50))} ms at the median and ${ms(at_part(mut found, 99))} at the 99th percentile")
+    told_times(mut c, "a letter in the search, with what it finds", mut worked, mut passed, 16.0)
+    b.room.find = ""
     b.room.page = .Windows
     w.draw(b.settings_view(true))
     rest(mut w)
@@ -354,6 +409,14 @@ priv fn draw_states(mut c: Checked, mut b: Blast, folder: str) needs { blast.mac
             w.show_focus(id)
             put_shot(mut c, "$folder/focus-$name-$side.png", w.picture())
         }
+        for (typed, name) in [("hotkey", "hotkey"), ("dark mode", "dark"), ("zzzz", "none")] {
+            b.room.find = typed.clone()
+            w.draw(b.settings_view(dark))
+            w.fit_page()
+            w.show_focus(FIND)
+            put_shot(mut c, "$folder/find-$name-$side.png", w.picture())
+        }
+        b.room.find = ""
         b.room.page = .Windows
         w.draw(b.settings_view(dark))
         w.size(524.0)

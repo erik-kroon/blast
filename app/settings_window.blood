@@ -7,6 +7,11 @@ pub struct Room {
     /// The window is there.
     pub open: bool = false
     pub page: SettingsPage = .General
+    /// What was typed into the box over the pages. While there is something, the settings that it names show and no page.
+    pub find: str = ""
+    /// The control that a row of blast's own search leads to, and how often one did.
+    pub seek: str = ""
+    pub seek_times: u64 = 0
     /// What the hotkeys page is searched for.
     pub filter: str = ""
     /// What few people change shows on this page too.
@@ -49,6 +54,9 @@ pub fn FormKind.fields(k: FormKind) -> Vec<(str, str, str)> {
 
 pub fn FormKind.agree(k: FormKind) -> str { match k { .Alias | .Snippet | .Link => "Add", .Skip | .Layout => "Save" } }
 
+/// Where it is filled in.
+priv fn FormKind.page(k: FormKind) -> SettingsPage { match k { .Alias => .Search, .Skip => .Files, .Layout => .Windows, .Snippet => .Snippets, .Link => .Extensions } }
+
 pub fn SettingsForm.value(f: SettingsForm, name: str) -> str {
     for v in f.values { if v.0 == name { return v.1.clone() } }
     ""
@@ -59,7 +67,7 @@ priv fn form_kind(name: str) -> FormKind { match name { "Alias" => .Alias, "Skip
 /// Opens the window at the page called `page`, or where it was.
 pub fn Blast.open_settings(mut b: Blast, page: str) {
     if b.is_open() { b.apply(.Hotkey) }
-    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p } }
+    for p in PAGES { if std.text.lower(p.name()) == std.text.lower(page) { b.room.page = p; b.room.find = "" } }
     b.room.open = true
     b.jobs.push(.Settings(.Facts))
     b.jobs.push(.Settings(.Show(.Open(b.settings_view(b.config.dark)))))
@@ -132,12 +140,17 @@ priv fn Blast.stop_recording(mut b: Blast) {
 }
 
 priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
-    if b.hear_maker(input) { return }
+    if b.hear_maker(input) {
+        // Its page is the only one that it can go on.
+        if !b.room.find.is_empty() { b.room.find = ""; b.room.page = .Appearance }
+        return
+    }
     match input {
         .Tab(at) => {
             b.stop_recording()
             b.room.say = .None
             b.room.form = .None
+            if at < PAGES.len() { b.room.find = "" }
             if at < PAGES.len() { b.room.more = b.room.more && b.room.page == PAGES[at]; b.room.page = PAGES[at]; b.jobs.push(.Settings(.Facts)) } else { b.jobs.push(.Settings(.OpenPlace { what: "text", name: "" })) }
         }
         .Switched { id, on } => { b.room.say = .None; b.switch(id, on) }
@@ -151,7 +164,11 @@ priv fn Blast.hear_settings(mut b: Blast, input: blast.mac.settings.Input) {
             b.change([edit_setting(s, all[at].0)])
         }
         .Slid { id, value } => if setting_in(id) is .Some(s) { b.change([edit_setting(s, .Whole(value.to_i64()))]) }
-        .Typed { id, text } => if id == "filter" { b.room.filter = text.clone() } else { b.fill_field(id, text) }
+        .Typed { id, text } => match id {
+            _ if id == FIND => { b.stop_recording(); b.room.say = .None; b.room.form = .None; b.room.find = text.clone() }
+            "filter" => b.room.filter = text.clone()
+            _ => b.fill_field(id, text)
+        }
         .Entered(id) => if id.starts_with("field:") { b.finish_form() }
         .Pressed(id) => b.press_in_settings(id)
         .Picked { id, path } => b.take_path(id, path)
@@ -203,7 +220,7 @@ priv fn Blast.press_in_settings(mut b: Blast, id: str) {
         "form" => match rest {
             "no" => b.room.form = .None
             "ok" => { b.finish_form(); return }
-            kind => { let k = form_kind(kind); b.room.form = .Some(SettingsForm { kind: k, values: if k == .Skip { [("skip", std.text.join(b.settings.skip, ", "))] } else { [] } }) }
+            kind => { let k = form_kind(kind); b.room.find = ""; b.room.page = k.page(); b.room.form = .Some(SettingsForm { kind: k, values: if k == .Skip { [("skip", std.text.join(b.settings.skip, ", "))] } else { [] } }) }
         }
         "more" => b.room.more = !b.room.more
         "shelf" => if shelf_called(rest) is .Some(s) { b.room.shelves.push(s) }

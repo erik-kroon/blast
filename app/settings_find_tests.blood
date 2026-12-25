@@ -1,0 +1,119 @@
+/// Finding a setting by a word, in the settings window and in blast's own search.
+namespace blast
+
+/// What the window shows for `text`, as `heading: row`.
+priv fn finds_there(mut b: Blast, text: str) -> Vec<str> {
+    does(mut b, .Typed { id: FIND, text: text.clone() })
+    let out: Vec<str> = []
+    for g in b.settings_view(true).groups { for r in g.rows { out.push(if g.title.is_empty() { r.title.clone() } else { "${g.title}: ${r.title}" }) } }
+    out
+}
+
+test "every row of every page is found by its own name, and is the control that it is there" {
+    let b = at_page("general")
+    b.settings.pins = ["window.center"]
+    for p in b.placed_rows() {
+        let name: str = if p.row.title.is_empty() { p.heading } else { p.row.title }
+        // Under the name of its page, or a name that ten others have as well hides it.
+        does(mut b, .Typed { id: FIND, text: "$name ${p.page.name()}" })
+        let there = b.settings_view(true).groups.any({ g => g.title.starts_with(p.page.name()) && g.rows.any({ r => r.controls == p.row.controls }) })
+        if !there { dbg("${p.page.name()}: $name") }
+        assert there
+    }
+}
+
+test "no setting is missing from the search, so a new one is found without anyone thinking of it" {
+    let b = at_page("general")
+    b.settings.pins = ["window.center"]
+    let rows = b.placed_rows()
+    for s in every_setting() {
+        // A pin is changed where the pinned rows are.
+        let id: str = if s == .Pins { "unpin:window.center" } else { s.control() }
+        if !rows.any({ p => p.id == id || p.row.controls.any({ c => c.id() == id }) }) { dbg("${s.definition().path()} is on no page") }
+        assert rows.any({ p => p.id == id || p.row.controls.any({ c => c.id() == id }) })
+    }
+}
+
+test "everyday words find a setting, in any order and with the small words left in" {
+    let b = at_page("windows")
+    for (typed, row) in [("clipboard days", "Clipboard › Keep: Items for"), ("row height", "Appearance › Window: Rows"), ("dark mode of blast", "Appearance › Window: Dark or light"), ("startup", "General: Open at login"), ("google", "Search › When nothing is found: Search the web with"), ("ignore", "Files › Skip: Folders and files named"), ("gap between windows", "Windows: Gap between windows")] {
+        let all = finds_there(mut b, typed)
+        if !all.contains(row) { dbg("$typed: ${std.text.join(all, ", ")}") }
+        assert all.contains(row)
+    }
+    assert finds_there(mut b, "zzzz") == ["No setting is called “zzzz”"]
+}
+
+test "a hotkey for anything is recorded right in what was found" {
+    let b = at_page("general")
+    assert finds_there(mut b, "hotkey pen").contains("Hotkeys: Pen")
+    b.jobs = []
+    press_keys(mut b, "keys:app:com.test.Pen", 40, true)
+    assert edits(mut b) == ["items/app:com.test.Pen/hotkey=\"option+k\""]
+    // One row for each control, though some are on two pages.
+    let seen: Set<str> = []
+    let _ = finds_there(mut b, "clipboard")
+    for g in b.settings_view(true).groups { for r in g.rows { for c in r.controls { if !c.id().is_empty() { assert seen.insert(c.id()) } } } }
+}
+
+test "what is found works as it does on its page, and what leads on goes there" {
+    let b = at_page("files")
+    let _ = finds_there(mut b, "menu bar")
+    b.jobs = []
+    does(mut b, .Switched { id: "set:general.menu_bar", on: true })
+    assert edits(mut b) == ["general/menu_bar=true"] && b.settings_view(true).title == "Results"
+    let _ = finds_there(mut b, "alias")
+    does(mut b, .Pressed("form:Alias"))
+    let v = b.settings_view(true)
+    assert v.title == "Search" && v.find.is_empty() && v.groups.any({ g => g.rows.any({ r => r.title == "What you type for it" }) })
+}
+
+test "with nothing typed the page is back, and a page's button leaves the search" {
+    let b = at_page("windows")
+    let _ = finds_there(mut b, "alias")
+    assert b.settings_view(true).at >= PAGES.len()
+    does(mut b, .Typed { id: FIND, text: "" })
+    assert b.settings_view(true).title == "Windows" && b.settings_view(true).at == 6
+    let _ = finds_there(mut b, "alias")
+    does(mut b, .Tab(0))
+    let v = b.settings_view(true)
+    assert v.title == "General" && v.find.is_empty()
+}
+
+/// What blast's own search has under the heading of the settings.
+priv fn settings_rows(mut b: Blast, text: str) -> Vec<str> {
+    type_text(mut b, text)
+    for s in b.page.sections { if s.title == "blast Settings" { return ["${l.row.detail}: ${l.row.title}" for l in s.lines] } }
+    []
+}
+
+test "blast's own search finds single settings, three at most, and never before anything else" {
+    let b = ready()
+    open_it(mut b)
+    for (typed, row) in [("clipboard days", "Clipboard: Keep › Items for"), ("row height", "Appearance: Window › Rows"), ("dark mode of blast", "Appearance: Window › Dark or light"), ("currency", "General: Your money and units › Money")] {
+        let all = settings_rows(mut b, typed)
+        if !all.contains(row) { dbg("$typed: ${std.text.join(all, ", ")}") }
+        assert all.contains(row) && all.len() <= 3
+    }
+    for typed in ["sound", "hotkey", "weather", "theme"] {
+        let own = settings_rows(mut b, typed)
+        let titles = [s.title.clone() for s in b.page.sections]
+        assert own.is_empty() || titles[0] != "blast Settings"
+    }
+    // Two letters mean anything, and one row leads to all of them for whoever types only that.
+    for typed in ["ro", "settings", "blast", "sett"] { assert settings_rows(mut b, typed).is_empty() }
+}
+
+test "Return on a setting opens its page with the control in sight, also where that is folded away" {
+    for (typed, id, page, more) in [("clipboard days", "set:clipboard.days", SettingsPage.Clipboard, false), ("processes first cpu", "set:processes.first", .General, true)] {
+        let b = ready()
+        open_it(mut b)
+        let _ = settings_rows(mut b, typed)
+        b.pick("cmd:$ONE_SETTING$id")
+        assert b.picked() is .Some(l) && l.row.key == "cmd:$ONE_SETTING$id"
+        let _ = b.hear(.Key(.Return))
+        let v = b.settings_view(true)
+        assert !b.is_open() && b.room.open && b.room.page == page && b.room.more == more && v.seek == id && v.seek_times == 1
+        assert v.groups.any({ g => g.rows.any({ r => r.controls.any({ c => c.id() == id }) }) })
+    }
+}
