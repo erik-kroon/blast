@@ -1,6 +1,6 @@
 /// Forms over a screen: the small editors for snippets and notes, and the blanks of a snippet. While one is
 /// open it hears every key first. What was typed in a form that was left is there again when it opens the
-/// next time, until blast hides.
+/// next time. Writing that was not saved also outlasts blast's window, until it is saved, cleared or trashed.
 namespace blast
 
 /// What a form is for, and so what becomes of what is typed in it.
@@ -20,6 +20,8 @@ pub struct Filling {
     pub form: blast.mac.panel.Form
     /// The fields that can't stay empty, by their place.
     pub needed: Vec<u64> = []
+    /// What the fields held when it opened.
+    pub was: Vec<str> = []
 }
 
 /// What a form wants done after it heard something.
@@ -37,6 +39,14 @@ pub enum Next {
 }
 
 pub fn Filling.value(f: Filling, at: u64) -> str { f.form.fields[at].value.clone() }
+
+priv fn Filling.values(f: Filling) -> Vec<str> { [x.value.clone() for x in f.form.fields] }
+
+/// Whether leaving it would lose something.
+priv fn Filling.changed(f: Filling) -> bool { f.values() != f.was && f.form.fields.any({ x => !x.value.trim_view().is_empty() }) }
+
+/// Whether it is the person's own writing. The blanks of a snippet are for one paste, and may hold a secret.
+priv fn Filling.is_writing(f: Filling) -> bool { !(f.purpose is .Blanks { .. }) }
 
 pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
     match input {
@@ -115,6 +125,7 @@ priv fn Filling.finish(mut f: Filling, at: u64, quietly: bool) -> Next {
 /// Opens `f`, or the one with its name that was left earlier, as it was left.
 pub fn Blast.open_form(mut b: Blast, move f: Filling) {
     let kept = b.drafts.find_index({ d => d.form.id == f.form.id })
+    f.was = f.values()
     b.said = ""
     b.told = .None
     b.form = .Some(match kept { .Some(i) => match move (try b.drafts.swap_remove(i)) { .Ok(d) => d, .Err(_) => f }, .None => f })
@@ -123,14 +134,24 @@ pub fn Blast.open_form(mut b: Blast, move f: Filling) {
 /// Whether a form called `id` was left with something in it.
 pub fn Blast.has_draft(b: Blast, id: str) -> bool { b.drafts.any({ d => d.form.id == id }) }
 
-/// Puts the open form away, and keeps what is in it.
+/// Puts the open form away, and keeps what was changed in it. One that nobody changed is made anew next time,
+/// since its file may say something else by then.
 pub fn Blast.leave_form(mut b: Blast) {
     let .Some(f) = std.mem.take(mut b.form) else { return }
     f.form.trouble = ""
     f.form.busy = ""
     b.drafts.retain { d => d.form.id != f.form.id }
-    b.drafts.push(f)
+    if f.changed() { b.drafts.push(f) }
 }
+
+/// blast's window goes. A click elsewhere is no reason to lose what someone wrote.
+pub fn Blast.close_forms(mut b: Blast) {
+    b.leave_form()
+    b.drafts.retain { d => d.is_writing() }
+}
+
+/// Said at the edge of a row whose form holds something that is not saved.
+pub const UNSAVED: str = "Not saved yet"
 
 /// Lets the open form hear `input`. False when the text field should have it.
 pub fn Blast.hear_form(mut b: Blast, input: blast.mac.panel.Input) -> bool {

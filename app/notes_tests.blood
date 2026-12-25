@@ -149,3 +149,53 @@ test "a note goes to the Trash after a yes, and a list for an earlier opening is
         assert b.notes is .None
     }
 }
+
+test "a save that fails after blast closed loses nothing, and the list says what is not saved" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Shopping.md", "milk\n")])?
+        let _ = b.hear(.Chord("⌘E"))
+        file_away(mut b, desk)
+        let _ = b.hear(.Filled { at: 0, text: "milk\nbread\n" })
+        let _ = b.hear(.Chord("⌘↵"))
+        // Gone before the disk has answered, and the disk says no.
+        let _ = b.hear(.Left)
+        for j in move std.mem.take(mut b.jobs) { if j is .Notes(.Save { form, .. }) { b.land(.Notes(.NotSaved { form: form.clone(), why: "It isn’t saved." })) } }
+        assert !b.is_open()
+        open_it(mut b)
+        b.apply(.Go { screen: .Notes })
+        file_away(mut b, desk)
+        assert b.view().item(0) is .Some(i) && i.row.key == "note:Shopping.md" && i.row.side == UNSAVED
+        let _ = b.hear(.Chord("⌘E"))
+        assert b.view().form is .Some(f) && f.fields[0].value == "milk\nbread\n" && f.busy == ""
+        let _ = b.hear(.Chord("⌘↵"))
+        file_away(mut b, desk)
+        assert std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Shopping.md"))? == "milk\nbread\n"
+        assert b.drafts.is_empty() && b.view().item(0) is .Some(k) && k.row.side == "Today"
+    }
+}
+
+test "a new note that was left is offered again by its name, and goes with a note that is trashed" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Old.md", "x")])?
+        b.new_note("")
+        let _ = b.hear(.Filled { at: 0, text: "Trip" })
+        let _ = b.hear(.Hotkey(1))
+        open_it(mut b)
+        b.apply(.Go { screen: .Notes })
+        file_away(mut b, desk)
+        assert b.view().item(1) is .Some(i) && i.row.title == "Go On With “Trip”" && i.row.side == UNSAVED
+        let _ = b.hear(.Chord("⌘E"))
+        file_away(mut b, desk)
+        let _ = b.hear(.Filled { at: 0, text: "xy" })
+        let _ = b.hear(.Key(.Escape))
+        assert b.has_draft("note:Old.md")
+        let _ = b.hear(.Chord("⌘⌫"))
+        let _ = b.hear(.Key(.Return))
+        file_away(mut b, desk)
+        assert !b.has_draft("note:Old.md") && b.has_draft("note.new")
+    }
+}

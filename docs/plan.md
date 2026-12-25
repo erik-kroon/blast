@@ -290,14 +290,15 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U15 Text and menu screens
 
-- [ ] Needs: U13, U9, U12
-- [ ] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
-- [ ] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
-- [ ] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
+- [x] Needs: U13, U9, U12
+- [x] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
+- [x] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
+- [x] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
+- [x] Kept: what someone wrote in a note or snippet outlasts blast's window, and its row says `Not saved yet`. It is lost if blast itself ends
 - [ ] Result: `export` finds and presses the front app's export item. An app's menu bar icon opens from search
-- [ ] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
-- [ ] Live: press an item in a test app from its menu search
-- [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read
+- [x] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
+- [ ] Live: press an item in a test app from its menu search. So far only with a stand-in app
+- [ ] Perf: read a large app's menus without blocking typing. Fails if a keystroke takes over 4 ms p99 during the read. So far only with 4,000 made-up items: 3.1 ms p99
 
 ### U16 Settings
 

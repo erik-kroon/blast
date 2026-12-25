@@ -49,8 +49,8 @@ test "a chord is a button's or the text field's, and nothing is done twice" {
     assert f.hear(.Chord("⌘↵")) == .Stay && f.hear(.Key(.Return)) == .Stay && f.hear(.Key(.Escape)) == .Leave
 }
 
-test "what was typed in a form stays until blast hides" {
-    for way in ["escape", "cancel", "another screen"] {
+test "what was written in a form outlasts any way of leaving it, blast closing too" {
+    for way in ["escape", "cancel", "another screen", "the hotkey", "a click elsewhere"] {
         let b = ready()
         open_it(mut b)
         b.apply(.Go { screen: .Notes })
@@ -59,17 +59,44 @@ test "what was typed in a form stays until blast hides" {
         match way {
             "escape" => { let _ = b.hear(.Key(.Escape)) }
             "cancel" => { let _ = b.hear(.Click { on: .Cancel, twice: false }) }
-            _ => b.apply(.Go { screen: .Snippets })
+            "another screen" => b.apply(.Go { screen: .Snippets })
+            "the hotkey" => { let _ = b.hear(.Hotkey(1)) }
+            _ => { let _ = b.hear(.Left) }
         }
-        assert "$way ${b.view().form is .None && b.is_open()}" == "$way true"
+        let closes = way == "the hotkey" || way == "a click elsewhere"
+        assert "$way ${b.form is .None} ${b.is_open()}" == "$way true ${!closes}"
+        if closes { open_it(mut b) }
         b.new_note("")
         assert b.form is .Some(f) && f.value(1) == "half a thought"
-        let _ = b.hear(.Hotkey(1))
-        assert !b.is_open() && b.form is .None && b.drafts.is_empty()
-        open_it(mut b)
-        b.new_note("")
-        assert b.form is .Some(f) && f.value(1) == ""
+        // Cleared, it is gone for good.
+        let _ = b.hear(.Filled { at: 1, text: "" })
+        let _ = b.hear(.Key(.Escape))
+        assert b.drafts.is_empty()
     }
+}
+
+test "a form that nobody changed is not kept, so it can't show an old text later" {
+    let b = ready()
+    open_it(mut b)
+    b.new_note("Trip")
+    let _ = b.hear(.Key(.Escape))
+    assert b.drafts.is_empty()
+    b.new_snippet("")
+    let _ = b.hear(.Hotkey(1))
+    assert b.drafts.is_empty()
+}
+
+test "the blanks of a snippet are forgotten when blast closes" {
+    let b = ready()
+    open_it(mut b)
+    let form = asking([.Text], [])
+    form.purpose = .Blanks { line: new_line(NEW_SNIPPET, "x", "", .Text), text: "Hi {argument name=\"Who\"}" }
+    b.open_form(form)
+    let _ = b.hear(.Filled { at: 0, text: "a secret" })
+    b.leave_form()
+    assert b.drafts.len() == 1
+    let _ = b.hear(.Hotkey(1))
+    assert b.drafts.is_empty()
 }
 
 test "a form has every key while it is open, and none reaches the rows below" {
