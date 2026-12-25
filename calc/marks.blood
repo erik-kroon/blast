@@ -1,0 +1,117 @@
+/// How the person's Mac writes numbers, and how a number that someone typed is read.
+///
+/// People type `2,5` and `2.5`, `1,234`, `1 234` and `1'234`. Most of these say by themselves what their marks mean.
+/// Only one comma or one dot with three digits behind it can be either, and there the Mac's own format decides.
+namespace blast.calc
+
+/// The mark before the decimals and the one between the thousands, as Unicode scalars.
+@derive(Copy, Eq, Show)
+pub struct Marks { pub decimal: u32 = '.', pub group: u32 = ',' }
+
+/// The marks as macOS gives them, as text. One that is missing or odd leaves both as in English.
+pub fn Marks.of(decimal: str, group: str) -> Marks {
+    let (d, g) = (only(decimal), only(group))
+    if !(d == '.' || d == ',') || g == d { return Marks {} }
+    Marks { decimal: d, group: if g == 0 { if d == ',' { '.' } else { ',' } } else { g } }
+}
+
+/// The one scalar of `text`, or 0.
+priv fn only(text: str) -> u32 {
+    if text.is_empty() { return 0 }
+    let first = std.text.decode_char(text, 0)
+    if first.len == text.len() { first.c } else { 0 }
+}
+
+/// `plain`, a number written as in English, in these marks.
+fn Marks.write(m: Marks, plain: str) -> str {
+    if m.decimal == '.' && m.group == ',' { return plain.clone() }
+    let out = ""
+    for i in 0..plain.len() {
+        match plain.byte(i) {
+            '.' => out.push_scalar(m.decimal)
+            ',' => out.push_scalar(m.group)
+            _ => out.push(plain[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Whether one `mark` with three digits behind it stands between thousands.
+priv fn Marks.groups(m: Marks, mark: u32) -> bool { if mark == ',' { m.decimal != ',' } else { mark == m.group } }
+
+/// What can stand between thousands and nowhere else in a number: the spaces and apostrophes that macOS uses.
+priv fn is_thin(c: u32) -> bool { c == ' ' || c == 0xA0 || c == 0x202F || c == 0x2009 || c == '\'' || c == 0x2019 }
+
+/// A number as it was typed, and how many characters it takes.
+@derive(Copy)
+priv struct Numeral {
+    /// Where the mark before the decimals is.
+    point: Option<u64> = .None
+    len: u64
+}
+
+/// Reads the number at `from`. In a `list`, a comma stands between values, unless the Mac writes decimals with one.
+priv fn numeral(r: Reader, from: u64, list: bool, marks: Marks) -> Numeral {
+    let lead = r.digits(from)
+    let out = Numeral { len: digit_run(r, from) }
+    let commas = !list || marks.decimal == ','
+    if out.len == lead && lead > 0 {
+        let mark = r.at(from + lead)
+        let n = if lead > 3 || r.at(from) == '0' { 0 } else { groups_of(r, from + lead, mark) }
+        let after = from + lead + n * 4
+        let grouped = if n == 0 { false } else if is_thin(mark) { true } else if mark == ',' && list { false }
+            else if mark == ',' || mark == '.' { n > 1 || is_point(r, after, mark) || marks.groups(mark) }
+            else { false }
+        if grouped { out.len = lead + n * 4 }
+    }
+    let at = from + out.len
+    let mark = r.at(at)
+    // The mark of its thousands is not that of its decimals.
+    let spent = out.len > lead && mark == r.at(from + lead)
+    if !spent && is_digit(r.at(at + 1)) && (mark == '.' || mark == ',' && commas && !in_row(r, from, at)) {
+        out.point = .Some(at)
+        out.len += 1 + digit_run(r, at + 1)
+    }
+    out.len += exponent(r, from + out.len)
+    out
+}
+
+/// How many times `mark` and exactly three digits stand at `from`.
+priv fn groups_of(r: Reader, from: u64, mark: u32) -> u64 {
+    let n: u64 = 0
+    while r.at(from + n * 4) == mark && r.digits(from + n * 4 + 1) == 3 { n += 1 }
+    n
+}
+
+/// Whether decimals follow at `at`, after thousands with `mark`.
+priv fn is_point(r: Reader, at: u64, mark: u32) -> bool { r.at(at) == (if mark == ',' { '.' } else { ',' }) && is_digit(r.at(at + 1)) }
+
+/// Whether the comma at `at`, behind the digits from `from` on, is one of several, as in `1,2,3`: they stand between values.
+priv fn in_row(r: Reader, from: u64, at: u64) -> bool {
+    let next = at + 1 + r.digits(at + 1)
+    from > 0 && r.at(from - 1) == ',' || r.at(next) == ',' && is_digit(r.at(next + 1))
+}
+
+/// How many digits, or `_` between them, are at `from`.
+priv fn digit_run(r: Reader, from: u64) -> u64 {
+    let n: u64 = 0
+    while is_digit(r.at(from + n)) || r.at(from + n) == '_' { n += 1 }
+    n
+}
+
+/// How long `e-3` at `from` is.
+priv fn exponent(r: Reader, from: u64) -> u64 {
+    if r.at(from) | 32 != 'e' { return 0 }
+    let sign: u64 = if r.at(from + 1) == '+' || r.at(from + 1) == '-' { 1 } else { 0 }
+    if is_digit(r.at(from + 1 + sign)) { 1 + sign + r.digits(from + 1 + sign) } else { 0 }
+}
+
+/// The number of `n` at `from` as `Num.parse_decimal` reads it: a dot before the decimals and no other mark.
+priv fn plain_of(r: Reader, from: u64, n: Numeral) -> str {
+    let out = ""
+    for i in from..from + n.len {
+        let c = r.at(i)
+        if n.point == .Some(i) { out.push(".") } else if !(c == ',' || c == '.' || is_thin(c)) { out.push_scalar(c) }
+    }
+    out
+}

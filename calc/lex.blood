@@ -129,28 +129,37 @@ priv fn is_plain(text: str) -> bool {
     true
 }
 
-/// Splits `text` into tokens, or says where it can't. Numbers and quoted texts go into `tree`.
-priv fn tokenize(text: str, mut tree: Tree) -> Vec<Token> fails { Wrong } {
+/// Splits `text` into tokens, or says where it can't. Numbers and quoted texts go into `tree`. A definition of the
+/// grammar is written as in English, and a query in the marks of the person's Mac.
+priv fn tokenize(text: str, mut tree: Tree, marks: Marks = Marks {}) -> Vec<Token> fails { Wrong } {
     let r = Reader.new(text)
     let out: Vec<Token> = []
     let i: u64 = 0
     let spaced = false
-    // Inside brackets a comma separates values, so only outside them can it group thousands.
-    let brackets: u64 = 0
+    // Whether each open bracket holds a list, a function's values among them. Commas stand between those.
+    let lists: Vec<bool> = []
     while i < r.len() {
         let c = r.at(i)
-        if c == '(' || c == '[' { brackets += 1 } else if (c == ')' || c == ']') && brackets > 0 { brackets -= 1 }
+        let after = if out.is_empty() { Mark.Nothing } else { out[out.len() - 1].mark }
+        if c == '(' || c == '[' { lists.push(c == '[' || !spaced && !out.is_empty() && (after == .Close || out[out.len() - 1].is_name())) } else if (c == ')' || c == ']') && !lists.is_empty() { let _ = lists.pop() ?? false }
+        let list = !lists.is_empty() && lists[lists.len() - 1]
         if std.text.is_whitespace(std.text.Char(c)) {
             i += 1
             spaced = true
             continue
         }
-        let (t, len) = if c == '"' || c == 0x201C {
+        let counted = !out.is_empty() && out[out.len() - 1].tok is .Num(_)
+        let (t, len): (Token, u64) = if counted && !spaced && foot_or_inch(r, i) is .Some(mark) {
+            (token(.Word, mark.0.clone()), mark.1)
+        } else if counted && c | 32 == 'x' && (is_digit(r.at(i + 1)) || r.at(i + 1) == '.' && is_digit(r.at(i + 2))) {
+            // `3x4`
+            (sign(.Times, "*"), 1)
+        } else if c == '"' || c == 0x201C {
             quoted(r, i, mut tree)?
         } else if is_digit(c) || (c == '.' && is_digit(r.at(i + 1))) {
-            let (tok, n) = number(r, i, brackets == 0, mut tree)
+            let (tok, n) = number(r, i, list, marks, mut tree)
             (token(tok, r.cut(i, i + n)), n)
-        } else if is_sign(c) && is_digit(r.at(i + 1)) && signed_amount(r, i, brackets == 0, mut tree) is .Some(n) {
+        } else if is_sign(c) && is_digit(r.at(i + 1)) && signed_amount(r, i, list, marks, mut tree) is .Some(n) {
             // A currency sign before its amount (`$5`, `€2.50`) reads as the amount then the sign
             // (`5 $`), so naming `$` is enough for `$5 + $5`.
             let amount = token(.Num(tree.nums.len().to_u32() - 1), r.cut(i + 1, i + 1 + n))
@@ -161,8 +170,11 @@ priv fn tokenize(text: str, mut tree: Tree) -> Vec<Token> fails { Wrong } {
         } else if starts_word(c) {
             let n: u64 = 1
             // `%` and currency signs stand alone (`10%`, `$`); `°` leads a word (`°C`).
-            if c != '%' && !is_sign(c) { while in_word(r.at(i + n)) { n += 1 } }
-            (token(.Word, r.cut(i, i + n)), n)
+            if c != '%' && !is_sign(c) { while in_word(r.at(i + n)) || is_apostrophe(r, i + n) { n += 1 } }
+            (token(.Word, r.cut(i, i + n).replace("’", "'")), n)
+        } else if c == ';' && list && marks.decimal == ',' {
+            // Where a comma is for decimals, this stands between values, as in a spreadsheet.
+            (sign(.Comma, ","), 1)
         } else {
             symbol(r, i)?
         }
@@ -174,12 +186,24 @@ priv fn tokenize(text: str, mut tree: Tree) -> Vec<Token> fails { Wrong } {
     spoken(move out, mut tree)
 }
 
+priv fn sign(mark: Mark, text: str) -> Token { Token { tok: .Sym, mark, text: text.clone(), low: text.clone(), sym: 0, word: 0, spaced: false } }
+
+/// `5'` and `11"` as people write feet and inches, and how many characters the mark takes.
+priv fn foot_or_inch(r: Reader, i: u64) -> Option<(str, u64)> {
+    let c = r.at(i)
+    let foot = c == '\'' || c == 0x2019 || c == 0x2032
+    if foot && r.at(i + 1) == c { return .Some(("in", 2)) }
+    if foot { .Some(("ft", 1)) } else if c == '"' || c == 0x201D || c == 0x2033 { .Some(("in", 1)) } else { .None }
+}
+
+/// The apostrophe of `new year's`: letters stand on both sides.
+priv fn is_apostrophe(r: Reader, i: u64) -> bool { (r.at(i) == '\'' || r.at(i) == 0x2019) && std.text.is_alphabetic(std.text.Char(r.at(i + 1))) }
+
 priv fn symbol(r: Reader, i: u64) -> (Token, u64) fails { Wrong } {
     let rest: view str = r.text[r.starts[i]..]
     for s in SYMBOLS {
         if !rest.starts_with(s.0) { continue }
-        let t = Token { tok: .Sym, mark: s.2, text: s.1.clone(), low: s.1.clone(), sym: 0, word: 0, spaced: false }
-        return (move t, if s.0.is_ascii() { s.0.len() } else { 1 })
+        return (sign(s.2, s.1), if s.0.is_ascii() { s.0.len() } else { 1 })
     }
     fail Wrong.Said("can't read “${r.cut(i, i + 1)}”")
 }
@@ -199,14 +223,13 @@ priv fn quoted(r: Reader, from: u64, mut tree: Tree) -> (Token, u64) fails { Wro
 }
 
 /// The amount after a currency sign: how many characters it takes, its number kept last in `tree`.
-priv fn signed_amount(r: Reader, i: u64, grouped: bool, mut tree: Tree) -> Option<u64> {
-    let (tok, n) = number(r, i + 1, grouped, mut tree)
+priv fn signed_amount(r: Reader, i: u64, list: bool, marks: Marks, mut tree: Tree) -> Option<u64> {
+    let (tok, n) = number(r, i + 1, list, marks, mut tree)
     if tok is .Num(_) { .Some(n) } else { .None }
 }
 
-/// Reads a number, date or clock at `from`, and how many characters it takes. `grouped` allows
-/// commas between the thousands.
-priv fn number(r: Reader, from: u64, grouped: bool, mut tree: Tree) -> (Tok, u64) {
+/// Reads a number, date or clock at `from`, and how many characters it takes. `list` and `marks` are for `numeral`.
+priv fn number(r: Reader, from: u64, list: bool, marks: Marks, mut tree: Tree) -> (Tok, u64) {
     let lead = r.digits(from)
     // A date: four digits, two, two.
     if lead == 4 && r.at(from + 4) == '-' && r.digits(from + 5) == 2 && r.at(from + 7) == '-' && r.digits(from + 8) == 2 {
@@ -225,10 +248,8 @@ priv fn number(r: Reader, from: u64, grouped: bool, mut tree: Tree) -> (Tok, u64
             }
         }
     }
-    let commas = if grouped { comma_groups(r, from + lead, lead) } else { 0 }
-    let n = commas * 4 + decimal_length(r, from + commas * 4)
-    let digits = r.cut(from, from + n)
-    if Num.parse_decimal(if commas > 0 { digits.replace(",", "") } else { digits }) is .Some(v) { (tree.number(v.clone()), n) } else { (.Word, n) }
+    let n = numeral(r, from, list, marks)
+    if Num.parse_decimal(plain_of(r, from, n)) is .Some(v) { (tree.number(v.clone()), n.len) } else { (.Word, n.len) }
 }
 
 fn Tree.number(mut t: Tree, move n: Num) -> Tok {
@@ -241,30 +262,6 @@ priv fn in_radix(c: u32, radix: u32) -> bool {
     let low = c | 32
     let value: u32 = if is_digit(c) { c - '0' } else if low >= 'a' && low <= 'f' && c < 128 { low - 'a' + 10 } else { 99 }
     value < radix
-}
-
-/// How many groups of a comma and three digits follow a number's first `lead` digits: 2 in
-/// `1,234,567`, and none in `1,5` or `12,34`.
-priv fn comma_groups(r: Reader, from: u64, lead: u64) -> u64 {
-    if lead == 0 || lead > 3 { return 0 }
-    let n: u64 = 0
-    while r.at(from + n * 4) == ',' && r.digits(from + n * 4 + 1) == 3 { n += 1 }
-    n
-}
-
-/// How far `12`, `1_000.5` or `2.5e-3` goes.
-priv fn decimal_length(r: Reader, from: u64) -> u64 {
-    let i = from
-    while is_digit(r.at(i)) || r.at(i) == '_' { i += 1 }
-    if r.at(i) == '.' && is_digit(r.at(i + 1)) {
-        i += 1
-        while is_digit(r.at(i)) || r.at(i) == '_' { i += 1 }
-    }
-    if r.at(i) == 'e' || r.at(i) == 'E' {
-        let sign: u64 = if r.at(i + 1) == '+' || r.at(i + 1) == '-' { 1 } else { 0 }
-        if is_digit(r.at(i + 1 + sign)) { i += 1 + sign + r.digits(i + 1 + sign) }
-    }
-    i - from
 }
 
 /// `15:00`, `9:30:15`, `9:30am`, or a bare hour with am or pm stuck to it.
@@ -332,6 +329,8 @@ priv fn stands_at(toks: [Token], from: u64, phrase: str) -> Option<u64> {
     .Some(n)
 }
 
+priv fn scale_of(low: str) -> Option<str> { match low { "c" | "celsius" | "centigrade" => .Some("°C"), "f" | "fahrenheit" => .Some("°F"), _ => .None } }
+
 priv fn spoken(move toks: Vec<Token>, mut tree: Tree) -> Vec<Token> {
     let out = Vec.with_capacity<Token>(toks.len() + 1)
     let i: u64 = 0
@@ -339,7 +338,7 @@ priv fn spoken(move toks: Vec<Token>, mut tree: Tree) -> Vec<Token> {
         if out.len() > 0 && toks[i].is_word() && out[out.len() - 1].ends_operand() {
             // `5 x 3`. Elsewhere `x` is a name like any other.
             if toks[i].low == "x" && i + 1 < toks.len() && toks[i + 1].tok is .Num(_) {
-                out.push(Token { tok: .Sym, mark: .Times, text: "*", low: "*", sym: 0, word: 0, spaced: toks[i].spaced })
+                out.push(Token { spaced: toks[i].spaced, ..sign(.Times, "*") })
                 i += 1
                 continue
             }
@@ -347,7 +346,7 @@ priv fn spoken(move toks: Vec<Token>, mut tree: Tree) -> Vec<Token> {
             for s in SPOKEN {
                 let .Some(n) = stands_at(toks.view_of(), i, s.0) else { continue }
                 said = n
-                out.push(Token { tok: .Sym, mark: s.2, text: s.1.clone(), low: s.1.clone(), sym: 0, word: 0, spaced: toks[i].spaced })
+                out.push(Token { spaced: toks[i].spaced, ..sign(s.2, s.1) })
                 if s.3 > 0 {
                     let power = token(tree.number(Num.int(s.3)), "${s.3}")
                     power.spaced = toks[i].spaced
@@ -360,6 +359,14 @@ priv fn spoken(move toks: Vec<Token>, mut tree: Tree) -> Vec<Token> {
                 continue
             }
         }
+        // `20 degrees celsius`, `deg C` and `° C`: without the scale, degrees measure angles.
+        if toks[i].low is "degrees" | "degree" | "deg" | "°" && i + 1 < toks.len() && scale_of(toks[i + 1].low) is .Some(scale) {
+            let t = token(.Word, scale)
+            t.spaced = toks[i].spaced
+            out.push(move t)
+            i += 2
+            continue
+        }
         if toks[i].is_word() && (toks[i].low == "percent" || toks[i].low == "pct") {
             let t = token(.Word, "%")
             t.spaced = toks[i].spaced
@@ -368,6 +375,15 @@ priv fn spoken(move toks: Vec<Token>, mut tree: Tree) -> Vec<Token> {
             out.push(toks[i].clone())
         }
         i += 1
+        if leaves_out_inches(toks, i) { out.push(Token { spaced: true, ..token(.Word, "in") }) }
     }
     out
+}
+
+/// Whether the inches of `5 ft 11` go without saying, with `at` behind the last number. In `5 ft 11 in cm` the `in`
+/// asks for cm, and in `5 ft 11 in to cm` it is the unit.
+priv fn leaves_out_inches(toks: [Token], at: u64) -> bool {
+    if at < 3 || !(toks[at - 1].tok is .Num(_)) || !(toks[at - 2].low is "ft" | "foot" | "feet") || !(toks[at - 3].tok is .Num(_)) { return false }
+    if at == toks.len() || !toks[at].is_name() { return true }
+    toks[at].low == "in" && at + 1 < toks.len() && toks[at + 1].is_name() && toks[at + 1].low != "in"
 }
