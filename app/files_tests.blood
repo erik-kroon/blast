@@ -1,0 +1,250 @@
+/// File search without a disk, and then the finder's own part on a made-up folder.
+namespace blast
+
+priv fn file(path: str) -> Line {
+    Line { art: .Of(".txt"), learned: false, row: blast.core.Row { kind: .File, key: "file:$path", title: std.path.file_name(path) ?? "", detail: std.path.parent(path) ?? "", side: "Today" } }
+}
+
+/// The questions that wait for the finder, by what was typed.
+priv fn asked_files(b: Blast) -> Vec<FileAsk> {
+    let out: Vec<FileAsk> = []
+    for j in b.jobs { if j is .Files(.Find(ask)) { out.push(ask.clone()) } }
+    out
+}
+
+priv fn find_files(mut b: Blast, paths: [str]) {
+    let turn = b.state.turn
+    b.land(.Files(.Found { turn, lines: [file(p) for p in paths], more: false }))
+}
+
+/// blast in file search for `text`, with the index open and these files found.
+priv fn in_files(text: str, paths: [str]) -> Blast {
+    let b = ready()
+    b.land(.Files(.Ready { count: 1200, how: .None }))
+    open_it(mut b)
+    type_text(mut b, text)
+    let _ = b.hear(.Key(.Tab))
+    find_files(mut b, paths)
+    b.jobs = []
+    b
+}
+
+test "Tab asks for what was typed, near the folder of the window in front" {
+    let b = ready()
+    b.land(.Files(.Ready { count: 1200, how: .None }))
+    open_it(mut b)
+    b.land(.Seen { opening: 1, seen: seen_with(.None, .None), offers: [] })
+    type_text(mut b, "readme")
+    let _ = b.hear(.Key(.Tab))
+    let asks = asked_files(b)
+    assert asks.len() == 1 && asks[0].query == "readme" && asks[0].folder == .Some("/private-folder")
+    find_files(mut b, ["/a/readme.md"])
+    assert keys_shown(b) == ["file:/a/readme.md"] && b.view().crumb == "Files"
+}
+
+test "Return typed right behind a name opens what that name finds, not what was there before" {
+    let b = in_files("old", ["/a/old.txt"])
+    type_text(mut b, "new")
+    let _ = b.hear(.Key(.Down))
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty() && b.is_open()
+    find_files(mut b, ["/a/new.txt", "/b/new.txt"])
+    assert acts(b) == ["open /b/new.txt"] && !b.is_open()
+}
+
+test "an answer for what was typed before is dropped" {
+    let b = in_files("old", ["/a/old.txt"])
+    let turn = b.state.turn
+    type_text(mut b, "new")
+    b.land(.Files(.Found { turn, lines: [file("/a/late.txt")], more: false }))
+    assert !keys_shown(b).contains("file:/a/late.txt")
+    find_files(mut b, [])
+    assert b.view().len() == 0 && b.view().empty == "Nothing is called “new”."
+}
+
+test "a group opens into its files, and Escape comes back to its row" {
+    let b = in_files("read", ["/a/readme.md"])
+    let group = choice("${COPIES}readme.md", "readme.md in 14 other folders", "", .More, "Show All")
+    let turn = b.state.turn
+    b.land(.Files(.Found { turn, lines: [file("/a/readme.md"), group.clone(), file("/z/reader")], more: false }))
+    let _ = b.hear(.Key(.Down))
+    assert b.view().actions[0].title == "Show All"
+    let _ = b.hear(.Key(.Return))
+    assert asked_files(b)[asked_files(b).len() - 1].named == .Some("readme.md")
+    find_files(mut b, ["/a/readme.md", "/old/readme.md"])
+    assert b.view().groups[0].title == "Every “readme.md”" && b.view().len() == 2
+    let _ = b.hear(.Key(.Escape))
+    let again = b.state.turn
+    b.land(.Files(.Found { turn: again, lines: [file("/a/readme.md"), group, file("/z/reader")], more: false }))
+    assert b.is_open() && b.view().query == "read" && b.view().picked == 1
+}
+
+test "the first list says that it is being made, and then answers what was typed meanwhile" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Tab))
+    b.land(.Files(.Listing))
+    assert b.view().empty.contains("first time") && b.awaits is .None
+    b.jobs = []
+    type_text(mut b, "slate")
+    assert asked_files(b).is_empty()
+    b.land(.Files(.Ready { count: 7, how: .Some(ListedFiles { closed: 3, names: ["Desktop", "Documents"] }) }))
+    assert asked_files(b).len() == 1 && asked_files(b)[0].query == "slate"
+    find_files(mut b, ["/a/slate.txt"])
+    let v = b.view()
+    assert v.item(0) is .Some(i) && i.row.title == "slate.txt"
+    // Which folders macOS kept shut, by name.
+    assert v.groups[1].title == "Not searched" && v.groups[1].items[0].row.title == "Desktop and Documents"
+}
+
+test "a list that could not be made says why, and can be made again" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Tab))
+    b.land(.Files(.Failed("The disk is full.")))
+    assert b.view().item(0) is .Some(i) && i.row.detail == "The disk is full." && b.view().actions[0].title == "Try Again"
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert asked_files(b).len() == 1 && b.view().empty.contains("first time")
+}
+
+test "a file goes to the Trash after a yes, leaves the list, and comes back with ⌘Z" {
+    let b = in_files("a", ["/h/one.txt", "/h/two.txt"])
+    let _ = b.hear(.Chord("⌘⌫"))
+    assert b.view().ask is .Some(q) && q.text == "Move “one.txt” in /h to the Trash?"
+    assert acts(b).is_empty()
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["trash /h/one.txt"]
+    let moved: Vec<blast.mac.trash.Moved> = [blast.mac.trash.Moved { from: "/h/one.txt", to: "/T/one.txt" }]
+    b.land(.Binned { key: "file:/h/one.txt", out: blast.mac.trash.Outcome { moved } })
+    assert keys_shown(b) == ["file:/h/two.txt"] && b.view().telling && b.view().count.contains("⌘Z")
+    // The index can take a second to hear of it.
+    find_files(mut b, ["/h/one.txt", "/h/two.txt"])
+    assert keys_shown(b) == ["file:/h/two.txt"]
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘Z"))
+    assert acts(b) == ["put back /h/one.txt"]
+    b.land(.Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: "/T/one.txt", to: "/h/one.txt" }] }))
+    assert b.view().count == "“one.txt” is back where it was"
+    find_files(mut b, ["/h/one.txt", "/h/two.txt"])
+    assert keys_shown(b).len() == 2
+}
+
+test "a file that would not go stays on the list with the reason" {
+    let b = in_files("a", ["/h/one.txt"])
+    let _ = b.hear(.Chord("⌘⌫"))
+    let _ = b.hear(.Key(.Return))
+    b.land(.Binned { key: "file:/h/one.txt", out: blast.mac.trash.Outcome { kept: [blast.mac.trash.Kept { path: "/h/one.txt", name: "one.txt", why: "It is locked" }] } })
+    assert b.view().ask is .Some(q) && q.text == "“one.txt” stayed where it is. It is locked."
+    assert keys_shown(b) == ["file:/h/one.txt"]
+    // ⌘Z has nothing to undo, so the text box has it.
+    let _ = b.hear(.Key(.Escape))
+    assert !b.hear(.Chord("⌘Z"))
+}
+
+test "Space is a letter while typing and shows the file once the arrows were used" {
+    let b = in_files("a", ["/h/one.txt", "/h/two.txt"])
+    assert b.view().actions[2].keys == "⌘Y"
+    let _ = b.hear(.Typed("a "))
+    assert acts(b).is_empty() && b.view().query == "a "
+    find_files(mut b, ["/h/one.txt", "/h/two.txt"])
+    let _ = b.hear(.Key(.Down))
+    assert b.view().actions[2].keys == SPACE
+    let _ = b.hear(.Typed("a  "))
+    assert acts(b) == ["quick look at /h/two.txt"] && b.view().query == "a " && b.is_open()
+}
+
+test "near the end of the list more is asked for, and the pick stays on its file" {
+    let b = in_files("a", [])
+    let paths = ["/h/f$i" for i in 0..60u64]
+    let turn = b.state.turn
+    b.land(.Files(.Found { turn, lines: [file(p) for p in paths], more: true }))
+    b.jobs = []
+    for _ in 0..5u64 { let _ = b.hear(.Key(.PageDown)) }
+    assert asked_files(b).is_empty()
+    let _ = b.hear(.Key(.PageDown))
+    assert asked_files(b).len() == 1 && asked_files(b)[0].most == 180
+    // Something new came in above it.
+    let more: Vec<Line> = [file("/h/new")]
+    for i in 0..100u64 { more.push(file("/h/f$i")) }
+    b.land(.Files(.Found { turn, lines: more, more: false }))
+    assert b.picked() is .Some(l) && l.row.key == "file:/h/f48"
+}
+
+test "whoever scrolls to the end can ask for more there, and stays where they were" {
+    let b = in_files("a", [])
+    let turn = b.state.turn
+    b.land(.Files(.Found { turn, lines: [file("/h/f$i") for i in 0..60u64], more: true }))
+    b.jobs = []
+    let last = b.view().len() - 1
+    assert b.view().item(last) is .Some(i) && i.row.title == "Show more files"
+    // A double click is one that goes through the row, whatever was picked.
+    let _ = b.hear(.Click { on: .Item(last), twice: true })
+    assert asked_files(b).len() == 1 && asked_files(b)[0].most == 180
+    b.land(.Files(.Found { turn, lines: [file("/h/f$i") for i in 0..100u64], more: false }))
+    assert b.picked() is .Some(l) && l.row.key == "file:/h/f59" && b.view().len() == 100
+}
+
+test "the preview follows the pick, one at a time" {
+    let b = in_files("a", ["/h/one.txt", "/h/two.txt", "/h/three.txt"])
+    b.peek.asked = .None
+    b.settle()
+    let count = peeks_asked(b)
+    assert count == 1
+    let _ = b.hear(.Key(.Down))
+    let _ = b.hear(.Key(.Down))
+    assert peeks_asked(b) == 1
+    b.jobs = []
+    b.land(.Peeked(Peeked { key: "file:/h/one.txt", preview: blast.mac.panel.Preview { body: .Text("one") } }))
+    // The one in between is never read.
+    assert b.jobs.any({ j => j is .Peek(.File { path, .. }) && path == "/h/three.txt" }) && peeks_asked(b) == 1
+}
+
+priv fn peeks_asked(b: Blast) -> u64 { b.jobs.filter({ j => j is .Peek(_) }).len() }
+
+test "open with lists the apps for the file, and opens it with the one that is picked" {
+    let b = in_files("a", ["/h/one.txt"])
+    let _ = b.hear(.Chord("⌘⇧O"))
+    assert b.jobs.any({ j => j is .Openers(path) && path == "/h/one.txt" }) && b.view().empty.starts_with("Looking")
+    b.land(.Files(.Openers { path: "/h/one.txt", lines: [choice("${OPEN_WITH}/A/Pen.app", "Pen", "", .More, "Open"), choice("${OPEN_WITH}/A/Ink.app", "Ink", "", .More, "Open")] }))
+    type_text(mut b, "ink")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["open /h/one.txt with /A/Ink.app"]
+}
+
+test "the helper's report and the folders it was kept from are read" {
+    assert closed_in("12 entries, 9 names, 4 folders, 3 closed, 900 bytes, listed in 2 ms") == 3
+    assert closed_in("") == 0
+    assert closed_line(ListedFiles { closed: 5, names: ["A", "B", "C", "D"] }).row.title == "A, B and 2 more"
+    assert closed_line(ListedFiles { closed: 1 }).row.title == "1 folder"
+}
+
+test "files share an icon for each ending, and apps have their own" {
+    assert icon_place("/a/B.TXT", false) == ".txt" && icon_place("/a/Makefile", false) == ".txt" && icon_place("/a/.profile", false) == ".txt"
+    assert icon_place("/a/b", true) == FOLDER_ICON && icon_place("/a/Pen.app", true) == "/a/Pen.app"
+}
+
+test "the finder's rows say how many other folders hold a name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        for i in 0..9u64 {
+            std.sys.Fs.make_dir_all("$home/in/old$i")?
+            std.sys.write_text("$home/in/old$i/readme.md", "x")?
+            std.sys.Fs.set_times("$home/in/old$i/readme.md", .At(std.time.Timestamp { ns: 1_600_000_000_000_000_000 }), .At(std.time.Timestamp { ns: 1_600_000_000_000_000_000 }))?
+        }
+        let scope = blast.files.Scope.of(["$home/in"])
+        let _ = blast.files.build(scope, "$home/index")?
+        let ix = blast.files.Index.open("$home/index", scope)?
+        defer blast.files.Index.close(move ix)
+        let .Found { lines, more, .. } = found(mut ix, FileAsk { turn: 1, query: "readme", most: 60 }, home) else { assert false; return }
+        assert lines.len() == 2 && !more
+        assert lines[0].row.kind == .File && lines[0].row.side == "13 Sep 2020" && lines[0].row.detail.starts_with("~/in/")
+        assert lines[1].row.kind == .Choice && lines[1].row.title == "readme.md in 8 other folders" && lines[1].row.side == ""
+        let .Found { lines: all, .. } = found(mut ix, FileAsk { turn: 1, query: "old3", named: .Some("readme.md"), most: 60 }, home) else { assert false; return }
+        assert all.len() == 1 && all[0].row.detail == "~/in/old3"
+    }
+}

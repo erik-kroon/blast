@@ -18,7 +18,19 @@ pub struct Stand {
     pub refuse: Option<str> = .None
     /// Answers wait in `late` while this is on.
     pub slow: bool = false
+    /// A home folder that was made for the test. What only touches files in there is really done.
+    pub own: Option<str> = .None
     priv late: Vec<Done> = []
+}
+
+/// Whether `act` only touches files of the test itself.
+pub fn Stand.may_do(s: Stand, act: Act) -> bool {
+    let own = s.own ?? "/nowhere"
+    match act {
+        .Trash(paths) => paths.all({ p => p.starts_with("$own/") })
+        .PutBack(moved) => moved.all({ m => m.from.starts_with("$own/") })
+        _ => false
+    }
 }
 
 pub fn Stand.new() -> Stand { Stand {} }
@@ -37,6 +49,8 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             if std.mem.take(mut s.refuse) is .Some(why) { return .Did { key: key.clone(), said: .Err(Trouble { text: sentence(why) }) } }
             if !s.allowed && act is .Place { .. } { return .Did { key: key.clone(), said: .Err(NOT_ALLOWED) } }
             if act is .Paste(_) { return .Ready { key: key.clone() } }
+            if act is .Trash(paths) { return .Binned { key: key.clone(), out: blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: p.clone(), to: "/Trash/${std.path.file_name(p) ?? ""}" } for p in paths] } } }
+            if act is .PutBack(moved) { return .Restored(blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: m.to.clone(), to: m.from.clone() } for m in moved] }) }
             .Did { key: key.clone(), said: .Ok(if act is .System(id) { "Done: $id" } else { "" }) }
         }
         .Look { opening } => {
@@ -59,6 +73,7 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             .AskPermission => { s.log.push("ask about Ardia"); .Permission(.Allowed) }
         })
         .Fetch => { s.log.push("download the rates"); .NotFetched }
+        .Files(.Find(ask)) => .Files(.Found { turn: ask.turn, lines: [], more: false })
         // The rest is not reaching out, and a worker does it.
         _ => .Moved
     }
@@ -78,6 +93,10 @@ pub fn Act.words(a: Act) -> str {
         .Copy(text) => "copy “$text”"
         .Paste(text) => "paste “$text”"
         .AllowWindows => "ask about Accessibility"
+        .OpenWith { app, path } => "open $path with $app"
+        .QuickLook(path) => "quick look at $path"
+        .Trash(paths) => "trash ${std.text.join(paths, ", ")}"
+        .PutBack(moved) => "put back ${std.text.join([m.from.clone() for m in moved], ", ")}"
     }
 }
 
@@ -144,7 +163,7 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Does one step, and answers what it prints.
-priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, std.tasks.Tasks, std.sys.Fs } {
+priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let (word, rest): (str, str) = match (try line.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (line.clone(), "") }
     let .Some(s) = std.mem.take(mut r.stand) else { return "" }
     let out = ""
@@ -185,10 +204,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
             let good = match blast.mac.panel.snap(v, theme, 2.0) { .Some(png) => (try std.sys.Fs.write(parts[0], png)) is .Ok(_), .None => false }
             if !good { out = "no picture" }
         }
-        "wait" => {
-            let end = std.perf.now_ns() + ((std.num.parse_f64(rest) ?? 0.0) * 1e9).to_u64()
-            while std.perf.now_ns() < end { let _ = r.panel.next(.Some((end - std.num.min(std.perf.now_ns(), end)).to_f64() / 1e9)) }
-        }
+        "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
         "in" | "select" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
@@ -197,7 +213,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
 
 /// Every row under its heading, with the picked one marked.
 priv fn rows_text(v: blast.mac.panel.View) -> str {
-    if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${v.empty}${grouped(v)}" }
+    if !v.crumb.is_empty() || v.groups.is_empty() { return "[${v.crumb}] ${if v.len() == 0 { v.empty.clone() } else { "" }}\n${grouped(v)}" }
     grouped(v)
 }
 

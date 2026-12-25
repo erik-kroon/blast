@@ -23,6 +23,13 @@ pub enum Job {
     /// Find a window of `app`, to move it.
     WindowOf { app: blast.mac.apps.App, key: str }
     Tabs(blast.mac.browser.Job)
+    /// For the finder: `serve_finder`.
+    Files(FileJob)
+    /// Which apps can open the file at a path.
+    Openers(str)
+    Peek(PeekJob)
+    /// The window went: give memory back.
+    Rest
     /// The one that changes something. It only ever comes from an `Effect.Do`. `key` is the row it was for.
     Do { act: Act, key: str }
 }
@@ -46,6 +53,11 @@ pub enum Act {
     Paste(str)
     /// Has macOS ask about Accessibility.
     AllowWindows
+    OpenWith { app: str, path: str }
+    /// Shows a file as Finder does for Space.
+    QuickLook(str)
+    Trash(Vec<str>)
+    PutBack(Vec<blast.mac.trash.Moved>)
 }
 
 pub enum Done {
@@ -68,6 +80,12 @@ pub enum Done {
     Did { key: str, said: Result<str, Trouble> }
     /// The text is on the clipboard, and ⌘V can be pressed.
     Ready { key: str }
+    Peeked(Peeked)
+    Rested
+    /// What came of `Act.Trash` for the row with `key`, and of `Act.PutBack`.
+    Binned { key: str, out: blast.mac.trash.Outcome }
+    Restored(blast.mac.trash.Outcome)
+    Files(FileDone)
 }
 
 /// Why something did not happen, in one plain sentence, and what the person can do.
@@ -90,6 +108,8 @@ pub enum Lane {
     /// Several workers. Emptying a full Trash takes minutes, and the color picker waits for the person.
     Hands
     Net
+    /// Previews. A slow one holds up only the next.
+    Peek
 }
 
 pub fn Job.lane(j: Job) -> Lane {
@@ -98,8 +118,9 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) => .Hands
+        .Do { .. } | .Tabs(_) | .Openers(_) | .Files(_) => .Hands
         .Fetch => .Net
+        .Peek(_) | .Rest => .Peek
     }
 }
 
@@ -117,11 +138,11 @@ pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.cl
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
     blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
-    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc
+    blast.mac.clipboard.Pb, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, blast.mac.trash.Bin, blast.files.Mac
 }
 
 /// Does `job`. `displays` are the displays as the main thread last saw them.
-pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) -> Done needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     match move job {
         .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home) }
         .Recall => .Recalled(recall(desk.folder))
@@ -136,7 +157,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             .Reckoned { calculator, at }
         }
         .Draw { path, px } => {
-            let drawn = blast.mac.apps.draw_icon(.File(path.clone()), px)
+            let drawn = blast.mac.apps.draw_icon(icon_of(path), px)
             .Drawn { path, picture: match drawn { .Some(icon) => picture_of(icon), .None => .None } }
         }
         .Look { opening } => {
@@ -149,6 +170,18 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
             .Front { opening, window }
         }
         .WindowOf { app, key } => .WindowOf { key, app: app.name.clone(), window: try window_of(app) }
+        .Openers(path) => .Files(.Openers { lines: openers_of(path), path })
+        .Rest => {
+            // The other workers let go of theirs meanwhile.
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = std.mem.trim_heap()
+            .Rested
+        }
+        .Peek(what) => .Peeked(peek(move what, desk.home))
+        .Do { act: .Trash(paths), key } => .Binned { key, out: blast.mac.trash.trash(paths) }
+        .Do { act: .PutBack(moved), .. } => .Restored(blast.mac.trash.put_back(moved))
+        // Workers with lanes of their own do these.
+        .Files(_) => .Files(.Changed)
         // `blast.mac.browser.work` does these, on a worker of its own.
         .Tabs(_) => .Tabs(.Permission(blast.mac.browser.permission()))
         .Do { act, key } => {
@@ -167,7 +200,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
 pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displays: [blast.windows.Display]) -> str
     needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
     match act {
-        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) => {
+        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) | .OpenWith { .. } | .QuickLook(_) => {
             let said = try { ask_machine(act)? } catch {
                 blast.mac.apps.Refused { why } => fail Trouble { text: sentence(why), fix: if why.ends_with("Automation") { .Automation } else { .Again } }
                 Trouble { text, fix } => fail Trouble { text, fix }
@@ -193,7 +226,14 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
             let page: Act = .Open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
             do_act(page, board, mut desk, displays)?
         }
+        // `work` does these, as more than a sentence comes of them.
+        .Trash(_) | .PutBack(_) => ""
     }
+}
+
+/// What a page asks the icon worker for: see `Art.Of`.
+priv fn icon_of(place: str) -> blast.mac.apps.IconOf {
+    if place.starts_with("/") { .File(place.clone()) } else if place == FOLDER_ICON { .Folder } else { .Ending(place[1..].clone()) }
 }
 
 /// The part of `do_act` that `blast.mac.apps` does.
@@ -207,6 +247,9 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
             for one in copies { blast.mac.apps.quit(one, force)? }
         }
         .System(id) => return blast.mac.apps.run(id)?
+        .OpenWith { app, path } => blast.mac.apps.open_with(app, path)?
+        // Its window stays up for as long as the person likes, and nobody here waits for that.
+        .QuickLook(path) => { let _ = blast.mac.apps.Machine.make(.Run { program: "/bin/sh", args: ["-c", "/usr/bin/qlmanage -p \"$$1\" >/dev/null 2>&1 &", "sh", path.clone()] })? }
         _ => {}
     }
     ""

@@ -1,0 +1,208 @@
+/// What the tool screens share: a question whose rows come from a worker, the keys that wait for those rows,
+/// steps that Escape takes back, and the Trash with its way back.
+namespace blast
+
+/// Files that blast moved to the Trash last.
+@derive(Eq)
+pub struct Bin {
+    pub moved: Vec<blast.mac.trash.Moved>
+    /// As a sentence has it: `“notes.txt”`, `3 files`.
+    pub what: str
+    pub many: bool = false
+    /// ⌘Z puts them back, until the person types something that ⌘Z could mean instead.
+    pub fresh: bool = true
+}
+
+/// Whether `screen` shows now.
+pub fn Blast.on(b: Blast, screen: blast.core.Screen) -> bool {
+    match b.state.phase { .Shown { screen: now, .. } | .Asking { screen: now, .. } => now == screen, .Hidden => false }
+}
+
+pub fn Blast.query_now(b: Blast) -> Option<str> {
+    match b.state.phase { .Shown { query, .. } | .Asking { query, .. } => .Some(query.clone()), .Hidden => .None }
+}
+
+/// Tells the tool whose screen goes to rest, and the one whose screen comes to begin.
+pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
+    if screen == b.visited { return }
+    let left = std.mem.replace(mut b.visited, screen)
+    b.later = []
+    b.back_to = .None
+    b.browsing = false
+    b.drop_peek()
+    match left {
+        .Files => { b.files.steps = []; b.files.lines = []; b.jobs.push(.Files(.Rest)) }
+        _ => {}
+    }
+    match screen {
+        _ => {}
+    }
+}
+
+/// The page of a tool for `query`, from what is known by now.
+pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Option<Page> {
+    match screen {
+        .Files => .Some(b.files_page(query))
+        _ => .None
+    }
+}
+
+/// Whether a worker is about to give the screen the rows it opened for.
+pub fn Blast.expects_rows(b: Blast) -> bool { b.awaits is .Some(_) }
+
+/// Shows what a worker found out for the question on the screen. The first time, the list starts at its top,
+/// or at the row that a step was taken from, and the keys that waited are heard. After that the rows are brought
+/// up to date and the pick stays on its own.
+pub fn Blast.answered(mut b: Blast) {
+    let (.Shown { screen, query, .. } | .Asking { screen, query, .. }) = b.state.phase.clone() else { return }
+    let waited = std.mem.replace(mut b.awaits, .None) is .Some(_)
+    let .Some(page) = b.tool_page(screen, query) else { return }
+    b.page = move page
+    let turn = b.state.turn
+    b.show_rows(turn)
+    if waited {
+        if std.mem.replace(mut b.back_to, .None) is .Some(key) && b.page.rows().find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() }) }
+        for input in move std.mem.replace(mut b.later, []) { let _ = b.hear(input) }
+    }
+    b.settle()
+}
+
+/// After the pick or the rows changed: a preview for the row, and more rows when it is near the last.
+pub fn Blast.settle(mut b: Blast) {
+    if b.awaits is .None && b.state.phase is .Shown { screen, picked, .. } {
+        match screen {
+            .Files => b.want_more_files(picked)
+            _ => {}
+        }
+    }
+    b.want_peek()
+}
+
+/// Whether `input` acts on a row while the rows are still an earlier question's. A worker answers within a few
+/// milliseconds, so this is for whoever types a name and Return in one go.
+pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
+    if b.awaits is .None { return false }
+    match input {
+        .Key(key) => key != .Escape
+        .Click { .. } => true
+        // The text box needs no rows for these.
+        .Chord(name) => !(name is "⌘A" | "⌘V" | "⌘X" | "⌘Z" | "⌘⇧Z")
+        _ => false
+    }
+}
+
+/// The keys that mean something of their own on a tool's screen. False when it is not one of them.
+pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    let .Shown { query, picked, menu, .. } = b.state.phase.clone() else { return false }
+    match input {
+        .Key(.Escape) if menu is .None && query.is_empty() => return b.step_back()
+        .Key(.Up | .Down | .PageUp | .PageDown) | .Click { .. } => b.browsing = true
+        .Chord("⌘Z") if b.binned is .Some(bin) && bin.fresh && b.on(.Files) => { b.put_back(); return true }
+        .Typed(text) => {
+            if text == query { return false }
+            let spaced = text == "$query " && menu is .None && b.space_acts(query)
+            let act: Option<u64> = match b.picked() { .Some(line) if spaced => space_action_of(line.row.kind), _ => .None }
+            if act is .Some(at) {
+                b.said = ""
+                for event in move do_action(at, .None) { b.apply(move event) }
+                return true
+            }
+            b.browsing = false
+            if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Whether Space does something to the row and is not a letter. It is one while the person types a name.
+priv fn Blast.space_acts(b: Blast, query: str) -> bool { b.browsing || query.is_empty() }
+
+/// Quick Look goes by Space once Space is free, and by ⌘Y always, as in Finder.
+priv fn space_action_of(kind: blast.core.Kind) -> Option<u64> {
+    if space_action(kind) is .Some(at) { return .Some(at) }
+    blast.core.verbs(kind).find_index({ v => v == .QuickLook })
+}
+
+/// What can be done with `line`, under the names that fit it.
+pub fn Blast.actions_for(b: Blast, line: Line) -> Vec<blast.mac.panel.Action> {
+    let out = actions(line.row.kind)
+    let verbs = blast.core.verbs(line.row.kind)
+    for (verb, name) in line.called { if verbs.find_index({ v => v == verb }) is .Some(at) { out[at].title = name.clone() } }
+    if verbs.find_index({ v => v == .QuickLook }) is .Some(at) && b.space_acts(b.query_now() ?? "") { out[at].keys = SPACE.clone() }
+    out
+}
+
+/// Escape with nothing typed: out of a step within the tool, before out of the tool.
+priv fn Blast.step_back(mut b: Blast) -> bool {
+    match b.visited {
+        .Files => b.step_back_files()
+        _ => false
+    }
+}
+
+/// Goes on with what was chosen.
+pub fn Blast.choose(mut b: Blast, line: Line) {
+    let id = id_of(line.row.key)
+    let verb: blast.core.Verb = .Choose
+    if id.starts_with(COPIES) { b.step_into(.Named(id[COPIES.len()..].clone()), line.row.key); return }
+    if id.starts_with(OPEN_WITH) {
+        if b.files.last() is .Some(s) && s.step is .With { path, .. } {
+            let act: Act = .OpenWith { app: id[OPEN_WITH.len()..].clone(), path: path.clone() }
+            b.start(act, verb, line)
+        }
+        return
+    }
+    if id == PUT_BACK { b.put_back() }
+    if id == MORE {
+        // The new rows come where this one is, below the last that is known.
+        let end = b.page.len()
+        b.apply(.Move { by: -1 })
+        match b.visited { .Files => b.want_more_files(end), _ => {} }
+    }
+    if id == CLOSED_FOLDERS { b.start(.Open(DISK_ACCESS), verb, line) }
+    if id == LIST_FILES {
+        b.files.state = .Listing
+        b.ask_files("", .None)
+        b.answered()
+    }
+}
+
+/// Puts back what went to the Trash last.
+pub fn Blast.put_back(mut b: Blast) {
+    let .Some(bin) = b.binned else { return }
+    let line = choice(PUT_BACK, "Put back ${bin.what}", "", .Restart, "Put Back")
+    let act: Act = .PutBack(bin.moved.clone())
+    b.start_here(act, .Choose, line)
+}
+
+/// `“notes.txt”`, or `3 files`.
+priv fn named(moved: [blast.mac.trash.Moved]) -> str { if moved.len() == 1 { "“${std.path.file_name(moved[0].from) ?? "It"}”" } else { "${moved.len()} files" } }
+
+/// What came of moving files to the Trash. `key` is the row it was for.
+pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
+    let doing = b.done_with(key)
+    if !out.moved.is_empty() {
+        let what = named(out.moved)
+        let went = [m.from.clone() for m in out.moved]
+        b.files_went(went)
+        b.binned = .Some(Bin { moved: out.moved.clone(), what: what.clone(), many: out.moved.len() > 1 })
+        b.answered()
+        if b.is_open() { b.said = "$what is in the Trash. ⌘Z puts it back" }
+    }
+    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }, doing) }
+}
+
+/// What came of putting them back.
+pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
+    let doing = b.done_with(blast.core.key_of(.Choice, PUT_BACK))
+    let .Some(bin) = b.binned.clone() else { return }
+    let back = [m.to.clone() for m in out.moved]
+    b.files_back(back)
+    let left = [m.clone() for m in bin.moved if out.kept.any({ k => k.path == m.from })]
+    let left_none = left.is_empty()
+    b.binned = if left_none { .None } else { .Some(Bin { what: named(left), many: left.len() > 1, moved: move left, fresh: false }) }
+    if b.on(.Files) { b.ask_files_again() }
+    b.answered()
+    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else if b.is_open() { b.said = if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" } }
+}

@@ -20,7 +20,7 @@ pub struct Blast {
     /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press.
     pub pasting: Option<str> = .None
 
-    priv apps: Vec<blast.mac.apps.App> = []
+    pub apps: Vec<blast.mac.apps.App> = []
     priv panes: Vec<blast.mac.apps.Pane> = []
     priv commands: Vec<blast.core.Command> = []
     priv tabs: Vec<blast.mac.browser.Tab> = []
@@ -59,6 +59,19 @@ pub struct Blast {
     /// Why there are no tabs, and whether Accessibility is missing, as last seen.
     priv no_tabs: Option<blast.mac.browser.Trouble> = .None
     priv no_windows: bool = false
+
+    /// The tool screen that shows, or `.Search`.
+    priv visited: blast.core.Screen = .Search
+    /// The question whose rows a worker is still looking for, by its turn, and the keys that wait for them.
+    priv awaits: Option<u64> = .None
+    priv later: Vec<blast.mac.panel.Input> = []
+    /// The row to pick when they come: the one a step was taken from.
+    priv back_to: Option<str> = .None
+    /// The person goes through the rows and does not type.
+    priv browsing: bool = false
+    priv peek: Peek
+    priv binned: Option<Bin> = .None
+    pub files: Files
 }
 
 @derive(Eq)
@@ -78,13 +91,13 @@ priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
-    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words() }
+    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words(), peek: Peek.new(), files: Files.new() }
     // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
     b.find.put(.Tab, [], .Private)
     b.find.put(.Answer, [], .Private)
     b.list_commands()
     b.page = b.fill(.Search, "")
-    b.jobs = [.Recall, .List, .Reckon]
+    b.jobs = [.Recall, .List, .Reckon, .Files(.Wake)]
     b
 }
 
@@ -113,6 +126,8 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         b.apply(.Typed { text: "" })
         return true
     }
+    if b.must_wait(input) { b.later.push(input.clone()); return true }
+    if b.take_key(input) { return true }
     let events = events_for(input, b.state)
     if events.is_empty() { return false }
     b.said = ""
@@ -164,8 +179,11 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
             .Show => b.opened()
             .Hide => b.closed()
             .Load { screen, query, turn } => {
+                b.visit(screen)
+                b.awaits = .None
                 b.page = b.fill(screen, query)
-                b.show_rows(turn)
+                // The rows of a tool whose worker is still looking come with `answered`.
+                if b.awaits is .None { b.show_rows(turn) }
             }
             .Learn { query, key } => b.learn(query, key)
             .Do { verb, key } => {
@@ -176,9 +194,10 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
             }
         }
     }
+    b.settle()
 }
 
-priv fn Blast.picked(b: Blast) -> Option<view Line> {
+pub fn Blast.picked(b: Blast) -> Option<view Line> {
     match b.state.phase {
         .Shown { picked, .. } | .Asking { picked, .. } => b.page.line(picked)
         .Hidden => b.page.line(0)
@@ -188,6 +207,7 @@ priv fn Blast.picked(b: Blast) -> Option<view Line> {
 /// The picked line, which knows more than its key does.
 priv fn Blast.line_picked(b: Blast, key: str) -> Line {
     if b.picked() is .Some(l) && l.row.key == key { return l.to_owned() }
+    if b.page.place_of(key) is .Some((i, j)) { return b.page.sections[i].lines[j].clone() }
     b.line_for(key)
 }
 
@@ -221,10 +241,13 @@ priv fn Blast.closed(mut b: Blast) {
     b.held = ""
     b.said = ""
     b.told = .None
+    b.visit(.Search)
+    b.awaits = .None
     b.tabs = []
     b.find.put(.Tab, [], .Private)
     b.page = b.fill(.Search, "")
     b.want_icons()
+    b.jobs.push(.Rest)
 }
 
 /// Answers the question on the screen again, now that a source knows more. Nothing that shows moves.
@@ -237,6 +260,8 @@ priv fn Blast.catch_up(mut b: Blast) {
         }
         .Shown { screen, query, .. } | .Asking { screen, query, .. } => (screen, query.clone())
     }
+    // A tool hears from its own worker.
+    if b.tool_page(screen, query) is .Some(_) { return }
     let fresh = b.fill(screen, query)
     b.page.add(move fresh)
     let turn = b.state.turn
@@ -252,7 +277,8 @@ priv fn Blast.want_icons(mut b: Blast) {
 }
 
 priv fn Blast.want_icon(mut b: Blast, path: str) {
-    if b.pictures.wants(path) { b.jobs.push(.Draw { path: path.clone(), px: b.px }) }
+    if !b.pictures.wants(path) { return }
+    b.jobs.push(.Draw { path: path.clone(), px: b.px })
 }
 
 /// What a worker found or did.
@@ -309,6 +335,11 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             }
         }
         .Ready { key } => b.pasting = .Some(key)
+        .Rested => {}
+        .Peeked(new) => b.land_peek(move new)
+        .Binned { key, out } => b.land_binned(key, out)
+        .Restored(out) => b.land_restored(out)
+        .Files(what) => b.land_files(move what)
     }
 }
 
@@ -418,7 +449,7 @@ priv fn Blast.answer_again(mut b: Blast) {
 }
 
 /// Takes back that a worker was asked to do something to `key`.
-priv fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
+pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
     let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
     (try b.doing.swap_remove(i)).ok()
 }
@@ -461,7 +492,7 @@ priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool
 }
 
 /// Records a pick, unless it came from what the person had selected.
-priv fn Blast.learn(mut b: Blast, query: str, key: str) {
+pub fn Blast.learn(mut b: Blast, query: str, key: str) {
     let line = b.line_picked(key)
     if !line.learned { return }
     // With nothing typed it counts as its name. As a pick for nothing it would jump to the top each time, and
@@ -471,7 +502,7 @@ priv fn Blast.learn(mut b: Blast, query: str, key: str) {
 }
 
 /// Forgets what was learned about the picked row: for what was typed, or for everything when nothing was.
-priv fn Blast.forget(mut b: Blast) {
+pub fn Blast.forget(mut b: Blast) {
     let .Shown { screen: .Search, query, .. } = b.state.phase.clone() else { return }
     let .Some(line) = b.picked() else { return }
     let key = line.row.key.clone()
