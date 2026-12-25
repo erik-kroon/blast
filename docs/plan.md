@@ -167,13 +167,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U5 Files
 
-- [ ] Needs: U1
-- [ ] Edits: `files/`
-- [ ] Builds: `blast-index`, the mapped index, search over it, and live updates
-- [ ] Result: a new file appears in results within 2 seconds
-- [ ] Unit: create, rename, move, and delete each update the index. A damaged index is rebuilt. Ignore files and `~/Library` are skipped
-- [ ] Live: compare the index with a fresh listing of a 50,000-file test tree after 1,000 random changes. They match exactly
-- [ ] Perf: index the home folder. Fails if the index is over 25 MB, listing takes over 5 seconds, or a query takes over 2 ms p99
+- [x] Needs: U1
+- [x] Edits: `files/`
+- [x] Builds: `blast-index`, the mapped index, search over it, and live updates
+- [x] Result: a new file appears in results within 2 seconds
+- [x] Unit: create, rename, move, and delete each update the index. A damaged index is rebuilt. Ignore files and `~/Library` are skipped
+- [x] Live: compare the index with a fresh listing of a 50,000-file test tree after 1,000 random changes. They match exactly
+- [x] Perf: index the home folder. Fails if the index is over 25 MB, listing takes over 5 seconds, or a query takes over 2 ms p99
 
 ### U6 Apps and system commands
 
