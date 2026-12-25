@@ -6,6 +6,9 @@ namespace blast.mac.settings
 @target(os: "macos")
 pub shareable extern service Run {
     fn parent() -> i32 = "getppid"
+    /// `poll` on one file: its number, and what to wait for above that.
+    fn wait(@ptr mut one: [u64], count: u32, ms: i32) -> i32 = "poll"
+    fn mode(path: std.ffi.CStr, bits: u16) -> i32 = "chmod"
     fn copy_file(from: i32, to: i32) -> i32 = "dup2"
     fn class_new(super: blast.mac.base.Ref, name: std.ffi.CStr, extra: u64) -> Option<blast.mac.base.Ref> = "objc_allocateClassPair"
     fn class_ready(class: blast.mac.base.Ref) = "objc_registerClassPair"
@@ -65,6 +68,21 @@ pub fn started_by_macos() -> bool needs { Run } { Run.parent() == 1 }
 
 /// Sends what this program writes to standard error to an open file from now on.
 pub fn errors_to(fd: std.os.Fd) -> bool needs { Run } { Run.copy_file(fd.borrow().raw_fd(), 2) == 2 }
+
+/// Lets nobody but this user open the file or folder at `path`. False when macOS does not do it.
+pub fn keep_private(path: str, folder: bool) -> bool needs { Run } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Run.mode(name, if folder { 0o700 } else { 0o600 }) == 0
+    }
+}
+
+/// Waits up to `within_ms` for something to read from `fd`, or for its other end to close.
+pub fn has_bytes(fd: std.os.Fd, within_ms: u64) -> bool needs { Run } {
+    // `struct pollfd` is an `int` and two `short`s. `POLLIN` is 1.
+    let one = [fd.borrow().raw_fd().to_u32().to_u64() | 1u64 << 32]
+    Run.wait(mut one[0..1], 1, std.num.min(within_ms, 2_000_000_000).to_i32()) > 0
+}
 
 @derive(Copy, Eq, Show)
 pub enum Knock {

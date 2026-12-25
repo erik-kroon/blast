@@ -13,6 +13,8 @@ pub struct Blast {
     pub room: Room
     pub permits: Permits
     pub expanding: Expanding
+    /// Commands from the socket that wait for a worker.
+    pub pending: Vec<Pending> = []
     /// Nanoseconds since 1970. The loop sets it before each turn.
     pub now: i64
     /// For the workers, in order. The loop hands them out once the window is as it should be, so whatever
@@ -101,6 +103,23 @@ pub fn Blast.secs(b: Blast) -> u64 { std.num.max(b.now, 0).to_u64() / 1_000_000_
 /// Tells the person `news` the next time blast opens, or now if it is open.
 pub fn Blast.report(mut b: Blast, news: str) {
     if b.is_open() { b.said = news.clone() } else if !b.news.contains(news) { b.news.push(news.clone()) }
+}
+
+/// Everything there is to say at the moment, or the next time blast opens.
+pub fn Blast.news_now(b: Blast) -> str { if b.is_open() { b.said.clone() } else { std.text.join(b.news, " ") } }
+
+/// Whether an answer to a calculation may still come.
+pub fn Blast.reckoning(b: Blast) -> bool { b.calculator is .None || b.fetching }
+
+/// Tells the person's hooks that something happened, by names and never by contents.
+pub fn Blast.happened(mut b: Blast, event: str, args: Vec<str>) { b.jobs.push(.Hook(blast.extend.Happened { event: event.clone(), args: args.clone() })) }
+
+priv fn Blast.land_hook(mut b: Blast, news: blast.extend.HookNews) {
+    match news {
+        .Failed { event, script, why } => b.report("The hook $script for $event failed: ${sentence(why)}")
+        .TimedOut { event, script, after_ms } => b.report("The hook $script for $event took longer than ${after_ms / 1000} seconds and was stopped.")
+        _ => {}
+    }
 }
 
 /// Something the person did. False when it means nothing to blast, so that the text box can have it.
@@ -296,8 +315,9 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             b.rates_at = at
             b.fetching = false
             b.catch_up()
+            b.sums_again()
         }
-        .NotFetched => { b.fetching = false; b.catch_up() }
+        .NotFetched => { b.fetching = false; b.catch_up(); b.sums_again() }
         .Drawn { path, picture } => b.pictures.keep(path, picture)
         .Seen { opening, seen, offers } => if opening == b.opening && b.is_open() {
             let refused = seen.trouble == .Some(.NotAllowed)
@@ -320,6 +340,8 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Tabs(told) => b.land_tabs(move told)
         .Did { key, said } => {
             let doing = b.done_with(key)
+            if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
+            if b.answered(key, said) { return }
             match said {
                 .Ok(words) => if b.is_open() { b.said = words.clone() }
                 .Err(why) => b.tell(why, doing)
@@ -329,6 +351,10 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Configured(found) => match move found { .Ok(c) => b.take_config(c), .Err(why) => b.report(why.text) }
         .Touched => { b.jobs.push(.ReadConfig); b.jobs.push(.Settings(.Facts)) }
         .Settings(done) => b.land_settings(move done)
+        .Asked { to, request } => b.asked(to, request)
+        .CopiedRead(text) => b.copied_read(text)
+        .Hooked(news) => b.land_hook(news)
+        .Nothing => {}
     }
 }
 

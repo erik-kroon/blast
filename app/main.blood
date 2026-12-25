@@ -3,7 +3,7 @@ namespace blast
 
 /// This is the one place that provides what the packages ask of macOS. Blood refuses two bundles that both hold
 /// `blast.mac.base.Cf`, and `blast.mac.panel.Native` brings it for all of them.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
     let args = std.os.args()
     let app = own_bundle()
     let as_app = provide { blast.mac.settings.Run } { app is .Some(_) && blast.mac.settings.started_by_macos() }
@@ -54,37 +54,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 "start" => return start(home, how)?
                 "snap" => return snap(args[1..], home)?
                 "bench" => return bench(args[1..], home)?
-                "look" => {
-                    let rest: Vec<str> = args.slice(1, args.len())
-                    let (desk, json) = (desk_for(home, take_test(mut rest)), take_flag(mut rest, "--json"))
-                    return look(rest, mut desk).print(json)
-                }
                 _ => {}
             }
         }
     }
-    std.sys.Stdio.eprintln("blast: no command called $first. Try blast help.")
-    2
-}
-
-/// Takes `--test FOLDER` out of `args`.
-priv fn take_test(mut args: Vec<str>) -> Option<str> {
-    let .Some(i) = args.find_index({ a => a == "--test" }) else { return .None }
-    if i + 1 >= args.len() { return .None }
-    let folder = args[i + 1].clone()
-    args = [args[j].clone() for j in 0..args.len() if j != i && j != i + 1]
-    .Some(folder)
-}
-
-/// Takes `flag` out of `args`, and says whether it was there.
-priv fn take_flag(mut args: Vec<str>, flag: str) -> bool {
-    let had = args.contains(flag)
-    args.retain { a => a != flag }
-    had
+    let a = read_asked(args)
+    if a.args.is_empty() { std.sys.Stdio.write_out(help())?; return 0 }
+    // Only looking at files, or asking the blast that runs: no key and no permission is touched here.
+    let r = provide { blast.mac.settings.Native, Hands, blast.mac.settings.Sec, blast.mac.settings.Keychain.Plain("/nowhere/key"), std.tasks.PoolTasks } { cli(a, home) }
+    r.print(a.json)
 }
 
 /// The person's folders, or those of a test.
-priv fn desk_for(home: str, trial: Option<str>) -> Desk needs { std.sys.Process } {
+pub fn desk_for(home: str, trial: Option<str>) -> Desk needs { std.sys.Process } {
     let d = Desk.new(home, match trial { .Some(folder) => folder.clone(), .None => folder_in(home) }, Settings.new().gap)
     if trial is .Some(folder) { d.root = "$folder/config"; d.apart = true }
     d.plugins = own_plugins()
@@ -131,8 +113,15 @@ pub fn help() -> str {
     out.push("  start --test FOLDER         Run it off every display, with FOLDER for its files. It takes steps from\n")
     out.push("                              standard input and does nothing to this Mac. The steps:\n")
     for line in HELP_STEPS.lines() { if !line.is_empty() { out.push("                            $line\n") } }
-    out.push("  snap SCREEN OUT.png         Draw a screen into a file, with no window\n")
     out.push("  bench keys|show|replay      Measure or replay the window, off every display\n")
+    out.push("\nEvery command below takes --json, and --yes for what asks first\n\n")
+    for (name, after, says) in CLI_COMMANDS {
+        if name == "start" { continue }
+        let head = if after.is_empty() { name.clone() } else { "$name $after" }
+        out.push("  $head")
+        for _ in head.len()..std.num.max(head.len() + 2, 28) { out.push(" ") }
+        out.push("$says\n")
+    }
     let group = ""
     for c in blast.core.commands() {
         let head: str = c.id.split(".")[0].clone()

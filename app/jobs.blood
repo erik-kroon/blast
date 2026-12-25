@@ -16,6 +16,14 @@ pub enum Job {
     ChangeConfig(Vec<Edit>)
     /// For the settings window.
     Settings(SettingsJob)
+    /// Answers a command on the socket.
+    Reply { to: i32, reply: Reply }
+    /// Reads the clipboard for a command that may.
+    ReadCopied
+    /// Adds a line to the person's notes.
+    AddNote(str)
+    /// Tells the person's hooks what happened, by names.
+    Hook(blast.extend.Happened)
     /// Build the calculator, with the rates that were downloaded last.
     Reckon
     /// Download the rates of the day, then build the calculator.
@@ -81,6 +89,12 @@ pub enum Done {
     /// Something in that folder changed.
     Touched
     Settings(SettingsDone)
+    /// A command came in on the connection `to`.
+    Asked { to: i32, request: Request }
+    CopiedRead(Result<str, Trouble>)
+    Hooked(blast.extend.HookNews)
+    /// Nothing more is to be done about it.
+    Nothing
 }
 
 /// Why something did not happen, in one plain sentence, and what the person can do.
@@ -111,7 +125,10 @@ pub fn Job.lane(j: Job) -> Lane {
         .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
         // The keychain and macOS's own questions can wait for the person.
         .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
-        .Settings(_) => .Files
+        .Settings(_) | .AddNote(_) | .Hook(_) => .Files
+        .ReadCopied => .Hands
+        // Whoever asked may read slowly, and nothing else waits in this lane for long.
+        .Reply { .. } => .Net
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
@@ -152,6 +169,11 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .List => .Listed { apps: blast.mac.apps.apps(desk.home), panes: blast.mac.apps.panes(desk.home) }
         .Recall => .Recalled(recall(desk.folder))
         .Save(text) => .Saved(save(desk.folder, text))
+        .Reply { to, reply } => { answer_on(to, reply); .Nothing }
+        .ReadCopied => .CopiedRead(try copied(blast.mac.clipboard.Board.general()))
+        .AddNote(line) => .Did { key: "note", said: try add_note(desk.folder, line) }
+        // `serve_hook` does these.
+        .Hook(_) => .Nothing
         .Settings(what) => .Settings(work_settings(move what, desk, displays))
         .ReadConfig => .Configured(.Ok(read_config(desk.root)))
         .ChangeConfig(edits) => .Configured(try change_config(desk.root, edits))
@@ -268,6 +290,13 @@ priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { bla
     let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why) }
     for w in all.windows { if app.id == .Some(w.app.clone()) && !w.minimized { return w.id } }
     fail Trouble { text: "${app.name} has no window open here." }
+}
+
+/// Where the notes are: with what blast itself keeps, as the note screen has them.
+priv fn add_note(folder: str, line: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let notes = blast.texts.Notes.open("$folder/Notes")
+    try { notes.append(blast.texts.INBOX, line)? } catch { std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." } }
+    "Added to ${blast.texts.INBOX}"
 }
 
 /// `why` as a whole sentence.
