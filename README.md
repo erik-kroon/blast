@@ -109,7 +109,7 @@ Measure it on your own Mac with `blast bench keys` and `blast bench show`. Both 
 
 ## Install
 
-blast is young, and there is no download yet. Building it takes less than a minute.
+blast is young, and there is no download yet. Building it takes about a minute, and longer on a busy Mac.
 
 You need macOS 15 or later and [Blood](https://blood-lang.org). blast is built with Blood 0.0.23, and names that version itself: if you have a newer one, Blood offers to download the right one.
 
