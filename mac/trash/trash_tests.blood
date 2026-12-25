@@ -1,0 +1,58 @@
+namespace blast.mac.trash
+
+// These stay inside a temporary folder. The real Trash is only used by hand, with made-up files.
+
+priv fn made(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/$name", name)?
+    "$folder/$name"
+}
+
+test "each file that can't go is named with a reason, and the rest is still tried" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("trash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (one, two) = ("${t.path()}/Ink 1", "${t.path()}/Ink 2")
+        let out = trash([one, two])
+        assert out.moved.is_empty()
+        assert [k.name.clone() for k in out.kept] == ["Ink 1", "Ink 2"]
+        assert out.kept.all({ k => k.why.contains(k.name) })
+    }
+}
+
+test "the top of the disk, a home folder and a path that isn't whole are left alone" {
+    for p in ["/", "/Users", "/Applications", "/Users/me", "Ink", "", "/Users/me/../you", "/Users/me/Ink/", "/Users/me/./Ink"] { assert is_too_much(p) }
+    for p in ["/Applications/Ink.app", "/Users/me/Music/Ink", "/Users/Shared/Ink"] { assert !is_too_much(p) }
+}
+
+test "what was moved goes back where it was" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("trash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = "${t.path()}/home"
+        let bin = "${t.path()}/bin"
+        std.sys.Fs.make_dir_all(home)?
+        // A file and the folder it was in, moved out in that order.
+        let note = made(bin, "note")?
+        let _ = made("$bin/Ink", "rest")?
+        let out = put_back([Moved { from: "$home/Ink/note", to: note.clone() }, Moved { from: "$home/Ink", to: "$bin/Ink" }])
+        assert out.kept.is_empty() && out.moved.len() == 2
+        assert std.sys.Fs.read_text("$home/Ink/note")? == "note" && std.sys.Fs.read_text("$home/Ink/rest")? == "rest"
+        assert !std.sys.Fs.exists(note)?
+    }
+}
+
+test "putting back never writes over what is there now" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("trash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let old = made("${t.path()}/bin", "old")?
+        let new = made("${t.path()}/home", "new")?
+        let gone = Moved { from: "${t.path()}/home/x", to: "${t.path()}/bin/x" }
+        let out = put_back([Moved { from: new.clone(), to: old.clone() }, gone])
+        assert out.moved.is_empty()
+        assert [k.name.clone() for k in out.kept] == ["x", "new"]
+        assert out.kept[1].why == "Something with this name is there already."
+        assert std.sys.Fs.read_text(new)? == "new" && std.sys.Fs.read_text(old)? == "old"
+    }
+}

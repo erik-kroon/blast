@@ -1,4 +1,123 @@
+/// What uninstalling an app would move, what of it starts ticked, and why some of it can't go.
 namespace blast.remove
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U10"
+/// What keeps a file where it is.
+@derive(Copy, Eq, Hash, Show)
+pub enum Lock { System, Finder, Private, Folder, Owner, Admin }
+
+pub fn Lock.why(l: Lock) -> str {
+    match l {
+        .System => "macOS protects this one."
+        .Finder => "It's locked. Untick Locked in Finder's Get Info, then try again."
+        .Private => "This needs Full Disk Access. Turn it on for blast in System Settings, under Privacy & Security."
+        .Folder => "You can't change the folder it's in, and blast never asks for an administrator's password."
+        .Owner => "It belongs to another user, and only they can take it out of this folder."
+        .Admin => "Only an administrator can move this one. Drag it to the Trash in Finder."
+    }
+}
+
+/// A file that can't go can't be ticked either, so no flag has to agree with another.
+@derive(Copy, Eq, Hash, Show)
+pub enum Mark {
+    Locked(Lock)
+    Off
+    On
+}
+
+/// Room taken on the disk. `least`: there is more that couldn't be counted.
+@derive(Copy, Eq, Hash, Show)
+pub struct Size { pub bytes: u64 = 0, pub least: bool = false }
+
+@derive(Eq, Show)
+pub struct Leftover {
+    pub path: str
+    pub name: str
+    /// The folder it is in, the home folder as `~`.
+    pub place: str
+    pub reason: Reason
+    pub mark: Mark
+    /// `None` until a folder is counted.
+    pub size: Option<Size> = .None
+}
+
+/// Why an app isn't uninstalled at all.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// It comes with macOS.
+    System
+    Own
+    /// It is inside another app.
+    Part
+    Gone
+    NotAnApp
+}
+
+pub fn Refusal.why(r: Refusal) -> str {
+    match r {
+        .System => "This app is part of macOS."
+        .Own => "blast can't uninstall itself. Quit it and drag it to the Trash."
+        .Part => "This app is part of another app."
+        .Gone => "This app isn't there any more."
+        .NotAnApp => "This isn't an app."
+    }
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    pub app: App
+    /// Another copy is installed and keeps the files, so only this copy is listed.
+    pub twin: bool = false
+    /// The app, then what is certain, then what is less certain, each by path.
+    pub items: Vec<Leftover> = []
+    /// Folders macOS didn't let blast look in, the home folder as `~`.
+    pub unread: Vec<str> = []
+}
+
+/// How many are ticked, how many could be, and the room the ticked ones take.
+@derive(Copy, Eq, Show)
+pub struct Tally { pub ticked: u64 = 0, pub able: u64 = 0, pub size: Size = Size {} }
+
+pub fn Found.tally(f: Found) -> Tally {
+    let t = Tally {}
+    for i in f.items {
+        if i.mark is .Locked(_) { continue }
+        t.able += 1
+        if !(i.mark is .On) { continue }
+        t.ticked += 1
+        let size = i.size ?? Size { least: true }
+        t.size.bytes += size.bytes
+        t.size.least = t.size.least || size.least
+    }
+    t
+}
+
+/// Ticks or unticks the item at `at`. A locked one stays locked.
+pub fn Found.toggle(mut f: Found, at: u64) {
+    if at >= f.items.len() { return }
+    f.items[at].mark = match f.items[at].mark {
+        .On => .Off
+        .Off => .On
+        .Locked(by) => .Locked(by)
+    }
+}
+
+/// The paths to give `blast.mac.trash`: what is ticked, less what goes along inside something ticked.
+pub fn Found.ticked(f: Found) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in f.items {
+        if !(i.mark is .On) || f.items.any({ o => o.mark is .On && o.path != i.path && is_within(i.path, o.path) }) { continue }
+        out.push(i.path.clone())
+    }
+    out
+}
+
+/// The next folder to `count`, one at a time as they share a disk. What needs Full Disk Access is never
+/// read, for macOS would ask the person.
+pub fn Found.uncounted(f: Found) -> Option<str> {
+    for i in f.items { if i.size is .None && i.mark != .Locked(.Private) { return .Some(i.path.clone()) } }
+    .None
+}
+
+pub fn Found.counted(mut f: Found, path: str, size: Size) {
+    for i in mut f.items { if i.path == path { i.size = .Some(size) } }
+}

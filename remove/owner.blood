@@ -1,0 +1,255 @@
+/// Whether a file belongs to an app, told from the file's name alone. Adapted from Blood Type's
+/// `libs/uninstall` (MIT).
+namespace blast.remove
+
+/// An app, as `blast.mac.apps` lists it.
+@derive(Eq, Show)
+pub struct App {
+    /// Its bundle.
+    pub path: str
+    /// `""` when it has none.
+    pub id: str = ""
+    /// What it is called, the name it shows first.
+    pub names: Vec<str> = []
+}
+
+pub fn App.name(a: App) -> str { if a.names.is_empty() { file_title(a.path) } else { a.names[0].clone() } }
+
+/// The bundle's file name, without `.app`.
+priv fn file_title(path: str) -> str {
+    let file = std.path.file_name(path) ?? path.clone()
+    if file.ends_with(".app") { file[0..file.len() - 4].clone() } else { file }
+}
+
+/// Why a file is thought to be the app's.
+@derive(Copy, Eq, Hash, Show)
+pub enum Reason {
+    /// It is the app.
+    Bundle
+    /// It carries the app's ID.
+    Id
+    /// It is called what the app is called, where only apps keep files.
+    Name
+    /// It is called that inside its maker's folder, as in `Google/Chrome`.
+    Maker
+    /// It is a link to a program in the app.
+    Tool
+    /// It carries a name that other apps from the same maker go by too.
+    Shared
+    /// It is called nearly what the app is called.
+    Close
+    /// It has the app's name, but it is where the person keeps things.
+    Personal
+}
+
+/// Whether that is enough to tick it.
+pub fn Reason.is_certain(r: Reason) -> bool { r is .Bundle | .Id | .Name | .Maker | .Tool }
+
+pub fn Reason.why(r: Reason, app: App) -> str {
+    match r {
+        .Bundle => "This is the app."
+        .Id => "Its name has the app's ID, ${app.id}."
+        .Name => "It has the app's name, in a folder where only apps keep files."
+        .Maker => "It has the app's name, in its maker's folder."
+        .Tool => "It's a link to a command in the app."
+        .Shared => "Other apps from the same maker may use it too."
+        .Close => "Its name is close to the app's, but not the same."
+        .Personal => "It has the app's name, but your own files may be in it."
+    }
+}
+
+/// What to look for, everything in small letters.
+@derive(Eq, Show)
+priv struct Identity {
+    id: str = ""
+    /// The ID names a company, like `com.adobe`, and not one app.
+    is_company: bool = false
+    /// IDs of other apps that go on from this one's: `com.acme.editor.beta` beside `com.acme.editor`.
+    rivals: Vec<str> = []
+    names: Vec<str> = []
+    /// The names as `squash` leaves them.
+    close: Vec<str> = []
+    /// `google` in `com.google.Chrome`.
+    maker: str = ""
+    /// What the app is called inside a folder of its maker's.
+    products: Vec<str> = []
+    /// Makers of the other apps. A folder called that may hold anything of theirs.
+    makers: Vec<str> = []
+}
+
+/// What macOS adds to an ID or a name for a kind of file. Any other ending is part of the name.
+priv const ENDINGS: [str; 19] = [
+    "plist", "savedstate", "binarycookies", "sfl", "sfl2", "sfl3", "sfl4", "lock", "lockfile", "prefpane", "component", "driver"
+    "qlgenerator", "mdimporter", "saver", "service", "workflow", "appex", "wdgt"
+]
+
+/// Names of folders that are macOS's or the person's. An app that is called one of these doesn't own it.
+priv const TAKEN: [str; 40] = [
+    "apple", "application support", "assistant", "assistants", "audio", "caches", "colorsync", "containers", "cookies"
+    "crashreporter", "extensions", "fonts", "frameworks", "group containers", "keychains", "logs", "metadata"
+    "mobilesync", "preferences", "printers", "receipts", "security", "services", "syncservices"
+    "cache", "config", "local", "ssh", "trash", "bin", "desktop", "documents", "downloads", "library", "movies", "music", "pictures"
+    "public", "shared", "applications"
+]
+
+/// A shorter name says too little: `Go`, `TV`.
+priv const SHORTEST_NAME: u64 = 3
+
+/// How many letters and digits Apple gives a developer's team.
+priv const TEAM: u64 = 10
+
+/// What tells `app`'s files from those of `others`, every other app there is. With a second copy about,
+/// the files are that one's too, and nothing is known to be this one's.
+priv fn identify(app: App, others: [App]) -> Identity {
+    let who = Identity {}
+    if has_twin(app, others) { return who }
+    let rest: Vec<App> = [o.clone() for o in others if !is_within(o.path, app.path)]
+    if !app.id.is_empty() {
+        who.id = app.id.lower()
+        who.maker = maker_of(who.id)
+        who.is_company = who.id.split(".").len() <= company_parts(who.id)
+        for o in rest { if o.id.len() > who.id.len() && belongs(o.id, who.id) { who.rivals.push(o.id.lower()) } }
+    }
+    let theirs: Vec<str> = []
+    let their_products: Vec<str> = []
+    for o in rest {
+        theirs.append_move(all_names(o))
+        let maker = maker_of(o.id.lower())
+        if maker.is_empty() { continue }
+        if maker == who.maker { their_products.append_move(products_of(o, maker)) }
+        if !who.makers.contains(maker) { who.makers.push(maker) }
+    }
+    let their_close: Vec<str> = [squash(n) for n in theirs]
+    for name in all_names(app) {
+        if name.char_count() < SHORTEST_NAME || TAKEN.any({ t => t == name }) || name.contains("/") || name.starts_with(".") { continue }
+        if theirs.contains(name) { continue }
+        who.names.push(name.clone())
+        let close = squash(name)
+        if close.char_count() >= SHORTEST_NAME && !their_close.contains(close) && !who.close.contains(close) { who.close.push(close) }
+    }
+    for p in move products_of(app, who.maker) { if !their_products.contains(p) { who.products.push(p) } }
+    who
+}
+
+/// Every name an app goes by, its file name too, in small letters and each once.
+priv fn all_names(a: App) -> Vec<str> {
+    let out: Vec<str> = [file_title(a.path).trim().lower()]
+    for n in a.names {
+        let name = n.trim().lower()
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Whether another copy of the same app is installed.
+priv fn has_twin(app: App, others: [App]) -> bool {
+    !app.id.is_empty() && others.any({ o => o.path != app.path && std.text.eq_fold(o.id, app.id) })
+}
+
+/// How many parts of an ID name who made it: two in `com.adobe`, and three in `uk.co.acme` and in
+/// `io.github.someone`.
+priv fn company_parts(id: str) -> u64 {
+    let parts = id.split(".")
+    if parts.len() < 3 { return 2 }
+    let second = ["co", "com", "org", "net", "ac", "gov", "edu", "or", "ne"]
+    if parts[0].len() == 2 && second.any({ s => s == parts[1] }) || parts[0] == "io" && parts[1] == "github" { 3 } else { 2 }
+}
+
+/// The maker's name in an ID that goes on after it.
+priv fn maker_of(id: str) -> str {
+    let parts = id.split(".")
+    let n = company_parts(id)
+    if parts.len() < n || n == 0 { "" } else { parts[n - 1].clone() }
+}
+
+/// What `a` may be called inside its maker's folder: `Google Chrome` is `chrome` in `Google`.
+priv fn products_of(a: App, maker: str) -> Vec<str> {
+    if maker.is_empty() { return [] }
+    let names = all_names(a)
+    let parts = a.id.lower().split(".")
+    let from = company_parts(a.id)
+    if parts.len() == from + 1 { names.push(parts[from].clone()) }
+    let out: Vec<str> = []
+    for n in names {
+        let short = if n.starts_with("$maker ") { n[maker.len() + 1..].clone() } else { n.clone() }
+        let both: Vec<str> = [n.clone(), short]
+        for name in move both {
+            if name != maker && name.char_count() >= SHORTEST_NAME && !TAKEN.any({ t => t == name }) && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// Why the file called `name` is the app's, or `None` when it isn't.
+priv fn reason(name: str, keyed: Keyed, who: Identity) -> Option<Reason> {
+    let bytes: [u8] = name
+    if keyed is .Id | .IdOrName | .Group && !who.id.is_empty() {
+        let from = if keyed is .Group { group_end(bytes) } else { 0 }
+        if is_by_id(bytes[from..], who) { return .Some(if who.is_company && who.makers.contains(who.maker) { .Shared } else { .Id }) }
+    }
+    if keyed is .Id | .Group || keyed is .Hidden && !name.starts_with(".") { return .None }
+    let core = without_ending(if keyed is .Hidden { name[1..].clone() } else { name.trim().clone() })
+    if who.names.any({ n => std.text.eq_fold(n, core) }) {
+        if !(keyed is .IdOrName) { return .Some(.Personal) }
+        return .Some(if who.makers.any({ m => std.text.eq_fold(m, core) }) { .Shared } else { .Name })
+    }
+    if who.close.contains(squash(core)) { return .Some(if keyed is .IdOrName { .Close } else { .Personal }) }
+    .None
+}
+
+/// Whether `name` is the app inside its maker's folder.
+priv fn is_product(name: str, who: Identity) -> bool { who.products.any({ p => std.text.eq_fold(p, name.trim()) }) }
+
+/// `com.acme.editor`, `com.acme.editor.plist`, and for an ID that names one app rather than a whole
+/// company, `com.acme.editor.helper` and `com.acme.editor-crash.log`.
+priv fn is_by_id(name: [u8], who: Identity) -> bool {
+    if !begins(name, who.id) { return false }
+    let rest = name[who.id.len()..name.len]
+    if rest.len == 0 { return true }
+    if who.is_company { return rest[0] == '.' && ENDINGS.any({ e => e.len() == rest.len - 1 && begins(rest[1..], e) }) }
+    joins(rest[0]) && !who.rivals.any({ r => belongs(name, r) })
+}
+
+/// Whether `name` is `id` or goes on from it at a joint.
+priv fn belongs(name: [u8], id: str) -> bool { begins(name, id) && (name.len == id.len() || joins(name[id.len()])) }
+
+priv fn joins(b: u8) -> bool { b == '.' || b == '-' }
+
+/// `name` without one of `ENDINGS`.
+priv fn without_ending(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? return name.clone()
+    let end: view str = name[dot + 1..]
+    if ENDINGS.any({ e => std.text.eq_fold(e, end) }) { name[0..dot].clone() } else { name.clone() }
+}
+
+/// A name in small letters, without what writers of folder names leave out or put between words.
+priv fn squash(name: str) -> str {
+    let out: str = ""
+    for c in name.lower().chars() { if !(c == ' ' || c == '-' || c == '_' || c == '.') { out.push_char(c) } }
+    out
+}
+
+/// Whether `text` begins with `head`, which is in small letters, in any case.
+priv fn begins(text: [u8], head: str) -> bool {
+    let h: [u8] = head
+    if text.len < h.len { return false }
+    for i in 0..h.len { if std.text.ascii_lower(text[i]) != std.text.ascii_lower(h[i]) { return false } }
+    true
+}
+
+/// Where the ID starts in the name of a group container: `group.com.acme.editor`,
+/// `AB12CD34EF.com.acme.editor`, or both, either first.
+priv fn group_end(name: [u8]) -> u64 {
+    let at = 0u64
+    let (grouped, teamed) = (false, false)
+    loop {
+        let rest = name[at..name.len]
+        if !grouped && begins(rest, "group.") {
+            grouped = true
+            at += 6
+        } else if !teamed && rest.len > TEAM && rest[TEAM] == '.' && !rest[0..TEAM].any({ b => !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9') }) {
+            teamed = true
+            at += TEAM + 1
+        } else { return at }
+    }
+}

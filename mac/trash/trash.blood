@@ -1,4 +1,105 @@
+/// Moving files to the Trash through macOS, and putting them back. Nothing here deletes: a file is either
+/// moved, or left where it is with the reason why.
 namespace blast.mac.trash
 
-/// The unit of docs/plan.md that builds this package.
-pub const UNIT: str = "U10"
+/// Everything this package asks macOS for.
+pub bundle Native = { Bin, blast.mac.base.Cf }
+
+/// A file that was moved. Keep it to `put_back`.
+@derive(Eq, Show)
+pub struct Moved { pub from: str, pub to: str }
+
+/// A file that stayed where it was.
+@derive(Eq, Show)
+pub struct Kept { pub path: str, pub name: str, pub why: str }
+
+@derive(Eq, Show)
+pub struct Outcome { pub moved: Vec<Moved> = [], pub kept: Vec<Kept> = [] }
+
+@target(os: "macos")
+pub shareable extern service Bin {
+    @objc_class("NSFileManager") fn class() -> blast.mac.base.Ref
+    @objc("defaultManager") fn manager(class: blast.mac.base.Ref) -> blast.mac.base.Ref
+    @objc("trashItemAtURL:resultingItemURL:error:") fn trash(manager: blast.mac.base.Ref, url: blast.mac.base.Ref, mut landed: Option<blast.mac.base.Ref>, mut error: Option<blast.mac.base.Ref>) -> u8
+    @objc_class("NSURL") fn url_class() -> blast.mac.base.Ref
+    @objc("fileURLWithPath:isDirectory:") fn url(class: blast.mac.base.Ref, path: blast.mac.base.Ref, folder: u8) -> blast.mac.base.Ref
+    @objc("path") fn path(url: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    @objc("localizedDescription") fn describe(error: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+}
+
+/// `RENAME_EXCL`: never over something that is there.
+priv const ONLY_IF_FREE: u32 = 4
+
+/// Moves each of `paths` to the Trash. One that can't go doesn't stop the rest. Waits for the disk: call it
+/// on a worker.
+pub fn trash(paths: [str]) -> Outcome needs { Bin, blast.mac.base.Cf } {
+    let out = Outcome {}
+    for p in paths {
+        if is_too_much(p) { out.kept.push(kept(p, "blast doesn't move whole folders like this one.")); continue }
+        try { out.moved.push(Moved { from: p.clone(), to: move_out(p)? }) } catch { Stuck { why } => out.kept.push(kept(p, why)) }
+    }
+    out
+}
+
+/// Moves files back to where `trash` took them from, the last one first, so a folder is there again before
+/// what was in it. In the answer, `kept` has those still in the Trash, by the path they came from.
+pub fn put_back(moved: [Moved]) -> Outcome needs { Bin } {
+    let out = Outcome {}
+    for i in 0..moved.len() {
+        let m = moved[moved.len() - 1 - i]
+        try {
+            rename(m.to, m.from)?
+            out.moved.push(Moved { from: m.to.clone(), to: m.from.clone() })
+        } catch { Stuck { why } => out.kept.push(kept(m.from, why)) }
+    }
+    out
+}
+
+priv struct Stuck { why: str }
+
+priv fn kept(path: str, why: str) -> Kept { Kept { path: path.clone(), name: std.path.file_name(path) ?? path.clone(), why: why.clone() } }
+
+/// A path that isn't whole, a folder at the top of the disk, or someone's home folder.
+priv fn is_too_much(path: str) -> bool {
+    if !path.starts_with("/") || std.path.normalize(path) != path { return true }
+    let folder = std.path.parent(path) ?? "/"
+    folder == "/" || folder == "/Users"
+}
+
+/// Where in the Trash `path` landed.
+priv fn move_out(path: str) -> str needs { Bin, blast.mac.base.Cf } fails { Stuck } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let text = blast.mac.base.string(path) ?? fail Stuck { why: "Its name can't be read." }
+    defer blast.mac.base.Cf.release(text)
+    let (landed, error): (Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) = (.None, .None)
+    // Never called a folder, or a link to one would stand for what it points at.
+    if Bin.trash(Bin.manager(Bin.class()), Bin.url(Bin.url_class(), text, 0), mut landed, mut error) == 0 {
+        let why: Option<str> = match error { .Some(e) => blast.mac.base.text_of(Bin.describe(e)), .None => .None }
+        fail Stuck { why: why ?? "macOS didn't say why." }
+    }
+    let to: Option<str> = match landed { .Some(url) => blast.mac.base.text_of(Bin.path(url)), .None => .None }
+    to ?? ""
+}
+
+priv fn rename(from: str, to: str) needs { Bin } fails { Stuck } {
+    if from.is_empty() { fail Stuck { why: "macOS didn't say where in the Trash it is. Use Put Back in Finder." } }
+    provide { std.mem.Arena } {
+        try {
+            let _ = Bin.rename(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, ONLY_IF_FREE)?
+        } catch {
+            std.Malformed { .. } => fail Stuck { why: "Its name can't be read." }
+            std.os.Errno { code } => fail Stuck { why: reason(code) }
+        }
+    }
+}
+
+priv fn reason(code: i32) -> str {
+    match code {
+        _ if code == std.os.EEXIST => "Something with this name is there already."
+        _ if code == std.os.ENOENT => "It isn't in the Trash any more, or the folder it came from is gone."
+        _ if code == std.os.EPERM || code == std.os.EACCES => "macOS didn't allow it. Use Put Back in Finder."
+        _ => "macOS couldn't move it (error $code)."
+    }
+}
