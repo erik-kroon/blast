@@ -26,8 +26,6 @@ pub struct ThemePart { pub name: str, pub kind: PartKind, pub says: str }
 @derive(Copy, Eq)
 pub enum PartKind {
     Color
-    /// Four colors.
-    Ramp
     /// From 0 to 1.
     Share
 }
@@ -41,19 +39,18 @@ pub fn theme_parts() -> Vec<ThemePart> {
         ("plate_top", .Color, "The top of blast's own tiles, which then all look alike. Without it, each has its own color.")
         ("plate_bottom", .Color, "Their bottom. Without it, plate_top.")
         ("plate_drawing", .Color, "The drawing on them. Without it, white.")
-        ("burn_ramp", .Ramp, "Makes the picked row burn from its left. Four colors, from the coolest to the hottest.")
-        ("burn_ash", .Color, "Behind the whole burning row. Without it, selection.")
-        ("burn_heat", .Share, "How far up the ramp it burns, from 0 to 1. Without it, 1.")
-        ("burn_strength", .Share, "How much of the burning shows, from 0 to 1. Without it, 0.68.")
+        ("burn_ink", .Color, "Makes the picked row whole at its left, in this color, and lets it come apart into dots.")
+        ("burn_ash", .Color, "Behind those dots. Without it, selection.")
+        ("burn_solid", .Share, "How much of the row is whole, from 0 to 1. Without it, 0.34.")
     ]
     [ThemePart { name: p.0.clone(), kind: p.1, says: p.2.clone() } for p in part]
 }
 
 /// The part that another one belongs to and is nothing without.
-priv fn whole_of(name: str) -> str { if name is "plate_bottom" | "plate_drawing" { "plate_top" } else if name.starts_with("burn_") && name != "burn_ramp" { "burn_ramp" } else { "" } }
+priv fn whole_of(name: str) -> str { if name is "plate_bottom" | "plate_drawing" { "plate_top" } else if name.starts_with("burn_") && name != "burn_ink" { "burn_ink" } else { "" } }
 
 /// Everything in a file that is not a color for everything.
-priv struct Parts { colors: Map<str, blast.mac.panel.Color>, shares: Map<str, f64>, ramp: Option<[blast.mac.panel.Color; 4]> = .None }
+priv struct Parts { colors: Map<str, blast.mac.panel.Color>, shares: Map<str, f64> }
 
 /// How far text must stand out from what is behind it, as WCAG counts it, and how far hints and marks must.
 priv const TEXT: f64 = 4.5
@@ -96,11 +93,6 @@ pub fn read_theme(file: str, text: str) -> ReadTheme {
             if n >= 0.0 && n <= 1.0 { more.shares.insert(name, n) } else { out.faults.push(mistake("bad-value", file, e.line, "`$name` must be a number from 0 to 1", "Write it as 0.7")) }
             continue
         }
-        if kind == .Ramp {
-            more.ramp = ramp_from(e.value)
-            if more.ramp is .None { out.faults.push(mistake("bad-value", file, e.line, "`$name` must be four colors", "Write it as [\"#3a0a15\", \"#6a0f1e\", \"#9c1530\", \"#cf1f39\"]")) }
-            continue
-        }
         let color: Option<blast.mac.panel.Color> = if e.value is .Text(t) { color_from(t) } else { .None }
         match color {
             .Some(c) => if at is .Some(_) { more.colors.insert(name, c) } else { colors.insert(name, c) }
@@ -135,17 +127,6 @@ priv fn color_from(text: str) -> Option<blast.mac.panel.Color> {
     .Some(blast.mac.panel.rgb(n, 1.0))
 }
 
-priv fn ramp_from(v: blast.toml.Value) -> Option<[blast.mac.panel.Color; 4]> {
-    let .List(all) = v else { return .None }
-    if all.len() != 4 { return .None }
-    let out: Vec<blast.mac.panel.Color> = []
-    for one in all {
-        let .Text(t) = one else { return .None }
-        out.push(color_from(t) ?? return .None)
-    }
-    .Some([out[0], out[1], out[2], out[3]])
-}
-
 priv fn theme_of(colors: Map<str, blast.mac.panel.Color>, more: Parts, mode: Option<blast.mac.panel.Mode>) -> blast.mac.panel.Theme {
     let none = blast.mac.panel.rgb(0, 1.0)
     let (back, fore) = (colors.lookup("background") ?? none, colors.lookup("foreground") ?? none)
@@ -176,10 +157,9 @@ priv fn theme_of(colors: Map<str, blast.mac.panel.Color>, more: Parts, mode: Opt
     if more.colors.lookup("plate_top") is .Some(top) {
         t.plate = .Some(blast.mac.panel.Plate { top, bottom: more.colors.lookup("plate_bottom") ?? top, drawing: more.colors.lookup("plate_drawing") ?? blast.mac.panel.rgb(0xffffff, 1.0) })
     }
-    if more.ramp is .Some(ramp) {
-        let b = blast.mac.panel.Burn { ash: more.colors.lookup("burn_ash") ?? t.selection, ramp }
-        b.heat = more.shares.lookup("burn_heat") ?? b.heat
-        b.strength = more.shares.lookup("burn_strength") ?? b.strength
+    if more.colors.lookup("burn_ink") is .Some(ink) {
+        let b = blast.mac.panel.Burn { ash: more.colors.lookup("burn_ash") ?? t.selection, ink }
+        b.solid = more.shares.lookup("burn_solid") ?? b.solid
         t.burn = .Some(b)
     }
     t
@@ -231,15 +211,12 @@ priv fn held(mut notes: Vec<str>, name: str, was: blast.mac.panel.Color, behind:
     now
 }
 
-/// What can lie under words on the picked row. A burn starts at about its second step, so of the third there are
-/// only small squares, and the fourth is under no words. Blast's own look is held to the same.
+/// What can lie under words on the picked row: the ink, and what is between its dots.
 pub fn under_picked(t: blast.mac.panel.Theme) -> Vec<blast.mac.panel.Color> {
-    let .Some(b) = t.burn else { return [t.selection] }
-    let warm = mixed(b.ash, b.ramp[1], b.strength)
-    [b.ash, mixed(b.ash, b.ramp[0], b.strength), warm, mixed(warm, b.ramp[2], b.strength * std.num.clamp(b.heat * 2.3 - 2.0, 0.0, 0.3))]
+    match t.burn { .Some(b) => [b.ash, mixed(b.ash, b.ink, b.ink.a)], .None => [t.selection] }
 }
 
-/// `b` with less of its fire, if the names of rows could not be read on it.
+/// `b` with quieter colors, if the names of rows could not be read on it.
 priv fn quieted(mut notes: Vec<str>, b: blast.mac.panel.Burn, fore: blast.mac.panel.Color, back: blast.mac.panel.Color) -> blast.mac.panel.Burn {
     let out = b.clone()
     for i in 0..=50u64 {
@@ -247,13 +224,11 @@ priv fn quieted(mut notes: Vec<str>, b: blast.mac.panel.Burn, fore: blast.mac.pa
         if contrast(fore, out.ash) >= TEXT { break }
     }
     if out.ash != b.ash { notes.push("burn_ash") }
-    let t = blast.mac.panel.PLAIN_DARK
     for i in 0..=50u64 {
-        out.strength = b.strength * (1.0 - i.to_f64() / 50.0)
-        t.burn = .Some(out.clone())
-        if lowest(fore, under_picked(t)) >= TEXT { break }
+        out.ink = mixed(b.ink, out.ash, i.to_f64() / 50.0)
+        if contrast(fore, out.ink) >= TEXT { break }
     }
-    if out.strength != b.strength { notes.push("burn_strength") }
+    if out.ink != b.ink { notes.push("burn_ink") }
     out
 }
 

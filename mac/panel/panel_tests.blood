@@ -91,30 +91,34 @@ test "a picture shrinks to what a 2x screen needs" {
     }
 }
 
-test "a picked row burns from hot to nothing, the same way every time" {
-    for part in [0.0f64, 0.5, 0.97] { assert burn_level(3, 2, part) == burn_level(3, 2, part) }
-    let (hot, middle, cold): (f64, f64, f64) = (0.0, 0.0, 0.0)
-    for i in 0..40u64 {
-        for j in 0..10u64 {
-            hot += burn_level(i, j, 0.02) / 400.0
-            middle += burn_level(i, j, 0.5) / 400.0
-            cold += burn_level(i, j, 0.99) / 400.0
-        }
+/// How much of a stretch of the row has ink, as `paint_burn` puts it there.
+priv fn inked(b: Burn, from: f64, to: f64) -> f64 {
+    let (n, all): (f64, f64) = (0.0, 0.0)
+    for i in 0..400u64 {
+        let part = (i.to_f64() + 0.5) / 400.0
+        if part < from || part >= to { continue }
+        for j in 0..20u64 { all += 1.0; if tone_at(b, part) > ordered(i, j) { n += 1.0 } }
     }
-    assert hot > 1.9 && hot < 2.3 && middle > 0.7 && middle < 1.2 && cold < 0.1
+    n / all
 }
 
-test "a square stays in the middle of its cell, and in it" {
-    for cell in [4u64, 8, 12] {
-        for n in 1..=20u64 {
-            let w = square_in(cell, n.to_f64() / 20.0)
-            assert w >= 1 && w <= cell && (cell - w) % 2 == 0
-        }
-        assert square_in(cell, 1.0) == cell
+test "a picked row is whole at its left, comes apart evenly, and ends in nothing" {
+    let .Some(b) = DARK.burn else { assert false; return }
+    assert inked(b, 0.0, b.solid) == 1.0 && inked(b, 0.98, 1.0) == 0.0
+    let last: f64 = 1.0
+    for i in 0..6u64 {
+        let from = b.solid + i.to_f64() * 0.1
+        let now = inked(b, from, from + 0.1)
+        assert now < last
+        last = now
     }
-    // Every value of the matrix once.
+    assert inked(b, 0.6, 0.72) > 0.3 && inked(b, 0.6, 0.72) < 0.7
+}
+
+test "every amount of ink has its own number of dots" {
     let seen: Set<u64> = []
-    for i in 0..8u64 { for j in 0..8u64 { assert seen.insert((ordered(i, j) * 64.0).to_u64()) } }
+    for i in 0..4u64 { for j in 0..4u64 { assert seen.insert((ordered(i, j) * 16.0).to_u64()) } }
+    assert ordered(5, 6) == ordered(1, 2)
 }
 
 test "a picture is made once for each size, and few are kept" {
@@ -138,9 +142,11 @@ test "blast's own look can be read, on the picked row too" {
             let ground = over(t.background, desk)
             for (name, ink) in [("text", t.foreground), ("quiet", t.dark_foreground), ("hint", t.muted), ("harm", t.red)] { assert "$name ${stands_out(ink, ground) >= 4.5}" == "$name true" }
             let .Some(b) = t.burn else { assert false; return }
-            // The hottest two steps never lie under words: `burn_level` starts at about 2.
-            let hot = over(faded(b.ramp[2], b.strength * (if b.heat < 1.0 { 0.0 } else { 0.3 })), over(faded(b.ramp[1], b.strength), over(b.ash, ground)))
-            for (name, ink) in [("text", t.foreground), ("quiet", color_of(.QuietPicked, t)), ("harm", t.red)] { assert "$name on the row ${stands_out(ink, hot) >= 4.5}" == "$name on the row true" }
+            let ash = over(b.ash, ground)
+            // Words lie on the ink, on what is between the dots, and on both.
+            for under in [ash, over(b.ink, ash)] {
+                for (name, ink) in [("text", t.foreground), ("quiet", color_of(.QuietPicked, t)), ("harm", t.red)] { assert "$name on the row ${stands_out(ink, under) >= 4.5}" == "$name on the row true" }
+            }
         }
     }
 }
