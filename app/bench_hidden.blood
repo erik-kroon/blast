@@ -1,0 +1,203 @@
+/// `blast bench hidden [SECONDS]`: what blast costs while nobody looks at it and four compilers work, and whether its
+/// search is right when it opens after that. The home folder is made up, and another process does the work in it.
+///
+/// macOS reports no file changes inside a sandbox, so this has to run outside one.
+namespace blast
+
+/// Three of the four have an ignore file that names where they build. The fourth has none.
+priv const COMPILERS: u64 = 4
+/// The checkouts that nobody works in.
+priv const AT_REST: u64 = 24
+priv const SOURCES: u64 = 200
+/// What a hidden blast may use of one core, in percent.
+priv const HIDDEN_LIMIT: f64 = 0.1
+/// How long a search may be wrong after blast opens.
+priv const RIGHT_NS: u64 = 1_000_000_000
+
+priv fn source(checkout: str, i: u64) -> str { "$checkout/src/${STEMS[i % 24]}${i % 20}/${source_name(checkout, i)}" }
+
+/// A name that no other file has.
+priv fn source_name(checkout: str, i: u64) -> str { "${STEMS[i * 7 % 24]}-${std.path.file_name(checkout) ?? ""}-$i.rs" }
+
+priv fn compiler(home: str, c: u64) -> str { "$home/work/app$c" }
+
+priv fn make_checkout(at: str, ignores: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..SOURCES {
+        let path = source(at, i)
+        if i < 24 * 20 { std.sys.Fs.make_dir_all(std.path.parent(path) ?? at)? }
+        blast.files.jot(path, "x")?
+    }
+    std.sys.Fs.make_dir_all("$at/.git")?
+    blast.files.jot("$at/README.md", "x")?
+    if ignores { blast.files.jot("$at/.gitignore", "/target/\nnode_modules/\n")? }
+}
+
+/// Makes the home folder, and the index of it as `blast-index` does.
+pub fn write_work(folder: str, home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for c in 0..COMPILERS { make_checkout(compiler(home, c), c + 1 < COMPILERS)? }
+    for i in 0..AT_REST { make_checkout("$home/old/rest$i", true)? }
+    std.sys.Fs.make_dir_all("$home/Library/Caches/builds")?
+    std.sys.Fs.make_dir_all("$home/Documents")?
+    for i in 0..200u64 { blast.files.jot("$home/Documents/letter $i.txt", "x")? }
+    blast.files.rebuild(index_helper(), Settings.new().file_rules(home).scope(), index_path(folder))?
+}
+
+/// Works in `home` as four compilers do, for `seconds`.
+pub fn work_there(home: str, seconds: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for c in 0..COMPILERS { all.push_linear(fork { compile(home, c, seconds) }) }
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn compile(home: str, c: u64, seconds: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let end = std.perf.now_ns() + seconds * 1_000_000_000
+    let round: u64 = 0
+    while std.perf.now_ns() < end {
+        let next = std.perf.now_ns() + 1_000_000_000
+        // Another program may have a file open, or the disk may be full. What is right is asked of the disk later.
+        let _ = try build_once(home, c, round)
+        round += 1
+        let now = std.perf.now_ns()
+        if now < next { std.sys.Clock.sleep(std.time.nanos(std.num.min(next, end).saturating_sub(now))) }
+    }
+}
+
+/// One build: objects under a spare name first, a folder of its own, git's index, a cache, and every few rounds a source
+/// file that somebody saved.
+priv fn build_once(home: str, c: u64, round: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = compiler(home, c)
+    let out = "$at/target/debug"
+    std.sys.Fs.make_dir_all("$out/deps")?
+    for i in 0..100u64 {
+        let object = "$out/deps/unit$i-$round.o"
+        blast.files.jot("$object.tmp", "x")?
+        std.sys.Fs.rename("$object.tmp", object)?
+        if round >= 2 { std.sys.Fs.remove("$out/deps/unit$i-${round - 2}.o")? }
+    }
+    std.sys.Fs.make_dir_all("$out/incremental/s-$round")?
+    for i in 0..20u64 { blast.files.jot("$out/incremental/s-$round/part$i.bin", "x")? }
+    if round >= 3 { std.sys.Fs.remove_tree("$out/incremental/s-${round - 3}")? }
+    blast.files.jot("$at/.git/index.lock", "$round")?
+    std.sys.Fs.rename("$at/.git/index.lock", "$at/.git/index")?
+    blast.files.jot("$home/Library/Caches/builds/$c-$round", "x")?
+    if round % 4 != c { return }
+    let saved = source(at, round * 13 % SOURCES)
+    blast.files.jot("$saved.tmp", "$round")?
+    std.sys.Fs.rename("$saved.tmp", saved)?
+}
+
+/// What this program and the ones it has waited for have used. macOS counts the helpers in ticks of the machine, and
+/// `tick` is how many nanoseconds one has.
+@derive(Copy)
+priv struct Spent { at: u64, own: u64, helper_ticks: u64, tick: f64, wakeups: u64, instructions: u64 }
+
+priv fn spent() -> Spent needs { Ticks } {
+    let u: Vec<u64> = Vec.filled(64, 0)
+    let _ = Ticks.usage(Ticks.own_id(), 4, mut u.items.slice_mut(0, 64))
+    // `CLOCK_PROCESS_CPUTIME_ID` has in nanoseconds what `rusage_info_v4` has in ticks.
+    let own = Ticks.read(12)
+    Spent { at: std.perf.now_ns(), own, helper_ticks: u[12] + u[13], tick: own.to_f64() / std.num.max(u[2] + u[3], 1).to_f64(), wakeups: u[4] + u[5], instructions: u[31] }
+}
+
+priv fn thousandths(n: f64) -> f64 { (n * 1000.0).to_u64().to_f64() / 1000.0 }
+
+/// Says what was used since `before`, and answers how much of a core that is, in percent.
+priv fn say_spent(what: str, before: Spent, now: Spent) -> f64 needs { std.sys.Stdio } {
+    let wall = std.num.max(now.at - before.at, 1).to_f64()
+    let helpers = (now.helper_ticks - before.helper_ticks).to_f64() * now.tick
+    let part = ((now.own - before.own).to_f64() + helpers) * 100.0 / wall
+    say("$what: ${thousandths(part)}% of a core\n  ${(now.own - before.own) / 1_000_000} ms of its own and ${(helpers / 1e6).to_u64()} ms of its helpers in ${(wall / 1e9).to_u64()} s, ${(now.instructions - before.instructions) / 1_000_000} million instructions, ${thousandths((now.wakeups - before.wakeups).to_f64() * 1e9 / wall)} wakeups a second")
+    part
+}
+
+/// Something that a search has to say, and when it did.
+priv struct Expected { what: str, name: str, there: Vec<str>, right: Option<u64> = .None, offered_gone: u64 = 0 }
+
+/// Asks for every file with this name, as someone who types it does.
+priv fn paths_for(mut r: Running, lanes: Lanes, name: str) -> Vec<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    r.blast.apply(.Typed { text: name.clone() })
+    let _ = until(mut r, lanes, { b => b.awaits is .None })
+    let out: Vec<str> = []
+    for s in r.blast.page.sections { for l in s.lines { if l.row.kind == .File && l.row.title == name { out.push(id_of(l.row.key)) } } }
+    out.sort()
+    out
+}
+
+priv fn bench_hidden(mut r: Running, lanes: Lanes, home: str, seconds: u64) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let good = match try spend_hidden(mut r, lanes, home, seconds) { .Ok(g) => g, .Err(why) => { say("the disk said no: ${why.path}"); false } }
+    good
+}
+
+priv fn spend_hidden(mut r: Running, lanes: Lanes, home: str, seconds: u64) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = until(mut r, lanes, { b => b.files.count() is .Some(_) })
+    say("${r.blast.files.count() ?? 0} files and folders in a made-up home folder")
+    idle(mut r, lanes, 2.0)
+    let begun = spent()
+    idle(mut r, lanes, 10.0)
+    let _ = say_spent("hidden, and nothing happens", begun, spent())
+
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in ["bench", "work", home.clone(), "$seconds"] { std.sys.arg(mut cmd, a) }
+    let before = spent()
+    let compilers = std.sys.spawn_stdin(cmd)?
+    idle(mut r, lanes, seconds.to_f64())
+    // Before the compilers are waited for, or their time would count as a helper's.
+    let part = say_spent("hidden, while $COMPILERS compilers work", before, spent())
+    say("  memory: ${memory_text(footprint())}")
+    let _ = std.sys.PipeChild.close_exit(move compilers)?
+    let good = part <= HIDDEN_LIMIT
+    if !good { say("  TOO MUCH: the limit is $HIDDEN_LIMIT%") }
+    check_search(mut r, lanes, home)? && good
+}
+
+/// Changes what a person would notice, waits a second, opens blast and asks.
+priv fn check_search(mut r: Running, lanes: Lanes, home: str) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    blast.files.jot("$home/Documents/saved just now.txt", "x")?
+    std.sys.Fs.remove("$home/Documents/letter 7.txt")?
+    std.sys.Fs.rename("$home/old/rest3", "$home/old/moved")?
+    std.sys.Fs.remove_tree("$home/old/rest4")?
+    let all: Vec<Expected> = [
+        Expected { what: "a file saved a second ago", name: "saved just now.txt", there: ["$home/Documents/saved just now.txt"] }
+        Expected { what: "a file that went", name: "letter 7.txt", there: [] }
+        Expected { what: "a file in a folder that moved", name: source_name("rest3", 5), there: [source("$home/old/moved", 5).replace("-moved-", "-rest3-")] }
+        Expected { what: "a file in a folder that went", name: source_name("rest4", 5), there: [] }
+        Expected { what: "a file that nobody touched", name: "letter 8.txt", there: ["$home/Documents/letter 8.txt"] }
+    ]
+    idle(mut r, lanes, 1.0)
+    let (before, opened) = (spent(), std.perf.now_ns())
+    let _ = r.panel.replay(.Hotkey(1))
+    let _ = until(mut r, lanes, { b => b.is_open() })
+    r.blast.apply(.Go { screen: .Files })
+    let first: Option<u64> = .None
+    while all.any({ e => e.right is .None }) && std.perf.now_ns() - opened < 20_000_000_000 {
+        for i in 0..all.len() {
+            let got = paths_for(mut r, lanes, all[i].name)
+            let at = std.perf.now_ns() - opened
+            if first is .None && !got.is_empty() { first = .Some(at) }
+            for p in got { if !(std.sys.Fs.exists(p) ?? true) { all[i].offered_gone += 1 } }
+            all[i].right = if got == all[i].there { .Some(all[i].right ?? at) } else { .None }
+        }
+        idle(mut r, lanes, 0.01)
+    }
+    let good = true
+    say("blast opens a second later")
+    say("  the first rows were there after ${(first ?? 0) / 1_000_000} ms")
+    for e in all {
+        let late = !(e.right is .Some(at) && at <= RIGHT_NS)
+        if late || e.offered_gone > 0 { good = false }
+        say("  ${e.what}: ${match e.right { .Some(at) => "right after ${at / 1_000_000} ms", .None => "NEVER RIGHT" }}${if e.offered_gone > 0 { ", offered ${e.offered_gone} times THOUGH IT WAS GONE" } else { "" }}")
+    }
+    idle(mut r, lanes, 1.0)
+    let _ = say_spent("  while it was open", before, spent())
+    // Every file of the compilers' own, and a few of each folder at rest.
+    let (asked, wrong): (u64, u64) = (0, 0)
+    for c in 0..COMPILERS { for i in 0..SOURCES { if i % 5 == 0 { asked += 1; if paths_for(mut r, lanes, source_name("app$c", i)) != [source(compiler(home, c), i)] { wrong += 1 } } } }
+    for n in 5..AT_REST { for i in 0..4u64 { asked += 1; if paths_for(mut r, lanes, source_name("rest$n", i * 40)) != [source("$home/old/rest$n", i * 40)] { wrong += 1 } } }
+    let (built, listed): (u64, u64) = (0, r.blast.files.count() ?? 0)
+    for round in 0..12u64 { if !paths_for(mut r, lanes, "unit1-$round.o").is_empty() { built += 1 } }
+    say("$asked other files asked for, $wrong wrong, and $built old objects that are gone")
+    put_away(mut r, lanes)
+    good && wrong == 0 && built == 0 && listed > 0
+}
