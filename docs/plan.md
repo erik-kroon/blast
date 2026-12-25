@@ -423,6 +423,13 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ## Wave 3: the whole program
 
+### U31 Habits
+
+- [ ] Needs: U22, and the list from a trial of every habit people bring from Spotlight, Raycast, Alfred and macOS
+- [x] One step past the last row comes to the first, and the other way round, in the actions menu too. A page stops at the end
+- [x] ⌘, opens Settings from anywhere, at the page about what is on the screen
+- [ ] The rest of the list, best first. Erik decides what would change an agreed key or something visible
+
 ### U29 One definition for each setting
 
 - [ ] Needs: U26, U28
