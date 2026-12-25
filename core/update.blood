@@ -129,7 +129,7 @@ priv fn State.back(mut s: State) -> Vec<Effect> {
 }
 
 /// One step past either end comes to the other one, so that the last row is as near as the second. A page stops there.
-priv fn stepped(at: u64, by: i64, count: u64) -> u64 {
+pub fn stepped(at: u64, by: i64, count: u64) -> u64 {
     if count == 0 { return 0 }
     let (to, last) = (at.to_i64() + by, count.to_i64() - 1)
     if to == -1 && by == -1 { return last.to_u64() }
@@ -167,19 +167,44 @@ priv fn State.choose(mut s: State) -> Vec<Effect> {
 }
 
 /// Whether the person must agree before `verb` is done to `key`. Only `update` decides this, so no screen
-/// can forget to. `.Uninstall` only shows what an app leaves behind, and what moves it from there asks.
+/// can forget to.
 ///
 /// A person can do without a question whose answer blast can take back. All others are always asked, whatever `ways`
 /// says, and so is every one that also ends something that runs.
 pub fn asks_first(kind: Kind, verb: Verb, key: str, ways: Ways, ends_work: bool) -> bool {
     if kind == .Command { return match command(key["cmd:".len()..]) { .Some(c) => c.asks, .None => false } }
-    if !(verb is .Trash | .TrashTicked | .Delete) { return false }
-    ends_work || !can_be_undone(kind, verb) || !ways.unasked.contains((kind, verb))
+    match loss(kind, verb) { .Nothing => false, .UntilUndone => ends_work || !ways.unasked.contains((kind, verb)), .ForGood => true }
 }
 
-/// Whether blast itself puts back what `verb` did, with ⌘Z. A note or a snippet goes to the Trash too, but only Finder
-/// brings one back from there.
-pub fn can_be_undone(kind: Kind, verb: Verb) -> bool { kind == .File && verb == .Trash || kind == .Leftover && verb == .TrashTicked }
+/// What it costs a person who did not mean it.
+@derive(Copy, Eq)
+pub enum Loss {
+    Nothing
+    /// blast itself puts it back, with ⌘Z.
+    UntilUndone
+    /// Nothing in blast brings it back.
+    ForGood
+}
+
+/// Every verb is named here, so the compiler asks about a new one: what nobody thought of would be done without a word.
+pub fn loss(kind: Kind, verb: Verb) -> Loss {
+    match verb {
+        .Trash if kind == .File => .UntilUndone
+        // A note or a snippet goes to the Trash too, but only Finder brings one back from there.
+        .Trash => .ForGood
+        .TrashTicked => .UntilUndone
+        .Delete => .ForGood
+        // Whatever the app had not saved. With `Quit` it asks about that itself.
+        .ForceQuit => .ForGood
+        // It only shows what an app leaves behind, and moving that away asks.
+        .Uninstall => .Nothing
+        .Open | .Reveal | .CopyPath | .Paste | .Copy | .Pin | .Format | .SaveSnippet | .Quit | .Place | .SearchMenus | .Run | .Edit | .Close => .Nothing
+        .New | .Tone | .OpenWith | .QuickLook | .CopyId | .Sort | .Choose | .Tick | .TickAll | .PastePath => .Nothing
+    }
+}
+
+/// Whether blast itself puts back what `verb` did.
+pub fn can_be_undone(kind: Kind, verb: Verb) -> bool { loss(kind, verb) == .UntilUndone }
 
 priv fn State.agree(mut s: State) -> Vec<Effect> {
     let .Asking { screen, query, picked, verb, key } = s.phase.clone() else { return [] }
