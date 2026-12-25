@@ -1,0 +1,226 @@
+/// What is behind the readings: asked when somebody looks at them, and never kept.
+///
+/// The cores one by one, the pressure on memory and which link is the main one are adapted from tracer by lassejlv
+/// (github.com/lassejlv/tracer), with permission.
+namespace blast.procs
+
+/// How hard macOS has to work for memory, by its own word.
+@derive(Copy, Eq, Show)
+pub enum Pressure { Fine, High, Critical }
+
+/// The way to the network that macOS uses now.
+@derive(Eq, Show)
+pub struct Link {
+    /// `Wi-Fi`, or whatever the person calls it in Settings.
+    pub name: str
+    pub address: str
+}
+
+@derive(Eq)
+pub struct Behind {
+    pub cores: u64 = 0
+    /// Percent of the core that has most to do.
+    pub busiest: Option<f64> = .None
+    pub pressure: Option<Pressure> = .None
+    /// Bytes of memory that macOS has put on the disk.
+    pub swapped: u64 = 0
+    /// Bytes since the Mac started.
+    pub counted: Counters = Counters {}
+    pub link: Option<Link> = .None
+    /// The graphics in degrees Celsius, and the turns a minute of each fan.
+    pub graphics: Option<f64> = .None
+    pub fans: Option<Vec<u32>> = .None
+    /// macOS slows the Mac down so that it cools.
+    pub held_back: bool = false
+    /// What the battery gives, in watts. Less than nothing while it fills.
+    pub watts: Option<f64> = .None
+    pub cycles: Option<u64> = .None
+    /// Seconds since the Mac started.
+    pub up: u64 = 0
+}
+
+/// All of it, but for what the sensors say when somebody `waits`.
+pub fn Vitals.behind(mut v: Vitals, waits: () -> bool) -> Behind needs { Kernel, Power, Registry, Links, Cores, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let (graphics, fans): (Option<f64>, Option<Vec<u32>>) = match other_heat(mut v.sensors, waits) { .Some((warm, turns)) => (warm, .Some(turns)), .None => (.None, .None) }
+    let (watts, cycles) = battery_details()
+    let busiest = v.busiest_core()
+    Behind {
+        cores: v.cores.len(), busiest, pressure: pressure(), swapped: swapped(), counted: v.seen ?? Counters {}, link: main_link(), graphics, fans
+        held_back: Power.strain(Power.own_info(Power.c_info())) >= 2, watts, cycles, up: Kernel.since_start(CLOCK) / 1_000_000_000
+    }
+}
+
+// ---- the cores
+
+@target(os: "macos")
+pub shareable extern service Cores {
+    fn each(host: u32, what: i32, mut cores: u32, mut at: u64, mut words: u32) -> i32 = "host_processor_info"
+    fn give_back(task: u32, at: u64, bytes: u64) -> i32 = "vm_deallocate"
+}
+
+/// Percent of the busiest core since the last time this was asked.
+priv fn Vitals.busiest_core(mut v: Vitals) -> Option<f64> needs { Kernel, Registry, Cores, blast.mac.base.Cf } {
+    let (n, at, words): (u32, u64, u32) = (0, 0, 0)
+    if Cores.each(host_of_mac(mut v), 2, mut n, mut at, mut words) != 0 || at == 0 { return .None }
+    let bytes = words.to_u64() * 4
+    let all: Vec<u8> = Vec.zeroed_u8(bytes)
+    let _ = blast.mac.base.Cf.get(mut all, blast.mac.base.ref_at(at), bytes)
+    let _ = Cores.give_back(Registry.task(), at, bytes)
+    let now: Vec<(u64, u64)> = []
+    for i in 0..std.num.min(n.to_u64(), bytes / 16) {
+        let busy = word(all, i * 16) + word(all, i * 16 + 4) + word(all, i * 16 + 12)
+        now.push((busy, busy + word(all, i * 16 + 8)))
+    }
+    let most: Option<f64> = .None
+    if v.cores.len() == now.len() {
+        for i in 0..now.len() {
+            let ticks = gained(now[i].1, v.cores[i].1)
+            if ticks > 0 { most = .Some(std.f64.max(most ?? 0.0, percent(std.num.min(gained(now[i].0, v.cores[i].0), ticks), ticks))) }
+        }
+    }
+    v.cores = move now
+    most
+}
+
+// ---- memory
+
+priv fn pressure() -> Option<Pressure> needs { Kernel } {
+    let level: [u8; 4] = [0; 4]
+    let size: u64 = 4
+    if Kernel.named(c"kern.memorystatus_vm_pressure_level", mut level, mut size, 0, 0) != 0 { return .None }
+    match std.bytes.load_u32_le(level, 0) { 1 => .Some(.Fine), 2 => .Some(.High), 4 => .Some(.Critical), _ => .None }
+}
+
+/// `struct xsw_usage`.
+priv fn swapped() -> u64 needs { Kernel } {
+    let to: [u8; 32] = [0; 32]
+    if read_table([2, 5], mut to) == .Some(32) { std.bytes.load_u64_le(to, 16) } else { 0 }
+}
+
+// ---- the network
+
+@target(os: "macos")
+pub shareable extern service Links {
+    fn store(alloc: Option<blast.mac.base.Ref>, name: blast.mac.base.Ref, call: Option<blast.mac.base.Ref>, about: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> = "SCDynamicStoreCreate"
+    fn value(store: blast.mac.base.Ref, key: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "SCDynamicStoreCopyValue"
+}
+
+/// The link that everything goes through which has no other way, or nothing when the Mac is offline.
+priv fn main_link() -> Option<Link> needs { Links, Power, blast.mac.base.Cf } {
+    let .Some(name) = blast.mac.base.string("blast") else { return .None }
+    defer blast.mac.base.Cf.release(name)
+    let .Some(store) = Links.store(.None, name, .None, .None) else { return .None }
+    defer blast.mac.base.Cf.release(store)
+    for version in ["IPv4", "IPv6"] {
+        let .Some(service) = text_at(store, "State:/Network/Global/$version", "PrimaryService") else { continue }
+        let .Some(address) = first_at(store, "State:/Network/Service/$service/$version", "Addresses") else { continue }
+        let called = text_at(store, "Setup:/Network/Service/$service", "UserDefinedName") ?? text_at(store, "State:/Network/Global/$version", "PrimaryInterface") ?? "Network"
+        return .Some(Link { name: called, address })
+    }
+    .None
+}
+
+priv fn text_at(store: blast.mac.base.Ref, place: str, name: str) -> Option<str> needs { Links, Power, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string(place) else { return .None }
+    defer blast.mac.base.Cf.release(key)
+    let .Some(found) = Links.value(store, key) else { return .None }
+    defer blast.mac.base.Cf.release(found)
+    text(found, name)
+}
+
+/// The first of a list of texts.
+priv fn first_at(store: blast.mac.base.Ref, place: str, name: str) -> Option<str> needs { Links, Power, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string(place) else { return .None }
+    defer blast.mac.base.Cf.release(key)
+    let .Some(found) = Links.value(store, key) else { return .None }
+    defer blast.mac.base.Cf.release(found)
+    let .Some(all) = value(found, name) else { return .None }
+    if Power.count(all) == 0 { .None } else { blast.mac.base.text_of(.Some(Power.at(all, 0))) }
+}
+
+// ---- the battery
+
+/// What it gives in watts, and how often it was emptied and filled.
+priv fn battery_details() -> (Option<f64>, Option<u64>) needs { Registry, Power, blast.mac.base.Cf } {
+    let (watts, cycles): (Option<f64>, Option<u64>) = (.None, .None)
+    each_thing(c"AppleSmartBattery") { thing =>
+        let (flow, tension) = (whole_of(thing, "Amperage"), whole_of(thing, "Voltage"))
+        // Milliamperes, less than nothing while it gives, and millivolts.
+        if flow is .Some(a) && tension is .Some(v) { watts = .Some(-(a.to_f64() * v.to_f64()) / 1e6) }
+        if whole_of(thing, "CycleCount") is .Some(n) && n >= 0 { cycles = .Some(n.to_u64()) }
+    }
+    (watts, cycles)
+}
+
+priv fn whole_of(thing: u32, name: str) -> Option<i64> needs { Registry, Power, blast.mac.base.Cf } {
+    let .Some(n) = property_of(thing, name) else { return .None }
+    defer blast.mac.base.Cf.release(n)
+    .Some(Power.whole(n))
+}
+
+// ---- the disk
+
+@target(os: "macos")
+pub shareable extern service Volumes {
+    fn place(alloc: Option<blast.mac.base.Ref>, path: blast.mac.base.Ref, style: i64, folder: u8) -> Option<blast.mac.base.Ref> = "CFURLCreateWithFileSystemPath"
+    fn property(place: blast.mac.base.Ref, key: blast.mac.base.Ref, mut value: Option<blast.mac.base.Ref>, trouble: Option<blast.mac.base.Ref>) -> u8 = "CFURLCopyResourcePropertyForKey"
+}
+
+/// Bytes on the startup disk, and how many of them are free as Finder counts them: with what macOS would clear by itself.
+/// macOS takes up to a fifth of a second to say, so only a worker with time asks.
+@derive(Copy, Eq)
+pub struct Space { pub free: u64, pub size: u64 }
+
+pub fn space() -> Option<Space> needs { Volumes, Power, blast.mac.base.Cf } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let .Some(path) = blast.mac.base.string("/") else { return .None }
+    defer blast.mac.base.Cf.release(path)
+    let .Some(root) = Volumes.place(.None, path, 0, 1) else { return .None }
+    defer blast.mac.base.Cf.release(root)
+    let size = volume_number(root, "NSURLVolumeTotalCapacityKey") ?? 0
+    // Where macOS doesn't work that out, what is free at once.
+    let free = volume_number(root, "NSURLVolumeAvailableCapacityForImportantUsageKey") ?? 0
+    if free == 0 { free = volume_number(root, "NSURLVolumeAvailableCapacityKey") ?? 0 }
+    if size == 0 || free > size { .None } else { .Some(Space { free, size }) }
+}
+
+priv fn volume_number(root: blast.mac.base.Ref, name: str) -> Option<u64> needs { Volumes, Power, blast.mac.base.Cf } {
+    let .Some(key) = blast.mac.base.string(name) else { return .None }
+    defer blast.mac.base.Cf.release(key)
+    let found: Option<blast.mac.base.Ref> = .None
+    if Volumes.property(root, key, mut found, .None) == 0 { return .None }
+    let .Some(n) = found else { return .None }
+    defer blast.mac.base.Cf.release(n)
+    .Some(std.num.max(Power.whole(n), 0).to_u64())
+}
+
+// ---- who has a file open
+
+/// The most that hold one file and are worth telling apart.
+priv const MOST_HOLDERS: u64 = 1024
+
+/// The person's processes that have the file at `path` open, or that work in the folder there. macOS goes through all that is
+/// open to say, which takes up to half a second.
+pub fn holders(path: str) -> Vec<u32> needs { Kernel } {
+    let name = std.bytes.of_str(path)
+    if name.contains(0) { return [] }
+    name.push(0)
+    let to: Vec<u8> = Vec.zeroed_u8(MOST_HOLDERS * 4)
+    // All processes, and none that only want to hear when it changes, as Finder does of every folder it shows.
+    let got = Kernel.with_open(1, 0, name, ONLY_OPEN, mut to, (MOST_HOLDERS * 4).to_i32())
+    if got <= 0 { return [] }
+    let (me, own) = (Kernel.user(), own_program())
+    let out: Vec<u32> = []
+    for i in 0..got.to_u64() / 4 {
+        let pid = std.bytes.load_u32_le(to, i * 4)
+        if pid == 0 || out.contains(pid) || !(entry_of(pid) is .Some(e) && e.user == me && !e.ended) || is_own(pid, path_of(pid), own) { continue }
+        out.push(pid)
+    }
+    out
+}
+
+/// `PROC_LISTPIDSPATH_EXCLUDE_EVTONLY`.
+priv const ONLY_OPEN: u32 = 2

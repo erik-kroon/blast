@@ -1,0 +1,584 @@
+/// "This Mac": why it is slow, hot, loud or offline, and what is behind that.
+///
+/// A row for each reading, with its last ten minutes beside the list. The gauge reads them, once a second while this shows, and
+/// has kept the ten minutes since long before. Typing goes on to the processes by name. The same rows answer `cpu`, `my ip` and
+/// the like in the main search.
+///
+/// It shows in place of the search, as a shelf does, so Escape leads back to what was typed.
+namespace blast
+
+/// The command that opens it.
+pub const THIS_MAC: str = "open.this-mac"
+
+pub fn vitals_commands() -> Vec<blast.core.Command> { [own_command(THIS_MAC, "This Mac", "system activity monitor stats cpu memory network battery temperature fan slow hot")] }
+
+/// What a row about this Mac begins with: `cmd:vital.cpu`.
+priv const VITAL: str = "cmd:vital."
+
+pub fn is_vital_row(key: str) -> bool { key.starts_with(VITAL) }
+
+/// Something about this Mac that can be asked for in a word.
+@derive(Copy, Eq)
+pub enum Fact { Of(blast.procs.Vital), Address, Uptime }
+
+/// The words in the settings and in keys, what the rows and the menu bar call them, and other words that find them here.
+pub const VITAL_WORDS: [(str, blast.procs.Vital, str, str); 6] = [
+    ("cpu", .Cpu, "CPU", "processor cores"), ("memory", .Memory, "Memory", "ram swap pressure"), ("disk", .Disk, "Disk", "storage space")
+    ("network", .Network, "Network", "ip address wi-fi internet speed"), ("battery", .Battery, "Battery", "power charge"), ("heat", .Heat, "Heat", "temperature fan")
+]
+
+priv fn vital_at(v: blast.procs.Vital) -> u64 { VITAL_WORDS.find_index({ w => w.1 == v }) ?? 0 }
+pub fn vital_title(v: blast.procs.Vital) -> str { VITAL_WORDS[vital_at(v)].2.clone() }
+priv fn vital_key(v: blast.procs.Vital) -> str { "$VITAL${VITAL_WORDS[vital_at(v)].0}" }
+
+/// What the keys of the same rows in the main search begin with, so that a way back tells the one from the other.
+priv const ASKED_VITAL: str = "cmd:vital.ask/"
+
+/// Whether Return on it only shows another place in blast.
+pub fn vital_leads(key: str) -> bool { match vital_of(key) { .Some(v) => v != .Network || key.starts_with(ASKED_VITAL), .None => false } }
+
+/// The reading that the row with `key` is about.
+priv fn vital_of(key: str) -> Option<blast.procs.Vital> {
+    if !is_vital_row(key) { return .None }
+    let word: str = key[(if key.starts_with(ASKED_VITAL) { ASKED_VITAL.len() } else { VITAL.len() })..].clone()
+    match VITAL_WORDS.find_index({ w => w.0 == word }) { .Some(i) => .Some(VITAL_WORDS[i].1), .None => .None }
+}
+
+/// What to type for one of them in the main search. Only the whole text counts: `memory palace` is about something else.
+priv const ASKED_BY: [(str, Fact); 22] = [
+    ("cpu", .Of(.Cpu)), ("cpu usage", .Of(.Cpu)), ("processor", .Of(.Cpu)), ("memory", .Of(.Memory)), ("ram", .Of(.Memory)), ("memory usage", .Of(.Memory))
+    ("disk space", .Of(.Disk)), ("free space", .Of(.Disk)), ("battery", .Of(.Battery)), ("temperature", .Of(.Heat)), ("cpu temperature", .Of(.Heat)), ("fan speed", .Of(.Heat))
+    ("network speed", .Of(.Network)), ("download speed", .Of(.Network)), ("my ip", .Address), ("my ip address", .Address), ("ip address", .Address), ("local ip", .Address)
+    ("what is my ip", .Address), ("uptime", .Uptime), ("how long is this mac on", .Uptime), ("last restart", .Uptime)
+]
+
+pub fn fact_asked(text: str) -> Option<Fact> {
+    let plain = text.trim().lower()
+    match ASKED_BY.find_index({ a => a.0 == plain }) { .Some(i) => .Some(ASKED_BY[i].1), .None => .None }
+}
+
+/// What the gauge says of this Mac.
+pub struct Checkup {
+    pub now: blast.procs.Reading
+    pub behind: blast.procs.Behind
+    pub past: blast.procs.Ring
+    /// Nanoseconds since the Mac started, as `past` counts them.
+    pub at: u64
+}
+
+/// What the main thread knows of this Mac.
+pub struct ThisMac {
+    /// The screen shows.
+    pub open: bool = false
+    /// Where in the search it was opened. Nothing when that was from outside, and from there back is out.
+    priv from: Option<blast.core.Spot> = .None
+    /// The spots on the trail that were left from here. To `blast.core` this screen is the search, as a shelf is, so this is how
+    /// a way back is told to lead here.
+    priv spots: Vec<blast.core.Spot> = []
+    /// The next screen goes on with what the gauge reads.
+    priv going_on: bool = false
+    priv told: Option<Checkup> = .None
+    /// Asked of a worker of its own, because macOS takes its time to say. The last answer stands until the next.
+    priv space: Option<blast.procs.Space> = .None
+    /// Who uses most of the processor, the memory and the disk, worked out once for each answer of the gauge and not at every key.
+    priv users: Vec<Vec<(str, f64)>> = []
+    /// The question that the gauge was asked about last, by its turn.
+    priv asked: u64 = 0
+    /// What stands beside blast's icon in the menu bar.
+    pub bar: str = ""
+}
+
+// ---- the way in and back
+
+/// Opens the screen, at the row of `at` if there is one.
+pub fn Blast.open_this_mac(mut b: Blast, at: Option<blast.procs.Vital> = .None) {
+    let from: Option<blast.core.Spot> = .None
+    if !b.is_open() { b.apply(.Hotkey) } else {
+        if !b.on(.Search) { b.apply(.Go { screen: .Search }) }
+        from = b.state.spot()
+    }
+    b.shelf = .None
+    b.mac.open = true
+    b.mac.from = from
+    b.mac.spots = []
+    b.read_this_mac()
+    b.apply(.Typed { text: "", pick: match at { .Some(v) => vital_key(v), .None => "" } })
+}
+
+priv fn Blast.read_this_mac(mut b: Blast) { b.jobs.push(.Procs(.Mac)); b.jobs.push(.Free) }
+
+/// Another screen comes, by a row or a key from here. `blast.core.update` has left a spot on the trail by now.
+pub fn Blast.go_on_from_this_mac(mut b: Blast) {
+    if !b.mac.open { return }
+    let n = b.state.trail.len()
+    if n > 0 { b.mac.spots.push(b.state.trail[n - 1].clone()) }
+    if b.mac.going_on { b.mac.open = false } else { b.drop_this_mac() }
+}
+
+/// The search comes, and the row to pick in it says where from: whoever left from here is here again.
+pub fn Blast.come_back_to_this_mac(mut b: Blast, query: str) {
+    if b.mac.open || b.state.wanted.is_empty() { return }
+    if !b.mac.spots.contains(blast.core.Spot { screen: .Search, query: query.clone(), key: b.state.wanted.clone() }) { return }
+    b.mac.open = true
+    b.read_this_mac()
+}
+
+/// Lets go of the screen without a step anywhere.
+priv fn Blast.drop_this_mac(mut b: Blast) {
+    if !b.mac.open { return }
+    b.mac.open = false
+    b.procs = Procs.new()
+    b.jobs.push(.Procs(.Close))
+}
+
+pub fn ThisMac.can_go_back(m: ThisMac) -> bool { m.open && m.from is .Some(_) }
+
+/// One step back, to the search as it was. False when there is none, as it was opened from outside.
+pub fn Blast.leave_this_mac(mut b: Blast) -> bool {
+    if !b.mac.can_go_back() { return false }
+    let from = b.mac.from.clone() ?? blast.core.Spot { screen: .Search }
+    b.drop_this_mac()
+    b.mac.spots = []
+    b.apply(.Typed { text: from.query, pick: from.key })
+    true
+}
+
+/// blast closes. The free space stays, as it changes little and takes long to say, and so does the way back for whoever only
+/// went to the settings.
+pub fn Blast.close_this_mac(mut b: Blast) {
+    let n = b.left_from.len()
+    if n == 0 { b.mac.spots = []; b.mac.from = .None } else if b.mac.open { b.mac.spots.push(b.left_from[n - 1].clone()) }
+    b.drop_this_mac()
+    b.mac.told = .None
+    b.mac.users = []
+    b.mac.asked = 0
+}
+
+/// Goes on to the processes in `order`. The list that is here goes along, so that the rows are there at once.
+priv fn Blast.go_on_to_processes(mut b: Blast, order: blast.procs.Order) {
+    let list = std.mem.take(mut b.procs.list)
+    let home = b.procs.home.clone()
+    b.mac.going_on = true
+    b.apply(.Go { screen: .Processes })
+    b.mac.going_on = false
+    b.procs.order = order
+    b.procs.list = move list
+    b.procs.home = home
+    b.apply(.Typed { text: "" })
+}
+
+// ---- the page
+
+pub fn Blast.fill_this_mac(mut b: Blast, query: str) -> Page {
+    // The rows and what they say come in one frame.
+    if b.mac.told is .None { b.awaits = .Some(b.state.turn) }
+    b.this_mac_page(query)
+}
+
+priv fn Blast.this_mac_page(b: Blast, query: str) -> Page {
+    let out = Page { crumb: "This Mac", hint: "Find a process or a reading", split: true }
+    let sought = blast.find.Sought.new(query)
+    // By their names, and not by who uses most: whoever types that wants the process.
+    let lines = [b.vital_line(w.1) for w in VITAL_WORDS if b.mac.has(w.1) && (sought.is_empty() || sought.is_in("${w.2} ${w.3}"))]
+    if !lines.is_empty() { out.sections.push(Section { title: "Now", lines: move lines }) }
+    if query.trim_view().is_empty() { return out }
+    if b.procs.list is .Some(list) {
+        let hits = list.find(query, .Cpu)
+        hits.truncate(MOST_PROCESSES)
+        let found = [b.procs.line(list, h.at) for h in hits]
+        if !found.is_empty() { out.sections.push(Section { title: "Processes", lines: move found }) }
+    }
+    if out.sections.is_empty() { out.empty = "No process or reading is called “${query.trim()}”" }
+    out
+}
+
+/// Whoever wants to see more of them goes to their own screen.
+priv const MOST_PROCESSES: u64 = 30
+
+/// Whether this Mac has it. Until it has said so, only what every Mac has.
+priv fn ThisMac.has(m: ThisMac, v: blast.procs.Vital) -> bool {
+    match v {
+        .Cpu | .Memory | .Disk | .Network => true
+        .Battery | .Heat => m.reading(v) is .Some(_)
+    }
+}
+
+priv fn ThisMac.reading(m: ThisMac, v: blast.procs.Vital) -> Option<f64> { match m.told { .Some(t) => t.now.of(v), .None => .None } }
+
+/// What stands in the place of a reading that is on its way.
+priv const COMING: str = "…"
+
+priv fn Blast.vital_line(b: Blast, v: blast.procs.Vital) -> Line {
+    let side: str = match v {
+        // How full it is says more at a glance than how busy it is just now.
+        .Disk => match b.mac.space { .Some(s) => "${percent_text((s.size - s.free).to_f64() * 100.0 / s.size.to_f64())}", .None => COMING }
+        _ => match b.mac.reading(v) { .Some(n) => b.vital_text(v, n), .None => COMING }
+    }
+    Line { row: blast.core.Row { kind: .Command, key: vital_key(v), title: vital_title(v), detail: b.plain_line(v), side }, art: .Drawn(vital_tile(v).icon()), learned: false }
+}
+
+priv fn vital_tile(v: blast.procs.Vital) -> Tile { match v { .Cpu => .Chip, .Memory => .Memory, .Disk => .Disk, .Network => .Traffic, .Battery => .Battery, .Heat => .Heat } }
+
+priv fn Blast.vital_text(b: Blast, v: blast.procs.Vital, n: f64) -> str { vital_says(v, n, b.is_metric()) }
+
+/// `n` as one says it: `23%`, `19.4 GB`, `4.1 MB/s`, `58 °C`.
+pub fn vital_says(v: blast.procs.Vital, n: f64, metric: bool) -> str {
+    match v {
+        .Cpu | .Battery => percent_text(n)
+        .Memory => memory_text(n.to_u64())
+        .Disk | .Network => rate_text(n)
+        .Heat => heat_text(n, metric)
+    }
+}
+
+priv fn percent_text(n: f64) -> str { "${n.round().to_u64()}%" }
+/// Bytes a second. Below a thousand there is always something, and nobody means that.
+pub fn rate_text(n: f64) -> str {
+    if n < 1e3 { "0 KB/s" } else if n < 999_500.0 { "${(n / 1e3).round().to_u64()} KB/s" } else if n < 9_950_000.0 { "${tenths_text(n / 1e6)} MB/s" } else if n < 999_500_000.0 { "${(n / 1e6).round().to_u64()} MB/s" } else { "${tenths_text(n / 1e9)} GB/s" }
+}
+
+/// In the degrees that the person counts in.
+priv fn heat_text(celsius: f64, metric: bool) -> str { if metric { "${celsius.round().to_i64()} °C" } else { "${(celsius * 1.8 + 32.0).round().to_i64()} °F" } }
+
+/// One plain line about it: what uses most of it, how much is free, how long it lasts.
+priv fn Blast.plain_line(b: Blast, v: blast.procs.Vital) -> str {
+    let .Some(t) = b.mac.told else { return "" }
+    match v {
+        .Cpu | .Memory => { let users = b.uses_most(v); if users.is_empty() { "" } else if users[0].0 == THE_REST { "$THE_REST use most" } else { "${users[0].0} uses most" } }
+        .Disk => match b.mac.space { .Some(s) => "${size_text(s.free)} free", .None => "" }
+        .Network => match t.behind.link { .Some(l) => "${l.name}, ${l.address}", .None => "Not connected" }
+        .Battery => match t.now.battery { .Some(p) => battery_line(p), .None => "" }
+        .Heat => if t.behind.held_back { "macOS slows this Mac down to cool it" } else { match t.behind.fans { .Some(all) => fans_line(all), .None => "" } }
+    }
+}
+
+priv fn battery_line(p: blast.procs.Battery) -> str {
+    match p.minutes {
+        .Some(m) => if p.charging { "Full in ${minutes_text(m.to_u64())}" } else { "${minutes_text(m.to_u64())} left" }
+        .None => if p.charging { "Charging" } else if p.plugged { if p.percent >= 100 { "Full" } else { "Plugged in" } } else { "On battery" }
+    }
+}
+
+priv fn fans_line(fans: [u32]) -> str {
+    let most: u32 = 0
+    for f in fans { most = std.num.max(most, f) }
+    if fans.is_empty() { "No fan" } else if most == 0 { "The fan is off" } else { "${if fans.len() == 1 { "Fan" } else { "Fans" }} at ${counted_text(most.to_u64())} a minute" }
+}
+
+/// `3 h 40 min`, `12 min`, `4 days 3 h`.
+priv fn minutes_text(all: u64) -> str {
+    let (days, hours, minutes) = (all / 1440, all / 60 % 24, all % 60)
+    if days > 0 { return "$days ${if days == 1 { "day" } else { "days" }}${if hours > 0 { " $hours h" } else { "" }}" }
+    if hours == 0 { return "$minutes min" }
+    if minutes == 0 { "$hours h" } else { "$hours h $minutes min" }
+}
+
+/// What nobody can be named for. macOS lets blast see the person's own processes only, and one that starts and ends between two
+/// looks is never seen at all.
+priv const THE_REST: str = "macOS and others"
+
+/// Who uses most of it, most first, with how much of the whole. Programs of one name are taken together: twelve compilers at
+/// once are one answer. What they all leave of the processor is said too, because it is often the answer: a search index in the
+/// making, a backup.
+priv fn Blast.work_out_users(b: Blast, v: blast.procs.Vital) -> Vec<(str, f64)> {
+    let .Some(list) = b.procs.list else { return [] }
+    let cores = match b.mac.told { .Some(t) => std.num.max(t.behind.cores, 1).to_f64(), .None => 1.0 }
+    let (sums, known): (Map<str, f64>, f64) = (Map.new(), 0.0)
+    for p in list.all {
+        if p.helps is .Some(_) { continue }
+        let much = match v { .Memory => p.whole.memory.to_f64(), .Disk => p.whole.disk ?? 0.0, _ => (p.whole.cpu ?? 0.0) / cores }
+        if much <= 0.0 { continue }
+        known += much
+        let name = p.title()
+        let before = sums.lookup(name) ?? 0.0
+        sums.insert(name, before + much)
+    }
+    let out = sums.into_entries()
+    if v == .Cpu && !out.is_empty() && b.mac.reading(.Cpu) is .Some(whole) { out.push((THE_REST.clone(), std.f64.max(whole - known, 0.0))) }
+    out.sort_by { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { x.0.cmp(y.0) } }
+    out.truncate(MOST_USERS)
+    out
+}
+
+/// How many of them are worth keeping.
+priv const MOST_USERS: u64 = 3
+
+/// Those for `v`. What keeps the processor busy also empties the battery and warms the Mac.
+priv fn Blast.uses_most(b: Blast, v: blast.procs.Vital) -> Vec<(str, f64)> {
+    let at: u64 = match v { .Memory => 1, .Disk => 2, .Cpu | .Network | .Battery | .Heat => 0 }
+    b.mac.users.get_cloned(at) ?? []
+}
+
+/// Works them out again, after the gauge has said something new.
+pub fn Blast.note_users(mut b: Blast) {
+    let users = [b.work_out_users(v) for v in [blast.procs.Vital.Cpu, .Memory, .Disk]]
+    b.mac.users = move users
+}
+
+// ---- beside the list
+
+/// What stands beside the row of `line`: the reading and its ten minutes, or the process.
+pub fn Blast.beside_this_mac(b: Blast, line: Line) -> blast.mac.panel.Preview {
+    let .Some(v) = vital_of(line.row.key) else {
+        return blast.mac.panel.Preview { body: .About { icon: b.icon_of(line.art), title: line.row.title.clone(), note: line.row.detail.clone() }, facts: facts_said([("Uses", line.row.side.clone())]) }
+    }
+    let .Some(t) = b.mac.told else { return blast.mac.panel.Preview {} }
+    let value = b.mac.reading(v)
+    let now: str = match value { .Some(n) => b.vital_text(v, n), .None => COMING }
+    let (past, most) = t.graph(v)
+    let span = t.span()
+    // A graph without a fixed top says how high it goes.
+    if v is .Disk | .Network && most >= 1e3 { span = "Up to ${rate_text(most)} in ${t.minutes()} min" }
+    let facts = facts_said(b.facts_about(v, t))
+    let about = b.about_value(v, t)
+    blast.mac.panel.Preview { body: .Graph { now: now.clone(), about: about.clone(), span: span.clone(), past, says: "${vital_title(v)}: $now $about. $span" }, facts }
+}
+
+priv fn Checkup.rates(t: Checkup) -> blast.procs.Rates { t.now.rates ?? blast.procs.Rates {} }
+
+/// What the large value is of, or how it goes.
+priv fn Blast.about_value(b: Blast, v: blast.procs.Vital, t: Checkup) -> str {
+    match v {
+        .Cpu => if t.behind.cores > 0 { "of ${t.behind.cores} cores" } else { "" }
+        .Memory => "of ${memory_text(t.now.installed)}"
+        .Disk => { let r = t.rates(); if r.read + r.written < 1000.0 { "at rest" } else if r.read >= r.written { "mostly read" } else { "mostly written" } }
+        .Network => { let r = t.rates(); if r.up > r.down { "up, ${rate_text(r.down)} down" } else { "down, ${rate_text(r.up)} up" } }
+        .Battery => match t.now.battery { .Some(p) => if p.charging { "and charging" } else if p.plugged { "and plugged in" } else { "on battery" }, .None => "" }
+        .Heat => "in the processor"
+    }
+}
+
+/// Three facts, or as many of them as this Mac knows.
+priv fn Blast.facts_about(b: Blast, v: blast.procs.Vital, t: Checkup) -> Vec<(str, str)> {
+    let h: view blast.procs.Behind = t.behind
+    let out: Vec<(str, str)> = []
+    let users = b.uses_most(v)
+    match v {
+        .Cpu => {
+            for i in 0..std.num.min(users.len(), 2) { out.push((users[i].0.clone(), percent_text(users[i].1))) }
+            // One core that is full means one program that waits for itself, however low the sum is.
+            if h.busiest is .Some(c) { out.push(("Busiest core", percent_text(c))) }
+        }
+        .Memory => {
+            for i in 0..std.num.min(users.len(), 2) { out.push((users[i].0.clone(), memory_text(users[i].1.to_u64()))) }
+            if h.pressure is .Some(p) { out.push(("Pressure", "${match p { .Fine => "Fine", .High => "High", .Critical => "Too high" }}${if h.swapped >> 20 > 0 { ", ${memory_text(h.swapped)} moved to the disk" } else { "" }}")) }
+        }
+        .Disk => {
+            if b.mac.space is .Some(s) { out.push(("Free", "${size_text(s.free)} of ${size_text(s.size)}")) }
+            out.push(("Written since the last restart", size_text(h.counted.written)))
+            if !users.is_empty() && users[0].1 >= 1000.0 { out.push((users[0].0.clone(), rate_text(users[0].1))) }
+        }
+        .Network => {
+            out.push(("Address", match h.link { .Some(l) => l.address.clone(), .None => "None" }))
+            out.push(("Received since the last restart", size_text(h.counted.down)))
+            out.push(("Sent", size_text(h.counted.up)))
+        }
+        .Battery => {
+            if h.watts is .Some(w) && w.abs() >= 0.05 { out.push((if w > 0.0 { "Uses now" } else { "Charges with" }, "${tenths_text(w.abs())} W")) }
+            if !users.is_empty() { out.push(("Works most", users[0].0.clone())) }
+            if h.cycles is .Some(n) { out.push(("Charge cycles", counted_text(n))) }
+        }
+        .Heat => {
+            if h.graphics is .Some(g) { out.push(("Graphics", heat_text(g, b.is_metric()))) }
+            if h.fans is .Some(all) && !all.is_empty() { out.push((if all.len() == 1 { "Fan" } else { "Fans" }, "${std.text.join([counted_text(f.to_u64()) for f in all], " and ")} a minute")) }
+            out.push(("Slowed down by macOS", if h.held_back { "Yes" } else { "No" }))
+        }
+    }
+    out
+}
+
+priv fn facts_said(pairs: Vec<(str, str)>) -> Vec<blast.mac.panel.Fact> { [blast.mac.panel.Fact { name: p.0.clone(), value: p.1.clone() } for p in pairs] }
+
+priv fn tenths_text(n: f64) -> str { let all = (n * 10.0).round().to_u64(); if all % 10 == 0 { "${all / 10}" } else { "${all / 10}.${all % 10}" } }
+
+/// How far a graph without a fixed top reaches at the least, in bytes a second. The hum of an idle Mac is no storm.
+priv const HUM: f64 = 1_000_000.0
+/// Where the graph of the heat begins and ends, in degrees Celsius.
+priv const COOL: f64 = 20.0
+priv const HOT: f64 = 110.0
+
+/// The ten minutes of `v` from 0 to 1, and the highest value in them.
+pub fn Checkup.graph(t: Checkup, v: blast.procs.Vital) -> (Vec<Option<f64>>, f64) {
+    let past = t.past.past(v, t.at)
+    let most: f64 = 0.0
+    for p in past { if p is .Some(n) { most = std.f64.max(most, n) } }
+    let (from, to): (f64, f64) = match v {
+        .Cpu | .Battery => (0.0, 100.0)
+        .Memory => (0.0, std.f64.max(t.now.installed.to_f64(), 1.0))
+        .Disk | .Network => (0.0, std.f64.max(most, HUM))
+        .Heat => (COOL, HOT)
+    }
+    ([match p { .Some(n) => .Some((n - from) / (to - from)), .None => .None } for p in past], most)
+}
+
+/// How far back the graph goes.
+priv fn Checkup.minutes(t: Checkup) -> u64 { (t.past.reach(t.at) + 30_000_000_000) / 60_000_000_000 }
+
+pub fn Checkup.span(t: Checkup) -> str {
+    let minutes = t.minutes()
+    if minutes == 0 { "Since a moment ago" } else if minutes == 1 { "Last minute" } else { "Last $minutes minutes" }
+}
+
+// ---- what can be done
+
+/// What can be done with a row about this Mac, best first.
+pub fn Blast.vital_verbs(b: Blast, key: str) -> Vec<(blast.core.Verb, str)> {
+    let .Some(v) = vital_of(key) else { return [(.Copy, if key == ADDRESS_ROW { "Copy Address" } else { "Copy" })] }
+    let out: Vec<(blast.core.Verb, str)> = []
+    let here = b.mac.open
+    match v {
+        _ if !here => out.push((.Run, "Show More"))
+        .Cpu | .Memory | .Battery | .Heat => out.push((.Run, "See What Uses It"))
+        .Disk => { out.push((.Run, "Open Disk Space")); out.push((.Open, "See What Uses It")) }
+        .Network => {}
+    }
+    out.push((.Copy, if v == .Network { "Copy Address" } else { "Copy Reading" }))
+    out.push((.Place, if b.settings.bar_shows == .Some(v) { "Take Out of the Menu Bar" } else { "Show in the Menu Bar" }))
+    out
+}
+
+pub fn Blast.do_vital(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let .Some(v) = vital_of(line.row.key) else { b.start(.Copy(line.gives.clone()), verb, line); return }
+    match verb {
+        .Copy => {
+            let text = b.vital_copied(v)
+            if text.is_empty() { b.said = if v == .Network { "This Mac isn’t connected, so it has no address" } else { "It isn’t known yet" } } else { b.start(.Copy(text), verb, line) }
+        }
+        .Place => {
+            let on = b.settings.bar_shows != .Some(v)
+            b.change([edit_setting(.BarShows, .Text(if on { VITAL_WORDS[vital_at(v)].0.clone() } else { NOTHING_IN_BAR.clone() }))])
+            b.said = if on { "${vital_title(v)} is in the menu bar now" } else { "Taken out of the menu bar" }
+        }
+        // In the main search the row leads to the screen.
+        _ if !b.mac.open => b.open_this_mac(.Some(v))
+        .Run if v == .Disk => b.apply(.Go { screen: .Disk })
+        _ => b.go_on_to_processes(match v { .Memory => .Memory, .Disk => .Disk, _ => .Cpu })
+    }
+}
+
+/// What ⌘C gives: the reading in words, and for the network the address.
+priv fn Blast.vital_copied(b: Blast, v: blast.procs.Vital) -> str {
+    let .Some(t) = b.mac.told else { return "" }
+    match v {
+        .Network => match t.behind.link { .Some(l) => l.address.clone(), .None => "" }
+        .Disk => b.free_text()
+        _ => match b.mac.reading(v) { .Some(n) => if v == .Memory { "${b.vital_text(v, n)} of ${memory_text(t.now.installed)}" } else { b.vital_text(v, n) }, .None => "" }
+    }
+}
+
+// ---- in the main search
+
+priv const ADDRESS_ROW: str = "cmd:vital.address"
+priv const UPTIME_ROW: str = "cmd:vital.uptime"
+
+/// The row that answers `f`. It is there at once, and the answer in it comes from the gauge a moment later, mostly in the same
+/// frame.
+pub fn Blast.fact_line(mut b: Blast, f: Fact) -> Option<Line> {
+    // The command line searches too, and nothing waits for it to look at this Mac.
+    if !b.is_open() { return .None }
+    if b.mac.asked != b.state.turn {
+        b.mac.asked = b.state.turn
+        b.jobs.push(if f == Fact.Of(.Disk) { .Free } else { .Procs(.Ask) })
+    }
+    // Disk Space has a row of its own, which says how much is free: `free_text`.
+    if f == Fact.Of(.Disk) { return .None }
+    // A Return that is early waits for the row to say something.
+    if b.mac.told is .None { b.awaits = .Some(b.state.turn) }
+    let told = b.mac.told is .Some(_)
+    let (key, title, detail, tile): (str, str, str, Tile) = match f {
+        .Of(v) => {
+            // This Mac has none, and has said so. The sensors are asked last.
+            if b.mac.told is .Some(t) && !b.mac.has(v) && (v != .Heat || t.behind.fans is .Some(_)) { return .None }
+            let (title, detail): (str, str) = match v {
+                .Network => if b.mac.reading(v) is .Some(_) && b.mac.told is .Some(t) {
+                    let r = t.rates()
+                    if r.up > r.down { ("${rate_text(r.up)} up", "${rate_text(r.down)} down, ${b.plain_line(v)}") } else { ("${rate_text(r.down)} down", "${rate_text(r.up)} up, ${b.plain_line(v)}") }
+                } else { ("Network", COMING) }
+                _ => match b.mac.reading(v) { .Some(n) => ("${vital_title(v)} ${b.vital_text(v, n)}", b.beside_answer(v)), .None => (vital_title(v), COMING) }
+            }
+            ("$ASKED_VITAL${VITAL_WORDS[vital_at(v)].0}", title, detail, vital_tile(v))
+        }
+        .Address => {
+            let link: Option<blast.procs.Link> = match b.mac.told { .Some(t) => t.behind.link.clone(), .None => .None }
+            let (title, detail): (str, str) = match link { .Some(l) => (l.address, "${l.name}, on this network"), .None => (if told { "This Mac isn’t connected" } else { "Address" }, if told { "" } else { COMING }) }
+            (ADDRESS_ROW.clone(), title, detail, .Traffic)
+        }
+        .Uptime => match b.mac.told { .Some(t) => (UPTIME_ROW.clone(), minutes_text(t.behind.up / 60), "since this Mac last started", .Wait), .None => (UPTIME_ROW.clone(), "Uptime", COMING, .Wait) }
+    }
+    let gives: str = if f is .Of(_) || detail.is_empty() || detail == COMING { "" } else { title.clone() }
+    .Some(Line { row: blast.core.Row { kind: .Command, key, title, detail, side: if f is .Of(_) { "This Mac" } else { "" } }, art: .Drawn(tile.icon()), gives, learned: false })
+}
+
+/// `236 GB free of 926 GB`, once that was asked.
+pub fn Blast.free_text(b: Blast) -> str { match b.mac.space { .Some(s) => "${size_text(s.free)} free of ${size_text(s.size)}", .None => "" } }
+
+/// What stands after the answer: what it is of, or the plain line.
+priv fn Blast.beside_answer(b: Blast, v: blast.procs.Vital) -> str {
+    let .Some(t) = b.mac.told else { return "" }
+    match v { .Cpu | .Memory => b.about_value(v, t), _ => b.plain_line(v) }
+}
+
+// ---- what comes back
+
+/// Whether the question on the screen is one for the gauge.
+priv fn Blast.asks_this_mac(b: Blast) -> bool { b.on(.Search) && (b.mac.open || b.mac.asked == b.state.turn && b.state.turn > 0) }
+
+pub fn Blast.land_checkup(mut b: Blast, move told: Checkup) {
+    // What came in a hurry leaves out the sensors, and what they said before still stands.
+    if b.mac.told is .Some(before) {
+        if told.behind.fans is .None { told.behind.fans = before.behind.fans.clone(); told.behind.graphics = before.behind.graphics }
+        if told.behind.busiest is .None { told.behind.busiest = before.behind.busiest }
+    }
+    b.mac.told = .Some(told)
+    if b.mac.open { b.note_users() }
+    if b.awaits is .Some(_) && b.asks_this_mac() { b.answered() } else { b.renew_this_mac() }
+}
+
+pub fn Blast.land_free(mut b: Blast, space: Option<blast.procs.Space>) {
+    if space is .Some(_) { b.mac.space = space }
+    b.renew_this_mac()
+}
+
+/// Brings the rows up to date where they stand.
+pub fn Blast.renew_this_mac(mut b: Blast) {
+    // `answered` brings all that is known.
+    if !b.asks_this_mac() || b.awaits is .Some(_) { return }
+    if !b.mac.open { if b.extras.layers.is_empty() { b.catch_up() }; return }
+    let fresh = b.this_mac_page(b.query_now() ?? "")
+    b.renew_rows(move fresh)
+    let turn = b.state.turn
+    b.show_rows(turn)
+}
+
+// ---- in the menu bar and in Settings
+
+/// The word in the settings for no reading in the menu bar.
+pub const NOTHING_IN_BAR: str = "off"
+
+pub fn bar_words() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(NOTHING_IN_BAR.clone(), "Nothing")]
+    for w in VITAL_WORDS { out.push((w.0.clone(), w.2.clone())) }
+    out
+}
+
+pub fn bar_word(shows: Option<blast.procs.Vital>) -> str { match shows { .Some(v) => VITAL_WORDS[vital_at(v)].0.clone(), .None => NOTHING_IN_BAR.clone() } }
+pub fn bar_meant(word: str) -> Option<blast.procs.Vital> { match VITAL_WORDS.find_index({ w => w.0 == word }) { .Some(i) => .Some(VITAL_WORDS[i].1), .None => .None } }
+
+/// Whether blast stands in the menu bar: its icon was asked for, or a reading beside it.
+pub fn Settings.in_bar(s: Settings) -> bool { s.menu_bar || s.bar_shows is .Some(_) }
+
+/// What the gauge is to keep while nobody looks.
+pub fn Settings.keeping(s: Settings) -> Keeping { Keeping { past: s.keep_past, bar: s.bar_shows } }
+
+/// The reading as the menu bar has it.
+pub fn Blast.land_bar(mut b: Blast, now: Option<f64>) {
+    let .Some(v) = b.settings.bar_shows else { b.mac.bar = ""; return }
+    b.mac.bar = match now { .Some(n) => b.vital_text(v, n), .None => "" }
+}
+
+pub fn Blast.this_mac_group(b: Blast) -> blast.mac.settings.Group {
+    group("This Mac", [
+        b.flag(.KeepPast, "Remember the last ten minutes", "Then the graphs of This Mac are there when it opens. They are never saved.")
+        b.choice(.BarShows, "Show in the menu bar", "", false)
+    ])
+}

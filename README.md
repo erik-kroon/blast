@@ -36,8 +36,10 @@ Built to be the fastest there is. Private by design. Written entirely in [Blood]
 | **Clipboard history** | Text, links, colors, images and files from the last 30 days. Tab shows one kind at a time, and so does a word such as `image`. Pin what you need. Copies that an app marks as a password are never kept. |
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. Save a whole layout and bring it back. |
 | **Uninstall** | Removes an app together with what it leaves behind. You see every file first, it all goes to the Trash, and you can put it back. |
+| **This Mac** | Why it is slow, hot, loud or offline: CPU, memory, disk, network, battery and heat, each with its last ten minutes. Type `cpu`, `my ip` or `uptime` for a quick answer. |
 | **Disk space** | See what takes the space, biggest first, as a list and a map. Above it is what is safe to clear, because it is made again by itself: caches, build files, packages of projects at rest. It all goes to the Trash, and you can put it back. |
-| **Processes and ports** | See what uses your CPU and memory, and quit it. Type `:3000` to find what is holding that port, and `quit safari` to quit an app. |
+| **Processes** | See what uses your CPU, memory and disk, and quit it or pause it. `quit safari` quits an app. |
+| **Ports** | See which servers listen, your own first, open one in the browser, and free its port. Type `:3000` to find what is holding that one. |
 | **Menus** | Search every menu item of the app in front, and the icons in your menu bar. |
 | **Calculator** | Math, units, currencies, dates and time zones, answered as you type and written the way your Mac writes numbers. |
 | **The web and words** | `github.com` and `localhost:3000` open in your browser, `define zest` asks your Mac’s dictionary, and what blast doesn’t find you can search the web for. Nothing is sent before you press Return. |

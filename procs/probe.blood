@@ -1,0 +1,71 @@
+/// `vitals-probe [TIMES]`: what this Mac says of itself, to hold against `top`, `netstat -ib`, `ioreg` and Activity Monitor,
+/// and what one kept reading costs. It names no address. `vitals-probe leaks` takes thousands of them and
+/// says what memory did, and `vitals-probe lists` times the reading of the processes.
+namespace blast.procs.probe
+
+@target(os: "macos")
+pub shareable extern service Ran { fn ns(clock: u32) -> u64 = "clock_gettime_nsec_np" }
+
+/// Kilobytes that this program holds, as Activity Monitor counts them.
+priv fn holds() -> u64 needs { blast.procs.Native } { blast.procs.held_by(std.os.current_pid()) >> 10 }
+
+priv fn leaks() -> u8 needs { blast.procs.Native, std.sys.Stdio } {
+    let empty = holds()
+    let v = blast.procs.Vitals.new()
+    let _ = v.beat({ => false })
+    std.sys.Stdio.eprintln("before the first reading $empty KB, after it ${holds()} KB")
+    for (what, times) in [("kept", 200u64), ("kept", 1000), ("kept", 1000), ("behind", 200), ("behind", 1000), ("space", 20), ("space", 100)] {
+        for _ in 0..times {
+            match what { "kept" => { let _ = v.beat({ => false }) }, "behind" => { let _ = v.behind({ => false }) }, _ => { let _ = blast.procs.space() } }
+        }
+        std.sys.Stdio.eprintln("after $times more of `$what`: ${holds()} KB")
+    }
+    0
+}
+
+/// How long the first readings of the list take, and those after them.
+priv fn lists() -> u8 needs { blast.procs.Native, Ran, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let w = blast.procs.Watch.new()
+    for what in ["with nothing known", "right after it", "later", "later", "when blast opens again", "later"] {
+        std.sys.Clock.sleep(std.time.millis(300))
+        if what == "when blast opens again" { w.forget() }
+        // `CLOCK_PROCESS_CPUTIME_ID` counts what all threads of it ran.
+        let (from, ran) = (Ran.ns(4), Ran.ns(12))
+        let l = w.read()
+        std.sys.Stdio.eprintln("$what: ${(Ran.ns(4) - from) / 1000} µs, of CPU ${(Ran.ns(12) - ran) / 1000} µs, ${l.all.len()} processes, ${l.all.filter({ p => !p.runs.is_empty() }).len()} with what they run")
+    }
+    0
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { blast.procs.Native, Ran, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() == 1 && args[0] == "lists" { return lists() }
+    if args.len() == 1 && args[0] == "leaks" { return leaks() }
+    let times = if args.is_empty() { 3 } else { std.num.parse_u64(args[0]) ?? 3 }
+    let v = blast.procs.Vitals.new()
+    let _ = v.beat({ => false })
+    let _ = v.behind({ => false })
+    let spent: Vec<u64> = []
+    for _ in 0..times {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        // `CLOCK_THREAD_CPUTIME_ID`: the time this thread ran, without the time it waited.
+        let from = Ran.ns(16)
+        let awake = v.beat({ => false })
+        spent.push(Ran.ns(16) - from)
+        if !awake { std.sys.Stdio.eprintln("the display sleeps"); continue }
+        std.sys.Clock.sleep(std.time.millis(250))
+        let r = v.look({ => false })
+        let .Some(t) = r.rates else { std.sys.Stdio.eprintln("nothing to say"); continue }
+        let b = v.behind({ => false })
+        std.sys.Stdio.eprintln("cpu ${shown(t.cpu)}% busiest of ${b.cores} ${shown(b.busiest)}% | memory ${r.memory >> 20} of ${r.installed >> 20} MB, ${b.swapped >> 20} swapped, pressure ${b.pressure}")
+        std.sys.Stdio.eprintln("  disk ${t.read.round()} read ${t.written.round()} written a second, ${b.counted.read} and ${b.counted.written} in all | network ${t.down.round()} down ${t.up.round()} up, ${b.counted.down} and ${b.counted.up} in all")
+        std.sys.Stdio.eprintln("  battery ${match r.battery { .Some(p) => "${p.percent}% plugged ${p.plugged} charging ${p.charging}", .None => "none" }}, ${shown(b.watts)} W, ${b.cycles ?? 0} cycles | heat ${shown(r.heat)} graphics ${shown(b.graphics)} fans ${match b.fans { .Some(f) => std.text.join(["$n" for n in f], " "), .None => "?" }} held back ${b.held_back} | link ${match b.link { .Some(l) => "${l.name}, address of ${l.address.len()} letters", .None => "none" }} | up ${b.up} s")
+    }
+    let from = Ran.ns(4)
+    let s = blast.procs.space()
+    std.sys.Stdio.eprintln("free ${match s { .Some(s) => "${s.free} of ${s.size}", .None => "unknown" }}, asked in ${(Ran.ns(4) - from) / 1000} µs")
+    spent.sort()
+    std.sys.Stdio.eprintln("a kept reading: ${spent.len()} times, median ${spent[spent.len() / 2] / 1000} µs of CPU, longest ${spent[spent.len() - 1] / 1000} µs")
+    0
+}
+
+priv fn shown(value: Option<f64>) -> str { match value { .Some(n) => "${(n * 10.0).round() / 10.0}", .None => "?" } }

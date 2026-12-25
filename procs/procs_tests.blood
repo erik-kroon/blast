@@ -72,6 +72,13 @@ test "a folder that is only called .app is not an app" {
     assert bundle_of("/Applications/A.app/Contents/Frameworks/B.app/Contents/MacOS/B") == .Some("/Applications/A.app")
 }
 
+test "what one runs in Python is no app, and each stands on its own" {
+    let python = "/opt/homebrew/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"
+    let l = listed([one(10, 1, python), one(11, 1, python), one(12, 1, "/Applications/Ink.app/Contents/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python")])
+    l.all[1].ports = [8000]
+    assert l.leads(.Name).len() == 3 && l.all.all({ p => p.app is .None }) && told_ports(l) == ["8000 Python, own"]
+}
+
 test "a service macOS runs for an app is that app's helper" {
     let service = "/System/Library/Frameworks/Web.framework/Versions/A/XPCServices/Web.xpc/Contents/MacOS/Web"
     let (app, web, stray) = (one(10, 1, "$EDITOR/Contents/MacOS/Electron"), one(11, 1, service), one(12, 1, service))
@@ -126,10 +133,32 @@ test "a row says what tells it from the next" {
     let l = editor()
     let home = "/Users/me"
     let node = l.row(4, home)
-    assert node == blast.core.Row { kind: .Process, key: "proc:205-205", title: "node", detail: "ports 3000, 5173, ~/code/shop", side: "84%" }
-    assert l.row(0, home).detail == "3 processes, port 30001"
-    assert l.row(2, home).detail == "part of Ink Well, port 30001"
+    assert node == blast.core.Row { kind: .Process, key: "proc:205-205", title: "node", detail: "~/code/shop", side: "84%" }
+    assert l.row(0, home).detail == "3 processes"
+    assert l.row(2, home).detail == "part of Ink Well"
     assert l.row(3, home).side == ""
+}
+
+priv fn told_ports(l: List) -> Vec<str> { ["${o.port} ${l.all[o.at.to_u64()].name}${if o.own { ", own" } else { "" }}" for o in l.listeners()] }
+
+test "every port is there once, by number, with who listens and whose it is" {
+    let l = editor()
+    assert told_ports(l) == ["3000 node, own", "5173 node, own", "30001 Ink Helper"]
+    // A server and the copies it made of itself share a port. Another program on the same port is another row.
+    let copy = l.all[4].clone()
+    copy.pid = 999
+    l.all.push(move copy)
+    l.all[3].ports = [3000]
+    l.all[3].path = "/System/Library/thing"
+    assert told_ports(l) == ["3000 zsh", "3000 node, own", "5173 node, own", "30001 Ink Helper"]
+}
+
+test "the command of a process says no more than what it runs" {
+    let p = editor().all[4].clone()
+    p.path = "/Users/me/bin/node"
+    assert p.command("/Users/me") == "~/bin/node"
+    p.runs = "vite"
+    assert p.command("/Users/me") == "~/bin/node vite"
 }
 
 // Whom to signal.
@@ -137,6 +166,8 @@ test "a row says what tells it from the next" {
 test "a key names one process for good" {
     let t = Target { pid: 48213, started: 1_766_650_000_123_456 }
     assert Target.parse(t.id()) == .Some(t)
+    // A row of Ports adds its port.
+    assert Target.parse("${t.id()}/3000") == .Some(t)
     for bad in ["", "48213", "-1-5", "0-5", "4294967296-5", "a-b", "1-2-3"] { assert Target.parse(bad) is .None }
 }
 
@@ -240,10 +271,9 @@ test "blast won't end itself, and never process 1" {
 /// `t` in a list that was refreshed twice, a moment apart.
 priv fn seen(t: Target) -> Option<(Process, Totals)> needs { std.sys.Clock, Kernel, Power, blast.mac.base.Cf, std.tasks.Tasks } {
     let w = Watch.new()
-    w.open()
-    let _ = w.refresh()
+    let _ = w.read()
     wait_ms(300)
-    let .Some(l) = w.refresh() else { return .None }
+    let l = w.read()
     let .Some(at) = l.place(t) else { return .None }
     if l.place(target_of(std.os.current_pid())) is .Some(_) { return .None }
     .Some((l.all[at.to_u64()].clone(), l.totals))
@@ -274,32 +304,34 @@ test "a process that becomes another program goes by its new name" {
         let child = start("/bin/sh", ["-c", "sleep 0.4; exec /bin/sleep 30"])?
         let t = target_of(child.pid())
         let w = Watch.new()
-        w.open()
-        let first = name_in(w.refresh(), t)
+        let first = name_in(w.read(), t)
         wait_ms(700)
-        let second = name_in(w.refresh(), t)
+        let second = name_in(w.read(), t)
         let _ = finish(move child)?
         // macOS runs `sh` as another shell.
         assert first.ends_with("sh") && second == "sleep"
     }
 }
 
-priv fn name_in(got: Option<List>, t: Target) -> str {
-    let .Some(l) = got else { return "" }
+priv fn name_in(l: List, t: Target) -> str {
     match l.place(t) { .Some(at) => l.all[at.to_u64()].name.clone(), .None => "" }
 }
 
-test "nothing is read or waited for while the screen is closed" {
+test "a reading says whether it can tell what goes by the second, and when the next one can" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let w = Watch.new()
-        assert w.next() is .None && w.refresh() is .None
-        w.open()
-        assert w.next() == .Some(0)
-        assert w.refresh() is .Some(_)
-        assert w.next() == .Some(FIRST_WAIT)
-        w.close()
-        assert w.next() is .None && w.refresh() is .None
-        assert w.table.is_empty() && w.past.len() == 0
+        // With nothing to compare it with there is nothing to wait for.
+        assert w.wait() is .None
+        assert !w.read().rates
+        assert w.wait() is .Some(ns) && ns > 0 && ns <= 250_000_000
+        // Too few ticks went by to tell how busy anything is.
+        let soon = w.read()
+        assert !soon.rates && soon.all.all({ p => p.cpu is .None && p.disk is .None })
+        wait_ms(260)
+        assert w.wait() == .Some(0)
+        assert w.read().rates
+        w.forget()
+        assert w.wait() is .None && w.table.is_empty() && w.past.len() == 0
     }
 }
 
@@ -307,4 +339,113 @@ test "the process that holds the session is never ended" {
     assert is_vital("/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow")
     assert !is_vital("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")
     assert !is_vital("")
+}
+
+// What a program runs.
+
+test "a program that runs others says what it runs" {
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("node", ["/code/shop/node_modules/.bin/vite", "--port", "3000"], "vite"), ("node", ["/code/shop/node_modules/vite/bin/vite.js"], "vite")
+        ("node", ["/x/node_modules/@acme/tool/cli.js"], "@acme/tool"), ("node", ["--inspect", "server.js"], "server.js"), ("node", ["/opt/homebrew/bin/npm", "run", "dev"], "npm")
+        ("python3.12", ["train.py", "--epochs", "3"], "train.py"), ("Python", ["-m", "http.server", "8000"], "http.server"), ("python3", ["-u", "/a/b/train.py"], "train.py")
+        ("bun", ["run", "server.ts"], "server.ts"), ("java", ["-Xmx2g", "-jar", "/opt/shop.jar"], "shop.jar"), ("bash", ["./deploy.sh"], "deploy.sh"), ("ruby", ["bin/rails", "server"], "rails")
+        ("node", ["-r", "./setup.js", "server.js"], "server.js")
+    ]
+    for (name, words, says) in cases { assert run_by(name, words) == says }
+}
+
+test "nothing of the rest is ever shown, whatever stands there" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("python3", ["-c", "login('hunter2')"]), ("node", ["-e", "secret.js"]), ("node", ["--eval", "a.js"]), ("bash", ["-c", "curl -H token.sh"])
+        ("node", ["hunter2"]), ("node", ["TOKEN=abc.js"]), ("node", ["https://me:pass@example.com/a.js"]), ("python3", ["-m", "not a module"]), ("zsh", []), ("node", ["--token=abc"])
+    ]
+    for (name, words) in cases { assert run_by(name, words) == "" }
+    assert run_by("node", ["server.js", "--password", "hunter2.js"]) == "server.js"
+    assert !is_runner("nodemon") && !is_runner("postgres") && !is_runner("shortcuts") && is_runner("python3") && is_runner("node")
+}
+
+test "a row says what runs and that it is paused, and either word finds it" {
+    let p = one(9, 1, "/opt/bin/node")
+    p.runs = "vite"
+    p.paused = true
+    p.folder = "/Users/me/code/shop"
+    let l = listed([p])
+    assert l.row(0, "/Users/me").title == "node, vite" && l.row(0, "/Users/me").detail == "paused, ~/code/shop"
+    assert l.find("vite", .Cpu).len() == 1 && l.find("node", .Cpu).len() == 1 && l.find("vitest", .Cpu).is_empty()
+}
+
+test "an app's disk use is that of all its parts, and puts it in order" {
+    let l = editor()
+    l.all[1].disk = .Some(1000.0)
+    l.all[2].disk = .Some(500.0)
+    l.all[4].disk = .Some(1200.0)
+    let l = listed(l.all)
+    assert l.all[0].whole.disk == .Some(1500.0) && names(l, l.find("", .Disk)) == ["Ink Well", "node", "zsh"]
+}
+
+test "what every app waits for is never paused" {
+    for path in ["/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", "/usr/libexec/lsd", "/usr/sbin/cfprefsd", "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", ""] { assert runs_the_mac(path) }
+    for path in ["/System/Applications/Mail.app/Contents/MacOS/Mail", "/Applications/Ink.app/Contents/MacOS/Ink", "/opt/homebrew/bin/node", "/usr/bin/python3", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"] { assert !runs_the_mac(path) }
+}
+
+test "a paused process stands still, says so, and goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let child = start("/bin/sleep", ["30"])?
+        let t = target_of(child.pid())
+        let before = is_paused(t)
+        let refused = try pause([t])
+        wait_ms(50)
+        let (still, shown) = (is_paused(t), match seen(t) { .Some((p, _)) => p.paused, .None => false })
+        // Whoever pauses a process that was replaced by another must not touch that one.
+        let stale = try pause([Target { pid: t.pid, started: t.started - 1 }])
+        let resumed = try go_on([t])
+        wait_ms(50)
+        let after = is_paused(t)
+        assert finish(move child)? is .Signal(_)
+        assert before == .Some(false) && refused is .Ok(_) && still == .Some(true) && shown
+        assert stale is .Err(.Gone) && resumed is .Ok(_) && after == .Some(false)
+    }
+}
+
+test "what a script runs is known a moment after the first rows, and at once the next time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let folder = std.r#test.TempDir.with_prefix("runs")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let script = "${folder.path()}/wait.sh"
+        std.sys.write_text(script, "sleep 30\nexit\n")?
+        let child = start("/bin/bash", [script.clone(), "--token", "hunter2"])?
+        let t = target_of(child.pid())
+        wait_ms(100)
+        let w = Watch.new()
+        let titles: Vec<str> = []
+        for _ in 0..2u64 {
+            for _ in 0..2u64 {
+                let l = w.read()
+                titles.push(match l.place(t) { .Some(at) => l.all[at.to_u64()].title(), .None => "" })
+            }
+            // What it runs stays known when the rest is let go.
+            w.forget()
+        }
+        let _ = finish(move child)?
+        // Once it has ended, nothing of it stays.
+        let _ = w.read()
+        assert titles == ["bash, wait.sh", "bash, wait.sh", "bash, wait.sh", "bash, wait.sh"] && !w.running.contains(t.pid)
+    }
+}
+
+test "blast finds who has a file open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let folder = std.r#test.TempDir.with_prefix("held")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${std.sys.Fs.resolve(folder.path())?}/open.txt"
+        std.sys.write_text(path, "a")?
+        let nobody = holders(path)
+        let child = start("/usr/bin/tail", ["-f", path.clone()])?
+        let pid = child.pid()
+        wait_ms(300)
+        let found = holders(path)
+        let _ = finish(move child)?
+        assert nobody.is_empty() && found == [pid]
+        assert holders("/nowhere/at/all").is_empty() && holders("a\0b").is_empty()
+    }
 }

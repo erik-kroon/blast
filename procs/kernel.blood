@@ -5,7 +5,9 @@ namespace blast.procs
 @target(os: "macos")
 pub shareable extern service Kernel {
     fn table(@ptr name: [i32], parts: u32, @ptr mut to: [u8], mut size: u64, new: u64, new_size: u64) -> i32 fails { std.os.Errno } = "sysctl"
+    fn named(name: std.ffi.CStr, @ptr mut to: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
     fn path(pid: i32, @ptr mut to: [u8], size: u32) -> i32 = "proc_pidpath"
+    fn with_open(whose: u32, which: u32, @ptr path: [u8], how: u32, @ptr mut to: [u8], size: i32) -> i32 = "proc_listpidspath"
     fn info(pid: i32, what: i32, extra: u64, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidinfo"
     fn file(pid: i32, fd: i32, what: i32, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidfdinfo"
     fn usage(pid: i32, version: i32, @ptr mut to: [u8]) -> i32 = "proc_pid_rusage"
@@ -14,11 +16,16 @@ pub shareable extern service Kernel {
     fn ticks() -> u64 = "mach_absolute_time"
     fn host() -> u32 = "mach_host_self"
     fn totals(host: u32, what: i32, @ptr mut to: [u8], mut count: u32) -> i32 = "host_statistics64"
+    fn since_start(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn display() -> u32 = "CGMainDisplayID"
+    fn is_dark(display: u32) -> i32 = "CGDisplayIsAsleep"
 }
 
 /// `struct kinfo_proc`.
 priv const ENTRY: u64 = 648
 priv const ENDED: u8 = 5
+/// `SSTOP`: it stands still until somebody has it go on.
+priv const STOPPED: u8 = 4
 /// `struct proc_vnodepathinfo`: the working folder, then the root folder.
 priv const FOLDERS: u64 = 2352
 priv const FOLDER_AT: u64 = 152
@@ -31,12 +38,13 @@ priv const LONGEST_PATH: u64 = 4096
 
 /// One row of the kernel's process table.
 @derive(Copy, Eq)
-priv struct Entry { pid: u32, parent: u32, user: u32, started: u64, ended: bool }
+priv struct Entry { pid: u32, parent: u32, user: u32, started: u64, ended: bool, paused: bool = false }
 
 priv fn entry_at(table: [u8], at: u64) -> Entry {
     Entry {
         started: std.bytes.load_u64_le(table, at) * 1_000_000 + std.bytes.load_u32_le(table, at + 8).to_u64()
         ended: table[at + 36] == ENDED
+        paused: table[at + 36] == STOPPED
         pid: std.bytes.load_u32_le(table, at + 40)
         user: std.bytes.load_u32_le(table, at + 420)
         parent: std.bytes.load_u32_le(table, at + 560)
@@ -102,24 +110,18 @@ priv fn coalition_of(pid: u32) -> u64 needs { Kernel } {
     if Kernel.info(pid.to_i32(), 20, 0, mut to, 40) <= 0 { 0 } else { std.bytes.load_u64_le(to, 0) }
 }
 
-/// Processor time in the units of `Kernel.ticks`, and memory in bytes.
-priv fn usage_of(pid: u32) -> Option<(u64, u64)> needs { Kernel } {
+/// What a process has used by now: processor time in the units of `Kernel.ticks`, bytes of memory, and bytes from and to the disk.
+@derive(Copy)
+priv struct Usage { ticks: u64, memory: u64, disk: u64 }
+
+priv fn usage_of(pid: u32) -> Option<Usage> needs { Kernel } {
     let to: [u8; 296] = [0; 296]
     if Kernel.usage(pid.to_i32(), 4, mut to) != 0 { return .None }
-    .Some((std.bytes.load_u64_le(to, 16) + std.bytes.load_u64_le(to, 24), std.bytes.load_u64_le(to, 72)))
+    .Some(Usage { ticks: std.bytes.load_u64_le(to, 16) + std.bytes.load_u64_le(to, 24), memory: std.bytes.load_u64_le(to, 72), disk: std.bytes.load_u64_le(to, 144) + std.bytes.load_u64_le(to, 152) })
 }
 
-/// The first word a program was started with, which it may have changed since.
-priv fn called(pid: u32, mut room: Vec<u8>) -> str needs { Kernel } {
-    let name: [i32; 3] = [1, 49, pid.to_i32()]
-    room.resize_u8(std.num.max(room.len(), 1024 * 1024), 0)
-    let size = read_table(name, mut room) ?? 0
-    if size < 5 { return "" }
-    // A count, the program's path, NULs up to a boundary, then the words.
-    let at = std.bytes.find_byte(room, 4, size, 0)
-    while at < size && room[at] == 0 { at += 1 }
-    text_in(room[at..size])
-}
+/// Bytes that `pid` holds, as Activity Monitor counts them.
+pub fn held_by(pid: u32) -> u64 needs { Kernel } { match usage_of(pid) { .Some(u) => u.memory, .None => 0 } }
 
 priv const MOST_FILES: u64 = 1_048_576
 

@@ -1,0 +1,77 @@
+/// `blast bench this-mac`: the screen about this Mac, with its real readings. None of them is printed.
+namespace blast
+
+priv const ASKED: [str; 4] = ["cpu", "memory", "my ip", "uptime"]
+
+pub fn bench_this_mac(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    let good = true
+    let took: Vec<u64> = []
+    for i in 0..61u64 {
+        let _ = r.panel.replay(.Hotkey(1))
+        let _ = until(mut r, lanes, { b => b.is_open() })
+        idle(mut r, lanes, 0.02)
+        let from = std.perf.now_ns()
+        r.blast.open_this_mac()
+        r.wait_for_rows(lanes)
+        r.redraw()
+        r.hand_out(lanes)
+        if !until(mut r, lanes, { b => b.mac.told is .Some(_) && b.page.len() >= 4 }) { good = false }
+        if i > 0 { took.push(std.perf.now_ns() - from) }
+        idle(mut r, lanes, 0.03)
+        put_away(mut r, lanes)
+        // Nobody opens it again before the last look at the processes is over.
+        idle(mut r, lanes, 0.12)
+    }
+    say("opens with its readings: ${figures(mut took)}")
+    // An arrow leads to another graph each time.
+    let _ = r.panel.replay(.Hotkey(1))
+    let _ = until(mut r, lanes, { b => b.is_open() })
+    r.blast.open_this_mac()
+    idle(mut r, lanes, 1.5)
+    let t = Timing {}
+    for _ in 0..600u64 {
+        // A whole ten minutes to draw. The real ones are too few by now, and none while the display sleeps.
+        r.blast.land(.Procs(.Checked(made_up_checkup())))
+        r.redraw()
+        let before = picked_in(r.blast)
+        let _ = r.press_key("down")
+        let (from, cpu) = (std.perf.now_ns(), ran_ns())
+        if !until(mut r, lanes, { b => picked_in(b) != before }) { t.wrong += 1 }
+        t.took.push(std.perf.now_ns() - from)
+        t.ran.push(ran_ns() - cpu)
+        t.rows += r.blast.page.len()
+        if !draws_ten_minutes(r.blast) { t.wrong += 1 }
+        idle(mut r, lanes, 0.008)
+    }
+    if t.wrong > 0 { good = false }
+    say(t.says("arrow keys, each to another graph"))
+    let typed = time_words(mut r, lanes, ["node", "memory", "finder", "server"], 12, 0.016)
+    if typed.wrong > 0 { good = false }
+    say(typed.says("letters, 16 ms apart"))
+    put_away(mut r, lanes)
+    // In the main search: from the last letter of the word to the frame with the answer in its row.
+    let answered: Vec<u64> = []
+    for round in 0..31u64 {
+        for word in ASKED {
+            let _ = r.panel.replay(.Hotkey(1))
+            let _ = until(mut r, lanes, { b => b.is_open() })
+            r.blast.apply(.Typed { text: word[..word.len() - 1].clone() })
+            r.redraw()
+            idle(mut r, lanes, 0.02)
+            let _ = r.panel.replay(.Key { text: "${word[word.len() - 1..]}" })
+            let from = std.perf.now_ns()
+            if !until(mut r, lanes, { b => b.query_now() == .Some(word.clone()) && b.mac.told is .Some(_) && b.page.len() > 0 && is_vital_row(b.page.rows()[0].key) }) { good = false }
+            if round > 0 { answered.push(std.perf.now_ns() - from) }
+            put_away(mut r, lanes)
+            idle(mut r, lanes, 0.01)
+        }
+    }
+    say("an answer in the main search: ${figures(mut answered)}")
+    say("memory, hidden, with ${r.blast.apps.len()} apps and the ten minutes: ${memory_text(footprint())}")
+    good
+}
+
+/// Whether the graph beside the list is a whole one.
+priv fn draws_ten_minutes(b: Blast) -> bool { b.view().layout is .Split { preview } && preview.body is .Graph { past, .. } && past.all({ p => p is .Some(_) }) }
+
+priv fn picked_in(b: Blast) -> u64 { if b.state.phase is .Shown { picked, .. } { picked } else { 0 } }

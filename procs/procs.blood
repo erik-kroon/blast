@@ -3,7 +3,7 @@
 namespace blast.procs
 
 /// Everything this package asks macOS for, to provide next to `std.sys.Host`.
-pub bundle Native = { Kernel, Power, Apps, blast.mac.base.Cf }
+pub bundle Native = { Kernel, Power, Apps, Registry, Links, Cores, Volumes, blast.mac.base.Cf }
 
 /// One process for good. macOS hands out a process ID again once its owner has ended, but never with
 /// the same start time.
@@ -17,8 +17,10 @@ pub struct Target {
 /// The part of a key after `proc:`, such as `48213-1766650000123456`.
 pub fn Target.id(t: Target) -> str { "${t.pid}-${t.started}" }
 
+/// A key of a port has that behind it: `48213-1766650000123456/3000`.
 pub fn Target.parse(id: str) -> Option<Target> {
-    let parts = id.split("-")
+    let own: str = id.split("/")[0].clone()
+    let parts = own.split("-")
     if parts.len() != 2 { return .None }
     let pid = std.num.parse_u64(parts[0]) ?? return .None
     let started = std.num.parse_u64(parts[1]) ?? return .None
@@ -40,6 +42,12 @@ pub struct Process {
     pub cpu: Option<f64> = .None
     /// Bytes, as Activity Monitor counts them.
     pub memory: u64 = 0
+    /// Bytes a second from and to the disk since the refresh before.
+    pub disk: Option<f64> = .None
+    /// What it runs, where it only runs others: `vite` for a `node`.
+    pub runs: str = ""
+    /// It stands still until somebody has it go on.
+    pub paused: bool = false
     /// The TCP ports it listens on, lowest first.
     pub ports: Vec<u16> = []
     /// The bundle, for an app and for its helpers.
@@ -52,6 +60,9 @@ pub struct Process {
     pub coalition: u64 = 0
 }
 
+/// `node, vite`
+pub fn Process.title(p: Process) -> str { if p.runs.is_empty() { p.name.clone() } else { "${p.name}, ${p.runs}" } }
+
 pub fn Process.target(p: Process) -> Target { Target { pid: p.pid, started: p.started } }
 
 /// An app and its helpers taken together. For any other process, the process.
@@ -60,6 +71,7 @@ pub struct Whole {
     pub count: u64 = 1
     pub cpu: Option<f64> = .None
     pub memory: u64 = 0
+    pub disk: Option<f64> = .None
     pub ports: Vec<u16> = []
 }
 
@@ -67,10 +79,12 @@ pub struct List {
     /// Oldest first. A `Hit` or an index into the list is a place in here.
     pub all: Vec<Process> = []
     pub totals: Totals = Totals {}
+    /// What goes by the second is known: there was a reading before, and not only just.
+    pub rates: bool = false
 }
 
 @derive(Copy, Eq)
-pub enum Order { Cpu, Memory, Name }
+pub enum Order { Cpu, Memory, Disk, Name }
 
 /// Apps and processes on their own, without helpers, in `order`.
 pub fn List.leads(l: List, order: Order) -> Vec<u32> {
@@ -85,6 +99,7 @@ priv fn before(a: Process, b: Process, order: Order) -> Ordering {
     let first = match order {
         .Cpu => busier(a.whole.cpu ?? 0.0, b.whole.cpu ?? 0.0)
         .Memory => Ordering.Equal
+        .Disk => busier(a.whole.disk ?? 0.0, b.whole.disk ?? 0.0)
         .Name => a.name.lower().cmp(b.name.lower())
     }
     if !(first is .Equal) { return first }
