@@ -47,7 +47,7 @@ struct Follower {
     told: bool = false
     /// The index is another one since the last look at the lane.
     anew: bool = false
-    /// macOS told nothing the last time.
+    /// macOS told nothing the last time, or not all. It gets a rest before it is asked again.
     mute: bool = false
 }
 
@@ -63,12 +63,14 @@ pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<F
                 f.hear(move job)
                 continue
             }
-            if !f.shown || f.mute {
+            // Hidden, there is only something to do when much has happened. That can be right at the start, after a night of builds.
+            if f.mute || !f.shown && !(f.mark is .Some(m) && m.is_far()) {
                 match move jobs.recv_timeout(if f.shown { FOLLOW_MS * 1_000_000 } else { LOOK_NS }) {
-                    .Ok(job) => { f.hear(move job); f.mute = false; continue }
+                    .Ok(job) => f.hear(move job)
                     .Err(_) => if jobs.is_closed() { return }
                 }
-                if !f.shown && !(f.mark is .Some(m) && m.is_far()) { continue }
+                f.mute = false
+                continue
             }
             f.follow(jobs, finder)
             if jobs.is_closed() { return }
@@ -107,7 +109,7 @@ priv fn Follower.follow(mut f: Follower, jobs: std.sync.Channel<FollowJob>, find
         while jobs.try_recv() is .Ok(job) { f.hear(move job) }
         if f.anew || jobs.is_closed() { return }
         if live.caught_up() { f.mark = .Some(live.mark()) }
-        if !f.shown && (live.caught_up() || std.perf.now_ns() > end) { return }
+        if !f.shown && (live.caught_up() || std.perf.now_ns() > end) { f.mute = !live.caught_up(); return }
         let working = f.shown && !f.due.is_empty()
         match move live.next(if working { 0 } else { FOLLOW_MS }) {
             .Over => { f.mute = true; return }
