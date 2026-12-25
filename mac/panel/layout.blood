@@ -2,18 +2,11 @@
 /// nothing of pixels: `paint` puts the same page on a 1x or a 2x surface.
 namespace blast.mac.panel
 
-pub const WIDTH: f64 = 684.0
-/// The usual height. Everything counts from the top, so only what hangs from the bottom asks how tall a page is.
-pub const HEIGHT: f64 = 462.0
-
-/// Short still has room for a preview with its facts, and tall for five rows more.
-pub fn Height.points(h: Height) -> f64 { match h { .Short => 402.0, .Usual => HEIGHT, .Tall => 662.0 } }
+pub fn Height.points(h: Height) -> f64 { match h { .Short => HEIGHT_SHORT, .Usual => HEIGHT, .Tall => HEIGHT_TALL } }
 
 /// `at`, which reaches down to the bar at the bottom, on a page that is `tall`.
 priv fn down_to(at: blast.mac.base.Rect, tall: f64) -> blast.mac.base.Rect { blast.mac.base.Rect { h: at.h + tall - HEIGHT, ..at } }
 priv fn list_on(l: List, tall: f64) -> List { List { at: down_to(l.at, tall), ..l } }
-/// How round the panel is.
-priv const ROUND: f64 = 18.0
 
 priv fn rect(x: f64, y: f64, w: f64, h: f64) -> blast.mac.base.Rect { blast.mac.base.Rect { x, y, w, h } }
 priv fn point(x: f64, y: f64) -> blast.mac.base.Point { blast.mac.base.Point { x, y } }
@@ -91,9 +84,9 @@ priv struct Rows {
     stacked: bool = false
 }
 
-priv const COLUMN_ROWS: Rows = Rows { height: 40.0, round: 10.0, inset: 10.0, gap: 11.0, tick: 16.0, icon: 27.0, name: .Name, detail: .Detail, side: .Side }
-priv const SPLIT_ROWS: Rows = Rows { height: 46.0, round: 10.0, inset: 10.0, gap: 11.0, tick: 16.0, icon: 28.0, name: .SplitName, detail: .SplitDetail, side: .SplitSide, stacked: true }
-priv const COMPACT_ROWS: Rows = Rows { height: 29.0, round: 6.0, inset: 10.0, gap: 9.0, tick: 14.0, icon: 18.0, name: .SmallName, detail: .SmallDetail, side: .SmallSide }
+priv const COLUMN_ROWS: Rows = Rows { height: 40.0, round: ROUND_ROW, inset: 10.0, gap: 11.0, tick: 16.0, icon: 27.0, name: .Name, detail: .Detail, side: .Side }
+priv const SPLIT_ROWS: Rows = Rows { height: 46.0, round: ROUND_ROW, inset: 10.0, gap: 11.0, tick: 16.0, icon: 28.0, name: .SplitName, detail: .SplitDetail, side: .SplitSide, stacked: true }
+priv const COMPACT_ROWS: Rows = Rows { height: 29.0, round: ROUND_ROW_COMPACT, inset: 10.0, gap: 9.0, tick: 14.0, icon: 18.0, name: .SmallName, detail: .SmallDetail, side: .SmallSide }
 
 /// Where the list goes, and how its headings sit in it.
 @derive(Copy)
@@ -105,10 +98,8 @@ priv struct List {
     heading_middle: f64
 }
 
-priv const COLUMN: List = List { at: blast.mac.base.Rect { x: 0.0, y: 54.0, w: 684.0, h: 366.0 }, above: 4.0, heading: 24.0, heading_middle: 13.75 }
-priv const SPLIT: List = List { at: blast.mac.base.Rect { x: 0.0, y: 54.0, w: 282.0, h: 408.0 }, above: 0.0, heading: 26.5, heading_middle: 15.75 }
-/// Under the last row.
-priv const UNDER: f64 = 8.0
+priv const COLUMN: List = List { at: blast.mac.base.Rect { x: 0.0, y: HEAD, w: WIDTH, h: HEIGHT - HEAD - FOOT }, above: ABOVE_ROWS, heading: HEADING, heading_middle: HEADING_MIDDLE }
+priv const SPLIT: List = List { at: blast.mac.base.Rect { x: 0.0, y: HEAD, w: LIST_WIDE, h: HEIGHT - HEAD }, above: 0.0, heading: HEADING_SPLIT, heading_middle: HEADING_MIDDLE_SPLIT }
 
 /// Lays out `v`. `typed` also draws the query and a caret, for a picture with no text box in it.
 priv fn arrange(v: View, mut s: Setter, scroll: Scroll, typed: bool) -> Page needs { Native } {
@@ -152,43 +143,46 @@ fn Page.say(mut p: Page, words: Words, s: Setter, face: Face, tint: Tint, x: f64
     p.marks.push(.Text { line: words.line, x, base: middle + s.drops[slot_of(face)], tint })
 }
 
+/// A line between two parts.
+fn Page.put_rule(mut p: Page, x: f64, y: f64, w: f64) { p.marks.push(.Box { at: rect(x, y, w, HAIR), round: 0.0, tint: .Line }) }
+
+/// `r` with `by` more on every side.
+priv fn around(r: blast.mac.base.Rect, by: f64) -> blast.mac.base.Rect { rect(r.x - by, r.y - by, r.w + by * 2.0, r.h + by * 2.0) }
+
 /// A key cap that ends at `right`, and how wide it is.
 priv fn Page.put_key(mut p: Page, mut s: Setter, keys: str, right: f64, middle: f64, picked: bool) -> f64 needs { Native } {
     let words = one_line(mut s, keys, .Key)
-    let w = std.f64.max(words.width + 12.0, 20.0)
-    p.marks.push(.Box { at: rect(right - w, middle - 9.5, w, 19.0), round: 5.0, tint: .Cap })
+    let w = std.f64.max(words.width + KEY_ROOM, KEY_LEAST)
+    p.marks.push(.Box { at: rect(right - w, middle - KEY_TALL / 2.0, w, KEY_TALL), round: ROUND_KEY, tint: .Cap })
     p.say(words, s, .Key, if picked { .QuietPicked } else { .Quiet }, right - (w + words.width) / 2.0, middle)
     w
 }
 
 /// The tool's name in its rounded box, from `x`, and how wide it is.
 fn Page.put_crumb(mut p: Page, s: Setter, words: Words, x: f64, middle: f64) -> f64 {
-    let w = words.width + 16.0
-    p.marks.push(.Box { at: rect(x, middle - 10.0, w, 20.0), round: 6.0, tint: .Cap })
-    p.say(words, s, .Crumb, .Quiet, x + 8.0, middle)
+    let w = words.width + CRUMB_ROOM * 2.0
+    p.marks.push(.Box { at: rect(x, middle - CRUMB_TALL / 2.0, w, CRUMB_TALL), round: ROUND_CRUMB, tint: .Cap })
+    p.say(words, s, .Crumb, .Quiet, x + CRUMB_ROOM, middle)
     w
 }
 
-/// How much of the bar something to say may take from the text box.
-priv const MOST_TOLD: f64 = 380.0
-
 priv fn Page.put_bar(mut p: Page, v: View, mut s: Setter, split: bool, typed: bool) needs { Native } {
-    let middle = if split { 27.0 } else { 26.5 }
-    let (x, right): (f64, f64) = (18.0, WIDTH - 18.0)
-    if v.crumb.len() > 0 { x += p.put_crumb(s, one_line(mut s, v.crumb, .Crumb), x, middle) + 10.0 }
+    let middle = if split { HEAD_MIDDLE_SPLIT } else { HEAD_MIDDLE }
+    let (x, right): (f64, f64) = (SIDE, WIDTH - SIDE)
+    if v.crumb.len() > 0 { x += p.put_crumb(s, one_line(mut s, v.crumb, .Crumb), x, middle) + CRUMB_GAP }
     if split && v.count.len() > 0 && (v.telling || v.groups.any({ g => g.items.any({ i => i.tick is .Some(_) }) })) {
         let words = fitted(mut s, v.count, .Crumb, MOST_TOLD)
-        right -= words.width + 16.0
+        right -= words.width + CRUMB_ROOM * 2.0
         p.put_crumb(s, words, right, middle)
-        right -= 10.0
+        right -= CRUMB_GAP
     }
-    p.field = rect(x, middle - 14.0, right - x, 28.0)
-    if !split { p.marks.push(.Box { at: rect(0.0, 53.0, WIDTH, 1.0), round: 0.0, tint: .Line }) }
+    p.field = rect(x, middle - QUERY_TALL / 2.0, right - x, QUERY_TALL)
+    if !split { p.put_rule(0.0, HEAD - HAIR, WIDTH) }
     if !typed { return }
     let words = fitted(mut s, v.query, .Query, right - x)
     p.say(words, s, .Query, .Typed, x, middle)
-    p.marks.push(.Box { at: rect(x + words.width + 1.0, middle - 10.35, 2.0, 20.7), round: 0.0, tint: .Caret })
-    if v.query.is_empty() { p.say(fitted(mut s, v.hint, .Query, right - x - 3.0), s, .Query, .Hint, x + 3.0, middle) }
+    p.marks.push(.Box { at: rect(x + words.width + CARET_GAP, middle - CARET_TALL / 2.0, CARET_WIDE, CARET_TALL), round: 0.0, tint: .Caret })
+    if v.query.is_empty() { p.say(fitted(mut s, v.hint, .Query, right - x - CARET_GAP - CARET_WIDE), s, .Query, .Hint, x + CARET_GAP + CARET_WIDE, middle) }
 }
 
 /// How far to scroll so that the picked row, and the heading above a group's first, can be seen.
@@ -221,12 +215,12 @@ priv fn Page.put_list(mut p: Page, v: View, mut s: Setter, list: List, r: Rows, 
     let (y, at): (f64, u64) = (list.at.y + list.above - p.top, 0)
     for g in v.groups {
         if y + list.heading > list.at.y && y < end {
-            let words = fitted(mut s, g.title, .Heading, list.at.w - 36.0)
-            p.say(words, s, .Heading, .Quiet, 18.0, y + list.heading_middle)
+            let words = fitted(mut s, g.title, .Heading, list.at.w - SIDE * 2.0)
+            p.say(words, s, .Heading, .Quiet, SIDE, y + list.heading_middle)
         }
         y += list.heading
         for item in g.items {
-            if y + r.height > list.at.y && y < end { p.put_row(item, mut s, r, rect(8.0, y, list.at.w - 16.0, r.height), at, at == v.picked) }
+            if y + r.height > list.at.y && y < end { p.put_row(item, mut s, r, rect(EDGE, y, list.at.w - EDGE * 2.0, r.height), at, at == v.picked) }
             y += r.height
             at += 1
         }
@@ -237,9 +231,9 @@ priv fn Page.put_list(mut p: Page, v: View, mut s: Setter, list: List, r: Rows, 
 /// Why there are no rows, in the middle of where they would be.
 fn Page.put_nothing(mut p: Page, v: View, mut s: Setter, list: List) needs { Native } {
     if v.empty.is_empty() { return }
-    let lines = balanced(mut s, v.empty, .Detail, std.f64.min(list.at.w - 36.0, 440.0))
-    let top = list.at.y + (list.at.h - lines.len().to_f64() * 18.0) / 2.0
-    for i in 0..lines.len() { p.say(lines[i], s, .Detail, .Quiet, (list.at.w - lines[i].width) / 2.0, top + (i.to_f64() + 0.5) * 18.0) }
+    let lines = balanced(mut s, v.empty, .Detail, std.f64.min(list.at.w - SIDE * 2.0, NOTHING_WIDE))
+    let top = list.at.y + (list.at.h - lines.len().to_f64() * NOTHING_LINE) / 2.0
+    for i in 0..lines.len() { p.say(lines[i], s, .Detail, .Quiet, (list.at.w - lines[i].width) / 2.0, top + (i.to_f64() + 0.5) * NOTHING_LINE) }
 }
 
 fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast.mac.base.Rect, at: u64, picked: bool) needs { Native } {
@@ -253,7 +247,7 @@ fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast.mac.
         // From the row's edge to halfway to the icon, as the box alone is hard to hit.
         p.spots.push((rect(row.x, row.y, x - r.gap / 2.0 - row.x, row.h), .Tick(at)))
     }
-    p.put_icon(item.icon, mut s, rect(x, middle - r.icon / 2.0, r.icon, r.icon), 0.62)
+    p.put_icon(item.icon, mut s, rect(x, middle - r.icon / 2.0, r.icon, r.icon), DRAWN)
     x += r.icon + r.gap
     let side = item.row.side
     if item.keys {
@@ -268,28 +262,27 @@ fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast.mac.
     let detail = item.row.detail
     if detail.is_empty() { p.say(name, s, r.name, .Text, x, middle); return }
     if r.stacked {
-        p.say(name, s, r.name, .Text, x, row.y + 15.75)
-        p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, row.y + 31.5)
+        p.say(name, s, r.name, .Text, x, row.y + FIRST_LINE)
+        p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, row.y + SECOND_LINE)
         return
     }
     p.say(name, s, r.name, .Text, x, middle)
     x += name.width + r.gap
-    // Less than this shows nothing but an ellipsis.
-    if right - x > 24.0 { p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, middle) }
+    if right - x > DETAIL_LEAST { p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, middle) }
 }
 
 priv const CHECK: str = "M5 12.6L9.8 17.4L19 7"
 
 fn Page.put_tick(mut p: Page, tick: Tick, at: blast.mac.base.Rect) {
-    let round = at.w * 0.3
+    let round = at.w * TICK_CORNER
     match tick {
         .On => {
             p.marks.push(.Box { at, round, tint: .Accent })
-            let w = at.w - 5.0
-            p.marks.push(.Drawing { at: rect(at.x + 2.5, at.y + 2.5, w, w), wide: 4.0, shape: Shape { lines: CHECK }, tint: .OnAccent })
+            let w = at.w - TICK_IN * 2.0
+            p.marks.push(.Drawing { at: rect(at.x + TICK_IN, at.y + TICK_IN, w, w), wide: 4.0, shape: Shape { lines: CHECK }, tint: .OnAccent })
         }
-        .Off => p.marks.push(.Ring { at, round, wide: 1.5, tint: .Hint })
-        .Locked => p.marks.push(.Ring { at, round, wide: 1.5, tint: .Locked })
+        .Off => p.marks.push(.Ring { at, round, wide: TICK_LINE, tint: .Hint })
+        .Locked => p.marks.push(.Ring { at, round, wide: TICK_LINE, tint: .Locked })
     }
 }
 
@@ -297,7 +290,7 @@ fn Page.put_tick(mut p: Page, tick: Tick, at: blast.mac.base.Rect) {
 fn Page.put_icon(mut p: Page, icon: Icon, mut s: Setter, at: blast.mac.base.Rect, share: f64) needs { Native } {
     match icon {
         .Picture(picture) => p.marks.push(.Picture { at, round: 0.0, picture })
-        .Color(hex) => p.marks.push(.Box { at, round: at.w * 0.23, tint: .Plain(hex) })
+        .Color(hex) => p.marks.push(.Box { at, round: at.w * TILE_CORNER, tint: .Plain(hex) })
         .Glyph(glyph) => p.put_glyph(glyph, mut s, at)
         .Tile { shape, color } => {
             p.marks.push(.Plate { at, color })
@@ -309,36 +302,36 @@ fn Page.put_icon(mut p: Page, icon: Icon, mut s: Setter, at: blast.mac.base.Rect
 
 /// The count, what Return does, and the way to everything else.
 fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
-    let (y, middle, right) = (p.tall - 42.0, p.tall - 20.5, WIDTH - 10.0)
-    p.marks.push(.Box { at: rect(0.0, y, WIDTH, 1.0), round: 0.0, tint: .Line })
+    let (middle, right) = (p.tall - FOOT_MIDDLE, WIDTH - FOOT_EDGE)
+    p.put_rule(0.0, p.tall - FOOT, WIDTH)
     // Return answers the question now.
     if v.actions.get_view(0) is .Some(first) && v.ask is .None {
-        right = p.put_button(mut s, "Actions", "⌘K", .Menu, right, middle) - 8.0
-        right = p.put_button(mut s, first.title, first.keys, .Action(0), right, middle) - 8.0
+        right = p.put_button(mut s, "Actions", "⌘K", .Menu, right, middle) - BUTTON_GAP
+        right = p.put_button(mut s, first.title, first.keys, .Action(0), right, middle) - BUTTON_GAP
     }
     // The name of what is picked, which nothing else on a grid says.
     let named = if v.layout is .Grid && !v.telling && v.item(v.picked) is .Some(i) { i.row.title.clone() } else { "" }
     let (words, face, tint): (str, Face, Tint) = if named.is_empty() { (v.count.clone(), .Foot, if v.failed { .Danger } else { .Quiet }) } else { (named, .FootAction, .Text) }
-    p.say(fitted(mut s, words, face, right - 18.0), s, face, tint, 18.0, middle)
+    p.say(fitted(mut s, words, face, right - SIDE), s, face, tint, SIDE, middle)
 }
 
 /// Ends at `right`. Answers where it starts.
 fn Page.put_button(mut p: Page, mut s: Setter, title: str, keys: str, spot: Spot, right: f64, middle: f64) -> f64 needs { Native } {
-    let x = right - 8.0 - p.put_key(mut s, keys, right - 8.0, middle, false) - 7.0
+    let x = right - BUTTON_ROOM - p.put_key(mut s, keys, right - BUTTON_ROOM, middle, false) - BUTTON_KEY
     let words = one_line(mut s, title, .FootAction)
     x -= words.width
     p.say(words, s, .FootAction, .Text, x, middle)
-    p.spots.push((rect(x - 8.0, middle - 15.5, right - x + 8.0, 31.0), spot))
-    x - 8.0
+    p.spots.push((rect(x - BUTTON_ROOM, middle - BUTTON_TALL / 2.0, right - x + BUTTON_ROOM, BUTTON_TALL), spot))
+    x - BUTTON_ROOM
 }
 
 /// One line of the actions, in the menu or beside the list.
 priv fn Page.put_action(mut p: Page, mut s: Setter, a: Action, i: u64, at: blast.mac.base.Rect, face: Face, inset: f64, picked: bool) needs { Native } {
     let middle = at.y + at.h / 2.0
-    if picked { p.marks.push(.Row { at, round: 7.0 }) }
+    if picked { p.marks.push(.Row { at, round: ROUND_LINE }) }
     // One that a plugin brings has no hotkey of its own.
     let w = if a.keys.is_empty() { 0.0 } else { p.put_key(mut s, a.keys, at.x + at.w - inset, middle, picked) }
-    let words = fitted(mut s, a.title, face, at.w - inset * 2.0 - w - 11.0)
+    let words = fitted(mut s, a.title, face, at.w - inset * 2.0 - w - ACTION_GAP)
     p.say(words, s, face, if a.harms { .Danger } else { .Text }, at.x + inset, middle)
     p.spots.push((at, .Action(i)))
 }
@@ -346,81 +339,74 @@ priv fn Page.put_action(mut p: Page, mut s: Setter, a: Action, i: u64, at: blast
 /// Something solid over everything else, with a shadow that ends where the panel does.
 priv fn Page.put_card(mut p: Page, at: blast.mac.base.Rect) {
     p.marks.push(.Clip { at: rect(0.0, 0.0, WIDTH, p.tall), round: ROUND })
-    p.marks.push(.Shadow { at, round: 12.0 })
+    p.marks.push(.Shadow { at, round: ROUND_CARD })
     p.marks.push(.Unclip)
-    p.marks.push(.Box { at, round: 12.0, tint: .Menu })
-    p.marks.push(.Ring { at: rect(at.x - 0.5, at.y - 0.5, at.w + 1.0, at.h + 1.0), round: 12.5, wide: 0.5, tint: .Line })
+    p.marks.push(.Box { at, round: ROUND_CARD, tint: .Menu })
+    p.marks.push(.Ring { at: around(at, CARD_LINE), round: ROUND_CARD + CARD_LINE, wide: CARD_LINE, tint: .Line })
 }
 
 /// The question in the middle, and under it both answers, the same size and as strong as each other.
 priv fn Page.put_question(mut p: Page, mut s: Setter, q: Question) needs { Native } {
-    let (w, pad, icon, leading): (f64, f64, f64, f64) = (404.0, 18.0, 40.0, 20.0)
-    let lines = balanced(mut s, q.text, .Title, w - pad * 2.0 - icon - 14.0)
-    let tall = std.f64.max(icon, lines.len().to_f64() * leading)
-    let h = pad * 2.0 + tall + 16.0 + 34.0
-    let at = rect((WIDTH - w) / 2.0, 54.0 + ((p.tall - 54.0 - h) / 2.0).floor(), w, h)
+    let (w, pad, icon) = (ASK_WIDE, ASK_ROOM, ASK_ICON)
+    let lines = balanced(mut s, q.text, .Title, w - pad * 2.0 - icon - ASK_ICON_GAP)
+    let tall = std.f64.max(icon, lines.len().to_f64() * ASK_LINE)
+    let h = pad * 2.0 + tall + ASK_GAP + ANSWER_TALL
+    let at = rect((WIDTH - w) / 2.0, HEAD + ((p.tall - HEAD - h) / 2.0).floor(), w, h)
     p.put_card(at)
-    p.put_icon(q.icon, mut s, rect(at.x + pad, at.y + pad + (tall - icon) / 2.0, icon, icon), 0.58)
-    let top = at.y + pad + (tall - lines.len().to_f64() * leading) / 2.0
-    for i in 0..lines.len() { p.say(lines[i], s, .Title, .Text, at.x + pad + icon + 14.0, top + (i.to_f64() + 0.5) * leading) }
-    let half = (w - pad * 2.0 - 10.0) / 2.0
-    let y = at.y + h - pad - 34.0
+    p.put_icon(q.icon, mut s, rect(at.x + pad, at.y + pad + (tall - icon) / 2.0, icon, icon), DRAWN_LARGE)
+    let top = at.y + pad + (tall - lines.len().to_f64() * ASK_LINE) / 2.0
+    for i in 0..lines.len() { p.say(lines[i], s, .Title, .Text, at.x + pad + icon + ASK_ICON_GAP, top + (i.to_f64() + 0.5) * ASK_LINE) }
+    let half = (w - pad * 2.0 - ANSWER_GAP) / 2.0
+    let y = at.y + h - pad - ANSWER_TALL
     p.spots.clear()
-    p.put_answer(mut s, "Cancel", "Esc", .Text, .Cancel, rect(at.x + pad, y, half, 34.0))
-    p.put_answer(mut s, q.agree, "↵", if q.harms { .Danger } else { .Text }, .Agree, rect(at.x + pad + half + 10.0, y, half, 34.0))
+    p.put_answer(mut s, "Cancel", "Esc", .Text, .Cancel, rect(at.x + pad, y, half, ANSWER_TALL))
+    p.put_answer(mut s, q.agree, "↵", if q.harms { .Danger } else { .Text }, .Agree, rect(at.x + pad + half + ANSWER_GAP, y, half, ANSWER_TALL))
 }
 
 priv fn Page.put_answer(mut p: Page, mut s: Setter, title: str, keys: str, tint: Tint, spot: Spot, at: blast.mac.base.Rect) needs { Native } {
-    p.marks.push(.Box { at, round: 8.0, tint: .Picked })
+    p.marks.push(.Box { at, round: ROUND_FIELD, tint: .Picked })
     p.spots.push((at, spot))
-    let words = fitted(mut s, title, .FootAction, at.w - 60.0)
-    let key = std.f64.max(one_line(mut s, keys, .Key).width + 12.0, 20.0)
-    let (x, middle) = (at.x + (at.w - words.width - 8.0 - key) / 2.0, at.y + at.h / 2.0)
+    let words = fitted(mut s, title, .FootAction, at.w - ANSWER_ROOM)
+    let key = std.f64.max(one_line(mut s, keys, .Key).width + KEY_ROOM, KEY_LEAST)
+    let (x, middle) = (at.x + (at.w - words.width - ANSWER_KEY - key) / 2.0, at.y + at.h / 2.0)
     p.say(words, s, .FootAction, tint, x, middle)
-    let _ = p.put_key(mut s, keys, x + words.width + 8.0 + key, middle, true)
+    let _ = p.put_key(mut s, keys, x + words.width + ANSWER_KEY + key, middle, true)
 }
 
 fn Page.put_menu(mut p: Page, v: View, mut s: Setter, picked: u64) needs { Native } {
-    let h = v.actions.len().to_f64() * 31.0 + 10.0
-    let at = rect(WIDTH - 242.0, p.tall - 48.0 - h, 232.0, h)
+    let h = v.actions.len().to_f64() * MENU_LINE + MENU_EDGE * 2.0
+    let at = rect(WIDTH - MENU_RIGHT - MENU_WIDE, p.tall - FOOT - MENU_ABOVE_FOOT - h, MENU_WIDE, h)
     p.put_card(at)
     for i in 0..v.actions.len() {
-        p.put_action(mut s, v.actions[i], i, rect(at.x + 5.0, at.y + 5.0 + i.to_f64() * 31.0, 222.0, 31.0), .Menu, 9.0, i == picked)
+        p.put_action(mut s, v.actions[i], i, rect(at.x + MENU_EDGE, at.y + MENU_EDGE + i.to_f64() * MENU_LINE, MENU_WIDE - MENU_EDGE * 2.0, MENU_LINE), .Menu, MENU_ROOM, i == picked)
     }
 }
 
-/// How many actions stand under a preview until the person opens the menu, which lists them all there.
-priv const ACTIONS_SHOWN: u64 = 4
-/// In a short window the preview needs the room of two of them.
-priv const ACTIONS_SHORT: u64 = 2
-/// With less than this there is nothing of a preview to see.
-priv const BODY_LEAST: f64 = 40.0
-
 /// The preview, the facts and the actions, from the bottom up: the preview gets what is left.
 priv fn Page.put_preview(mut p: Page, v: View, mut s: Setter, preview: Preview) needs { Native } {
-    let (x, right, y, bottom): (f64, f64, f64, f64) = (282.0, WIDTH - 10.0, 54.0, p.tall - 10.0)
+    let (x, right, y, bottom): (f64, f64, f64, f64) = (LIST_WIDE, WIDTH - PANE_EDGE, HEAD, p.tall - PANE_EDGE)
     let w = right - x
-    p.marks.push(.Box { at: rect(x, y, w, bottom - y), round: 12.0, tint: .Pane })
+    p.marks.push(.Box { at: rect(x, y, w, bottom - y), round: ROUND_CARD, tint: .Pane })
     // Nothing in it reaches its round corners, and a round clip would cost 0.07 ms.
     p.marks.push(.Clip { at: rect(x, y, w, bottom - y), round: 0.0 })
     let end = bottom
     let shown = if v.menu is .Some(_) { v.actions.len() } else { std.num.min(v.actions.len(), if p.tall < HEIGHT { ACTIONS_SHORT } else { ACTIONS_SHOWN }) }
     if shown > 0 {
-        end -= shown.to_f64() * 29.0 + 13.0
-        p.marks.push(.Box { at: rect(x, end, w, 1.0), round: 0.0, tint: .Line })
+        end -= shown.to_f64() * PANE_LINE + PANE_LINES_ABOVE + PANE_LINES_UNDER
+        p.put_rule(x, end, w)
         for i in 0..shown {
             let picked = i == (v.menu ?? 0)
-            p.put_action(mut s, v.actions[i], i, rect(x + 6.0, end + 7.0 + i.to_f64() * 29.0, w - 12.0, 29.0), if i == 0 { .FirstAct } else { .Act }, 10.0, picked)
+            p.put_action(mut s, v.actions[i], i, rect(x + PANE_LINE_EDGE, end + PANE_LINES_ABOVE + i.to_f64() * PANE_LINE, w - PANE_LINE_EDGE * 2.0, PANE_LINE), if i == 0 { .FirstAct } else { .Act }, PANE_LINE_ROOM, picked)
         }
     }
     // An open menu with many actions can take the room of the facts, and of the preview over them.
-    let facts = preview.facts.len().to_f64() * 19.0 + 16.0
+    let facts = preview.facts.len().to_f64() * FACT_LINE + FACT_ABOVE + FACT_UNDER
     if preview.facts.len() > 0 && end - facts >= y {
         end -= facts
-        p.marks.push(.Box { at: rect(x, end, w, 1.0), round: 0.0, tint: .Line })
-        p.put_facts(mut s, preview.facts, x + 16.0, right - 16.0, end + 11.0)
+        p.put_rule(x, end, w)
+        p.put_facts(mut s, preview.facts, x + PANE_ROOM, right - PANE_ROOM, end + FACT_ABOVE)
     }
-    if end - y - 32.0 >= BODY_LEAST { p.put_body(mut s, preview.body, rect(x + 16.0, y + 16.0, w - 32.0, end - y - 32.0)) }
+    if end - y - PANE_ROOM * 2.0 >= BODY_LEAST { p.put_body(mut s, preview.body, rect(x + PANE_ROOM, y + PANE_ROOM, w - PANE_ROOM * 2.0, end - y - PANE_ROOM * 2.0)) }
     p.marks.push(.Unclip)
 }
 
@@ -428,9 +414,9 @@ fn Page.put_facts(mut p: Page, mut s: Setter, facts: Vec<Fact>, x: f64, right: f
     let names = 0.0
     for f in facts { names = std.f64.max(names, one_line(mut s, f.name, .Fact).width) }
     for i in 0..facts.len() {
-        let middle = y + 7.0 + i.to_f64() * 19.0
+        let middle = y + FACT_MIDDLE + i.to_f64() * FACT_LINE
         p.say(one_line(mut s, facts[i].name, .Fact), s, .Fact, .Quiet, x, middle)
-        let value = fitted(mut s, facts[i].value, .FactValue, right - x - names - 14.0)
+        let value = fitted(mut s, facts[i].value, .FactValue, right - x - names - FACT_GAP)
         p.say(value, s, .FactValue, .Text, right - value.width, middle)
     }
 }
@@ -439,25 +425,24 @@ priv fn Page.put_body(mut p: Page, mut s: Setter, body: Body, at: blast.mac.base
     match body {
         .Nothing => {}
         .Text(text) => {
-            let leading = 17.825
-            let lines = wrapped(mut s, text, .Code, at.w, std.f64.max((at.h + 16.0) / leading, 0.0).to_u64())
-            for i in 0..lines.len() { p.say(lines[i], s, .Code, .Text, at.x, at.y + (i.to_f64() + 0.5) * leading) }
+            let lines = wrapped(mut s, text, .Code, at.w, std.f64.max((at.h + PANE_ROOM) / CODE_LEADING, 0.0).to_u64())
+            for i in 0..lines.len() { p.say(lines[i], s, .Code, .Text, at.x, at.y + (i.to_f64() + 0.5) * CODE_LEADING) }
         }
         .Picture(picture) => {
             let (w, h) = (Mac.picture_w(picture).to_f64(), Mac.picture_h(picture).to_f64())
-            let fit = std.f64.min(250.0 / w, std.f64.min(at.h, 250.0) / h)
-            p.marks.push(.Picture { at: rect(at.x + (at.w - w * fit) / 2.0, at.y + (at.h - h * fit) / 2.0, w * fit, h * fit), round: 8.0, picture })
+            let fit = std.f64.min(PICTURE_MOST / w, std.f64.min(at.h, PICTURE_MOST) / h)
+            p.marks.push(.Picture { at: rect(at.x + (at.w - w * fit) / 2.0, at.y + (at.h - h * fit) / 2.0, w * fit, h * fit), round: ROUND_PICTURE, picture })
         }
         .About { icon, title, note } => {
-            let lines = if note.is_empty() { [] } else { balanced(mut s, note, .Note, one_line(mut s, "0", .Note).width * 30.0) }
-            let leading = 18.125
-            let tall = 76.0 + 10.0 + 17.5 + (if lines.is_empty() { 0.0 } else { 10.0 + lines.len().to_f64() * leading })
+            let lines = if note.is_empty() { [] } else { balanced(mut s, note, .Note, one_line(mut s, "0", .Note).width * ABOUT_ACROSS) }
+            let under = ABOUT_ICON + ABOUT_TITLE
+            let tall = under + ABOUT_TITLE_TALL + (if lines.is_empty() { 0.0 } else { ABOUT_NOTE + lines.len().to_f64() * TEXT_LEADING })
             let (y, middle) = (at.y + (at.h - tall) / 2.0, at.x + at.w / 2.0)
-            p.put_icon(icon, mut s, rect(middle - 38.0, y, 76.0, 76.0), 0.58)
+            p.put_icon(icon, mut s, rect(middle - ABOUT_ICON / 2.0, y, ABOUT_ICON, ABOUT_ICON), DRAWN_LARGE)
             let words = fitted(mut s, title, .Title, at.w)
-            p.say(words, s, .Title, .Text, middle - words.width / 2.0, y + 86.0 + 8.75)
+            p.say(words, s, .Title, .Text, middle - words.width / 2.0, y + under + ABOUT_TITLE_TALL / 2.0)
             for i in 0..lines.len() {
-                p.say(lines[i], s, .Note, .Quiet, middle - lines[i].width / 2.0, y + 113.5 + (i.to_f64() + 0.5) * leading)
+                p.say(lines[i], s, .Note, .Quiet, middle - lines[i].width / 2.0, y + under + ABOUT_TITLE_TALL + ABOUT_NOTE + (i.to_f64() + 0.5) * TEXT_LEADING)
             }
         }
     }
