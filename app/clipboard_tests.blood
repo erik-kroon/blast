@@ -20,7 +20,7 @@ priv fn clip_jobs(b: Blast) -> Vec<str> {
     for j in b.jobs {
         let .Clips(job) = j else { continue }
         match job {
-            .Find(ask) => out.push("find ${ask.query}")
+            .Find(ask) => out.push("find ${ask.query}${match ask.only { .Some(k) => " only ${k.name()}", .None => "" }}")
             .Pin { key, on } => out.push("${if on { "pin" } else { "unpin" }} $key")
             .Delete { key } => out.push("delete $key")
             .Use { key, paste } => out.push("${if paste { "paste" } else { "copy" }} $key")
@@ -98,6 +98,34 @@ test "the formats of an item can be searched and copied, and Escape goes back to
     assert acts(b) == ["copy “SOME WORDS”"] && !b.is_open()
 }
 
+test "Tab shows one kind after another, also where there is none, and Escape shows everything again" {
+    let b = in_clips()
+    for (key, job, name) in [(blast.mac.panel.Key.Tab, "text", "Copied Text"), (.Tab, "link", "Copied Links"), (.Tab, "image", "Copied Pictures"), (.BackTab, "link", "Copied Links")] {
+        assert b.hear(.Key(key)) && clip_jobs(b) == ["find  only $job"] && b.view().crumb == name
+        b.jobs = []
+        let turn = b.state.turn
+        b.land(.Clips(.Found { turn, sections: [], more: false }))
+        assert b.view().empty == "No ${name["Copied ".len()..].clone().lower()} copied yet" && b.view().hint.contains("Tab") && b.view().more == "Escape shows everything."
+    }
+    // What is typed stays, and so does the kind.
+    type_text(mut b, "git")
+    let _ = b.hear(.Key(.Escape))
+    assert clip_jobs(b)[clip_jobs(b).len() - 1] == "find  only link" && b.view().crumb == "Copied Links"
+    let turn = b.state.turn
+    b.land(.Clips(.Found { turn, sections: [], more: false }))
+    b.jobs = []
+    let _ = b.hear(.Key(.Escape))
+    assert clip_jobs(b) == ["find "] && b.view().crumb == "Clipboard" && b.is_open()
+    // The next visit begins with everything.
+    let now = b.state.turn
+    b.land(.Clips(.Found { turn: now, sections: [], more: false }))
+    let _ = b.hear(.Key(.BackTab))
+    assert b.view().crumb == "Copied Colors"
+    b.apply(.Go { screen: .Search })
+    b.apply(.Go { screen: .Clipboard })
+    assert b.view().crumb == "Clipboard"
+}
+
 test "a copy made while the list shows leaves the pick on its item" {
     let b = in_clips()
     b.land(.Clips(.Changed))
@@ -173,7 +201,12 @@ test "the keeper groups items by day and shows each kind for what it is" {
         }
         // Another word for word search, and one that has gone.
         let .Found { sections: some, .. } = found_clips(s, ClipAsk { turn: 1, query: "ever for", most: 100 }) else { assert false; return }
-        assert some.len() == 1 && some[0].lines.len() == 1
+        assert some.len() == 1 && some[0].lines.len() == 1 && some[0].title == "Results"
+        // A kind that nothing is called finds its items, under its name, and Tab leaves only those.
+        for (query, only, title, key) in [("colors", Option<blast.clips.Kind>.None, "Colors", color.clone()), ("", .Some(.Color), "Today", color.clone())] {
+            let .Found { sections: kind, .. } = found_clips(s, ClipAsk { turn: 1, query: query.clone(), most: 100, only }) else { assert false; return }
+            assert kind.len() == 1 && kind[0].title == title && [l.row.key.clone() for l in kind[0].lines] == [key.clone()]
+        }
         assert peek_clip(s, "clip:99") is .Peeked(p) && p.preview == blast.mac.panel.Preview {}
         assert delete_clip(mut s, color)? == "Deleted" && s.items.len() == 4
         let missing = try use_clip(mut s, color, [], now)

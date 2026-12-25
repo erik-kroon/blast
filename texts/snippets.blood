@@ -27,7 +27,8 @@ pub struct Snippet {
     priv source: str
     /// Other lines a person wrote in the top part, which a save keeps.
     priv others: Vec<str>
-    priv low: str
+    /// `text` as it is compared.
+    priv low: Vec<u8>
 }
 
 /// The snippets in a folder, by name.
@@ -67,7 +68,7 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { Unreadable } 
 
 /// Reads a snippet's file.
 fn Snippet.parse(file: str, source: str) -> Snippet {
-    let s = Snippet { name: name_parts(file).0, keyword: "", text: "", file: file.clone(), source: source.clone(), others: [], low: "" }
+    let s = Snippet { name: name_parts(file).0, keyword: "", text: "", file: file.clone(), source: source.clone(), others: [], low: [] }
     let body = source.clone()
     if top_part(source) is .Some(top) {
         body = source[top.1..].clone()
@@ -79,7 +80,7 @@ fn Snippet.parse(file: str, source: str) -> Snippet {
         }
     }
     if body.ends_with("\r\n") { body = body[..body.len() - 2].clone() } else if body.ends_with("\n") { body = body[..body.len() - 1].clone() }
-    s.low = std.text.lower(body)
+    s.low = blast.find.folded(body)
     s.text = body
     s
 }
@@ -104,15 +105,15 @@ priv fn written(name: str, keyword: str, text: str, others: Vec<str>) -> str {
     "${top}---\n${text}\n"
 }
 
-/// The snippets that answer `query`, best first: by name or keyword, then those whose text holds all
-/// its words. Every snippet for an empty query.
+/// The snippets that answer `query`, best first and then by name: see `blast.find.rank_of`, where a keyword counts as a
+/// name. Every snippet for an empty query.
 pub fn Snippets.search(s: Snippets, query: str) -> Vec<blast.core.Hit> {
-    let q = blast.find.Query.new(query.trim())
-    let words = std.text.split_whitespace(std.text.lower(query))
+    let sought = blast.find.Sought.new(query)
     let out: Vec<blast.core.Hit> = []
     for i in 0..s.all.len() {
-        let named = if q.text.is_empty() { 1 } else { std.num.max(blast.find.score(s.all[i].name, q), blast.find.score(s.all[i].keyword, q)) }
-        if named > 0 || holds_all(s.all[i].low, words) { out.push(blast.core.Hit { kind: .Snippet, at: i.to_u32(), score: std.num.max(named, 1) }) }
+        let one: view Snippet = s.all[i]
+        let score = blast.find.rank_of(std.num.max(sought.name_fit(one.name), sought.name_fit(one.keyword)), sought.fit(one.low))
+        if score > 0 { out.push(blast.core.Hit { kind: .Snippet, at: i.to_u32(), score }) }
     }
     out.sort_by { a, b => b.score.cmp(a.score) }
     out

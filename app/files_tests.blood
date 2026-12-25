@@ -42,6 +42,36 @@ test "Tab asks for what was typed, near the folder of the window in front" {
     assert keys_shown(b) == ["file:/a/readme.md"] && b.view().crumb == "Files"
 }
 
+test "with nothing typed, the files used last show, and typing asks for names at once" {
+    let b = ready()
+    b.land(.Files(.Ready { count: 1200, how: .None }))
+    open_it(mut b)
+    let _ = b.hear(.Key(.Tab))
+    assert asked_files(b).is_empty() && b.jobs.any({ j => j is .LastOpened { folders, .. } && folders.len() == b.settings.folders.len() })
+    // A letter does not wait for what macOS knows.
+    type_text(mut b, "r")
+    assert asked_files(b).len() == 1 && asked_files(b)[0].query == "r"
+    let (turn, opening) = (b.state.turn, b.opening)
+    b.land(.Files(.Found { turn, lines: [file("/a/r.txt")], more: false }))
+    b.land(.Files(.Opened { opening, files: [("/a/plan.pdf", 5)] }))
+    assert asked_files(b).len() == 1 && keys_shown(b) == ["file:/a/r.txt"]
+    let _ = b.hear(.Key(.Escape))
+    let asks = asked_files(b)
+    assert asks.len() == 2 && asks[1].opened == .Some([("/a/plan.pdf", 5u64)])
+    find_files(mut b, ["/a/plan.pdf", "/a/other.txt"])
+    assert b.view().groups[0].title == "Used last" && b.view().count == "1,200 files and folders"
+    // A file somewhere changes, and nothing moves.
+    b.land(.Files(.Changed))
+    assert asked_files(b).len() == 2
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["open /a/plan.pdf"]
+}
+
+test "what macOS says of opened files is read, and a line that says nothing is not" {
+    let said = "/a/My plan.pdf   kMDItemLastUsedDate = 2026-12-24 10:30:00 +0000\n/b/x   kMDItemLastUsedDate = (null)\nnot a line\n\n/c   d.md   kMDItemLastUsedDate = 1970-01-02 00:00:01 +0000\n"
+    assert opened_in(said) == [("/a/My plan.pdf", 1_798_108_200u64), ("/c   d.md", 86_401)]
+}
+
 test "Return typed right behind a name opens what that name finds, not what was there before" {
     let b = in_files("old", ["/a/old.txt"])
     type_text(mut b, "new")
@@ -107,7 +137,7 @@ test "a list that could not be made says why, and can be made again" {
     assert b.view().item(0) is .Some(i) && i.row.detail == "The disk is full." && b.view().actions[0].title == "Try Again"
     b.jobs = []
     let _ = b.hear(.Key(.Return))
-    assert asked_files(b).len() == 1 && b.view().empty.contains("first time")
+    assert b.jobs.any({ j => j is .Files(.Rebuild) }) && b.view().empty.contains("first time")
 }
 
 test "a file goes to the Trash after a yes, leaves the list, and comes back with ⌘Z" {
@@ -246,6 +276,10 @@ test "the finder's rows say how many other folders hold a name" {
         assert lines.len() == 2 && !more
         assert lines[0].row.kind == .File && lines[0].row.side == "13 Sep 2020" && lines[0].row.detail.starts_with("~/in/")
         assert lines[1].row.kind == .Choice && lines[1].row.title == "readme.md in 8 other folders" && lines[1].row.side == ""
+        // The same files with nothing typed: nine written at once, and one that was opened since.
+        let opened: Vec<(str, u64)> = [("$home/in/old4/readme.md", 1_700_000_000)]
+        let .Found { lines: used, .. } = found(mut ix, FileAsk { turn: 1, query: "", most: 9, opened: .Some(opened) }, home) else { assert false; return }
+        assert [l.row.detail.clone() for l in used] == ["~/in/old4"] && used[0].row.side == "14 Nov 2023"
         let .Found { lines: all, .. } = found(mut ix, FileAsk { turn: 1, query: "old3", named: .Some("readme.md"), most: 60 }, home) else { assert false; return }
         assert all.len() == 1 && all[0].row.detail == "~/in/old3"
     }

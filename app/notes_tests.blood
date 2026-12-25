@@ -5,9 +5,17 @@ priv bundle Paper = { std.sys.Host, blast.mac.trash.Bin, blast.mac.base.Cf }
 
 /// Does the note jobs that wait, as the worker would, until none are left.
 priv fn file_away(mut b: Blast, desk: Desk) needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
-    let left: Vec<Job> = []
-    for j in move std.mem.take(mut b.jobs) { if j is .Notes(what) { b.land(.Notes(work_notes(what, desk))) } else { left.push(j) } }
-    b.jobs.append_move(move left)
+    let (left, own): (Vec<Job>, Desk) = ([], desk.anew())
+    while !b.jobs.is_empty() {
+        for j in move std.mem.take(mut b.jobs) {
+            match j {
+                .Notes(.Peek { key }) => b.land(.Peeked(peek_note(key, mut own)))
+                .Notes(what) => b.land(.Notes(work_notes(what, mut own)))
+                _ => left.push(j)
+            }
+        }
+    }
+    b.jobs = move left
 }
 
 /// On the notes screen, with these notes in `folder`.
@@ -15,7 +23,9 @@ priv fn with_notes(folder: str, files: [(str, str)]) -> (Blast, Desk) needs { st
     std.sys.Fs.make_dir_all(notes_in(folder))?
     for (name, text) in files { std.sys.write_text(std.path.join(notes_in(folder), name), text)? }
     let (b, desk) = (ready(), Desk.new("/no-home", folder, 8.0))
+    // Every opening asks which notes there are, and `open_it` drops that.
     open_it(mut b)
+    b.jobs.push(b.note_names())
     b.apply(.Go { screen: .Notes })
     assert b.view().empty == "Reading your notes…"
     file_away(mut b, desk)
@@ -62,14 +72,15 @@ test "notes are found by their text, shown beside the list, and gone from memory
     provide { Paper } {
         let temp = std.r#test.TempDir.with_prefix("blast")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let (b, _) = with_notes(temp.path(), [("Garden.md", "# Garden\n\nPlant the beans in May.\n"), ("Shopping.md", "milk\n")])?
+        let (b, desk) = with_notes(temp.path(), [("Garden.md", "# Garden\n\nPlant the beans in May.\n"), ("Shopping.md", "milk\n")])?
         type_text(mut b, "beans")
+        file_away(mut b, desk)
         assert keys_shown(b) == ["note:Garden.md", "cmd:$NEW_NOTE"]
         assert b.view().item(0) is .Some(i) && i.row.detail == "Plant the beans in May." && i.row.side == "Today"
         assert b.view().layout is .Split { preview } && preview.body == .Text("# Garden\n\nPlant the beans in May.\n")
         let _ = b.hear(.Key(.Return))
         assert acts(b) == ["open ${std.path.join(notes_in(temp.path()), "Garden.md")}"] && !b.is_open()
-        assert b.notes is .None && !b.find.history.write(1_800_000_000).contains("Garden")
+        assert b.noted.lines.is_empty() && !b.find.history.write(1_800_000_000).contains("Garden")
     }
 }
 
@@ -143,10 +154,10 @@ test "a note goes to the Trash after a yes, and a list for an earlier opening is
         let _ = b.hear(.Key(.Return))
         file_away(mut b, desk)
         assert b.view().count == "Moved to the Trash" && std.sys.Fs.read_text("${temp.path()}/Trash/Old.md")? == "x"
-        let late = work_notes(.Read { opening: b.opening }, desk)
+        let late = work_notes(.List(NoteAsk { turn: b.state.turn, query: "" }), mut desk)
         let _ = b.hear(.Hotkey(1))
         b.land(.Notes(late))
-        assert b.notes is .None
+        assert b.noted.lines.is_empty()
     }
 }
 
@@ -208,11 +219,11 @@ test "the main search finds a note by its name from the start, and opens it with
         std.sys.Fs.make_dir_all(folder)?
         std.sys.write_text(std.path.join(folder, "Garden.md"), "Plant the beans in May.\n")?
         let (b, desk) = (ready(), Desk.new("/no-home", temp.path(), 8.0))
-        b.jobs.push(.Notes(.Names))
+        b.jobs.push(b.note_names())
         file_away(mut b, desk)
         open_it(mut b)
         type_text(mut b, "gard")
-        assert b.view().item(0) is .Some(i) && i.row.title == "Garden" && i.row.side == "Note" && b.notes is .None
+        assert b.view().item(0) is .Some(i) && i.row.title == "Garden" && i.row.side == "Note" && b.noted.lines.is_empty()
         let _ = b.hear(.Key(.Return))
         assert acts(b) == ["open ${std.path.join(folder, "Garden.md")}"] && !b.find.history.write(1_800_000_000).contains("Garden")
         // One that is new since is there at the next opening, and the same names change nothing.
@@ -228,6 +239,107 @@ test "the main search finds a note by its name from the start, and opens it with
     }
 }
 
+/// blast open for the main search, with these notes in `folder` and their names known.
+priv fn noted(folder: str, files: [(str, str)], settings: str) -> (Blast, Desk) needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } fails { std.sys.IoError } {
+    for (name, text) in files {
+        let path = std.path.join(notes_in(folder), name)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, text)?
+    }
+    let (b, desk) = (ready(), Desk.new("/no-home", folder, 8.0))
+    b.wear(settings_from(settings))
+    open_it(mut b)
+    b.jobs = [b.note_names()]
+    file_away(mut b, desk)
+    (b, desk)
+}
+
+test "the main search finds notes by what is in them, below everything found by name, three at most" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = noted(temp.path(), [("Weather.md", "x"), ("a/One.md", "Rain and weather today\nmore"), ("Two.md", "- the weather"), ("Three.md", "weather"), ("Four.md", "weather too"), ("Five.md", "underweathered")], "")?
+        type_text(mut b, "weather")
+        // The letter shows at once, and the notes come after it.
+        assert keys_shown(b)[..2].to_vec() == ["app:com.test.Weather", "note:Weather.md"] && !b.expects_rows()
+        let before = keys_shown(b)
+        file_away(mut b, desk)
+        let (now, last) = (keys_shown(b), b.page.sections[b.page.sections.len() - 1].clone())
+        assert now[..before.len()].to_vec() == before && last.title == "In your notes" && last.lines.len() == 3
+        assert !now.contains("note:Five.md") && b.page.count == "5 results"
+        // Asked again for another reason, the page comes out the same, and nobody is asked twice.
+        b.catch_up()
+        assert keys_shown(b) == now && !b.jobs.any({ j => j is .Notes(_) })
+        // Its row has the line, and Return opens it.
+        type_text(mut b, "rain weath")
+        file_away(mut b, desk)
+        assert b.picked() is .Some(_) && b.page.place_of("note:a/One.md") is .Some((i, j)) && b.page.sections[i].lines[j].row.detail == "Rain and weather today"
+        b.pick("note:a/One.md")
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["open ${std.path.join(notes_in(temp.path()), "a/One.md")}"] && !b.find.history.write(1_800_000_000).contains("One")
+    }
+}
+
+test "one letter asks nobody about notes, an old answer is dropped, and nothing found is said once it is certain" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = noted(temp.path(), [("One.md", "zebra crossing")], "")?
+        type_text(mut b, "z")
+        assert !b.jobs.any({ j => j is .Notes(_) })
+        type_text(mut b, "zebr")
+        let turn = b.state.turn
+        type_text(mut b, "zebq")
+        assert !b.page.none
+        b.land(.Notes(.Found { turn, lines: [b.titled_note("One.md")], next: .None }))
+        assert !keys_shown(b).contains("note:One.md")
+        file_away(mut b, desk)
+        assert b.page.none && b.page.sections[0].title == "Nothing is called “zebq”"
+        // Files and notes together: notes wait, so that no row ever moves.
+        let (c, other) = noted(temp.path(), [], "[search]\nfiles = 2\n")?
+        c.land(.Files(.Ready { count: 9, how: .None }))
+        type_text(mut c, "zebra")
+        file_away(mut c, other)
+        assert !keys_shown(c).contains("note:One.md") && !c.page.none
+        c.land(.Files(.Found { turn: c.state.turn, lines: [file("/a/zebra.txt")], more: false }))
+        assert keys_shown(c)[keys_shown(c).len() - 2..].to_vec() == ["file:/a/zebra.txt", "note:One.md"] && c.page.count == "2 results"
+        // Turned off, nobody is asked.
+        let (d, _) = noted(temp.path(), [], "[search]\nnotes = false\n")?
+        type_text(mut d, "zebra")
+        assert !d.jobs.any({ j => j is .Notes(_) }) && d.page.none
+    }
+}
+
+test "the notes are where the person says, and two of one name are told apart by their folders" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = "${temp.path()}/vault"
+        for (name, text) in [("Work/Plan.md", "a"), ("Home/Plan.md", "b"), (".obsidian/Plan.md", "c")] { let path = "$vault/$name"; std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.write_text(path, text)? }
+        let (b, desk) = noted(temp.path(), [("Plan.md", "in blast's own")], "")?
+        desk.notes_at = vault.clone()
+        b.jobs = [b.note_names()]
+        file_away(mut b, desk)
+        type_text(mut b, "plan")
+        assert [(r.title.clone(), r.detail.clone()) for r in b.page.rows() if r.kind == .Note] == [("Plan", "Home"), ("Plan", "Work")]
+        // A new line goes to the inbox there, and what was in blast's own folder is as it was.
+        type_text(mut b, "note buy milk")
+        let _ = b.hear(.Key(.Return))
+        file_away(mut b, desk)
+        assert std.sys.Fs.read_text("$vault/Inbox.md")? == "buy milk\n"
+        assert std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Plan.md"))? == "in blast's own" && !(std.sys.Fs.exists(std.path.join(notes_in(temp.path()), "Inbox.md"))?)
+    }
+}
+
+test "a pinned note shows its first line and its day when blast opens" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, _) = noted(temp.path(), [("Garden.md", "# Garden\n\nPlant the beans\n")], "[opening]\npinned = [\"note:Garden.md\"]\n")?
+        assert b.page.place_of("note:Garden.md") is .Some((i, j)) && b.page.sections[i].lines[j].row.detail == "Plant the beans" && b.page.sections[i].lines[j].row.side == "Today"
+    }
+}
+
 test "a note goes to the Trash from the main search, and is not found after" {
     provide { Paper } {
         let temp = std.r#test.TempDir.with_prefix("blast")?
@@ -236,7 +348,7 @@ test "a note goes to the Trash from the main search, and is not found after" {
         b.apply(.Go { screen: .Search })
         type_text(mut b, "garden")
         assert keys_shown(b)[0] == "note:Garden.md"
-        b.land(.Notes(.Trashed { key: "note:Garden.md", left: .Ok(list_notes("/no-such-folder")) }))
+        b.land(.Notes(.Trashed { key: "note:Garden.md", left: .Ok(Titles {}) }))
         assert !keys_shown(b).any({ k => k.starts_with("note:") })
     }
 }

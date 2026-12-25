@@ -52,6 +52,8 @@ pub enum Job {
     Extra(ExtraJob)
     /// Which apps can open the file at a path.
     Openers(str)
+    /// Which files in these folders were opened lately.
+    LastOpened { opening: u64, folders: Vec<str> }
     /// What the dictionary says of a word.
     Define(str)
     Peek(PeekJob)
@@ -184,11 +186,13 @@ pub enum Lane {
 
 pub fn Job.lane(j: Job) -> Lane {
     match j {
-        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) | .Notes(_) => .Files
+        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) => .Files
+        // One worker for both, as its desk keeps what the notes say. It never reads for longer than some 20 ms at a time.
+        .Notes(_) | .AddNote(_) => .Files
         .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
         // The keychain and macOS's own questions can wait for the person.
         .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
-        .Settings(_) | .AddNote(_) | .Hook(_) => .Files
+        .Settings(_) | .Hook(_) => .Files
         .ReadCopied => .Hands
         // Whoever asked may read slowly, and nothing else waits in this lane for long.
         .Reply { .. } => .Net
@@ -199,7 +203,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) | .Openers(_) | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Extra(_) | .Define(_) => .Hands
+        .Do { .. } | .Tabs(_) | .Openers(_) | .LastOpened { .. } | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Extra(_) | .Define(_) => .Hands
         .Fetch => .Net
         .Peek(_) | .Rest => .Peek
     }
@@ -220,14 +224,17 @@ pub struct Desk {
     /// blast itself, for the one place that must not remove it.
     pub program: str = ""
     pub memory: blast.windows.Memory
+    /// The notes, for the one worker that is asked about them, and the folder that the person chose for them, if any.
+    pub notes: blast.texts.Notes
+    pub notes_at: str = ""
     /// Where things go in place of the person's Trash. Only blast's real folder has none.
     pub bin: Option<str>
 }
 
-pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
+pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new(), notes: blast.texts.Notes.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
 
 /// The same places, with nothing remembered.
-pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), bin: d.bin.clone() } }
+pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), notes: blast.texts.Notes.new(), notes_at: d.notes_at.clone(), bin: d.bin.clone() } }
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
@@ -245,7 +252,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Save(text) => .Saved(save(desk.folder, text))
         .Reply { to, reply } => { answer_on(to, reply); .Answered }
         .ReadCopied => .CopiedRead(try copied(blast.mac.clipboard.Board.general()))
-        .AddNote(line) => .Did { key: "note", said: try add_note(desk.folder, line) }
+        .AddNote(line) => .Did { key: "note", said: try add_note(mut desk, line) }
         // `serve_hook` does these.
         .Hook(_) => .Touched
         .Settings(what) => .Settings(work_settings(move what, desk, displays))
@@ -278,6 +285,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         }
         .WindowOf { app, key } => .WindowOf { key, app: app.name.clone(), window: try window_of(app) }
         .Openers(path) => .Files(.Openers { lines: openers_of(path), path })
+        .LastOpened { opening, folders } => .Files(.Opened { opening, files: last_opened(folders) })
         .Rest => {
             // The other workers let go of theirs meanwhile.
             std.sys.Clock.sleep(std.time.millis(200))
@@ -298,7 +306,12 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Tabs(_) => .Tabs(.Permission(blast.mac.browser.permission()))
         .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
         .Snippets(what) => .Snippets(work_snippets(what, desk))
-        .Notes(what) => .Notes(work_notes(what, desk))
+        .Notes(.Peek { key }) => { let _ = blast.files.never_download(.Thread); .Peeked(peek_note(key, mut desk)) }
+        .Notes(what) => {
+            // A note that is only in the cloud is found by its name. Looking for words must not fetch a whole vault.
+            let _ = blast.files.never_download(.Thread)
+            .Notes(work_notes(what, mut desk))
+        }
         .Menus(what) => .Menus(work_menus(move what))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
@@ -406,10 +419,10 @@ priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { bla
     fail Trouble { text: "${app.name} has no window open here." }
 }
 
-/// Where the notes are: with what blast itself keeps, as the note screen has them.
-priv fn add_note(folder: str, line: str) -> str needs { std.sys.Fs } fails { Trouble } {
-    let notes = blast.texts.Notes.open(notes_in(folder))
-    try { notes.append(blast.texts.INBOX, line)? } catch { std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." } }
+priv fn add_note(mut desk: Desk, line: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let folder = desk.notes_folder()
+    desk.notes.look(folder)
+    try { desk.notes.append(blast.texts.INBOX, line)? } catch { std.sys.IoError { path, .. } => fail Trouble { text: "blast can’t write $path." } }
     "Added to ${blast.texts.INBOX}"
 }
 

@@ -1,0 +1,141 @@
+/// How well a text answers what was typed: something that was copied, what a note says, the few rows of a list. Names
+/// that are ranked among thousands have `score`.
+///
+/// One order holds wherever blast looks for words: a real word before a part of one, and either before scattered
+/// letters. Whoever makes a list puts the better `Fit` first and, among equals, the newest.
+///
+/// Texts are compared `folded`, as names are, so capitals, accents and how an accent is stored make no difference.
+namespace blast.find
+
+/// From no match to the best there is.
+@derive(Copy, Eq, Ord, Show)
+pub enum Fit {
+    Nowhere
+    /// All the letters are there in order, with others between. Only a name is looked at like that.
+    Scattered
+    /// Every word is there, and one or more only inside another word.
+    Inside
+    /// Every word starts a word of the text.
+    Starts
+    /// Every word is a whole word of the text.
+    Words
+    /// Several words stand there just as they were typed.
+    Phrase
+    /// The text begins with what was typed.
+    Front
+    Whole
+}
+
+/// The same as a number, for `Hit.score`. More is better, and `Nowhere` is 0.
+pub fn Fit.rank(f: Fit) -> u32 {
+    match f { .Nowhere => 0, .Scattered => 1, .Inside => 2, .Starts => 3, .Words => 4, .Phrase => 5, .Front => 6, .Whole => 7 }
+}
+
+/// What was typed, read once and then looked for in many texts.
+pub struct Sought {
+    /// Its `text` is what is looked for.
+    pub query: Query
+    /// The letters it has. A text without one of them cannot hold it: see `push_folded`.
+    pub mask: u64
+    /// Where each word is in the query's text.
+    priv words: Vec<(u64, u64)>
+}
+
+pub fn Sought.new(text: str) -> Sought {
+    let query = Query.new(text)
+    let words: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < query.text.len() {
+        let to = std.bytes.find_byte(query.text, from, query.text.len(), ' ')
+        words.push((from, to))
+        from = to + 1
+    }
+    Sought { mask: query.mask & LETTERS, words, query: move query }
+}
+
+/// Nothing was typed.
+pub fn Sought.is_empty(s: Sought) -> bool { s.words.is_empty() }
+
+/// Adds `text` to `out` as it is compared, and answers which letters it has. A line break stays one.
+pub fn push_folded(mut out: std.bytes.Bytes, text: [u8]) -> u64 {
+    let m: u64 = 0
+    let r = Reader {}
+    while r.at < text.len() {
+        let g = read(mut r, text)
+        for i in 0..g.count {
+            let c = (g.bytes >> (i * 8)).to_u8()
+            m |= bit_of(c)
+            out.push_byte(c)
+        }
+    }
+    m
+}
+
+pub fn folded(text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let _ = push_folded(mut out, text)
+    out.into_vec()
+}
+
+/// Whether `text`, which is folded, holds one of the words at least.
+pub fn Sought.any_in(s: Sought, text: [u8]) -> bool {
+    for (a, b) in s.words { if std.bytes.find(text, 0, text.len(), s.query.text.view_of()[a..b]) < text.len() { return true } }
+    false
+}
+
+/// How well `text`, which is folded, answers `s`. Whoever has enough that are as good as `floor` asks only for better
+/// ones, and one that is not may come out as `Nowhere`. With nothing typed every text is the whole answer.
+pub fn Sought.fit(s: Sought, text: [u8], floor: Fit = .Nowhere) -> Fit {
+    if s.words.is_empty() { return .Whole }
+    let (from, to): (u64, u64) = (0, text.len())
+    while from < to && text[from] <= ' ' { from += 1 }
+    while to > from && text[to - 1] <= ' ' { to -= 1 }
+    let typed = s.query.text.view_of()
+    if text[from..to].starts_with(typed) { return if to - from == typed.len() { .Whole } else { .Front } }
+    if floor >= Fit.Phrase || floor == .Words && s.words.len() == 1 { return .Nowhere }
+    let worst: Fit = .Words
+    for (a, b) in s.words {
+        let one = word_fit(text, from, to, typed[a..b])
+        if one is .Nowhere { return .Nowhere }
+        if one < worst { worst = one }
+    }
+    if s.words.len() > 1 && worst != .Inside && word_fit(text, from, to, typed) >= Fit.Starts { return .Phrase }
+    worst
+}
+
+/// Letters and digits, of any alphabet. The rest stands between words.
+@inline priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 128 }
+
+/// The best place of one word in `text`.
+priv fn word_fit(text: [u8], from: u64, to: u64, word: [u8]) -> Fit {
+    // A sign, as in "#fff", starts something wherever it is.
+    let (opens, closes) = (!is_word(word[0]), !is_word(word[word.len() - 1]))
+    let best: Fit = .Nowhere
+    let at = std.bytes.find(text, from, to, word)
+    while at < to {
+        if opens || at == from || !is_word(text[at - 1]) {
+            let end = at + word.len()
+            if closes || end == to || !is_word(text[end]) { return .Words }
+            best = .Starts
+        } else if best is .Nowhere { best = .Inside }
+        at = std.bytes.find(text, at + 1, to, word)
+    }
+    best
+}
+
+/// Whether `text` holds every word of `s`, in any order. For the short lists that keep their own order.
+pub fn Sought.is_in(s: Sought, text: str) -> bool { s.fit(folded(text)) != .Nowhere }
+
+/// The same for a name, which is short enough to look for scattered letters too.
+pub fn Sought.name_fit(s: Sought, name: str) -> Fit {
+    let f = s.fit(folded(name))
+    if f == .Nowhere && score(name, s.query) > 0 { .Scattered } else { f }
+}
+
+/// Where something with a name and a text belongs: first those whose name has the words, then those whose text has them,
+/// and last those with only the letters in their name. More is better, 0 is no match, and from `BY_NAME` on it was the name.
+pub fn rank_of(name: Fit, text: Fit) -> u32 {
+    if name >= Fit.Inside { BY_NAME + name.rank() } else if text >= Fit.Inside { text.rank() } else if name == .Scattered { 1 } else { 0 }
+}
+
+pub const BY_NAME: u32 = 10

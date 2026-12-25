@@ -7,6 +7,7 @@ pub const HINT: str = "Search apps, files and commands"
 pub const MOST_HITS: u64 = 200
 priv const MOST_RESULTS: u64 = 14
 priv const MOST_BESIDE: u64 = 6
+priv const MOST_MEANT: u64 = 3
 
 /// A longer selection is no calculation.
 priv const MOST_COUNTED: u64 = 200
@@ -37,7 +38,8 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
 priv fn Blast.fill_found(mut b: Blast, query: str, read: [Reading]) -> Page {
     let out = Page { hint: HINT }
     let guesses = b.guess(query, read)
-    let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
+    let typed = blast.find.Query.new(query)
+    let hits = b.find.search(typed, b.secs(), MOST_HITS)
     b.lean(mut hits)
     b.gather(mut hits)
     // `settings` is in the name of each page of blast's, and one row leads to all of them.
@@ -52,16 +54,19 @@ priv fn Blast.fill_found(mut b: Blast, query: str, read: [Reading]) -> Page {
     }
     out.sections.append_move(b.menu_sections(query, MOST_BESIDE))
     out.sections.append_move(std.mem.take(mut guesses.rest))
-    let files = b.files_beside(query, out.len())
-    let n = out.len() + files.len()
-    // While the finder looks, that is not certain.
-    out.none = n == 0 && !b.files_awaited()
+    if out.sections.is_empty() { out.sections = b.meant(typed) }
+    b.ask_beside(query, out.len())
+    let (files, notes) = b.beside_now()
+    let n = out.len() + files.len() + notes.len()
+    // While a worker looks, that is not certain.
+    out.none = n == 0 && !b.awaits_beside()
     out.count = results_text(n)
     // The files come a moment later, under the row that leads to all of them.
     let title: str = if out.none { if b.apps.is_empty() { "Reading your apps…" } else if guesses.none.is_empty() { "Nothing is called “$query”" } else { guesses.none.clone() } } else if b.settings.files_among > 0 { FILES_AMONG } else { ELSEWHERE }
     let on = Section { title, lines: b.go_on_rows(query, n > 0) }
     on.lines.append_move(files)
     if out.none || !on.lines.is_empty() { out.sections.push(move on) }
+    if !notes.is_empty() { out.sections.push(Section { title: IN_NOTES, lines: notes }) }
     out
 }
 
@@ -135,6 +140,13 @@ priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit], results: str = RESUL
     out
 }
 
+/// What was meant, where nothing is called what was typed and one mistake explains it.
+priv fn Blast.meant(b: Blast, typed: blast.find.Query) -> Vec<Section> {
+    let lines: Vec<Line> = []
+    for hit in b.find.near(typed, b.secs(), MOST_MEANT) { if b.line_of(hit) is .Some(l) { lines.push(l.clone()) } }
+    if lines.is_empty() { [] } else { [Section { title: "Did you mean", lines: move lines }] }
+}
+
 /// `hit` as a line, called what the person calls it.
 priv fn Blast.line_of(b: Blast, hit: blast.core.Hit) -> Option<Line> { match b.line_at(hit) { .Some(l) => .Some(l.called(b.settings)), .None => .None } }
 
@@ -156,7 +168,7 @@ priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
         .Link | .Script | .Plugin => b.extra_hit(hit)
         .Snippet => if b.snippets is .Some(.Ok(s)) && at < s.all.len() { .Some(b.found_snippet(s, hit.at)) } else { .None }
         .File => if b.folders.get_view(at) is .Some(f) { .Some(b.folder_line(f)) } else { .None }
-        .Note => if at < b.titles.files.len() { .Some(b.titled_note(b.titles.files[at])) } else { .None }
+        .Note => if at < b.noted.titles.files.len() { .Some(b.titled_note(b.noted.titles.files[at])) } else { .None }
         _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
     }
 }
