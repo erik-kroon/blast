@@ -34,8 +34,10 @@ pub struct Colors {
     /// The dot at a page that needs the person.
     pub alert: blast.mac.panel.Color
     pub good: blast.mac.panel.Color
-    /// Around what has the keyboard, and in text that is waited for.
+    /// Around what has the keyboard.
     pub focus: blast.mac.panel.Color
+    /// The same as text: what a hotkey says while it waits for keys.
+    pub asking: blast.mac.panel.Color
     /// Around the chosen card.
     pub chosen: blast.mac.panel.Color
     /// In a field: the caret, and behind the text that is selected.
@@ -84,8 +86,8 @@ priv fn thin(c: blast.mac.panel.Color, a: f64) -> blast.mac.panel.Color { blast.
 priv fn away_from(c: blast.mac.panel.Color) -> blast.mac.panel.Color { if blast.mac.panel.contrast(WHITE, c) >= blast.mac.panel.contrast(BLACK, c) { WHITE } else { BLACK } }
 
 /// A ground near `home`: no further from it than `most`, and one on which words in `end` can be read.
-priv fn near(c: blast.mac.panel.Color, home: blast.mac.panel.Color, end: blast.mac.panel.Color, most: f64) -> blast.mac.panel.Color {
-    blast.mac.panel.moved(c, home) { x => blast.mac.panel.contrast(x, home) <= most && blast.mac.panel.contrast(end, x) >= blast.mac.panel.READ }
+priv fn near(c: blast.mac.panel.Color, home: blast.mac.panel.Color, end: blast.mac.panel.Color, most: f64, read: f64) -> blast.mac.panel.Color {
+    blast.mac.panel.moved(c, home) { x => blast.mac.panel.contrast(x, home) <= most && blast.mac.panel.contrast(end, x) >= read }
 }
 
 /// `c`, or the nearest color on the way to `end` that stands out from all of `behind`.
@@ -108,14 +110,15 @@ priv fn marking(accent: blast.mac.panel.Color, end: blast.mac.panel.Color, behin
 
 pub fn colors_of(t: blast.mac.panel.Theme, needs: Needs) -> Colors {
     let (read, seen) = (if needs.contrast { 7.0 } else { blast.mac.panel.READ }, blast.mac.panel.SEEN)
-    let ground = solid(t.background)
-    let end = away_from(ground)
+    let end = away_from(solid(t.background))
+    // On a ground of middling brightness nothing stands out by 7 to 1, so then the ground gives way.
+    let ground = blast.mac.panel.moved(solid(t.background), away_from(end)) { x => blast.mac.panel.contrast(end, x) >= read + 0.05 }
     // The grounds first. Everything else is then held against them.
     let darker = solid(t.darker_background)
     if blast.mac.panel.contrast(darker, ground) < 1.005 { darker = blast.mac.panel.mixed(ground, BLACK, if t.mode == .Dark { 0.2 } else { 0.035 }) }
-    let side = near(darker, ground, end, 1.09)
-    let box = near(blast.mac.panel.laid(t.lighter_background, ground), ground, end, 1.22)
-    let surface = near(blast.mac.panel.laid(t.cap ?? thin(t.foreground, 0.1), box), box, end, 1.4)
+    let side = near(darker, ground, end, 1.09, read)
+    let box = near(blast.mac.panel.laid(t.lighter_background, ground), ground, end, 1.22, read)
+    let surface = near(blast.mac.panel.laid(t.cap ?? thin(t.foreground, 0.1), box), box, end, 1.4, read)
     let grounds = [ground, side, box, surface]
     let fore = blast.mac.panel.laid(t.foreground, box)
     let text = standing(fore, end, grounds, read)
@@ -145,7 +148,7 @@ pub fn colors_of(t: blast.mac.panel.Theme, needs: Needs) -> Colors {
     let under_on = if t.chosen is .Some(c) { solid(c) } else { blast.mac.panel.mixed(box, on, 0.34) }
     let light = if t.mode == .Dark { text } else { WHITE }
     let knob = if blast.mac.panel.contrast(light, on) >= seen { light } else { blast.mac.panel.readable(ground, [on], seen) }
-    let slides: Option<blast.mac.panel.Color> = if blast.mac.panel.contrast(knob, box) >= seen { .None } else { .Some(blast.mac.panel.moved(line, quiet) { x => blast.mac.panel.contrast(x, box) >= seen }) }
+    let rimmed: Option<blast.mac.panel.Color> = if blast.mac.panel.contrast(light, box) >= seen { .None } else { .Some(blast.mac.panel.moved(line, quiet) { x => blast.mac.panel.contrast(x, box) >= seen }) }
 
     Colors {
         ground, side, box, line, text, quiet
@@ -154,23 +157,24 @@ pub fn colors_of(t: blast.mac.panel.Theme, needs: Needs) -> Colors {
         warn: standing(amber, end, grounds, read)
         alert: marking(vivid(amber), end, [side], seen)
         good: standing(solid(t.green), end, grounds, read)
-        focus, chosen: focus
+        focus, chosen: focus, asking: standing(focus, end, grounds, read)
         caret: standing(solid(t.caret ?? t.accent), end, [surface], seen)
         selected: blast.mac.panel.moved(fill, surface) { x => blast.mac.panel.contrast(text, x) >= read }
         page: page_theme(t, side, text, dots, read)
         page_line: if needs.contrast { .Some(focus) } else { .None }
         switch: blast.mac.panel.SwitchInks {
-            off: surface, on: blast.mac.panel.Speckle { ink: on, ash: under_on, dots }
-            knob_off: blast.mac.panel.moved(edge, quiet) { x => blast.mac.panel.lowest(x, [surface, box]) >= seen + 1.0 }
+            // The mark is as bright as the knob, and would be lost among dots.
+            off: surface, on: blast.mac.panel.Speckle { ink: on, ash: under_on, dots: dots && !needs.unhued }
+            knob_off: blast.mac.panel.moved(edge, quiet) { x => blast.mac.panel.lowest(x, [surface, box]) >= seen + (if end == WHITE { 1.0 } else { 0.2 }) }
             knob_on: knob
             line: if needs.contrast { .Some(edge) } else { .None }
-            mark: if needs.unhued { .Some(blast.mac.panel.readable(knob, [on, under_on], seen)) } else { .None }
+            mark: if needs.unhued { .Some(knob) } else { .None }
         }
         pieces: blast.mac.panel.PieceInks {
             track: surface, line: if needs.contrast { .Some(edge) } else { .None }
             piece: blast.mac.panel.Speckle { ink, ash, dots }, edge: if needs.contrast { focus } else { rim }, words: quiet, on_piece
         }
-        slider: blast.mac.panel.SliderInks { track: surface, line: if needs.contrast { .Some(edge) } else { .None }, fill: blast.mac.panel.Speckle { ink: filled, ash: surface, dots }, knob, rim: slides }
+        slider: blast.mac.panel.SliderInks { track: surface, line: if needs.contrast { .Some(edge) } else { .None }, fill: blast.mac.panel.Speckle { ink: filled, ash: surface, dots }, knob: light, rim: rimmed }
         menu: blast.mac.panel.MenuInks { ground: surface, line: edge, words: text, sign: quiet }
         hello: match t.burn {
             .Some(b) if dots => blast.mac.panel.Speckle { ink: blast.mac.panel.moved(blast.mac.panel.laid(b.ink, box), box) { x => blast.mac.panel.lowest(x, [text, quiet]) >= read }, ash: box, dots: true }
@@ -213,6 +217,7 @@ pub fn macos_colors(dark: bool) -> Colors {
         alert: blast.mac.panel.rgb(if dark { 0xffb067 } else { 0xa34f00 }, 1.0)
         good: blast.mac.panel.rgb(if dark { 0x62d28a } else { 0x1c7a3e }, 1.0)
         focus: blast.mac.panel.rgb(if dark { 0x2f7df0 } else { 0x0a66d8 }, 1.0)
+        asking: blast.mac.panel.rgb(if dark { 0x5b9bf5 } else { 0x0a66d8 }, 1.0)
         chosen: own.focus ?? own.accent
         page: t
         ..base

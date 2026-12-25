@@ -229,7 +229,7 @@ pub fn Window.draw(mut w: Window, move view: View) needs { Native } {
     w.native = view.theme is .None
     w.recording = view.recording.clone()
     if turned { if Ui.appearance(Ui.c_appearance(), ns(if view.dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" })) is .Some(look) { Ui.wear(w.window, look) } }
-    if restyled || moved { w.clear() }
+    if restyled || moved { w.clear() } else { w.go_on(.None) }
     w.set_tabs(view)
     let colors = colors_for(view, w.needs)
     let scale = Ui.pixels(w.window)
@@ -472,7 +472,7 @@ priv fn Window.build_rows(mut w: Window, mut b: Built, room: f64, end: Option<u6
     }
 }
 
-fn Window.is_whole(w: Window) -> bool { !w.built.any({ b => b.done < b.group.rows.len() || b.pictures.any({ p => p.waits }) }) }
+fn Window.is_whole(w: Window) -> bool { !w.built.any({ b => b.done < b.group.rows.len() || b.pictures.any({ p => p.waits }) || b.covers.any({ c => c.ref is .None }) }) }
 
 /// Goes on with the rows that nobody can see yet, until it is `end`, or to the last.
 fn Window.go_on(mut w: Window, end: Option<u64>) needs { Native } {
@@ -481,14 +481,15 @@ fn Window.go_on(mut w: Window, end: Option<u64>) needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     let more = w.built.any({ b => b.done < b.group.rows.len() })
     let all = std.mem.take(mut w.built)
-    // Whatever has a picture to come gets it here, one after another.
+    // What can be seen first: the controls behind their pictures.
+    for b in mut all { w.fill_covers(mut b, end) }
     for b in mut all {
         w.build_rows(mut b, 1e9, end)
+        w.fill_covers(mut b, end)
         w.fill_cards(mut b, end)
     }
     w.built = move all
-    if !more { return }
-    w.stack(false)
+    if more { w.stack(false) }
     w.show_boxes(false)
     if w.is_whole() { Ui.key_loop(w.window) }
 }
@@ -505,13 +506,14 @@ priv const LOOSE: f64 = 2.0
 
 /// A control before it has its place.
 priv struct Made {
-    ref: blast.mac.base.Ref
+    /// Without one it is seen as a picture, and the control comes later.
+    ref: Option<blast.mac.base.Ref> = .None
     size: Size
     /// The box around a field.
     under: Option<blast.mac.base.Ref> = .None
-    /// It is seen as a picture.
     kind: Option<Kind> = .None
     keys: Option<str> = .None
+    of: Option<Control> = .None
     id: str = ""
 }
 
@@ -561,32 +563,52 @@ priv fn Window.build_row(mut w: Window, mut b: Built, r: Row, room: f64) needs {
 
 /// Puts a control at `at`, in a row `h` points tall.
 priv fn Window.place(mut w: Window, mut b: Built, m: Made, at: blast.mac.base.Rect, h: f64) needs { Native } {
-    for p in mut b.parts { if p.ref == m.ref { p.at = at; if m.kind is .Some(k) { p.round = k.round() } } }
+    if m.kind is .Some(k) && m.of is .Some(c) {
+        let v = new_cover(at)
+        Ui.add(b.box, v)
+        let value = told_by(c)
+        let made = Cover { id: m.id.clone(), view: v, at, from_view: c.clone(), kind: k.clone(), value, motion: Motion.rest(if k == .Switch { value } else { 1.0 }), from: value.to_u64() }
+        made.paint(mut w.painter, w.colors, 0)
+        b.covers.push(move made)
+        return
+    }
+    let .Some(ref) = m.ref else { return }
+    for p in mut b.parts { if p.ref == ref { p.at = at } }
     if m.under is .Some(u) {
         Ui.set_frame(u, at)
         Ui.add(b.box, u)
-        Ui.add(b.box, m.ref)
+        Ui.add(b.box, ref)
         b.unders.push((u, m.id.clone()))
-        let own = if at.h > ONE_LINE { at.h - 12.0 } else { Ui.fit(m.ref).h }
-        Ui.set_frame(m.ref, rect(at.x + 7.0, at.y + ((at.h - own) / 2.0).floor(), at.w - 14.0, own))
+        let own = if at.h > ONE_LINE { at.h - 12.0 } else { Ui.fit(ref).h }
+        Ui.set_frame(ref, rect(at.x + 7.0, at.y + ((at.h - own) / 2.0).floor(), at.w - 14.0, own))
         return
     }
-    Ui.add(b.box, m.ref)
-    if m.keys is .Some(keys) { b.keys.push(KeyBox { id: m.id.clone(), ref: m.ref, keys: keys.clone(), from: b.tall, to: b.tall + h }) }
-    if m.kind is .Some(k) {
-        Ui.set_frame(m.ref, at)
-        Ui.alpha(m.ref, 0.0)
-        let v = new_cover(at)
-        Ui.add(b.box, v)
-        let value = held_by(m.ref, k)
-        let c = Cover { id: m.id.clone(), ref: m.ref, view: v, kind: k.clone(), value, motion: Motion.rest(if k == .Switch { value } else { 1.0 }), from: value.to_u64() }
-        c.paint(mut w.painter, w.colors, 0)
-        b.covers.push(move c)
-        return
-    }
+    Ui.add(b.box, ref)
+    if m.keys is .Some(keys) { b.keys.push(KeyBox { id: m.id.clone(), ref, keys: keys.clone(), from: b.tall, to: b.tall + h }) }
     // macOS centers a switch in a frame that is wider than what is seen of it.
-    let spill = if m.size.w == MINI_SWITCH { (seen_size(m.ref).w - MINI_SWITCH) / 2.0 } else { 0.0 }
-    Ui.set_frame(m.ref, if w.native { Ui.frame_for(m.ref, rect(at.x - spill, at.y, at.w + spill * 2.0, at.h)) } else { at })
+    let spill = if m.size.w == MINI_SWITCH { (seen_size(ref).w - MINI_SWITCH) / 2.0 } else { 0.0 }
+    Ui.set_frame(ref, if w.native { Ui.frame_for(ref, rect(at.x - spill, at.y, at.w + spill * 2.0, at.h)) } else { at })
+}
+
+/// Puts the controls behind their pictures, until it is `end`.
+priv fn Window.fill_covers(mut w: Window, mut b: Built, end: Option<u64>) needs { Native } {
+    for i in 0..b.covers.len() {
+        if b.covers[i].ref is .Some(_) { continue }
+        if end is .Some(e) && std.perf.now_ns() >= e { return }
+        let (c, at) = (b.covers[i].from_view.clone(), b.covers[i].at)
+        let .Some((ref, says)) = w.own_control(c) else { continue }
+        Ui.set_frame(ref, at)
+        Ui.alpha(ref, 0.0)
+        Ui.ring(ref, 1)
+        // Right behind its picture, so that VoiceOver meets it where it is seen. `NSWindowBelow`.
+        Ui.add_beside(b.box, ref, -1, b.covers[i].view)
+        Ui.says(spoken(ref), ns(says))
+        let part = w.hook(ref, c.id())
+        part.at = at
+        part.round = b.covers[i].kind.round()
+        b.parts.push(move part)
+        b.covers[i].ref = .Some(ref)
+    }
 }
 
 /// The line under a row, at the right.
@@ -634,48 +656,73 @@ priv fn Window.push_button(w: Window, mut worn: Vec<Worn>, title: str) -> (blast
     (c, Size { w: Ui.fit(c).w.ceil() + 24.0, h: 26.0 })
 }
 
-/// Makes a control. The person can use it once it is hooked.
-priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64) -> Made needs { Native } {
+/// macOS's own control for those that are seen as pictures, and what VoiceOver calls it. None for any other.
+priv fn Window.own_control(mut w: Window, c: Control) -> Option<(blast.mac.base.Ref, str)> needs { Native } {
     let none = rect(0.0, 0.0, 10.0, 10.0)
-    let id = c.id()
-    let (m, says): (Made, str) = match c {
+    match c {
         .Switch { on, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_switch()), none))
             // `NSControlSizeMini`, the one nearest to the mockup's, which System Settings uses too.
             Ui.control_size(s, 2)
             Ui.set_state(s, if on { 1 } else { 0 })
-            (Made { ref: s, size: Size { w: MINI_SWITCH, h: if w.native { seen_size(s).h } else { 0.0 } }, kind: .Some(.Switch) }, says.clone())
+            .Some((s, says.clone()))
         }
         .Segments { options, at, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_segments()), none))
             Ui.segments(s, options.len().to_i64())
-            let widths = w.painter.widths(options)
+            let widths: Vec<f64> = if w.native { [] } else { w.painter.widths(options) }
             for i in 0..options.len() {
                 Ui.segment(s, ns(options[i]), i.to_i64())
                 if !w.native { Ui.segment_wide(s, widths[i], i.to_i64()) }
             }
             Ui.pick_segment(s, at.to_i64())
-            (Made { ref: s, size: if w.native { seen_size(s) } else { Size { w: 0.0, h: 0.0 } }, kind: .Some(.Pieces { options: options.clone(), widths: move widths }) }, says.clone())
+            .Some((s, says.clone()))
         }
         .Choice { options, at, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_choice()), none))
             for o in options { Ui.choice_item(s, ns(o)) }
             Ui.choose(s, at.to_i64())
-            (Made { ref: s, size: if w.native { seen_size(s) } else { Size { w: 0.0, h: 0.0 } }, kind: .Some(.Menu { options: options.clone(), wide: w.painter.menu_wide(options, 240.0) }) }, says.clone())
+            .Some((s, says.clone()))
         }
-        .Slider { least, most, step, value, says, .. } => {
+        .Slider { least, most, value, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_slider()), none))
             Ui.least_value(s, least.to_f64())
             Ui.most_value(s, most.to_f64())
             Ui.set_value(s, value.to_f64())
-            (Made { ref: s, size: Size { w: 120.0, h: if w.native { seen_size(s).h } else { 0.0 } }, kind: .Some(.Slider { least: least.to_f64(), most: most.to_f64(), step: step.to_f64() }) }, says.clone())
+            .Some((s, says.clone()))
         }
-        .Press { title, .. } | .Browse { title, .. } => { let (s, size) = w.push_button(mut b.worn, title); (Made { ref: s, size }, "") }
+        _ => .None
+    }
+}
+
+/// How such a control is drawn.
+priv fn Window.kind_of(mut w: Window, c: Control) -> Option<Kind> needs { Native } {
+    match c {
+        .Switch { .. } => .Some(.Switch)
+        .Segments { options, .. } => .Some(.Pieces { options: options.clone(), widths: w.painter.widths(options) })
+        .Choice { options, .. } => .Some(.Menu { options: options.clone(), wide: w.painter.menu_wide(options, 240.0) })
+        .Slider { least, most, step, .. } => .Some(.Slider { least: least.to_f64(), most: most.to_f64(), step: step.to_f64() })
+        _ => .None
+    }
+}
+
+/// Makes a control. The person can use it once it is hooked.
+priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64) -> Made needs { Native } {
+    let none = rect(0.0, 0.0, 10.0, 10.0)
+    let id = c.id()
+    if !w.native { if w.kind_of(c) is .Some(k) { return Made { size: k.size(), kind: .Some(k.clone()), of: .Some(c.clone()), id } } }
+    let (m, says): (Made, str) = match c {
+        .Switch { .. } | .Segments { .. } | .Choice { .. } | .Slider { .. } => {
+            let .Some((s, says)) = w.own_control(c) else { return Made { size: Size { w: 0.0, h: 0.0 } } }
+            let seen = seen_size(s)
+            (Made { ref: .Some(s), size: if c is .Switch { .. } { Size { w: MINI_SWITCH, h: seen.h } } else if c is .Slider { .. } { Size { w: 120.0, h: seen.h } } else { seen } }, says.clone())
+        }
+        .Press { title, .. } | .Browse { title, .. } => { let (s, size) = w.push_button(mut b.worn, title); (Made { ref: .Some(s), size }, "") }
         .Quiet { title, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), none))
             Ui.bordered(s, 0)
             w.wear(mut b.worn, s, .Title { text: title.clone(), size: 13.0, weight: 0.0, shade: .Quiet, spread: 0.0 })
-            (Made { ref: s, size: seen_size(s) }, says.clone())
+            (Made { ref: .Some(s), size: seen_size(s) }, says.clone())
         }
         .Keys { keys, says, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_button()), none))
@@ -683,18 +730,18 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64)
             Ui.layered(s, 1)
             if Ui.layer(s) is .Some(l) { Ui.round(l, 7.0) }
             let wide: f64 = if keys.is_empty() { KEYS_WIDE } else { style_title(s, keys, 12.5, 0.23, ns_color(w.colors.text), 0.5); std.f64.max(KEYS_WIDE, Ui.fit(s).w.ceil() + 20.0) }
-            (Made { ref: s, size: Size { w: wide, h: 26.0 }, keys: .Some(keys.clone()) }, if keys.is_empty() { "$says, none" } else { "$says, $keys" })
+            (Made { ref: .Some(s), size: Size { w: wide, h: 26.0 }, keys: .Some(keys.clone()) }, if keys.is_empty() { "$says, none" } else { "$says, $keys" })
         }
         .Chip(t) => return w.chip(mut b.worn, t)
         .State { text: t, good } => {
             let l = w.label(mut b.worn, t, 12.0, 0.23, if good { .Good } else { .Warn }, false)
-            return Made { ref: l, size: Ui.fit(l) }
+            return Made { ref: .Some(l), size: Ui.fit(l) }
         }
         .Code(t) => {
             let l = w.label(mut b.worn, t, 12.0, 0.0, .Text, false)
             Ui.set_font(l, Ui.font_mono(Ui.c_font(), 12.0, 0.0))
             let size = Ui.fit(l)
-            return Made { ref: l, size: Size { w: std.f64.min(size.w, 230.0), h: size.h } }
+            return Made { ref: .Some(l), size: Size { w: std.f64.min(size.w, 230.0), h: size.h } }
         }
         .Field { text: t, hint, says, tall, wide, .. } => {
             let s = Ui.later(Ui.framed(Run.alloc(Ui.c_text()), none))
@@ -714,17 +761,18 @@ priv fn Window.build_control(mut w: Window, mut b: Built, c: Control, room: f64)
                 under = .Some(box)
             }
             Run.delegate(s, w.hand)
-            (Made { ref: s, under, size: Size { w: if wide { room } else { 220.0 }, h: if tall { 92.0 } else if w.native { std.f64.max(seen_size(s).h, 24.0) } else { 28.0 } } }, says.clone())
+            (Made { ref: .Some(s), under, size: Size { w: if wide { room } else { 220.0 }, h: if tall { 92.0 } else if w.native { std.f64.max(seen_size(s).h, 24.0) } else { 28.0 } } }, says.clone())
         }
         // Rows of their own make these.
-        .Cards { .. } | .About { .. } => (Made { ref: slab(none, 0.0), size: Size { w: 0.0, h: 0.0 } }, "")
+        .Cards { .. } | .About { .. } => (Made { ref: .Some(slab(none, 0.0)), size: Size { w: 0.0, h: 0.0 } }, "")
     }
     m.id = id.clone()
-    if w.native { m.kind = .None } else if m.kind is .Some(k) { m.size = k.size() }
-    if !w.native { Ui.ring(m.ref, 1) }
-    let part = w.hook(m.ref, id)
-    b.parts.push(move part)
-    if !says.is_empty() { Ui.says(spoken(m.ref), ns(says)) }
+    if m.ref is .Some(ref) {
+        if !w.native { Ui.ring(ref, 1) }
+        let part = w.hook(ref, id)
+        b.parts.push(move part)
+        if !says.is_empty() { Ui.says(spoken(ref), ns(says)) }
+    }
     m
 }
 
@@ -756,7 +804,7 @@ fn Window.show_boxes(mut w: Window, all: bool) needs { Native } {
             if k.looks == .Some(looks) && !all { continue }
             k.looks = .Some(looks)
             let (title, weight, ink, spread): (str, f64, blast.mac.panel.Color, f64) = match looks {
-                .Waits => ("Press keys…", 0.23, c.focus, 0.0)
+                .Waits => ("Press keys…", 0.23, c.asking, 0.0)
                 .Set => (k.keys.clone(), 0.23, c.text, 0.5)
                 .Open => ("Record", 0.0, c.text, 0.0)
                 .Bare => ("Record", 0.0, c.quiet, 0.0)
@@ -778,7 +826,7 @@ priv fn Window.chip(w: Window, mut worn: Vec<Worn>, t: str) -> Made needs { Nati
     w.wear(mut worn, v, .Ground(.Chip))
     Ui.set_frame(l, rect(5.0, (21.0 - fit.h) / 2.0, fit.w, fit.h))
     Ui.add(v, l)
-    Made { ref: v, size: Size { w: fit.w + 10.0, h: 21.0 } }
+    Made { ref: .Some(v), size: Size { w: fit.w + 10.0, h: 21.0 } }
 }
 
 /// Changes what the controls of a group show. What the person has just done is there already.

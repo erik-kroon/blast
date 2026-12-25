@@ -1,0 +1,158 @@
+/// The settings window in every theme: that all of it can be read, and that every control and its state can be told
+/// from what is beside it. And the setting for how the window looks.
+namespace blast
+
+/// Everything in the window that is hard to see in `t`, in words.
+priv fn hard_to_see(t: blast.mac.panel.Theme, needs: blast.mac.settings.Needs) -> Vec<str> {
+    let c = blast.mac.settings.colors_of(t, needs)
+    let out: Vec<str> = []
+    let grounds = [c.ground, c.side, c.box, c.surface]
+    let read = if needs.contrast { 7.0 } else { 4.5 }
+    let page: Vec<blast.mac.panel.Color> = match c.page.burn { .Some(b) => [b.ink, b.ash], .None => [c.page.selection] }
+    let hello: Vec<blast.mac.panel.Color> = [c.hello.ink, c.hello.ash]
+    let piece: Vec<blast.mac.panel.Color> = if c.pieces.piece.dots { [c.pieces.piece.ink, c.pieces.piece.ash] } else { [c.pieces.piece.ink] }
+    // Text, on everything that can be behind it, dots included.
+    for (what, ink, behind) in [
+        ("text", c.text, grounds.to_vec()), ("details", c.quiet, grounds.to_vec()), ("hints", c.hint, grounds.to_vec()), ("a hotkey that waits", c.asking, grounds.to_vec()), ("warnings", c.warn, grounds.to_vec()), ("good news", c.good, grounds.to_vec())
+        ("the name of the open page", c.text, page.clone()), ("blast's name", c.text, hello.clone()), ("blast's version", c.quiet, hello.clone())
+        ("the chosen piece", c.pieces.on_piece, piece.clone()), ("the other choices", c.pieces.words, [c.pieces.track]), ("a menu", c.menu.words, [c.menu.ground]), ("selected text", c.text, [c.selected])
+    ] { for b in behind { if contrast(ink, b) < read - 0.01 { out.push("$what") } } }
+    // Marks and states, against what is beside them.
+    for (what, ink, behind) in [
+        ("the line around the control with the keyboard", c.focus, grounds.to_vec()), ("the frame of the chosen card", c.chosen, [c.box]), ("the dot at a page", c.alert, [c.side]), ("the caret", c.caret, [c.surface])
+        ("a switch that is on", c.switch.on.ink, [c.box]), ("its knob", c.switch.knob_on, [c.switch.on.ink]), ("the knob of one that is off", c.switch.knob_off, [c.switch.off, c.box])
+        ("the edge of the chosen piece", c.pieces.edge, [c.pieces.track]), ("the filled part of a slider", c.slider.fill.ink, [c.slider.track, c.box]), ("the knob of a slider", c.slider.rim ?? c.slider.knob, [c.box])
+    ] { for b in behind { if contrast(ink, b) < 2.99 { out.push("$what") } } }
+    let dots = [c.switch.on.dots || needs.unhued && !needs.contrast && t.burn is .Some(_), c.pieces.piece.dots, c.slider.fill.dots, c.hello.dots, c.page.burn is .Some(_)]
+    if t.burn is .None && dots.any({ d => d }) { out.push("dots without a theme that has them") }
+    if t.burn is .Some(_) && !needs.contrast && dots.any({ d => !d }) { out.push("no dots") }
+    if needs.contrast {
+        if dots.any({ d => d }) { out.push("dots, though clear lines were asked for") }
+        for (what, line, behind) in [("lines", c.line, c.box), ("edges", c.edge, c.surface), ("the open page", c.page_line ?? c.side, c.side), ("a switch", c.switch.line ?? c.box, c.box), ("a row of choices", c.pieces.line ?? c.box, c.box), ("a slider", c.slider.line ?? c.box, c.box)] { if contrast(line, behind) < 2.99 { out.push("$what have no clear line") } }
+    }
+    let mark = c.switch.mark
+    if needs.unhued != (mark is .Some(_)) || mark is .Some(m) && (c.switch.on.dots || contrast(m, c.switch.on.ink) < 2.99) { out.push("the mark of a switch that is on") }
+    out
+}
+
+priv fn all_needs() -> Vec<blast.mac.settings.Needs> { [blast.mac.settings.Needs {}, blast.mac.settings.Needs { contrast: true }, blast.mac.settings.Needs { unhued: true }, blast.mac.settings.Needs { contrast: true, still: true, unhued: true }] }
+
+priv fn assert_seen(name: str, t: blast.mac.panel.Theme) {
+    for needs in all_needs() {
+        let bad = hard_to_see(t, needs)
+        if !bad.is_empty() { let _ = dbg("$name: ${std.text.join(bad, ", ")}") }
+        assert bad.is_empty()
+    }
+}
+
+test "everything in the settings window can be seen in every theme that ships, however the row is" {
+    for t in all_themes() {
+        assert_seen("as it is", t)
+        for (word, row, _) in ROWS { for (how, strength, _) in STRENGTHS { assert_seen("$word $how", Taste { row, strength, tiles: .Colors, glass: .Lots }.on(t)) } }
+    }
+}
+
+test "and in a theme from any three colors: all gray, bright yellow, three equal ones" {
+    let odd: [u32; 9] = [0x000000, 0xffffff, 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x767676, 0x5a6b7c]
+    for a in odd { for b in odd { for c in odd { assert_seen("${hex_of(blast.mac.panel.rgb(a, 1.0))} ${hex_of(blast.mac.panel.rgb(b, 1.0))} ${hex_of(blast.mac.panel.rgb(c, 1.0))}", read_back(three(a, b, c))) } } }
+}
+
+/// A theme that no file could bring in: every color as given, whatever that looks like.
+priv fn raw(back: u32, fore: u32, all: u32, dots: bool) -> blast.mac.panel.Theme {
+    let (b, f, x) = (blast.mac.panel.rgb(back, 1.0), blast.mac.panel.rgb(fore, 1.0), blast.mac.panel.rgb(all, 1.0))
+    let own = if dots { blast.mac.panel.DARK } else { blast.mac.panel.PLAIN_LIGHT }
+    let burn: Option<blast.mac.panel.Burn> = if dots { .Some(blast.mac.panel.Burn { ash: x, ink: f }) } else { .None }
+    blast.mac.panel.Theme {
+        accent: x, selection: x, muted: x, background: b, dark_background: b, darker_background: x, lighter_background: f, foreground: f, dark_foreground: x, light_foreground: f, bright_foreground: f
+        red: x, yellow: x, green: x, cyan: x, blue: x, magenta: x, chosen: if dots { .Some(x) } else { .None }, focus: .Some(b), cap: .Some(f), caret: .None, burn, ..own
+    }
+}
+
+test "even where text and ground are the same, or all is one color, or bright yellow" {
+    let odd: [u32; 8] = [0x000000, 0xffffff, 0x808080, 0x777777, 0xffe600, 0x1a1b26, 0x0044ff, 0xbd2a41]
+    for back in odd { for fore in odd { for all in odd { for dots in [true, false] { assert_seen("${hex_of(blast.mac.panel.rgb(back, 1.0))} ${hex_of(blast.mac.panel.rgb(fore, 1.0))} ${hex_of(blast.mac.panel.rgb(all, 1.0))} $dots", raw(back, fore, all, dots)) } } } }
+}
+
+test "blast's own theme gives the window its colors, unchanged" {
+    let c = blast.mac.settings.colors_of(blast.mac.panel.DARK, blast.mac.settings.Needs {})
+    assert hex_of(c.ground) == "#0f080a" && hex_of(c.text) == "#fff1ea" && hex_of(c.quiet) == "#cbb0aa" && hex_of(c.focus) == "#b5606b" && hex_of(c.pieces.piece.ink) == "#561322"
+    // The sidebar is a little darker, and a box a little lighter.
+    assert blast.mac.panel.luminance(c.side) < blast.mac.panel.luminance(c.ground) && blast.mac.panel.luminance(c.box) > blast.mac.panel.luminance(c.ground)
+    assert contrast(c.side, c.ground) < 1.1 && contrast(c.box, c.ground) < 1.25
+    assert c.page.burn is .Some(b) && hex_of(b.ink) == "#3f0c17" && b.fade == .Slant && b.dot == 2.0
+    // A switch that is on is brighter than the row.
+    assert blast.mac.panel.luminance(c.switch.on.ink) > 3.0 * blast.mac.panel.luminance(blast.mac.panel.rgb(0x3f0c17, 1.0))
+}
+
+test "the open page is the person's row: its shape, its strength and its dots" {
+    let b = at_page("windows")
+    reads(mut b, "[look]\nrow = \"bow\"\nrow_strength = \"strong\"\ndots = \"coarse\"\ntiles = \"colors\"\n")
+    let .Some(t) = b.settings_view(true).theme else { assert false; return }
+    assert t == b.settings.theme([], .Dark)
+    let c = blast.mac.settings.colors_of(t, blast.mac.settings.Needs {})
+    assert c.page.burn is .Some(x) && t.burn is .Some(y) && x.fade == .Bow && x.dot == 4.0 && x.ink == y.ink && c.page.plate is .None
+}
+
+test "the window wears what blast wears, solid or in macOS's look when that is wanted" {
+    let b = at_page("general")
+    assert b.settings_view(true).theme == .Some(blast.mac.panel.DARK) && b.settings_view(false).theme == .Some(blast.mac.panel.LIGHT)
+    reads(mut b, "[look]\nsettings = \"plain\"\n")
+    assert b.settings_view(true).theme is .Some(t) && t.burn is .None && t == blast.mac.panel.Theme { burn: .None, ..blast.mac.panel.DARK }
+    reads(mut b, "[look]\nsettings = \"mac\"\n")
+    assert b.settings_view(true).theme is .None && b.settings_view(true).dark && !b.settings_view(false).dark
+    // Always light, on a Mac that is dark.
+    reads(mut b, "[look]\nappearance = \"light\"\n")
+    assert b.settings_view(true).theme == .Some(blast.mac.panel.LIGHT) && !b.settings_view(true).dark
+    // A theme of the other kind decides itself whether the window is dark.
+    b.land(.Configured(.Ok(Config { text: .Ok("[look]\nlight = \"ember\"\n"), themes: [("ember", EMBER)] })))
+    assert b.settings_view(false).dark && b.settings_view(false).theme is .Some(e) && e.accent == blast.mac.panel.rgb(0xe0885a, 1.0)
+    // One without dots has none here either.
+    reads(mut b, "[look]\ndark = \"blast/plain\"\n")
+    assert b.settings_view(true).theme is .Some(p) && p.burn is .None
+}
+
+test "how Settings looks is a setting like any other" {
+    let b = at_page("appearance")
+    does(mut b, .Chosen { id: "set:look.settings", at: 2 })
+    assert edits(mut b) == ["look/settings=\"mac\""]
+    reads(mut b, "[look]\nsettings = \"mac\"\n")
+    does(mut b, .Chosen { id: "set:look.settings", at: 0 })
+    // The usual one is no change, so it leaves the file.
+    assert edits(mut b) == ["look/settings="]
+    let bad = read_settings("settings.toml", "[look]\nsettings = \"dotts\"\n", [])?
+    assert bad.faults.len() == 1 && bad.faults[0].line == 2 && bad.faults[0].fix == "Write \"dots\"" && bad.settings.room_look == .Dots
+    provide { std.sys.Host } { for (word, _, _) in ROOM_LOOKS { assert settings_schema().contains("\"$word\"") && skill().contains("\"$word\"") } }
+    assert setting_names().contains("look.settings")
+}
+
+test "General begins with blast itself: its icon, its name and its version" {
+    let b = at_page("general")
+    reads(mut b, "[look]\nicon = \"paper\"\n")
+    assert b.settings_view(true).groups[0].rows[0].controls == [blast.mac.settings.Control.About { icon: "paper", name: "blast", says: "Version $VERSION" }]
+}
+
+/// The names of the shapes, with the chosen one in brackets.
+priv fn shapes(b: Blast) -> str {
+    let (cards, at) = cards_of(b, "set:look.row")
+    std.text.join([if i == at { "[${cards[i].name}]" } else { cards[i].name.clone() } for i in 0..cards.len()], ", ")
+}
+
+test "the theme's own shape is there once and says whose it is" {
+    let b = at_page("appearance")
+    b.config.dark = true
+    assert shapes(b) == "[Slant, the theme’s], Smoke, Bow, Drift, Shards, Straight, One color"
+    // The file can ask for that shape by name. It is the same row, so the same card.
+    reads(mut b, "[look]\nrow = \"slant\"\n")
+    assert shapes(b) == "[Slant, the theme’s], Smoke, Bow, Drift, Shards, Straight, One color"
+    reads(mut b, "[look]\nrow = \"drift\"\n")
+    assert shapes(b) == "Slant, the theme’s, Smoke, Bow, [Drift], Shards, Straight, One color"
+    does(mut b, .Chosen { id: "set:look.row", at: 0 })
+    assert edits(mut b) == ["look/row="]
+    does(mut b, .Chosen { id: "set:look.row", at: 4 })
+    assert edits(mut b) == ["look/row=\"shards\""]
+    // A theme without dots has one color, and every shape is another choice.
+    reads(mut b, "[look]\ndark = \"blast/plain\"\n")
+    assert shapes(b) == "[One color, the theme’s], Slant, Smoke, Bow, Drift, Shards, Straight"
+    reads(mut b, "[look]\ndark = \"blast/plain\"\nrow = \"slant\"\n")
+    assert shapes(b) == "One color, the theme’s, [Slant], Smoke, Bow, Drift, Shards, Straight"
+}
