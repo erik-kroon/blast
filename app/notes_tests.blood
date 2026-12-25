@@ -1,0 +1,151 @@
+/// Notes: a quick line, the small editor, and another program that writes in the same file.
+namespace blast
+
+priv bundle Paper = { std.sys.Host, blast.mac.trash.Bin, blast.mac.base.Cf }
+
+/// Does the note jobs that wait, as the worker would, until none are left.
+priv fn file_away(mut b: Blast, desk: Desk) needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } {
+    let left: Vec<Job> = []
+    for j in move std.mem.take(mut b.jobs) { if j is .Notes(what) { b.land(.Notes(work_notes(what, desk))) } else { left.push(j) } }
+    b.jobs.append_move(move left)
+}
+
+/// On the notes screen, with these notes in `folder`.
+priv fn with_notes(folder: str, files: [(str, str)]) -> (Blast, Desk) needs { std.sys.Fs, std.sys.Clock, blast.mac.trash.Bin, blast.mac.base.Cf } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(notes_in(folder))?
+    for (name, text) in files { std.sys.write_text(std.path.join(notes_in(folder), name), text)? }
+    let (b, desk) = (ready(), Desk.new("/no-home", folder, 8.0))
+    open_it(mut b)
+    b.apply(.Go { screen: .Notes })
+    assert b.view().empty == "Reading your notes…"
+    file_away(mut b, desk)
+    (b, desk)
+}
+
+test "`note buy milk` is the first row and adds a line, without opening anything" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = (ready(), Desk.new("/no-home", temp.path(), 8.0))
+        for line in ["buy milk", "call Bob: 5 pm"] {
+            open_it(mut b)
+            type_text(mut b, "note $line")
+            assert b.view().item(0) is .Some(i) && i.row.title == "Add “$line”"
+            let _ = b.hear(.Key(.Return))
+            assert !b.is_open()
+            file_away(mut b, desk)
+        }
+        assert std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Inbox.md"))? == "buy milk\ncall Bob: 5 pm\n"
+        assert !b.find.history.write(1_800_000_000).contains("milk")
+        for no in ["note", "note ", "notes about milk", "footnote x"] { assert "$no ${quick_note(no) is .None}" == "$no true" }
+        assert quick_note("  Note Buy Milk") is .Some(l) && l.gives == "Buy Milk"
+    }
+}
+
+test "a line that could not be added is not lost: blast says why, and Return tries again" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, "note buy milk")
+        let _ = b.hear(.Key(.Return))
+        file_away(mut b, Desk.new("/no-home", "/dev/null", 8.0))
+        assert b.is_open() && b.view().ask is .Some(q) && q.text.starts_with("“buy milk” isn’t in your notes.") && q.agree == "Try Again"
+        let _ = b.hear(.Key(.Return))
+        file_away(mut b, Desk.new("/no-home", temp.path(), 8.0))
+        assert std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Inbox.md"))? == "buy milk\n"
+    }
+}
+
+test "notes are found by their text, shown beside the list, and gone from memory when blast closes" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, _) = with_notes(temp.path(), [("Garden.md", "# Garden\n\nPlant the beans in May.\n"), ("Shopping.md", "milk\n")])?
+        type_text(mut b, "beans")
+        assert keys_shown(b) == ["note:Garden.md", "cmd:$NEW_NOTE"]
+        assert b.view().item(0) is .Some(i) && i.row.detail == "Plant the beans in May." && i.row.side == "Today"
+        assert b.view().layout is .Split { preview } && preview.body == .Text("# Garden\n\nPlant the beans in May.\n")
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["open ${std.path.join(notes_in(temp.path()), "Garden.md")}"] && !b.is_open()
+        assert b.notes is .None && !b.find.history.write(1_800_000_000).contains("Garden")
+    }
+}
+
+test "a note is changed in blast, and copied whole" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Shopping.md", "milk\n")])?
+        let _ = b.hear(.Chord("⌘E"))
+        file_away(mut b, desk)
+        assert b.view().form is .Some(f) && f.title == "Shopping" && f.fields[0].value == "milk\n"
+        let _ = b.hear(.Filled { at: 0, text: "milk\neggs\n" })
+        let _ = b.hear(.Chord("⌘↵"))
+        file_away(mut b, desk)
+        assert b.view().form is .None && b.view().count == "Saved"
+        assert std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Shopping.md"))? == "milk\neggs\n"
+        let _ = b.hear(.Chord("⌘C"))
+        file_away(mut b, desk)
+        assert acts(b) == ["copy “milk\neggs\n”"]
+    }
+}
+
+test "when another program changed the note, both versions are kept and blast says so" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Shopping.md", "milk\n")])?
+        let _ = b.hear(.Chord("⌘E"))
+        file_away(mut b, desk)
+        let _ = b.hear(.Filled { at: 0, text: "milk\nbread\n" })
+        // Left and opened again, it still knows what the file held when it was first opened.
+        let _ = b.hear(.Key(.Escape))
+        std.sys.write_text(std.path.join(notes_in(temp.path()), "Shopping.md"), "milk\neggs\n")?
+        let _ = b.hear(.Chord("⌘E"))
+        assert b.view().form is .Some(f) && f.fields[0].value == "milk\nbread\n"
+        let _ = b.hear(.Chord("⌘↵"))
+        file_away(mut b, desk)
+        let folder = notes_in(temp.path())
+        assert std.sys.Fs.read_text(std.path.join(folder, "Shopping.md"))? == "milk\neggs\n"
+        assert std.sys.Fs.read_text(std.path.join(folder, "Shopping (edited in blast).md"))? == "milk\nbread\n"
+        assert b.view().ask is .Some(q) && q.text == "Another program changed this note while you wrote. Both are kept, and yours is now “Shopping (edited in blast)”."
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["open ${std.path.join(folder, "Shopping (edited in blast).md")}"]
+    }
+}
+
+test "a save that fails keeps the form, and the next one works" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [])?
+        assert b.view().groups[0].title == "No notes yet"
+        let _ = b.hear(.Key(.Return))
+        for (at, text) in [(0u64, "Trip"), (1, "Pack a tent")] { let _ = b.hear(.Filled { at, text: text.clone() }) }
+        let _ = b.hear(.Chord("⌘↵"))
+        file_away(mut b, Desk.new("/no-home", "/dev/null", 8.0))
+        assert b.view().form is .Some(f) && f.trouble.starts_with("It isn’t saved.") && f.fields[1].value == "Pack a tent" && f.busy == ""
+        let _ = b.hear(.Chord("⌘↵"))
+        file_away(mut b, desk)
+        assert b.view().form is .None && std.sys.Fs.read_text(std.path.join(notes_in(temp.path()), "Trip.md"))? == "Pack a tent"
+    }
+}
+
+test "a note goes to the Trash after a yes, and a list for an earlier opening is dropped" {
+    provide { Paper } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (b, desk) = with_notes(temp.path(), [("Old.md", "x")])?
+        let _ = b.hear(.Chord("⌘⌫"))
+        assert b.view().ask is .Some(_) && !b.jobs.any({ j => j is .Notes(_) })
+        let _ = b.hear(.Key(.Return))
+        file_away(mut b, desk)
+        assert b.view().count == "Moved to the Trash" && std.sys.Fs.read_text("${temp.path()}/Trash/Old.md")? == "x"
+        let late = work_notes(.Read { opening: b.opening }, desk)
+        let _ = b.hear(.Hotkey(1))
+        b.land(.Notes(late))
+        assert b.notes is .None
+    }
+}

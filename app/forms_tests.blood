@@ -1,0 +1,98 @@
+/// Forms with the keys alone: where the keyboard goes, what is asked for, and what stays after leaving.
+namespace blast
+
+priv fn asking(kinds: [blast.mac.panel.FieldKind], needed: [u64]) -> Filling {
+    let fields: Vec<blast.mac.panel.Field> = []
+    for i in 0..kinds.len() { fields.push(blast.mac.panel.Field { id: "f$i", title: "Field $i", kind: kinds[i], options: if kinds[i] == .Choice { ["a", "b", "c"] } else { [] } }) }
+    Filling { purpose: .NewNote, form: blast.mac.panel.Form { id: "t", title: "Test", fields: move fields, buttons: [blast.mac.panel.Action { title: "Save", keys: "⌘↵" }, blast.mac.panel.Action { title: "Copy", keys: "⌘⇧C" }] }, needed: needed.to_vec() }
+}
+
+test "Tab and the arrows go round the fields in both directions" {
+    let f = asking([.Text, .Area, .Check], [])
+    for want in [1u64, 2, 0] { let _ = f.hear(.Key(.Tab)); assert f.form.focus == want }
+    for want in [2u64, 1, 0] { let _ = f.hear(.Key(.BackTab)); assert f.form.focus == want }
+}
+
+test "Return goes to what is still missing, and then does the first thing" {
+    let f = asking([.Text, .Text], [0, 1])
+    let _ = f.hear(.Filled { at: 0, text: "one" })
+    assert f.hear(.Key(.Return)) == .Stay && f.form.focus == 1 && f.form.trouble == ""
+    // A second Return changes nothing, so now it says why.
+    assert f.hear(.Key(.Return)) == .Stay && f.form.trouble == "Fill in “Field 1” first."
+    let _ = f.hear(.Filled { at: 1, text: "two" })
+    assert f.form.trouble == "" && f.hear(.Key(.Return)) == .Press(0)
+    let g = asking([.Text], [0])
+    assert g.hear(.Chord("⌘↵")) == .Stay && g.form.trouble != ""
+}
+
+test "ticks and choices change with the keys and with a click" {
+    let f = asking([.Check, .Choice], [])
+    let _ = f.hear(.Key(.Space))
+    assert f.value(0) == "true"
+    let _ = f.hear(.Key(.Right))
+    assert f.value(0) == "true"
+    let _ = f.hear(.Click { on: .Field(0), twice: false })
+    assert f.value(0) == ""
+    let _ = f.hear(.Click { on: .Option { field: 1, at: 2 }, twice: false })
+    assert f.value(1) == "c" && f.form.focus == 1
+    let _ = f.hear(.Key(.Right))
+    assert f.value(1) == "a"
+    let _ = f.hear(.Key(.Left))
+    assert f.value(1) == "c"
+}
+
+test "a chord is a button's or the text field's, and nothing is done twice" {
+    let f = asking([.Text], [])
+    assert f.hear(.Chord("⌘⇧C")) == .Press(1) && f.hear(.Click { on: .Button(1), twice: false }) == .Press(1)
+    for name in ["⌘V", "⌘Z", "⌘A", "⌘K"] { assert f.hear(.Chord(name.clone())) == .Pass }
+    f.form.busy = "Saving…"
+    assert f.hear(.Chord("⌘↵")) == .Stay && f.hear(.Key(.Return)) == .Stay && f.hear(.Key(.Escape)) == .Leave
+}
+
+test "what was typed in a form stays until blast hides" {
+    for way in ["escape", "cancel", "another screen"] {
+        let b = ready()
+        open_it(mut b)
+        b.apply(.Go { screen: .Notes })
+        b.new_note("")
+        let _ = b.hear(.Filled { at: 1, text: "half a thought" })
+        match way {
+            "escape" => { let _ = b.hear(.Key(.Escape)) }
+            "cancel" => { let _ = b.hear(.Click { on: .Cancel, twice: false }) }
+            _ => b.apply(.Go { screen: .Snippets })
+        }
+        assert "$way ${b.view().form is .None && b.is_open()}" == "$way true"
+        b.new_note("")
+        assert b.form is .Some(f) && f.value(1) == "half a thought"
+        let _ = b.hear(.Hotkey(1))
+        assert !b.is_open() && b.form is .None && b.drafts.is_empty()
+        open_it(mut b)
+        b.new_note("")
+        assert b.form is .Some(f) && f.value(1) == ""
+    }
+}
+
+test "a form has every key while it is open, and none reaches the rows below" {
+    let b = ready()
+    open_it(mut b)
+    let picked = b.state.phase.clone()
+    b.new_note("")
+    for key in [blast.mac.panel.Key.Down, .Up, .PageDown, .Tab, .Space] { assert b.hear(.Key(key)) }
+    assert b.hear(.Typed("x")) && !b.hear(.Chord("⌘V")) && b.state.phase == picked && acts(b).is_empty()
+}
+
+test "going to another window hides blast from a form too" {
+    let b = ready()
+    open_it(mut b)
+    b.new_note("")
+    let _ = b.hear(.Left)
+    assert !b.is_open()
+}
+
+test "a day is said the way people say it" {
+    let day: i64 = 86_400_000_000_000
+    // 2027-01-15, 08:00.
+    let now = std.time.utc(std.time.Timestamp { ns: NOW })
+    for (ago, want) in [(0i64, "Today"), (day, "Yesterday"), (2 * day, "13 Jan"), (20 * day, "26 Dec 2026")] { assert when_of(std.time.utc(std.time.Timestamp { ns: NOW - ago }), now).day == want }
+    assert when_of(now, now).full == "Today, 08:00"
+}
