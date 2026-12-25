@@ -12,7 +12,7 @@ priv const LONGEST_SEARCHED: u64 = 1 << 20
 
 /// How much of what notes say is kept in memory, in bytes: that of the notes which changed last. The others are read again
 /// each time somebody looks for words in them, by `look_on`.
-pub const KEPT_TEXT: u64 = 3 << 20
+pub const KEPT_TEXT: u64 = 2 << 20
 
 /// How many notes `look_on` reads before it answers, so that whoever has typed on by then does not wait.
 priv const AT_ONCE: u64 = 400
@@ -32,9 +32,18 @@ struct Kept {
     /// Its path inside the folder.
     file: str
     stamp: Stamp
-    /// What it says, as `blast.find` compares it. Nothing when it has not been read, or is not kept.
-    low: Option<Vec<u8>>
-    /// The first line that says anything, for a row. It is there with `low`.
+    /// The letters in its name. Most notes lack one that was typed, and need no other look.
+    mask: u64
+    /// Nothing when it has not been read, or is not kept. In a box, because most of a large vault is not.
+    said: Option<Box<Said>>
+}
+
+/// What a note says.
+struct Said {
+    /// As `blast.find` compares it, and the letters in it.
+    low: Vec<u8>
+    mask: u64
+    /// The first line that says anything, for a row.
     first: str
 }
 
@@ -58,11 +67,16 @@ pub fn Notes.open(folder: str) -> Notes needs { std.sys.Fs } {
 /// Looks which notes there are in `folder` now. Nothing in them is read, and what was read before stays for those that did
 /// not change.
 pub fn Notes.look(mut n: Notes, folder: str) needs { std.sys.Fs } {
-    let old: Map<str, Kept> = Map.new()
-    let before = std.mem.replace(mut n.all, [])
-    if n.folder == folder { for k in move before { old.insert(k.file.clone(), k) } } else { n.folder = folder.clone() }
-    for f in listed(folder, NOTE_ENDINGS, true) {
-        if old.remove(f.file) is .Some(k) && k.stamp == f.stamp { n.all.push(k) } else { n.all.push(Kept { file: f.file.clone(), stamp: f.stamp, low: .None, first: "" }) }
+    let (before, now) = (std.mem.replace(mut n.all, []), listed(folder, NOTE_ENDINGS, true))
+    if n.folder != folder { n.folder = folder.clone(); before = [] }
+    // Both go from the end of the alphabet to its start, so one pass finds what stayed, and a vault needs no map each time.
+    before.sort_by { a, b => a.file.cmp(b.file) }
+    now.sort_by { a, b => b.file.cmp(a.file) }
+    n.all = Vec.with_capacity(now.len())
+    for f in move now {
+        while before.len() > 0 && before[before.len() - 1].file > f.file { before.truncate(before.len() - 1) }
+        let stayed = before.len() > 0 && before[before.len() - 1].file == f.file && before[before.len() - 1].stamp == f.stamp
+        if stayed { if (try before.pop()).ok() is .Some(k) { n.all.push(k) } } else { n.all.push(Kept { mask: blast.find.letters_of(note_name(f.file)), file: f.file.clone(), stamp: f.stamp, said: .None }) }
     }
     n.all.sort_by { a, b => if a.stamp.modified != b.stamp.modified { b.stamp.modified.cmp(a.stamp.modified) } else { a.file.cmp(b.file) } }
     n.is_read = false
@@ -76,17 +90,17 @@ priv fn Notes.read_texts(mut n: Notes) needs { std.sys.Fs } {
     n.is_read = true
     let (sum, i): (u64, u64) = (0, 0)
     while i < n.all.len() {
-        if n.all[i].low is .None {
-            let text = n.text_of(i)
-            n.all[i].first = first_line_of(text, note_name(n.all[i].file))
-            n.all[i].low = .Some(blast.find.folded(text))
+        if n.all[i].said is .None {
+            let (text, low) = (n.text_of(i), std.bytes.Bytes.new())
+            let mask = blast.find.push_folded(mut low, text)
+            n.all[i].said = .Some(Box.new(Said { mask, first: first_line_of(text, note_name(n.all[i].file)), low: low.view_of().to_vec() }))
         }
-        if n.all[i].low is .Some(low) { sum += low.len() }
+        if n.all[i].said is .Some(s) { sum += s.view().low.len() }
         if sum > n.room { break }
         i += 1
     }
     n.kept = i
-    for k in i..n.all.len() { n.all[k].low = .None; n.all[k].first = "" }
+    for k in i..n.all.len() { n.all[k].said = .None }
 }
 
 /// What the note says now, or nothing when it is too long or can't be read.
@@ -118,12 +132,14 @@ pub fn Notes.search(mut n: Notes, sought: blast.find.Sought) -> Vec<blast.core.H
     let out: Vec<blast.core.Hit> = []
     for i in 0..n.all.len() {
         let one: view Kept = n.all[i]
-        let score = if sought.is_empty() { 1 } else { blast.find.rank_of(sought.name_fit(note_name(one.file)), match one.low { .Some(low) => sought.fit(low), .None => .Nowhere }) }
+        let score = if sought.is_empty() { 1 } else { blast.find.rank_of(one.name_fit(sought), match one.said { .Some(s) if s.view().mask & sought.mask == sought.mask => sought.fit(s.view().low), _ => .Nowhere }) }
         if score > 0 { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score }) }
     }
     best_first(mut out)
     out
 }
+
+@inline priv fn Kept.name_fit(k: Kept, sought: blast.find.Sought) -> blast.find.Fit { if k.mask & sought.mask == sought.mask { sought.name_fit(note_name(k.file)) } else { .Nowhere } }
 
 priv fn best_first(mut hits: Vec<blast.core.Hit>) { hits.sort_by { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.at.cmp(b.at) } } }
 
@@ -137,7 +153,7 @@ pub fn Notes.look_on(n: Notes, sought: blast.find.Sought, from: u64) -> (Vec<bla
     if sought.is_empty() { return (out, .None) }
     for i in from..std.num.max(from, end) {
         let fit = sought.fit(blast.find.folded(n.text_of(i)))
-        if fit != .Nowhere && sought.name_fit(note_name(n.all[i].file)) == .Nowhere { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: blast.find.rank_of(.Nowhere, fit) }) }
+        if fit != .Nowhere && n.all[i].name_fit(sought) == .Nowhere { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: blast.find.rank_of(.Nowhere, fit) }) }
     }
     best_first(mut out)
     (out, if end < n.all.len() { .Some(end) } else { .None })
@@ -148,8 +164,10 @@ pub fn Notes.row(n: Notes, at: u32, sought: blast.find.Sought) -> blast.core.Row
     let k: view Kept = n.all[at]
     let name = note_name(k.file)
     // The file is read for the line only when one of the words is in it.
-    let known = k.low is .Some(low) && (sought.is_empty() || !sought.any_in(low))
-    blast.core.Row { kind: .Note, key: blast.core.key_of(.Note, k.file), detail: if known { k.first.clone() } else { line_for(n.text_of(at.to_u64()), name, sought) }, title: name }
+    let known: Option<str> = .None
+    if k.said is .Some(s) { if sought.is_empty() || !sought.any_in(s.view().low) { known = .Some(s.view().first.clone()) } }
+    let detail: str = match known { .Some(first) => first.clone(), .None => line_for(n.text_of(at.to_u64()), name, sought) }
+    blast.core.Row { kind: .Note, key: blast.core.key_of(.Note, k.file), detail, title: name }
 }
 
 /// When the note last changed, in nanoseconds since 1970.

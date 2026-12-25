@@ -1,5 +1,5 @@
 /// `blast bench tools`: how long the tool screens take, with a made-up index as large as a real home folder's,
-/// 10,000 made-up clipboard items and the processes of this Mac. None of the person's files is looked at.
+/// 10,000 made-up clipboard items or notes and the processes of this Mac. None of the person's files is looked at.
 namespace blast
 
 /// About what a home folder with many checkouts holds.
@@ -66,6 +66,55 @@ pub fn write_tools(folder: str, home: str) needs { Hands, std.sys.Fs, std.sys.En
     write_clips(folder)?
 }
 
+priv const NOTES: u64 = 10_000
+
+/// A vault of notes of 2 KB each, in 200 folders.
+pub fn write_vault(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = std.rand.seeded(5)
+    for i in 0..NOTES {
+        let inside = std.path.join(notes_in(folder), "${STEMS[i % 200 % 24]} ${i % 200}")
+        if i < 200 { std.sys.Fs.make_dir_all(inside)? }
+        let text = "# ${STEMS[r.below(24)]} $i\n\n"
+        while text.len() < 2000 { for _ in 0..8u64 { text.push(STEMS[r.below(24)]); text.push(" ") }; text.push("${r.below(100_000)}\n") }
+        std.sys.Fs.write_atomic(std.path.join(inside, "${STEMS[r.below(24)]} ${STEMS[r.below(24)]} $i.md"), text)?
+    }
+}
+
+/// Typing in the main search and on the notes screen with that vault, how long the notes take to come, and what blast holds.
+priv fn bench_notes(mut r: Running, lanes: Lanes) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
+    let _ = until(mut r, lanes, { b => b.noted.titles.files.len() == NOTES })
+    say("memory, hidden, with the names of ${r.blast.noted.titles.files.len()} notes: ${memory_text(footprint())}")
+    let _ = r.panel.replay(.Hotkey(1))
+    idle(mut r, lanes, 0.3)
+    let t = time_words(mut r, lanes, WORDS, 12, 0.016)
+    say(t.says("main search, keys 16 ms apart"))
+    let good = t.wrong == 0
+    // All that is typed at once, and then the wait until nobody looks any more.
+    for (what, word) in [("notes that have it", "window plan"), ("a number in one old note", "12345"), ("nothing has it", "zebra crossing")] {
+        let took: Vec<u64> = []
+        for i in 0..11u64 {
+            r.blast.apply(.Typed { text: word.clone() })
+            let from = std.perf.now_ns()
+            r.redraw()
+            r.hand_out(lanes)
+            if !until(mut r, lanes, { b => !b.awaits_beside() }) { good = false }
+            if i > 0 { took.push(std.perf.now_ns() - from) }
+            r.blast.apply(.Typed { text: "" })
+            idle(mut r, lanes, 0.02)
+        }
+        say("until the notes are certain, $what: ${figures(mut took)}")
+    }
+    put_away(mut r, lanes)
+    idle(mut r, lanes, 1.5)
+    say("memory, hidden, with the texts of the newest: ${memory_text(footprint())}")
+    if !bench_typing(mut r, lanes, .Notes) { good = false }
+    idle(mut r, lanes, 1.5)
+    say("  after the notes screen: ${memory_text(footprint())}")
+    idle(mut r, lanes, 15.0)
+    say("  a quarter of a minute later: ${memory_text(footprint())}")
+    good
+}
+
 /// Serves blast until `done` says so. False when it takes over a second.
 priv fn until(mut r: Running, lanes: Lanes, done: Blast -> bool) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let end = std.perf.now_ns() + 1_000_000_000
@@ -78,13 +127,14 @@ priv fn Blast.shows_rows(b: Blast, screen: blast.core.Screen, query: str) -> boo
 
 /// One tool screen, or what blast holds once all of them were used.
 @derive(Copy, Eq)
-pub enum Tool { One(blast.core.Screen), Memory }
+pub enum Tool { One(blast.core.Screen), Memory, Notes }
 
 pub fn bench_tool(mut r: Running, lanes: Lanes, what: Tool) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, Ticks, std.sys.Clock, std.sys.Stdio } {
     load_all(mut r, lanes)
     match what {
         .One(screen) => bench_open(mut r, lanes, screen) && (screen == .Uninstall || bench_typing(mut r, lanes, screen))
         .Memory => bench_memory(mut r, lanes)
+        .Notes => bench_notes(mut r, lanes)
     }
 }
 
