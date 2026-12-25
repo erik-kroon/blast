@@ -42,7 +42,7 @@ test "a flat holds a box inside its round corners, and no other" {
 }
 
 test "a key shows on a picked row even when a theme's selection is solid" {
-    for theme in [LIGHT, DARK] {
+    for theme in [PLAIN_LIGHT, PLAIN_DARK] {
         assert color_of(.Cap, theme) == theme.selection
         let solid = Theme { selection: rgb(0x44475a, 1.0), ..theme }
         assert color_of(.Cap, solid) != solid.selection
@@ -89,4 +89,70 @@ test "a picture shrinks to what a 2x screen needs" {
         blast.mac.base.Cf.release(small)
         assert picture(b"not a picture", 50.0) is .None
     }
+}
+
+test "a picked row burns from hot to nothing, the same way every time" {
+    for part in [0.0f64, 0.5, 0.97] { assert burn_level(3, 2, part) == burn_level(3, 2, part) }
+    let (hot, middle, cold): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..40u64 {
+        for j in 0..10u64 {
+            hot += burn_level(i, j, 0.02) / 400.0
+            middle += burn_level(i, j, 0.5) / 400.0
+            cold += burn_level(i, j, 0.99) / 400.0
+        }
+    }
+    assert hot > 1.9 && hot < 2.3 && middle > 0.7 && middle < 1.2 && cold < 0.1
+}
+
+test "a square stays in the middle of its cell, and in it" {
+    for cell in [4u64, 8, 12] {
+        for n in 1..=20u64 {
+            let w = square_in(cell, n.to_f64() / 20.0)
+            assert w >= 1 && w <= cell && (cell - w) % 2 == 0
+        }
+        assert square_in(cell, 1.0) == cell
+    }
+    // Every value of the matrix once.
+    let seen: Set<u64> = []
+    for i in 0..8u64 { for j in 0..8u64 { assert seen.insert((ordered(i, j) * 64.0).to_u64()) } }
+}
+
+test "a picture is made once for each size, and few are kept" {
+    provide { Native } {
+        let k = Pictures {}
+        let .Some(burn) = DARK.burn else { assert false; return }
+        let row = rect(0.0, 0.0, 200.0, 40.0)
+        let first = k.picture(.Burn(burn.clone()), row, 10.0, 2.0)
+        assert first is .Some(_) && k.picture(.Burn(burn.clone()), row, 10.0, 2.0) == first && k.all.len() == 1
+        assert k.picture(.Burn(burn.clone()), row, 10.0, 1.0) != first && k.all.len() == 2
+        for i in 0..20u64 { let _ = k.picture(.Burn(burn.clone()), rect(0.0, 0.0, 100.0 + i.to_f64(), 40.0), 10.0, 1.0) }
+        assert k.all.len() == MOST_KEPT
+        free_kept(k)
+    }
+}
+
+test "blast's own look can be read, on the picked row too" {
+    for t in [DARK, LIGHT] {
+        // The desktop shows through a little, so the worst one is behind it: white, then black.
+        for desk in [rgb(0xffffff, 1.0), rgb(0, 1.0)] {
+            let ground = over(t.background, desk)
+            for (name, ink) in [("text", t.foreground), ("quiet", t.dark_foreground), ("hint", t.muted), ("harm", t.red)] { assert "$name ${stands_out(ink, ground) >= 4.5}" == "$name true" }
+            let .Some(b) = t.burn else { assert false; return }
+            // The hottest two steps never lie under words: `burn_level` starts at about 2.
+            let hot = over(faded(b.ramp[2], b.strength * (if b.heat < 1.0 { 0.0 } else { 0.3 })), over(faded(b.ramp[1], b.strength), over(b.ash, ground)))
+            for (name, ink) in [("text", t.foreground), ("quiet", color_of(.QuietPicked, t)), ("harm", t.red)] { assert "$name on the row ${stands_out(ink, hot) >= 4.5}" == "$name on the row true" }
+        }
+    }
+}
+
+/// WCAG's contrast, from 1 to 21.
+priv fn stands_out(a: Color, b: Color) -> f64 {
+    let (x, y) = (light_of(a), light_of(b))
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+priv fn light_of(c: Color) -> f64 {
+    let sum: f64 = 0.0
+    for (part, weight) in [(c.r, 0.2126f64), (c.g, 0.7152), (c.b, 0.0722)] { sum += weight * (if part <= 0.04045 { part / 12.92 } else { std.f64.pow((part + 0.055) / 1.055, 2.4) }) }
+    sum
 }

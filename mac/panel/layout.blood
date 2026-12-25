@@ -12,6 +12,10 @@ priv fn point(x: f64, y: f64) -> blast.mac.base.Point { blast.mac.base.Point { x
 
 priv enum Mark {
     Box { at: blast.mac.base.Rect, round: f64, tint: Tint }
+    /// Behind the picked row, however the theme shows that.
+    Row { at: blast.mac.base.Rect, round: f64 }
+    /// The ground of one of blast's own tiles. `color` is its own, `0xRRGGBB`.
+    Plate { at: blast.mac.base.Rect, color: u32 }
     /// An outline just inside `at`.
     Ring { at: blast.mac.base.Rect, round: f64, wide: f64, tint: Tint }
     /// `base` is the line the letters stand on.
@@ -131,11 +135,11 @@ fn Page.say(mut p: Page, words: Words, s: Setter, face: Face, tint: Tint, x: f64
 }
 
 /// A key cap that ends at `right`, and how wide it is.
-priv fn Page.put_key(mut p: Page, mut s: Setter, keys: str, right: f64, middle: f64) -> f64 needs { Native } {
+priv fn Page.put_key(mut p: Page, mut s: Setter, keys: str, right: f64, middle: f64, picked: bool) -> f64 needs { Native } {
     let words = one_line(mut s, keys, .Key)
     let w = std.f64.max(words.width + 12.0, 20.0)
     p.marks.push(.Box { at: rect(right - w, middle - 9.5, w, 19.0), round: 5.0, tint: .Cap })
-    p.say(words, s, .Key, .Quiet, right - (w + words.width) / 2.0, middle)
+    p.say(words, s, .Key, if picked { .QuietPicked } else { .Quiet }, right - (w + words.width) / 2.0, middle)
     w
 }
 
@@ -164,8 +168,8 @@ priv fn Page.put_bar(mut p: Page, v: View, mut s: Setter, split: bool, typed: bo
     if !split { p.marks.push(.Box { at: rect(0.0, 53.0, WIDTH, 1.0), round: 0.0, tint: .Line }) }
     if !typed { return }
     let words = fitted(mut s, v.query, .Query, right - x)
-    p.say(words, s, .Query, .Text, x, middle)
-    p.marks.push(.Box { at: rect(x + words.width + 1.0, middle - 10.35, 2.0, 20.7), round: 0.0, tint: .Accent })
+    p.say(words, s, .Query, .Typed, x, middle)
+    p.marks.push(.Box { at: rect(x + words.width + 1.0, middle - 10.35, 2.0, 20.7), round: 0.0, tint: .Caret })
     if v.query.is_empty() { p.say(fitted(mut s, v.hint, .Query, right - x - 3.0), s, .Query, .Hint, x + 3.0, middle) }
 }
 
@@ -222,7 +226,8 @@ fn Page.put_nothing(mut p: Page, v: View, mut s: Setter, list: List) needs { Nat
 
 priv fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast.mac.base.Rect, at: u64, picked: bool) needs { Native } {
     p.spots.push((row, .Item(at)))
-    if picked { p.marks.push(.Box { at: row, round: r.round, tint: .Picked }) }
+    if picked { p.marks.push(.Row { at: row, round: r.round }) }
+    let quiet: Tint = if picked { .QuietPicked } else { .Quiet }
     let (x, middle, right) = (row.x + r.inset, row.y + r.height / 2.0, row.x + row.w - r.inset)
     if item.tick is .Some(tick) {
         p.put_tick(tick, rect(x, middle - r.tick / 2.0, r.tick, r.tick))
@@ -234,11 +239,11 @@ priv fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast
     x += r.icon + r.gap
     let side = item.row.side
     if item.keys {
-        right -= p.put_key(mut s, side, right, middle)
+        right -= p.put_key(mut s, side, right, middle, picked)
     } else if side.len() > 0 {
         let words = one_line(mut s, side, r.side)
         right -= words.width
-        p.say(words, s, r.side, .Quiet, right, middle)
+        p.say(words, s, r.side, quiet, right, middle)
     }
     right -= r.gap
     let name = fitted(mut s, item.row.title, r.name, right - x)
@@ -246,13 +251,13 @@ priv fn Page.put_row(mut p: Page, item: Item, mut s: Setter, r: Rows, row: blast
     if detail.is_empty() { p.say(name, s, r.name, .Text, x, middle); return }
     if r.stacked {
         p.say(name, s, r.name, .Text, x, row.y + 15.75)
-        p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, .Quiet, x, row.y + 31.5)
+        p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, row.y + 31.5)
         return
     }
     p.say(name, s, r.name, .Text, x, middle)
     x += name.width + r.gap
     // Less than this shows nothing but an ellipsis.
-    if right - x > 24.0 { p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, .Quiet, x, middle) }
+    if right - x > 24.0 { p.say(fitted(mut s, detail, r.detail, right - x), s, r.detail, quiet, x, middle) }
 }
 
 priv const CHECK: str = "M5 12.6L9.8 17.4L19 7"
@@ -277,9 +282,9 @@ fn Page.put_icon(mut p: Page, icon: Icon, mut s: Setter, at: blast.mac.base.Rect
         .Color(hex) => p.marks.push(.Box { at, round: at.w * 0.23, tint: .Plain(hex) })
         .Glyph(glyph) => p.put_glyph(glyph, mut s, at)
         .Tile { shape, color } => {
-            p.marks.push(.Box { at, round: at.w * 0.23, tint: .Plain(color) })
+            p.marks.push(.Plate { at, color })
             let w = at.w * share
-            p.marks.push(.Drawing { at: rect(at.x + (at.w - w) / 2.0, at.y + (at.h - w) / 2.0, w, w), wide: 1.9, shape: shape.clone(), tint: .Plain(0xffffff) })
+            p.marks.push(.Drawing { at: rect(at.x + (at.w - w) / 2.0, at.y + (at.h - w) / 2.0, w, w), wide: 1.9, shape: shape.clone(), tint: .OnPlate })
         }
     }
 }
@@ -300,7 +305,7 @@ priv fn Page.put_foot(mut p: Page, v: View, mut s: Setter) needs { Native } {
 
 /// Ends at `right`. Answers where it starts.
 fn Page.put_button(mut p: Page, mut s: Setter, title: str, keys: str, spot: Spot, right: f64, middle: f64) -> f64 needs { Native } {
-    let x = right - 8.0 - p.put_key(mut s, keys, right - 8.0, middle) - 7.0
+    let x = right - 8.0 - p.put_key(mut s, keys, right - 8.0, middle, false) - 7.0
     let words = one_line(mut s, title, .FootAction)
     x -= words.width
     p.say(words, s, .FootAction, .Text, x, middle)
@@ -311,8 +316,8 @@ fn Page.put_button(mut p: Page, mut s: Setter, title: str, keys: str, spot: Spot
 /// One line of the actions, in the menu or beside the list.
 priv fn Page.put_action(mut p: Page, mut s: Setter, a: Action, i: u64, at: blast.mac.base.Rect, face: Face, inset: f64, picked: bool) needs { Native } {
     let middle = at.y + at.h / 2.0
-    if picked { p.marks.push(.Box { at, round: 7.0, tint: .Picked }) }
-    let w = p.put_key(mut s, a.keys, at.x + at.w - inset, middle)
+    if picked { p.marks.push(.Row { at, round: 7.0 }) }
+    let w = p.put_key(mut s, a.keys, at.x + at.w - inset, middle, picked)
     let words = fitted(mut s, a.title, face, at.w - inset * 2.0 - w - 11.0)
     p.say(words, s, face, if a.harms { .Danger } else { .Text }, at.x + inset, middle)
     p.spots.push((at, .Action(i)))
@@ -352,7 +357,7 @@ priv fn Page.put_answer(mut p: Page, mut s: Setter, title: str, keys: str, tint:
     let key = std.f64.max(one_line(mut s, keys, .Key).width + 12.0, 20.0)
     let (x, middle) = (at.x + (at.w - words.width - 8.0 - key) / 2.0, at.y + at.h / 2.0)
     p.say(words, s, .FootAction, tint, x, middle)
-    let _ = p.put_key(mut s, keys, x + words.width + 8.0 + key, middle)
+    let _ = p.put_key(mut s, keys, x + words.width + 8.0 + key, middle, true)
 }
 
 priv fn Page.put_menu(mut p: Page, v: View, mut s: Setter, picked: u64) needs { Native } {
