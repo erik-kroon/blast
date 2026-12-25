@@ -1,0 +1,490 @@
+/// blast without a window or workers. A test hears the keys itself, and answers each job when and how it likes.
+namespace blast
+
+priv const NOW: i64 = 1_800_000_000_000_000_000
+
+priv fn app(name: str) -> blast.mac.apps.App { blast.mac.apps.App { key: "com.test.$name", name: name.clone(), path: "/Applications/$name.app", id: .Some("com.test.$name") } }
+
+/// blast with three apps and two settings places, and everything loaded but the calculator.
+priv fn ready() -> Blast {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.jobs = []
+    b.land(.Recalled(.Ok("")))
+    b.land(.Listed {
+        apps: [app("Slate"), app("Sketch"), app("Weather")]
+        panes: [
+            blast.mac.apps.Pane { key: "com.test.Sound", name: "Sound", path: "/Sound.appex" }
+            blast.mac.apps.Pane { key: "com.test.Sound?volume", name: "Slow alerts", within: "Sound", path: "/Sound.appex" }
+        ]
+    })
+    b.jobs = []
+    b
+}
+
+priv fn type_text(mut b: Blast, text: str) { let _ = b.hear(.Typed(text.clone())) }
+
+/// Opens blast and drops the questions it asks workers then.
+priv fn open_it(mut b: Blast) {
+    let _ = b.hear(.Hotkey(1))
+    b.jobs = []
+}
+
+priv fn keys_shown(b: Blast) -> Vec<str> { [r.key.clone() for r in b.page.rows()] }
+
+priv fn acts(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs { if j is .Do { act, .. } { out.push(act.words()) } }
+    out
+}
+
+priv fn saves(b: Blast) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in b.jobs { if j is .Save(text) { out.push(text.clone()) } }
+    out
+}
+
+priv fn seen_with(move selection: Option<str>, trouble: Option<blast.mac.access.Refused>) -> blast.mac.access.Seen {
+    blast.mac.access.Seen { context: blast.core.Context { app: "Editor", folder: .Some("/private-folder"), selection }, pid: .Some(9), trouble }
+}
+
+test "what is drawn while hidden is what the next press shows" {
+    let b = ready()
+    let before = b.view()
+    let _ = b.hear(.Hotkey(1))
+    assert b.is_open() && b.view() == before
+}
+
+test "opening asks what was in front and for the tabs, and never waits for either" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(1))
+    assert b.jobs.len() == 3
+    assert b.jobs[0] is .Look { opening: 1 } && b.jobs[1] is .Front { opening: 1 } && b.jobs[2] is .Tabs(.List { turn: 1 })
+    type_text(mut b, "sl")
+    assert keys_shown(b)[0] == "app:com.test.Slate"
+}
+
+test "while hidden, only a hotkey does anything" {
+    let b = ready()
+    for input in [blast.mac.panel.Input.Typed("x"), .Key(.Return), .Chord("⌘K"), .Click { on: .Menu, twice: false }, .Left, .Woken, .Hotkey(0), .Hotkey(99)] {
+        let _ = b.hear(input)
+        assert !b.is_open() && b.jobs.is_empty()
+    }
+}
+
+test "typing never does anything by itself" {
+    let b = ready()
+    open_it(mut b)
+    for text in ["s", "sl", "restart", "empty trash", "quit all", "$ rm", "12*4"] {
+        type_text(mut b, text)
+        assert acts(b).is_empty() && saves(b).is_empty()
+    }
+}
+
+test "blast is gone before an app opens, and the pick is learned" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Return))
+    assert !b.is_open()
+    assert acts(b) == ["open /Applications/Slate.app"]
+    assert saves(b).len() == 1 && saves(b)[0].contains("app:com.test.Slate\tsl")
+}
+
+test "every command leads to its work, and to nothing before a yes where it must be asked" {
+    for c in blast.core.commands() {
+        if c.does is .Ask { continue }
+        let b = ready()
+        open_it(mut b)
+        b.press(b.line_for("cmd:${c.id}"), .Run)
+        if c.asks {
+            assert b.state.phase is .Asking { .. } && acts(b).is_empty()
+            let _ = b.hear(.Key(.Return))
+        }
+        assert !(b.state.phase is .Asking { .. })
+        match c.does {
+            .Go(screen) => assert b.state.phase is .Shown { screen: now, .. } && now == screen
+            .Place => assert acts(b) == ["${c.id} on the front window"]
+            .System => assert acts(b) == ["run ${c.id}"]
+            .Format => assert acts(b) == ["${c.id} on the clipboard"]
+            .Own => match c.id {
+                "blast.quit" => assert b.quitting && !b.is_open()
+                "blast.hide" => assert !b.is_open()
+                "blast.show" => assert b.is_open()
+                "note" => assert b.state.phase is .Shown { screen: .Notes, .. }
+                _ => assert !b.view().count.is_empty()
+            }
+            .Ask => {}
+        }
+    }
+}
+
+test "a hotkey that needs a yes opens blast to ask, and Escape does nothing" {
+    let b = ready()
+    b.settings.hotkeys.push(Hotkey { key: "cmd:system.empty-trash", keys: "⌘F19" })
+    let id = b.settings.hotkeys.len().to_u32()
+    let _ = b.hear(.Hotkey(id))
+    assert b.is_open() && acts(b).is_empty()
+    assert b.view().ask is .Some(q) && q.agree == "Empty Trash"
+    let _ = b.hear(.Key(.Escape))
+    assert acts(b).is_empty()
+    let _ = b.hear(.Hotkey(id))
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["run system.empty-trash"]
+}
+
+test "a hotkey does its command without opening blast, or disturbing it when it is open" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(3))
+    assert !b.is_open() && acts(b) == ["window.left-half on the front window"] && saves(b).is_empty()
+    b.jobs = []
+    open_it(mut b)
+    type_text(mut b, "sk")
+    let shown = keys_shown(b)
+    b.settings.hotkeys.push(Hotkey { key: "cmd:system.mute", keys: "⌘F19" })
+    let _ = b.hear(.Hotkey(b.settings.hotkeys.len().to_u32()))
+    assert acts(b) == ["run system.mute"]
+    assert b.is_open() && keys_shown(b) == shown
+}
+
+test "the hotkey of a screen opens it, and closes it again" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(2))
+    assert b.state.phase is .Shown { screen: .Clipboard, .. }
+    let _ = b.hear(.Hotkey(2))
+    assert !b.is_open()
+}
+
+test "Tab and the last row both carry what was typed into file search" {
+    for by_row in [false, true] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, "readme")
+        if by_row {
+            for _ in 0..20u64 { let _ = b.hear(.Key(.Down)) }
+            let _ = b.hear(.Key(.Return))
+        } else { let _ = b.hear(.Key(.Tab)) }
+        assert b.state.phase is .Shown { screen: .Files, query, .. } && query == "readme"
+        assert saves(b).is_empty()
+    }
+}
+
+test "a screen that is not here yet says so" {
+    for screen in [blast.core.Screen.Files, .Clipboard, .Processes, .Uninstall, .Menus, .Emoji, .Snippets, .Notes] {
+        let b = ready()
+        b.apply(.Go { screen })
+        assert b.view().len() == 0 && b.view().empty.contains("not in this build")
+    }
+}
+
+test "nothing found is said plainly, and file search is still a key away" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "qqqq")
+    let v = b.view()
+    assert v.count == "No results" && v.groups[0].title == "Nothing is called “qqqq”" && v.groups[0].items.is_empty()
+    assert v.len() == 1 && v.item(0) is .Some(i) && i.row.title == "Search files for “qqqq”"
+}
+
+test "late tabs go below everything, and the picked row stays" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "we")
+    let _ = b.hear(.Key(.Down))
+    let before = keys_shown(b)
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(9)) }))
+    let after = keys_shown(b)
+    assert after.len() > before.len() && after.slice(0, before.len()) == before
+    assert b.state.phase is .Shown { picked: 1, .. }
+    // Typed again, they take the place they have earned, still under what matches as well.
+    type_text(mut b, "weather this")
+    assert keys_shown(b)[0].starts_with("tab:")
+}
+
+test "an answer for an earlier opening is dropped" {
+    let b = ready()
+    open_it(mut b)
+    let _ = b.hear(.Hotkey(1))
+    open_it(mut b)
+    let before = keys_shown(b)
+    b.land(.Seen { opening: 1, seen: seen_with(.Some("old words"), .None), offers: offers("old words") })
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(9)) }))
+    assert keys_shown(b) == before
+    type_text(mut b, "weather")
+    assert !keys_shown(b).any({ k => k.starts_with("tab:") })
+}
+
+test "apps that are listed late come in below, and nothing that was found stops being so" {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    open_it(mut b)
+    type_text(mut b, "sla")
+    assert b.view().groups[0].title == "Still reading your apps"
+    let before = keys_shown(b)
+    b.land(.Listed { apps: [app("Slate")], panes: [] })
+    let after = keys_shown(b)
+    assert after.slice(0, before.len()) == before && after.contains("app:com.test.Slate")
+    assert b.view().groups[0].title == "" && b.view().count == "1 result"
+}
+
+test "what was selected never leaves for the disk, and is gone once blast closes" {
+    let secret = "zebra-secret and more words"
+    let b = ready()
+    open_it(mut b)
+    b.land(.Seen { opening: 1, seen: seen_with(.Some(secret.clone()), .None), offers: offers(secret) })
+    assert b.view().groups.any({ g => g.title == SELECTED })
+    // Everything that can be done with it, one after the other.
+    let rows = b.page.len()
+    for at in 0..rows {
+        let now = ready()
+        open_it(mut now)
+        now.land(.Seen { opening: 1, seen: seen_with(.Some(secret.clone()), .None), offers: offers(secret) })
+        for _ in 0..at { let _ = now.hear(.Key(.Down)) }
+        let _ = now.hear(.Key(.Return))
+        for text in saves(now) { assert !text.lower().contains("zebra") && !text.contains("private-folder") && !text.contains("selected") }
+        assert !now.find.history.write(1_800_000_000).lower().contains("zebra")
+    }
+    type_text(mut b, "upper")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["format.upper on “$secret”"]
+    for text in saves(b) { assert !text.lower().contains("zebra") }
+    assert !b.is_open() && b.seen is .None && b.offers.is_empty()
+    for r in b.page.rows() { assert !r.title.contains("zebra") && !r.detail.contains("zebra") }
+}
+
+test "tabs and answers are never learned" {
+    let b = ready()
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc()), at: 0 })
+    open_it(mut b)
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(3)) }))
+    type_text(mut b, "bread")
+    let _ = b.hear(.Key(.Return))
+    assert b.jobs.any({ j => j is .Tabs(.Focus(_)) }) && !b.is_open()
+    open_it(mut b)
+    type_text(mut b, "12 * 4")
+    assert b.view().item(0) is .Some(i) && i.row.title == "48"
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["copy “48”"]
+    let text = b.find.history.write(1_800_000_000)
+    assert text == ""
+}
+
+test "without Accessibility everything else works, and a window command says what to do" {
+    let b = ready()
+    open_it(mut b)
+    b.land(.Seen { opening: 1, seen: seen_with(.None, .Some(.NotAllowed)), offers: [] })
+    b.land(.Front { opening: 1, window: .None })
+    type_text(mut b, "left half")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["window.left-half on the front window"] && !b.is_open()
+    b.jobs = []
+    b.land(.Did { key: "cmd:window.left-half", said: .Err(NOT_ALLOWED) })
+    assert b.is_open()
+    assert b.view().ask is .Some(q) && q.text == NOT_ALLOWED.text && q.agree == "Allow…"
+    assert acts(b).is_empty()
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["ask about Accessibility"] && !b.is_open()
+}
+
+test "a failure can be tried again, put away, or typed over" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Chord("⌘↵"))
+    b.land(.Did { key: "app:com.test.Slate", said: .Err(Trouble { text: "Finder is busy." }) })
+    b.jobs = []
+    let _ = b.hear(.Key(.Return))
+    // The same thing, not the first thing.
+    assert acts(b) == ["show /Applications/Slate.app"]
+    b.land(.Did { key: "app:com.test.Slate", said: .Err(Trouble { text: "Finder is busy." }) })
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().ask is .None && b.is_open()
+    b.told = .Some(Told { trouble: Trouble { text: "No." }, verb: .Open, line: b.line_for("app:com.test.Slate") })
+    type_text(mut b, "sk")
+    assert b.view().ask is .None && keys_shown(b)[0] == "app:com.test.Sketch"
+}
+
+test "a failure that comes much later does not take the keyboard" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Return))
+    b.now += SOON + 1
+    b.land(.Did { key: "app:com.test.Slate", said: .Err(Trouble { text: "It is damaged." }) })
+    assert !b.is_open()
+    let _ = b.hear(.Hotkey(1))
+    assert b.view().count == "It is damaged."
+    let _ = b.hear(.Key(.Down))
+    assert b.view().count != "It is damaged."
+}
+
+test "nothing is saved over a history that could not be read" {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.jobs = []
+    b.land(.Recalled(.Err("blast can’t read it.")))
+    b.land(.Listed { apps: [app("Slate")], panes: [] })
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Key(.Return))
+    assert saves(b).is_empty()
+}
+
+test "what is picked before the history is read joins it" {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.land(.Listed { apps: [app("Slate"), app("Sketch")], panes: [] })
+    open_it(mut b)
+    type_text(mut b, "s")
+    let _ = b.hear(.Key(.Return))
+    assert saves(b).is_empty()
+    b.land(.Recalled(.Ok("1799999999\t1799999999\tapp:com.test.Slate\tslate\n")))
+    assert saves(b).len() == 1 && saves(b)[0].contains("slate\n") && saves(b)[0].contains("\ts\n")
+}
+
+test "a learned result can be forgotten with a key" {
+    let b = ready()
+    let first = { let c = ready(); open_it(mut c); type_text(mut c, "s"); keys_shown(c)[0].clone() }
+    let other = if first == "app:com.test.Slate" { "app:com.test.Sketch" } else { "app:com.test.Slate" }
+    b.find.history.learn("s", other, 1_799_999_999)
+    open_it(mut b)
+    type_text(mut b, "s")
+    assert keys_shown(b)[0] == other
+    let _ = b.hear(.Chord(FORGET))
+    assert keys_shown(b)[0] == first && b.view().count == "Forgotten" && saves(b).len() == 1
+    b.jobs = []
+    let _ = b.hear(.Chord(FORGET))
+    assert saves(b).is_empty() && b.view().count.starts_with("Nothing was learned")
+}
+
+test "with nothing typed, what is used most comes first" {
+    let b = ready()
+    for _ in 0..3u64 { b.find.history.learn("we", "app:com.test.Weather", 1_799_999_000) }
+    b.find.history.learn("sk", "app:com.test.Sketch", 1_799_999_000)
+    let page = b.fill(.Search, "")
+    assert page.sections[0].lines.len() == SUGGESTED
+    assert [l.row.key.clone() for l in page.sections[0].lines].slice(0, 2) == ["app:com.test.Weather", "app:com.test.Sketch"]
+}
+
+test "while Command is held, the picked row names what Return would do" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    assert b.view().item(0) is .Some(i) && i.row.side == "App"
+    let _ = b.hear(.Held("⌘"))
+    assert b.view().item(0) is .Some(i) && i.row.side == "Show in Finder"
+    let _ = b.hear(.Held(""))
+    assert b.view().item(0) is .Some(i) && i.row.side == "App"
+}
+
+test "another app's window can be moved, and Escape goes back to the search" {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "sl")
+    let _ = b.hear(.Chord("⌘M"))
+    assert b.is_open() && b.jobs.any({ j => j is .WindowOf { .. } })
+    b.jobs = []
+    b.land(.WindowOf { key: "app:com.test.Slate", app: "Slate", window: .Ok(blast.windows.WindowId { pid: 5, number: 55 }) })
+    let v = b.view()
+    assert v.crumb == "Move Slate" && v.menu is .None && v.len() == blast.windows.positions().len()
+    let _ = b.hear(.Key(.Escape))
+    assert b.is_open() && b.view().crumb == ""
+    b.land(.WindowOf { key: "app:com.test.Slate", app: "Slate", window: .Ok(blast.windows.WindowId { pid: 5, number: 55 }) })
+    type_text(mut b, "maximize")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["window.maximize on window 55"]
+}
+
+test "a window command moves the window that was in front when blast opened" {
+    let b = ready()
+    open_it(mut b)
+    b.land(.Front { opening: 1, window: .Some(blast.windows.WindowId { pid: 5, number: 41 }) })
+    type_text(mut b, "right half")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["window.right-half on window 41"]
+}
+
+test "closing a tab keeps blast open and takes the row away" {
+    let b = ready()
+    open_it(mut b)
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Ok(made_up_tabs(9)) }))
+    type_text(mut b, "bread")
+    let rows = b.page.len()
+    let key = keys_shown(b)[0].clone()
+    let _ = b.hear(.Chord("⌘W"))
+    let .Some(at) = blast.mac.browser.at_of(key) else { assert false; return }
+    b.land(.Tabs(.Closed { at, trouble: .None }))
+    assert b.is_open() && b.page.len() == rows - 1 && !keys_shown(b).contains(key)
+    assert b.view().menu is .None
+}
+
+test "only a person's choice makes macOS ask about Ardia" {
+    let b = ready()
+    let _ = b.hear(.Hotkey(1))
+    b.land(.Tabs(.Listed { turn: 1, tabs: .Err(.NotAsked) }))
+    type_text(mut b, "ardia tabs")
+    assert !b.jobs.any({ j => j is .Tabs(.AskPermission) })
+    assert keys_shown(b)[0] == "cmd:$ALLOW_TABS"
+    let _ = b.hear(.Key(.Return))
+    assert b.jobs.any({ j => j is .Tabs(.AskPermission) }) && !b.is_open()
+}
+
+test "rates are downloaded once a day, only for money, and their row waits in place" {
+    let b = ready()
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc()), at: 0 })
+    let fetches = 0u64
+    open_it(mut b)
+    for text in ["1", "top half", "12*4", "3 days", "try", "120 us", "120 usd", "120 usd to eu", "120 usd to eur"] {
+        type_text(mut b, text)
+        for j in b.jobs { if j is .Fetch { fetches += 1 } }
+        b.jobs = []
+        assert fetches == (if text.starts_with("120 usd") { 1u64 } else { 0 })
+    }
+    assert b.view().item(0) is .Some(i) && i.row.title.starts_with("Getting today")
+    let _ = b.hear(.Key(.Return))
+    assert acts(b).is_empty()
+    let shown = keys_shown(b)
+    let rates = blast.calc.Rates.parse(b"{\"date\":\"2027-01-15\",\"eur\":{\"usd\":1.2}}")?
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc(), .Some(rates)), at: 1_800_000_000 })
+    assert keys_shown(b) == shown
+    assert b.view().item(0) is .Some(i) && i.row.title.starts_with("100")
+    type_text(mut b, "5 usd to eur")
+    assert !b.jobs.any({ j => j is .Fetch })
+    b.now += 90_000 * 1_000_000_000
+    type_text(mut b, "6 usd to eur")
+    assert b.jobs.any({ j => j is .Fetch })
+}
+
+test "a download that failed is not tried at every key" {
+    let b = ready()
+    b.land(.Reckoned { calculator: blast.calc.Calculator.new(blast.calc.Zones.utc()), at: 0 })
+    open_it(mut b)
+    type_text(mut b, "5 usd")
+    b.jobs = []
+    b.land(.NotFetched)
+    type_text(mut b, "5 usd to eur")
+    assert !b.jobs.any({ j => j is .Fetch })
+    assert b.view().item(0) is .Some(i) && i.row.title.contains("couldn’t be downloaded")
+    b.now += (PATIENCE.to_i64() + 1) * 1_000_000_000
+    type_text(mut b, "5 usd to eu")
+    assert b.jobs.any({ j => j is .Fetch })
+}
+
+test "money is a number beside a currency, or two currencies" {
+    let words = money_words()
+    for yes in ["120 usd", "120usd to eur", "$$5", "5 $$ in sek", "€20", "usd to eur", "3 btc", "10 dollars"] { assert "$yes ${names_money(yes, words)}" == "$yes true" }
+    for no in ["", "usd", "top half", "try", "120", "12 * 4", "vsc", "3 days"] { assert "$no ${names_money(no, words)}" == "$no false" }
+}
+
+test "an icon is asked for once, shown when it comes, and drawn again after apps change" {
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.jobs = []
+    b.land(.Listed { apps: [app("Slate")], panes: [] })
+    assert b.jobs.len() == 1 && b.jobs[0] is .Draw { path, px: 54 } && path == "/Applications/Slate.app"
+    b.jobs = []
+    open_it(mut b)
+    type_text(mut b, "slate")
+    assert b.jobs.is_empty() && b.view().item(0) is .Some(i) && i.icon == BLANK
+    b.land(.Moved)
+    assert b.jobs.len() == 1 && b.jobs[0] is .List
+    b.jobs = []
+    b.land(.Listed { apps: [app("Slate")], panes: [] })
+    assert b.jobs.len() == 1 && b.jobs[0] is .Draw { .. }
+}

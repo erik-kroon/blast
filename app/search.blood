@@ -1,0 +1,194 @@
+/// The main list: apps, settings pages, commands, open tabs and answers, ranked together by `blast.find`.
+namespace blast
+
+pub const HINT: str = "Search apps, files and commands"
+
+/// How many matches to look at, and how many of each group to show.
+priv const MOST_HITS: u64 = 200
+priv const MOST_RESULTS: u64 = 14
+priv const MOST_BESIDE: u64 = 6
+/// Suggestions on the empty screen. One more, and what suits the moment would be out of sight.
+priv const SUGGESTED: u64 = 5
+/// A longer selection is no calculation.
+priv const MOST_COUNTED: u64 = 200
+
+/// The page of `screen` for `query`.
+pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
+    if screen != .Search { return coming(screen) }
+    if b.moving is .Some(m) { return b.fill_positions(query, m.app) }
+    if query.trim_view().is_empty() { b.fill_empty() } else { b.fill_found(query) }
+}
+
+priv fn Blast.fill_found(mut b: Blast, query: str) -> Page {
+    let out = Page { hint: HINT }
+    if b.answer(query) is .Some(line) { out.sections.push(Section { title: "Answer", lines: [line.clone()] }) }
+    let hits = b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS)
+    b.lean(mut hits)
+    out.sections.append_move(b.sections_of(hits))
+    let n = out.len()
+    if n == 0 { out.sections.push(Section { title: if b.apps.is_empty() { "Still reading your apps" } else { "Nothing is called “$query”" }, lines: [] }) }
+    out.count = if n == 0 { "No results" } else if n == 1 { "1 result" } else { "$n results" }
+    out.sections.push(Section { title: "Elsewhere", lines: [on_in_files(query)] })
+    out
+}
+
+/// What is used most, a way on into files, and below them what suits the moment: that is only known once
+/// blast is open, and must not move the rest.
+priv fn Blast.fill_empty(mut b: Blast) -> Page {
+    let out = Page { hint: HINT }
+    out.sections.push(Section { title: "Suggestions", lines: b.suggestions() })
+    out.sections.push(Section { title: "Elsewhere", lines: [on_in_files("")] })
+    let selected: Vec<Line> = []
+    if b.seen is .Some(s) && s.context.selection is .Some(text) && text.len() <= MOST_COUNTED && b.counted(text.trim()) is .Some(a) {
+        selected.push(Line { row: blast.core.Row { kind: .Answer, key: "answer:selected/sum", title: a.text.clone(), detail: "", side: a.note.clone() }, art: .Drawn(Tile.Equals.icon()), gives: a.copy.clone(), learned: false })
+    }
+    for l in b.offers { selected.push(l.clone()) }
+    if !selected.is_empty() { out.sections.push(Section { title: SELECTED, lines: move selected }) }
+    if b.no_tabs is .Some(.NotAsked) { out.sections.push(Section { title: "Not set up yet", lines: [b.line_for(blast.core.key_of(.Command, ALLOW_TABS))] }) }
+    out
+}
+
+/// What the person picks most, whatever they typed for it, and until there is enough of that, the commands
+/// that have a hotkey.
+priv fn Blast.suggestions(b: Blast) -> Vec<Line> {
+    let empty = blast.find.Query.new("")
+    let out: Vec<Line> = []
+    for hit in b.find.search(empty, b.secs(), SUGGESTED) {
+        if b.line_of(hit) is .Some(l) && b.is_learned(empty, l.row.key) { out.push(l.clone()) }
+    }
+    let more = [h.key.clone() for h in b.settings.hotkeys if h.key != OPEN]
+    more.push("cmd:system.keep-awake")
+    for key in more {
+        if out.len() >= SUGGESTED { break }
+        if out.any({ l => l.row.key == key }) { continue }
+        // A screen that is not here yet is nothing to suggest.
+        if blast.core.command(id_of(key)) is .Some(c) && c.does is .Go(_) { continue }
+        out.push(b.line_for(key))
+    }
+    out
+}
+
+/// The window commands alone, for the window of one app.
+priv fn Blast.fill_positions(b: Blast, query: str, app: str) -> Page {
+    let lines: Vec<Line> = []
+    if query.trim_view().is_empty() {
+        for c in b.commands { if c.does is .Place { lines.push(b.line_for(blast.core.key_of(.Command, c.id))) } }
+    } else {
+        for hit in b.find.search(blast.find.Query.new(query), b.secs(), MOST_HITS) {
+            if hit.kind == .Command && b.commands[hit.at.to_u64()].does is .Place && b.line_of(hit) is .Some(l) { lines.push(l.clone()) }
+        }
+    }
+    let n = lines.len()
+    Page { crumb: "Move $app", hint: "Where to", sections: [Section { title: if n == 0 { "No position is called “$query”" } else { "Positions" }, lines: move lines }], count: if n == 1 { "1 position" } else { "$n positions" } }
+}
+
+/// Ranks a little by what the person was doing: the format tools with text selected, and open tabs with Ardia
+/// in front. It never outranks a pick, an alias or a whole name.
+priv fn Blast.lean(b: Blast, mut hits: Vec<blast.core.Hit>) {
+    let .Some(seen) = b.seen else { return }
+    let (selected, browsing) = (seen.context.selection is .Some(_), b.ardia() is .Some(a) && a.name == seen.context.app)
+    if !selected && !browsing { return }
+    for h in mut hits {
+        if browsing && h.kind == .Tab || selected && h.kind == .Command && b.commands[h.at.to_u64()].does is .Format { h.score = closer(h.score) }
+    }
+    hits.sort_by { x, y => y.score.cmp(x.score) }
+}
+
+/// One step up, for a score that only the ordinary rules made and that has a step left.
+priv fn closer(score: u32) -> u32 {
+    let step = score / blast.find.STEP
+    if step / 32 == 1 && step % 32 < 31 { score + blast.find.STEP } else { score }
+}
+
+priv fn Blast.ardia(b: Blast) -> Option<view blast.mac.apps.App> {
+    let .Some(i) = b.apps.find_index({ a => a.key == "com.ardia.browser" }) else { return .None }
+    b.apps.get_view(i)
+}
+
+/// Settings pages and tabs have a group of their own. The group with the best match comes first.
+priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit]) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for hit in hits {
+        let (title, most): (str, u64) = match hit.kind { .Pane => ("System Settings", MOST_BESIDE), .Tab => ("Open Tabs", MOST_BESIDE), _ => ("Results", MOST_RESULTS) }
+        let at = out.find_index({ s => s.title == title }) ?? out.len()
+        if at == out.len() { out.push(Section { title: title.clone(), lines: [] }) }
+        if out[at].lines.len() < most && b.line_of(hit) is .Some(l) { out[at].lines.push(l.clone()) }
+    }
+    out
+}
+
+/// `hit` as a line. Sources that another part of blast brings, such as links and scripts, fall to the last arm
+/// until they have one of their own.
+priv fn Blast.line_of(b: Blast, hit: blast.core.Hit) -> Option<Line> {
+    let at = hit.at.to_u64()
+    match hit.kind {
+        .App => if b.apps.get_view(at) is .Some(a) { .Some(app_line(a)) } else { .None }
+        .Pane => if b.panes.get_view(at) is .Some(p) { .Some(pane_line(p)) } else { .None }
+        .Command => if b.commands.get_view(at) is .Some(c) { .Some(b.command_line(c)) } else { .None }
+        .Tab => if b.tabs.get_view(at) is .Some(t) {
+            let row = blast.core.Row { detail: plain_address(t.address), ..t.row() }
+            .Some(Line { row, art: match b.ardia() { .Some(a) => .Of(a.path.clone()), .None => .Drawn(Tile.Link.icon()) } })
+        } else { .None }
+        _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
+    }
+}
+
+/// The line of something blast knows by its key alone, as a hotkey does.
+pub fn Blast.line_for(b: Blast, key: str) -> Line {
+    let id = id_of(key)
+    for a in b.apps { if key == blast.core.key_of(.App, a.key) { return app_line(a) } }
+    for p in b.panes { if key == blast.core.key_of(.Pane, p.key) { return pane_line(p) } }
+    if key.starts_with("pane:") { return pane_line(blast.mac.apps.Pane { key: id, name: "System Settings", path: "/System/Applications/System Settings.app" }) }
+    for c in b.commands { if c.id == id { return b.command_line(c) } }
+    let kind = blast.core.KINDS.find_index({ k => key.starts_with(blast.core.key_of(k, "")) })
+    b.command_line(own_command(id, id, "")).with_kind(match kind { .Some(i) => blast.core.KINDS[i], .None => .Command }, key)
+}
+
+priv fn Line.with_kind(move l: Line, kind: blast.core.Kind, key: str) -> Line { Line { row: blast.core.Row { kind, key: key.clone(), ..l.row }, ..l } }
+
+priv fn app_line(a: blast.mac.apps.App) -> Line {
+    Line { row: blast.core.Row { kind: .App, key: blast.core.key_of(.App, a.key), title: a.name.clone(), detail: a.apart.clone() ?? "", side: "App" }, art: .Of(a.path.clone()) }
+}
+
+priv fn pane_line(p: blast.mac.apps.Pane) -> Line {
+    Line { row: blast.core.Row { kind: .Pane, key: blast.core.key_of(.Pane, p.key), title: p.name.clone(), detail: p.within.clone(), side: "Settings" }, art: .Of(p.path.clone()) }
+}
+
+priv fn Blast.command_line(b: Blast, c: blast.core.Command) -> Line {
+    let key = blast.core.key_of(.Command, c.id)
+    let keys = b.settings.keys_of(key)
+    // Which text a format tool will take is worth knowing before it takes it.
+    let detail: str = if !(c.does is .Format) || c.id == "format.uuid" { "" } else if b.seen is .Some(s) && s.context.selection is .Some(_) { "Selected text" } else { "Clipboard" }
+    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Command, key, title: c.title.clone(), detail, side: if keys.is_empty() { "Command" } else { keys } }, art: .Drawn(command_tile(c.id)), learned: c.id != ALLOW_TABS && c.id != ALLOW_WINDOWS }
+}
+
+priv fn on_in_files(query: str) -> Line {
+    let title: str = if query.is_empty() { "Search files" } else { "Search files for “$query”" }
+    Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ON_IN_FILES), title, side: "Tab" }, art: .Drawn(Tile.Search.icon()), keys: true, learned: false }
+}
+
+/// The answer to `query` when it reads as a calculation. An amount of money may have to wait for the rates of
+/// the day: its row is here from the start, and says so.
+priv fn Blast.answer(mut b: Blast, query: str) -> Option<Line> {
+    if b.calculator is .None { return .None }
+    let money = names_money(query, b.money)
+    if money { b.want_rates() }
+    let row = blast.core.Row { kind: .Answer, key: blast.core.key_of(.Answer, query), title: "" }
+    if b.counted(query) is .Some(a) { return .Some(Line { row: blast.core.Row { title: a.text.clone(), side: a.note.clone(), ..row }, art: .Drawn(Tile.Equals.icon()), gives: a.copy.clone(), learned: false }) }
+    if !money || b.rates_at != 0 { return .None }
+    let title: str = if b.fetching { "Getting today’s exchange rates…" } else { "Today’s exchange rates couldn’t be downloaded" }
+    .Some(Line { row: blast.core.Row { title, detail: if b.fetching { "" } else { "Check the network" }, ..row }, art: .Drawn(Tile.Wait.icon()), learned: false })
+}
+
+priv fn Blast.counted(b: Blast, query: str) -> Option<blast.calc.Answer> {
+    match b.calculator { .Some(c) => c.answer(blast.calc.Instant.of(b.now), query), .None => .None }
+}
+
+/// Asks for new rates once the last ones are a day old.
+priv fn Blast.want_rates(mut b: Blast) {
+    let now = b.secs()
+    if b.fetching || now < b.rates_at + FRESH || now < b.tried_at + PATIENCE { return }
+    b.fetching = true
+    b.tried_at = now
+    b.jobs.push(.Fetch)
+}

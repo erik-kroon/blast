@@ -1,0 +1,114 @@
+/// What a screen shows for one query. Every screen fills the same `Page`, and `Blast.view` draws it.
+///
+/// To add a screen, fill its page in `Blast.fill`, do what its rows can do in `Blast.carry_out`, and give it
+/// a `Job` for whatever has to wait. The compiler names each of those places when a kind or a job is new.
+namespace blast
+
+/// What is drawn before a row.
+@derive(Eq)
+pub enum Art {
+    /// The icon macOS has for the app, file or folder at a path. Until it is here, a plain square.
+    Of(str)
+    Drawn(blast.mac.panel.Icon)
+}
+
+/// A row, and what blast has to know about it beyond how it looks.
+@derive(Eq)
+pub struct Line {
+    pub row: blast.core.Row
+    pub art: Art
+    /// `row.side` is a hotkey.
+    pub keys: bool = false
+    pub tick: Option<blast.mac.panel.Tick> = .None
+    /// What copying or pasting an `.Answer` gives.
+    pub gives: str = ""
+    /// Whether picking it is learned. Never for a row made from what the person had selected.
+    pub learned: bool = true
+}
+
+@derive(Eq)
+pub struct Section { pub title: str, pub lines: Vec<Line> }
+
+@derive(Eq)
+pub struct Page {
+    /// The tool's name. Search has none.
+    pub crumb: str = ""
+    pub hint: str
+    pub sections: Vec<Section> = []
+    /// Said when there are no rows at all.
+    pub empty: str = ""
+    /// One for each row, in order, to show beside the list. With none, the screen is one column.
+    pub previews: Vec<blast.mac.panel.Preview> = []
+    /// How much was found, where the rows alone do not say it.
+    pub count: str = ""
+}
+
+/// The line at `at`, counted across the sections.
+pub fn Page.line(p: Page, at: u64) -> Option<view Line> {
+    let from: u64 = 0
+    for s in p.sections {
+        if at < from + s.lines.len() { return .Some(s.lines[at - from]) }
+        from += s.lines.len()
+    }
+    .None
+}
+
+pub fn Page.len(p: Page) -> u64 {
+    let n: u64 = 0
+    for s in p.sections { n += s.lines.len() }
+    n
+}
+
+pub fn Page.rows(p: Page) -> Vec<blast.core.Row> {
+    let out: Vec<blast.core.Row> = []
+    for s in p.sections { for l in s.lines { out.push(l.row.clone()) } }
+    out
+}
+
+/// Where the row with `key` is.
+priv fn Page.place_of(p: Page, key: str) -> Option<(u64, u64)> {
+    for i in 0..p.sections.len() {
+        for j in 0..p.sections[i].lines.len() { if p.sections[i].lines[j].row.key == key { return .Some((i, j)) } }
+    }
+    .None
+}
+
+/// Takes in `fresh`, the same question answered again now that more is known. A row that is here already
+/// is brought up to date where it stands, and a new one goes below everything, so no row ever moves.
+pub fn Page.add(mut p: Page, move fresh: Page) {
+    let late: Vec<Section> = []
+    for s in move fresh.sections {
+        let lines: Vec<Line> = []
+        for l in move s.lines {
+            match p.place_of(l.row.key) {
+                .Some((i, j)) => p.sections[i].lines[j] = move l
+                .None => lines.push(move l)
+            }
+        }
+        if !lines.is_empty() { late.push(Section { title: s.title.clone(), lines: move lines }) }
+    }
+    if late.is_empty() { return }
+    p.count = fresh.count.clone()
+    // "Nothing is called that" stopped being true. Its place stays, or the rows under it would move.
+    if p.sections.len() > 0 && p.sections[0].lines.is_empty() { p.sections[0].title = "" }
+    for s in move late {
+        let last = p.sections.len()
+        if last > 0 && p.sections[last - 1].title == s.title { p.sections[last - 1].lines.append_move(move s.lines) } else { p.sections.push(move s) }
+    }
+}
+
+/// A screen that another part of blast will bring.
+pub fn coming(screen: blast.core.Screen) -> Page {
+    let (crumb, what): (str, str) = match screen {
+        .Search => ("", "Search is")
+        .Files => ("Files", "File search is")
+        .Clipboard => ("Clipboard", "Clipboard history is")
+        .Processes => ("Processes", "Processes and ports are")
+        .Uninstall => ("Uninstall", "Uninstalling is")
+        .Menus => ("Menus", "Menu search is")
+        .Emoji => ("Emoji", "Emoji are")
+        .Snippets => ("Snippets", "Snippets are")
+        .Notes => ("Notes", "Notes are")
+    }
+    Page { crumb: crumb.clone(), hint: "Not here yet", empty: "$what not in this build of blast yet. Press Escape to go back." }
+}

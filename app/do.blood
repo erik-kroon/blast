@@ -1,0 +1,123 @@
+/// From something that was picked to the work for it. Only an `Effect.Do` leads here, and `blast.core.update`
+/// has asked by then whatever had to be asked.
+namespace blast
+
+/// Does `verb` to `line`.
+pub fn Blast.carry_out(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    match line.row.kind {
+        .App => b.do_app(verb, line)
+        .Pane => b.start(.Open(blast.mac.apps.Pane { key: id_of(line.row.key), name: "", path: "" }.address()), verb, line)
+        .Command => b.do_command(verb, line)
+        .Tab => b.do_tab(verb, line)
+        .Answer => if line.gives.is_empty() { b.said = "There is no answer to copy yet" } else if verb == .Paste { b.start(.Paste(line.gives.clone()), verb, line) } else { b.start(.Copy(line.gives.clone()), verb, line) }
+        .Link if line.row.key == SELECTED_LINK => b.start(.Open(line.gives.clone()), verb, line)
+        // Rows of these kinds come with the parts of blast that bring them, and so does what they do.
+        .Link | .Script | .Plugin | .Snippet => b.report("This build of blast can’t run that yet")
+        .File | .Clip | .Process | .Window | .MenuItem | .Emoji | .Note => b.report("This build of blast can’t do that yet")
+    }
+}
+
+/// What follows the kind in a key.
+priv fn id_of(key: str) -> str { match (try key.split_once(":")) { .Ok(parts) => parts.after.clone(), .Err(_) => key.clone() } }
+
+/// Closes blast, so that the app below has the keyboard again, and hands `act` to a worker. If it fails,
+/// blast comes back and says why.
+priv fn Blast.start(mut b: Blast, act: Act, verb: blast.core.Verb, line: Line) {
+    if b.is_open() { b.apply(.Hotkey) }
+    b.start_here(act, verb, line)
+}
+
+/// The same with blast left open, to say how it went.
+priv fn Blast.start_here(mut b: Blast, act: Act, verb: blast.core.Verb, line: Line) {
+    b.expect(verb, line)
+    b.jobs.push(.Do { act: act.clone(), key: line.row.key.clone() })
+}
+
+/// Remembers what was asked for, in case it fails.
+priv fn Blast.expect(mut b: Blast, verb: blast.core.Verb, line: Line) { b.doing.push(Doing { verb, line: line.clone(), at: b.now }) }
+
+priv fn Blast.do_app(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let id = id_of(line.row.key)
+    let .Some(i) = b.apps.find_index({ a => a.key == id }) else {
+        b.tell(Trouble { text: "${line.row.title} isn’t on this Mac any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
+        return
+    }
+    let app = b.apps[i].clone()
+    match verb {
+        .Reveal => b.start(.Reveal(app.path), verb, line)
+        .Quit => b.start(.Quit { app, force: false }, verb, line)
+        .ForceQuit => b.start(.Quit { app, force: true }, verb, line)
+        // The window commands show next, for this app's window and not the one in front.
+        .Place => { b.expect(verb, line); b.jobs.push(.WindowOf { app, key: line.row.key.clone() }) }
+        .SearchMenus => b.apply(.Go { screen: .Menus })
+        .Uninstall => b.apply(.Go { screen: .Uninstall })
+        _ => b.start(.Open(app.path), verb, line)
+    }
+}
+
+priv fn Blast.do_tab(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let .Some(at) = blast.mac.browser.at_of(line.row.key) else { return }
+    // Closing leaves blast open: whoever closes one tab often closes three.
+    if verb != .Close && b.is_open() { b.apply(.Hotkey) }
+    b.expect(verb, line)
+    b.jobs.push(.Tabs(match verb { .Close => .Close(at), .Copy => .Address(at), _ => .Focus(at) }))
+}
+
+priv fn Blast.do_command(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let id = id_of(line.row.key)
+    if id == ON_IN_FILES {
+        let query: str = if b.state.phase is .Shown { query, .. } { query.clone() } else { "" }
+        b.apply(.Go { screen: .Files })
+        b.apply(.Typed { text: query })
+        return
+    }
+    if id == ALLOW_WINDOWS { b.start(.AllowWindows, verb, line); return }
+    if id == ALLOW_TABS {
+        if b.is_open() { b.apply(.Hotkey) }
+        b.jobs.push(.Tabs(.AskPermission))
+        return
+    }
+    let .Some(c) = blast.core.command(id) else { return }
+    match c.does {
+        .Go(screen) => b.apply(.Go { screen })
+        .Place => {
+            let on: Option<blast.windows.WindowId> = match b.moving { .Some(m) => .Some(m.window), .None => match b.front { .Some(w) if w.number != 0 => .Some(w), _ => .None } }
+            b.start(.Place { id, on }, verb, line)
+        }
+        .System => if says_something(id) { b.start_here(.System(id), verb, line) } else { b.start(.System(id), verb, line) }
+        .Format => {
+            let text: Option<str> = match b.seen { .Some(s) => s.context.selection.clone(), .None => .None }
+            b.start(.Format { id, text }, verb, line)
+        }
+        .Own => match id {
+            "blast.show" => if !b.is_open() { b.apply(.Hotkey) }
+            "blast.hide" => if b.is_open() { b.apply(.Hotkey) }
+            "blast.quit" => {
+                if b.is_open() { b.apply(.Hotkey) }
+                b.quitting = true
+            }
+            "note" => b.apply(.Go { screen: .Notes })
+            _ => b.report("Settings aren’t in this build of blast yet")
+        }
+        .Ask => {}
+    }
+}
+
+/// Whether blast stays open to say what the command came to, since nothing else would show it.
+priv fn says_something(id: str) -> bool {
+    id is "system.dark-mode" | "system.mute" | "system.volume-up" | "system.volume-down" | "system.wifi" | "system.bluetooth" | "system.keep-awake" | "system.eject-all" | "system.empty-trash"
+}
+
+/// Why something about a tab did not happen. None of it says which page.
+priv fn tab_trouble(why: blast.mac.browser.Trouble) -> Trouble {
+    let (text, fix): (str, Fix) = match why {
+        .NotRunning => ("Ardia isn’t running any more.", .Again)
+        .NotAsked | .Refused => ("macOS doesn’t let blast use Ardia until you allow it under Automation.", .Automation)
+        .Slow => ("Ardia didn’t answer in time.", .Again)
+        .Gone => ("That tab has been closed.", .Again)
+        .NoAddress => ("That tab shows no page, so it has no address to copy.", .Again)
+        .TooLong => ("The address of that page is too long to copy.", .Again)
+        .Odd { code } => ("Ardia couldn’t do that (error $code).", .Again)
+    }
+    Trouble { text: text.clone(), fix }
+}

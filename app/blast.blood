@@ -1,0 +1,484 @@
+/// All that blast knows, and how it changes. The main thread owns it. What the person does comes in through
+/// `hear`, what a worker found through `land`, and `blast.core.update` decides what either means. Nothing in
+/// here waits or touches macOS: work leaves as a `Job`, and `view` says what the window shows.
+namespace blast
+
+pub struct Blast {
+    pub state: blast.core.State
+    pub page: Page
+    pub settings: Settings
+    /// Nanoseconds since 1970. The loop sets it before each turn.
+    pub now: i64
+    /// For the workers, in order. The loop hands them out once the window is as it should be, so whatever
+    /// needs the front app finds blast gone.
+    pub jobs: Vec<Job>
+    pub find: blast.find.Index
+    pub pictures: Pictures
+    /// The person wants blast to end. It does once nothing is left to save.
+    pub quitting: bool = false
+    pub saving: u64 = 0
+    /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press.
+    pub pasting: Option<str> = .None
+
+    priv apps: Vec<blast.mac.apps.App> = []
+    priv panes: Vec<blast.mac.apps.Pane> = []
+    priv commands: Vec<blast.core.Command> = []
+    priv tabs: Vec<blast.mac.browser.Tab> = []
+    priv px: u32
+
+    /// Whether the saved history has been read. Until then nothing is saved over it.
+    priv recalled: bool = false
+    /// Something was learned before that.
+    priv unsaved: bool = false
+
+    priv calculator: Option<blast.calc.Calculator> = .None
+    priv money: Set<str>
+    /// When rates were last downloaded and last asked for, in seconds since 1970.
+    priv rates_at: u64 = 0
+    priv tried_at: u64 = 0
+    priv fetching: bool = false
+
+    /// Counts how often blast was opened. What a worker saw for an earlier opening is dropped.
+    priv opening: u64 = 0
+    /// Where the person was when they opened it. Gone when it closes, and never saved, logged or learned.
+    priv seen: Option<blast.mac.access.Seen> = .None
+    priv offers: Vec<Line> = []
+    priv front: Option<blast.windows.WindowId> = .None
+    /// The app whose window the next window command moves, by name, and that window.
+    priv moving: Option<Moving> = .None
+
+    /// Command, or Command and Shift, while they are down.
+    priv held: str = ""
+    /// Shown at the bottom until the next key: what a command had to say.
+    priv said: str = ""
+    /// To be said when blast next opens.
+    priv news: Vec<str> = []
+    priv told: Option<Told> = .None
+    priv doing: Vec<Doing> = []
+    /// Why there are no tabs, and whether Accessibility is missing, as last seen.
+    priv no_tabs: Option<blast.mac.browser.Trouble> = .None
+    priv no_windows: bool = false
+}
+
+@derive(Eq)
+priv struct Moving { app: str, window: blast.windows.WindowId }
+
+/// Something that was asked of a worker, to be asked again if it fails.
+priv struct Doing { verb: blast.core.Verb, line: Line, at: i64 }
+
+/// Something that did not happen, shown over the rows until the person answers.
+priv struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
+
+/// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
+/// from whatever the person does by then.
+priv const SOON: i64 = 3_000_000_000
+
+/// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
+pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
+    let b = Blast { state: blast.core.State {}, page: Page { hint: "" }, settings: move settings, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, money: money_words() }
+    // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
+    b.find.put(.Tab, [], .Private)
+    b.find.put(.Answer, [], .Private)
+    b.list_commands()
+    b.page = b.fill(.Search, "")
+    b.jobs = [.Recall, .List, .Reckon]
+    b
+}
+
+pub fn Blast.is_open(b: Blast) -> bool { !(b.state.phase is .Hidden) }
+
+pub fn Blast.secs(b: Blast) -> u64 { std.num.max(b.now, 0).to_u64() / 1_000_000_000 }
+
+/// Tells the person `news` the next time blast opens, or now if it is open.
+pub fn Blast.report(mut b: Blast, news: str) {
+    if b.is_open() { b.said = news.clone() } else if !b.news.contains(news) { b.news.push(news.clone()) }
+}
+
+/// Something the person did. False when it means nothing to blast, so that the text box can have it.
+pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    match input {
+        .Held(keys) => { b.held = keys.clone(); return true }
+        .Mode(_) | .Woken => return true
+        .Hotkey(id) => { b.hear_hotkey(id); return true }
+        _ => {}
+    }
+    if b.told is .Some(_) && b.answer_trouble(input) { return true }
+    if input is .Chord(name) && name == FORGET { b.forget(); return true }
+    // One step back from moving a window is the search it was chosen in.
+    if input is .Key(.Escape) && b.moving is .Some(_) && b.state.phase is .Shown { query, menu: .None, .. } && query.is_empty() {
+        b.moving = .None
+        b.apply(.Typed { text: "" })
+        return true
+    }
+    let events = events_for(input, b.state)
+    if events.is_empty() { return false }
+    b.said = ""
+    for event in move events { b.apply(move event) }
+    true
+}
+
+/// `id` counts the hotkeys of the settings from 1.
+priv fn Blast.hear_hotkey(mut b: Blast, id: u32) {
+    if id == 0 || id.to_u64() > b.settings.hotkeys.len() { return }
+    let key = b.settings.hotkeys[id.to_u64() - 1].key.clone()
+    if key == OPEN { b.apply(.Hotkey); return }
+    // The hotkey of a screen that shows already closes it, as blast's own does.
+    if key.starts_with("cmd:") && blast.core.command(key[4..]) is .Some(c) && c.does is .Go(wanted) && b.state.phase is .Shown { screen, .. } && screen == wanted {
+        b.apply(.Hotkey)
+        return
+    }
+    let line = b.line_for(key)
+    b.press(line, blast.core.verbs(line.row.kind)[0])
+}
+
+/// Does `verb` to `line` as if the person had picked it, without disturbing what the window shows. It goes
+/// through `blast.core.update` like every pick, so whatever has to be asked first is asked.
+pub fn Blast.press(mut b: Blast, line: Line, verb: blast.core.Verb) {
+    let s = blast.core.State { turn: b.state.turn }
+    let _ = blast.core.update(mut s, .Hotkey)
+    let turn = s.turn
+    let _ = blast.core.update(mut s, .Landed { turn, rows: [line.row.clone()] })
+    let at = blast.core.verbs(line.row.kind).find_index({ v => v == verb }) ?? 0
+    let events: Vec<blast.core.Event> = if at > 0 { [.Menu, .Move { by: at.to_i64() }] } else { [] }
+    events.push(.Return)
+    let effects: Vec<blast.core.Effect> = []
+    for event in move events { effects.append_move(blast.core.update(mut s, move event)) }
+    if s.phase is .Asking { .. } {
+        let was_open = b.is_open()
+        b.page = Page { hint: HINT, sections: [Section { title: "", lines: [line.clone()] }] }
+        b.state = move s
+        if !was_open { b.opened() }
+        b.want_icons()
+        return
+    }
+    for effect in effects { if effect is .Do { verb: agreed, .. } { b.carry_out(agreed, line) } }
+}
+
+/// One event through `blast.core.update`, and all that follows from it.
+pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
+    for effect in blast.core.update(mut b.state, move event) {
+        match effect {
+            .Show => b.opened()
+            .Hide => b.closed()
+            .Load { screen, query, turn } => {
+                b.page = b.fill(screen, query)
+                b.show_rows(turn)
+            }
+            .Learn { query, key } => b.learn(query, key)
+            .Do { verb, key } => {
+                let line = b.line_picked(key)
+                // The menu it was chosen from has done its work, and blast may stay open.
+                if b.state.phase is .Shown { menu: .Some(_), .. } { b.apply(.Menu) }
+                b.carry_out(verb, line)
+            }
+        }
+    }
+}
+
+priv fn Blast.picked(b: Blast) -> Option<view Line> {
+    match b.state.phase {
+        .Shown { picked, .. } | .Asking { picked, .. } => b.page.line(picked)
+        .Hidden => b.page.line(0)
+    }
+}
+
+/// The picked line, which knows more than its key does.
+priv fn Blast.line_picked(b: Blast, key: str) -> Line {
+    if b.picked() is .Some(l) && l.row.key == key { return l.to_owned() }
+    b.line_for(key)
+}
+
+pub fn Blast.show_rows(mut b: Blast, turn: u64) {
+    let rows = b.page.rows()
+    let _ = blast.core.update(mut b.state, .Landed { turn, rows })
+    b.want_icons()
+}
+
+priv fn Blast.opened(mut b: Blast) {
+    b.opening += 1
+    b.held = ""
+    let opening = b.opening
+    b.jobs.push(.Look { opening })
+    b.jobs.push(.Front { opening })
+    b.jobs.push(.Tabs(.List { turn: opening }))
+    if !b.news.is_empty() {
+        b.said = std.text.join(b.news, " ")
+        b.news = []
+    }
+}
+
+/// Forgets everything that belonged to this opening.
+priv fn Blast.closed(mut b: Blast) {
+    b.seen = .None
+    b.offers = []
+    b.front = .None
+    b.moving = .None
+    b.held = ""
+    b.said = ""
+    b.told = .None
+    b.tabs = []
+    b.find.put(.Tab, [], .Private)
+    b.page = b.fill(.Search, "")
+    b.want_icons()
+}
+
+/// Answers the question on the screen again, now that a source knows more. Nothing that shows moves.
+priv fn Blast.catch_up(mut b: Blast) {
+    let (screen, query): (blast.core.Screen, str) = match b.state.phase {
+        .Hidden => {
+            b.page = b.fill(.Search, "")
+            b.want_icons()
+            return
+        }
+        .Shown { screen, query, .. } | .Asking { screen, query, .. } => (screen, query.clone())
+    }
+    let fresh = b.fill(screen, query)
+    b.page.add(move fresh)
+    let turn = b.state.turn
+    b.show_rows(turn)
+}
+
+/// Asks for the icons on the page that are not here yet.
+priv fn Blast.want_icons(mut b: Blast) {
+    b.pictures.trim(b.page)
+    let missing: Vec<str> = []
+    for s in b.page.sections { for l in s.lines { if l.art is .Of(path) { missing.push(path.clone()) } } }
+    for path in move missing { b.want_icon(path) }
+}
+
+priv fn Blast.want_icon(mut b: Blast, path: str) {
+    if b.pictures.wants(path) { b.jobs.push(.Draw { path: path.clone(), px: b.px }) }
+}
+
+/// What a worker found or did.
+pub fn Blast.land(mut b: Blast, move done: Done) {
+    match move done {
+        .Listed { apps, panes } => b.take_lists(move apps, move panes)
+        .Moved => b.jobs.push(.List)
+        .Recalled(text) => match text {
+            .Ok(text) => {
+                b.find.history.read(text, b.secs())
+                b.recalled = true
+                if b.unsaved { b.save() }
+                b.catch_up()
+            }
+            .Err(why) => b.report(why)
+        }
+        .Saved(why) => {
+            b.saving -= std.num.min(b.saving, 1)
+            if why is .Some(w) { b.report(w) }
+        }
+        .Reckoned { calculator, at } => {
+            b.calculator = .Some(calculator)
+            b.rates_at = at
+            b.fetching = false
+            b.catch_up()
+        }
+        .NotFetched => { b.fetching = false; b.catch_up() }
+        .Drawn { path, picture } => b.pictures.keep(path, picture)
+        .Seen { opening, seen, offers } => if opening == b.opening && b.is_open() {
+            let refused = seen.trouble == .Some(.NotAllowed)
+            b.seen = .Some(seen)
+            b.offers = move offers
+            if refused != b.no_windows { b.no_windows = refused; b.list_commands() }
+            b.catch_up()
+        }
+        .Front { opening, window } => if opening == b.opening && b.is_open() { b.front = window }
+        .WindowOf { key, app, window } => {
+            let doing = b.done_with(key)
+            match window {
+                .Ok(window) => if b.is_open() {
+                    b.moving = .Some(Moving { app: app.clone(), window })
+                    b.apply(.Typed { text: "" })
+                }
+                .Err(why) => b.tell(why, doing)
+            }
+        }
+        .Tabs(told) => b.land_tabs(move told)
+        .Did { key, said } => {
+            let doing = b.done_with(key)
+            match said {
+                .Ok(words) => if b.is_open() { b.said = words.clone() }
+                .Err(why) => b.tell(why, doing)
+            }
+        }
+        .Ready { key } => b.pasting = .Some(key)
+    }
+}
+
+priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move panes: Vec<blast.mac.apps.Pane>) {
+    b.apps = move apps
+    b.panes = move panes
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.apps.len())
+    for a in b.apps {
+        let key = blast.core.key_of(.App, a.key)
+        entries.push(blast.find.Entry { title: a.name.clone(), words: std.text.join(a.others, " "), alias: b.settings.alias_of(key), key })
+    }
+    b.find.put(.App, move entries)
+    let pages: Vec<blast.find.Entry> = Vec.with_capacity(b.panes.len())
+    for p in b.panes {
+        let key = blast.core.key_of(.Pane, p.key)
+        pages.push(blast.find.Entry { title: p.name.clone(), words: p.words.clone(), alias: b.settings.alias_of(key), within: p.within.clone(), key })
+    }
+    b.find.put(.Pane, move pages)
+    b.pictures.doubt()
+    b.catch_up()
+    // Drawn ahead, so that an icon is there the first time its row is.
+    let ahead = [a.path.clone() for a in b.apps]
+    for p in b.panes { if p.within.is_empty() { ahead.push(p.path.clone()) } }
+    for path in move ahead { b.want_icon(path) }
+}
+
+/// Every command that has a row, and those that ask for something blast does not have yet.
+priv fn Blast.list_commands(mut b: Blast) {
+    b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
+    if b.no_tabs is .Some(.NotAsked) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
+    if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.commands.len())
+    for c in b.commands {
+        let key = blast.core.key_of(.Command, c.id)
+        entries.push(blast.find.Entry { title: c.title.clone(), words: c.words.clone(), alias: b.settings.alias_of(key), key })
+    }
+    b.find.put(.Command, move entries)
+}
+
+pub const ALLOW_TABS: str = "allow.tabs"
+pub const ALLOW_WINDOWS: str = "allow.windows"
+/// The row that goes on in file search with what was typed.
+pub const ON_IN_FILES: str = "files.with-this"
+
+priv fn own_command(id: str, title: str, words: str) -> blast.core.Command {
+    blast.core.Command { id: id.clone(), title: title.clone(), words: words.clone(), does: .Own, takes: .Nothing, asks: false }
+}
+
+priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
+    match move done {
+        .Listed { turn, tabs } => {
+            if turn != b.opening || !b.is_open() { return }
+            match tabs {
+                .Ok(tabs) => { b.no_tabs = .None; b.put_tabs(tabs.clone()) }
+                .Err(why) => if b.no_tabs != .Some(why) { b.no_tabs = .Some(why); b.list_commands() }
+            }
+            b.catch_up()
+        }
+        .Focused { at, trouble } => {
+            let doing = b.done_with(at.key())
+            if trouble is .Some(why) { b.tell(tab_trouble(why), doing) }
+        }
+        .Closed { at, trouble } => {
+            let doing = b.done_with(at.key())
+            // Either way it is not there any more.
+            if trouble is .None | .Some(.Gone) {
+                let left = [t.clone() for t in b.tabs if t.at != at]
+                b.put_tabs(move left)
+                b.answer_again()
+            }
+            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else if b.is_open() { b.said = "Closed" }
+        }
+        .Address { at, address } => match address {
+            .Ok(text) => b.jobs.push(.Do { act: .Copy(text.clone()), key: at.key() })
+            .Err(why) => { let doing = b.done_with(at.key()); b.tell(tab_trouble(why), doing) }
+        }
+        .Permission(_) => {}
+    }
+}
+
+priv fn Blast.put_tabs(mut b: Blast, move tabs: Vec<blast.mac.browser.Tab>) {
+    b.tabs = move tabs
+    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.tabs.len())
+    for t in b.tabs { entries.push(blast.find.Entry { key: t.at.key(), title: t.row().title, words: plain_address(t.address) }) }
+    b.find.put(.Tab, move entries, .Private)
+}
+
+/// An address without the part that every page has.
+priv fn plain_address(address: str) -> str {
+    let out = address.clone()
+    for head in ["https://", "http://", "www."] { if out.starts_with(head) { out = out[head.len()..].clone() } }
+    if out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// The same question from the start, for when the person took something away and the rows may move.
+priv fn Blast.answer_again(mut b: Blast) {
+    let .Shown { screen, query, .. } = b.state.phase.clone() else { return }
+    b.page = b.fill(screen, query)
+    let turn = b.state.turn
+    b.show_rows(turn)
+    let rows = b.state.rows.len()
+    if b.state.phase is .Shown { picked, .. } && picked >= rows { b.apply(.Move { by: -1 }) }
+}
+
+/// Takes back that a worker was asked to do something to `key`.
+priv fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
+    let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
+    (try b.doing.swap_remove(i)).ok()
+}
+
+/// Shows why something did not happen, and opens blast to say so if the pick was only just made.
+pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
+    let .Some(d) = move doing else { b.report(trouble.text); return }
+    if !b.is_open() {
+        if b.now - d.at > SOON { b.report(trouble.text); return }
+        b.apply(.Hotkey)
+    }
+    b.told = .Some(Told { trouble: trouble.clone(), verb: d.verb, line: d.line.clone() })
+}
+
+/// The person's answer to what went wrong. False when they went on typing instead.
+priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    match input {
+        .Key(.Return) | .Click { on: .Agree, .. } => {
+            let .Some(told) = std.mem.take(mut b.told) else { return true }
+            let line = match told.trouble.fix {
+                .Again => { b.press(told.line, told.verb); return true }
+                .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
+                .Automation => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Automation")
+                .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
+            }
+            b.press(line, blast.core.verbs(line.row.kind)[0])
+        }
+        .Key(.Escape) | .Click { on: .Cancel, .. } => b.told = .None
+        .Left => b.apply(.Hotkey)
+        .Typed(text) => {
+            // The text box says so again when nothing was typed.
+            if !(b.state.phase is .Shown { query, .. } && query == text) {
+                b.told = .None
+                return false
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Records a pick, unless it came from what the person had selected.
+priv fn Blast.learn(mut b: Blast, query: str, key: str) {
+    if b.picked() is .Some(l) && l.row.key == key && !l.learned { return }
+    b.find.history.learn(query, key, b.secs())
+    b.save()
+}
+
+/// Forgets what was learned about the picked row: for what was typed, or for everything when nothing was.
+priv fn Blast.forget(mut b: Blast) {
+    let .Shown { screen: .Search, query, .. } = b.state.phase.clone() else { return }
+    let .Some(line) = b.picked() else { return }
+    let key = line.row.key.clone()
+    if !b.is_learned(blast.find.Query.new(query), key) { b.said = "Nothing was learned about this one"; return }
+    if query.trim_view().is_empty() { b.find.history.forget_key(key) } else { b.find.history.forget(query, key) }
+    b.save()
+    b.answer_again()
+    b.said = "Forgotten"
+}
+
+/// Whether anything that was picked moves `key` for `query`.
+pub fn Blast.is_learned(b: Blast, query: blast.find.Query, key: str) -> bool {
+    let plain: u32 = 1 << 28
+    b.find.history.raise(query, key, plain, b.secs()) != plain
+}
+
+priv fn Blast.save(mut b: Blast) {
+    if !b.recalled { b.unsaved = true; return }
+    b.unsaved = false
+    b.jobs.push(.Save(b.find.history.write(b.secs())))
+    b.saving += 1
+}

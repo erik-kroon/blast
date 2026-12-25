@@ -1,0 +1,39 @@
+/// Starts blast again when it crashes. Blood ends the whole program when any of its threads does something
+/// impossible, so nothing inside it can carry on, and this small process beside it does.
+namespace blast
+
+/// A crash this soon after the start is likely to happen again.
+priv const QUICK_NS: u64 = 10_000_000_000
+priv const MOST_QUICK: u64 = 3
+
+/// Whether blast came to an end that nobody asked for: Blood's own exit code for it, or a signal that only
+/// a fault sends.
+pub fn crashed(e: std.sys.Exit) -> bool {
+    match e {
+        .Code(code) => code == 101
+        // SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV.
+        .Signal(number) => number is 4 | 5 | 6 | 8 | 10 | 11
+        .Unknown => false
+    }
+}
+
+/// Runs this program with `args` until it ends for good, and answers how it did.
+pub fn guard(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let cmd = std.sys.RawCommand { argv, cwd: "" }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    let quick: u64 = 0
+    loop {
+        let from = std.perf.now_ns()
+        let ended = std.sys.run_raw_inherit(cmd, options)?
+        if !crashed(ended) { return if ended is .Code(code) { code } else { 0 } }
+        quick = if std.perf.now_ns() - from < QUICK_NS { quick + 1 } else { 1 }
+        if quick == MOST_QUICK {
+            std.sys.Stdio.eprintln("blast: it crashed $MOST_QUICK times in a row, so it stays off. Start it again with blast start.")
+            return 1
+        }
+        std.sys.Stdio.eprintln("blast: it crashed and starts again. What it learned is safe.")
+    }
+}

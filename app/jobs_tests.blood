@@ -1,0 +1,128 @@
+/// The workers' side: what each act asks of macOS, and blast's own files.
+namespace blast
+
+/// A Mac that writes down each call and makes none. Nothing but Pen runs on it, twice.
+priv layer Noted(move calls: std.sync.Shared<std.sync.Mutex<Vec<blast.mac.apps.Call>>>): blast.mac.apps.Machine {
+    fn make(call: blast.mac.apps.Call) -> str fails { blast.mac.apps.Refused } {
+        std.sync.Shared.with_mutex(calls) { mut all => all.push(call.clone()) }
+        if call is .Reveal(_) { fail blast.mac.apps.Refused { why: "Finder couldn't show it" } }
+        ""
+    }
+    fn running() -> Vec<blast.mac.apps.Running> { [blast.mac.apps.Running { pid, name: "Pen", id: .Some("com.test.Pen"), path: "/Pen.app" } for pid in [7i32, 8]] }
+    fn sound() -> blast.mac.apps.Sound { blast.mac.apps.Sound {} }
+    fn wifi() -> Option<bool> { .None }
+    fn bluetooth() -> Option<bool> { .None }
+    fn disks() -> Vec<str> { [] }
+    fn awake() -> Option<u32> { .None }
+}
+
+priv fn pen() -> blast.mac.apps.App { blast.mac.apps.App { key: "com.test.Pen", name: "Pen", path: "/Pen.app", id: .Some("com.test.Pen") } }
+
+/// What `act` says, and the calls it makes.
+priv fn asked(act: Act) -> (str, Vec<blast.mac.apps.Call>) {
+    let calls = std.sync.Shared.new_mutex<Vec<blast.mac.apps.Call>>([])
+    let said = provide { Noted(calls.share()) } { try { ask_machine(act)? } catch { blast.mac.apps.Refused { why } => "refused: $why", Trouble { text, .. } => "trouble: $text" } }
+    let all = std.sync.Shared.with_mutex(calls) { mut v => v.clone() }
+    std.sync.Shared.release_mutex(move calls)
+    (said, all)
+}
+
+test "each act makes exactly its own call" {
+    assert asked(.Open("/Pen.app")) == ("", [blast.mac.apps.Call.Open { target: "/Pen.app", with: .None }])
+    assert asked(.Reveal("/Pen.app")) == ("refused: Finder couldn't show it", [blast.mac.apps.Call.Reveal("/Pen.app")])
+    for force in [false, true] {
+        assert asked(.Quit { app: pen(), force }) == ("", [blast.mac.apps.Call.Quit { pid: 7, path: "/Pen.app", force }, .Quit { pid: 8, path: "/Pen.app", force }])
+    }
+    let other = blast.mac.apps.App { key: "x", name: "Ink", path: "/Ink.app" }
+    assert asked(.Quit { app: other, force: true }) == ("trouble: Ink isn’t running.", [])
+    let (_, lock) = asked(.System("system.lock"))
+    assert lock == [blast.mac.apps.Call.Lock]
+    // The rest never reaches this door.
+    assert asked(.Copy("x")).1.is_empty()
+}
+
+test "whatever went wrong is said as a sentence" {
+    assert sentence("Finder couldn't show it") == "Finder couldn't show it."
+    assert sentence("Are you there?") == "Are you there?"
+    assert sentence("  ") == "That didn’t work."
+    for why in [blast.mac.access.Refused.NotAllowed, .NoWindow, .Gone, .Silent, .Unwilling, .FullScreen, .OneDisplay, .NoDisplay, .NeverMoved, .Unknown] { assert window_trouble(why).text.ends_with(".") }
+    for why in [blast.mac.browser.Trouble.NotRunning, .NotAsked, .Refused, .Slow, .Gone, .NoAddress, .TooLong, .Odd { code: -1 }] { assert tab_trouble(why).text.ends_with(".") }
+    assert window_trouble(.NotAllowed).fix == .AllowWindows && tab_trouble(.Refused).fix == .Automation
+}
+
+test "what was learned is for this person alone, and is replaced whole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.join("Application Support/blast")?
+        assert recall(folder) == .Ok("")
+        make_folder(folder)?
+        make_folder(folder)?
+        assert std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+        assert save(folder, "one\n") is .None
+        assert std.sys.Fs.stat(history_path(folder))?.mode & 0o777 == 0o600
+        assert save(folder, "two\n") is .None
+        assert recall(folder) == .Ok("two\n")
+        assert std.sys.Fs.list(folder)?.len() == 1
+        // A crash in the middle of a save leaves the start of a new file beside the old one, which still counts.
+        std.sys.Fs.write("$folder/.history.txt.blood-tmp-1-1", b"thr")?
+        assert recall(folder) == .Ok("two\n")
+        assert save(folder, "four\n") is .None && recall(folder) == .Ok("four\n")
+        // A folder that has gone is reported.
+        assert save("$folder/gone", "x") is .Some(_)
+        // So is a file that cannot be read.
+        std.sys.Fs.create_dir_mode(temp.join("odd")?, 0o700)?
+        std.sys.Fs.create_dir_mode(temp.join("odd/history.txt")?, 0o700)?
+        assert recall(temp.join("odd")?) is .Err(_)
+    }
+}
+
+test "saved rates are used from the start, and a broken document is no reason to stop" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let now = blast.calc.Instant.of(1_800_000_000_000_000_000)
+        let (bare, never) = reckon(temp.path())
+        assert never == 0 && bare.answer(now, "120 usd to eur") is .None && bare.answer(now, "2 + 2") is .Some(_)
+        std.sys.Fs.write(rates_path(temp.path()), std.bytes.of_str("{\"date\":\"2027-01-15\",\"eur\":{\"usd\":1.2}}"))?
+        let (full, at) = reckon(temp.path())
+        assert at > 0 && full.answer(now, "120 usd to eur") is .Some(a) && a.copy.starts_with("100")
+        std.sys.Fs.write(rates_path(temp.path()), b"<html>")?
+        let (again, none) = reckon(temp.path())
+        assert none == 0 && again.answer(now, "2 + 2") is .Some(_)
+    }
+}
+
+test "only an end that nobody asked for starts blast again" {
+    for e in [std.sys.Exit.Code(101), .Signal(11), .Signal(6), .Signal(5)] { assert crashed(e) }
+    for e in [std.sys.Exit.Code(0), .Code(1), .Code(ALREADY), .Code(NO_HOTKEY), .Signal(2), .Signal(9), .Signal(15), .Signal(1), .Unknown] { assert !crashed(e) }
+}
+
+test "what is offered fits what was selected" {
+    let ids = [("{\"a\":1, \"b\":2}", "selected/format.json-pretty"), ("aGVsbG8gdGhlcmUgeW91MQ==", "selected/format.base64-decode"), ("a%20b%2Fc", "selected/format.url-decode"), ("some plain words", "selected/format.title")]
+    for (text, id) in ids {
+        let all = offers(text)
+        assert all.len() > 0 && "$text ${all[0].row.key}" == "$text answer:$id"
+        for l in all { assert !l.learned && !l.gives.is_empty() && l.gives != text }
+    }
+    let link = offers("https://example.com/a")
+    assert link[0].row.key == SELECTED_LINK && link[0].gives == "https://example.com/a" && !link[0].learned
+    assert offers("").is_empty() && offers("  \n ").is_empty()
+    let long = "ab"
+    for _ in 0..18u64 { long = "$long$long" }
+    assert offers(long).is_empty()
+}
+
+test "every page draws in both themes and at both row heights" {
+    provide { blast.mac.panel.Native } {
+        for name in ["search", "ask", "files", "clipboard", "processes", "uninstall"] {
+            for rows in [blast.mac.panel.Density.Roomy, .Compact] {
+                let settings = Settings.new()
+                settings.rows = rows
+                let b = Blast.new(move settings, 54, 1_800_000_000_000_000_000)
+                assert b.pose(name, "c")
+                for theme in [blast.mac.panel.DARK, blast.mac.panel.LIGHT] { assert blast.mac.panel.snap(b.view(), theme, 1.0) is .Some(_) }
+            }
+        }
+    }
+}
