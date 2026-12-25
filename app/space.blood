@@ -22,8 +22,8 @@ pub enum SpaceJob {
 
 pub enum SpaceDone {
     Told(SpaceNews)
-    /// What came of moving something to the Trash, or why nothing was moved.
-    Moved { key: str, out: Result<blast.mac.trash.Outcome, Trouble> }
+    /// What came of moving something to the Trash, or why nothing was moved. `takes` has all that was to go, with its size.
+    Moved { key: str, out: Result<blast.mac.trash.Outcome, Trouble>, takes: Vec<(str, u64)> }
 }
 
 /// What the surveyor knows about the folder that shows.
@@ -36,10 +36,14 @@ pub struct SpaceNews {
     pub trash: u64 = 0
     /// Whether that is all there is in the Trash.
     pub trash_known: bool = false
+    /// Something in it went there from here, so that emptying it is worth a word.
+    pub binned: bool = false
     /// Folders that macOS keeps closed: how many, and the first of them.
     pub closed: u64 = 0
     pub names: Vec<str> = []
     pub home: str = ""
+    /// How much of `Space.sent` the surveyor had heard of.
+    pub heard: u64 = 0
     /// When each of the items last changed, as a day.
     pub days: Vec<str> = []
 }
@@ -65,11 +69,14 @@ pub struct Space {
     /// The person has done something since the rows came.
     priv touched: bool = false
     priv most: u64 = SPACE_ROWS
-    /// Something went to the Trash from here, so that emptying it is worth a word.
-    priv moved: bool = false
+    /// How often the surveyor was told that something went, came back or is gone for good.
+    priv sent: u64 = 0
 }
 
-pub fn Space.new() -> Space { Space { ticked: Map.new() } }
+pub fn Space.new(sent: u64 = 0) -> Space { Space { ticked: Map.new(), sent } }
+
+/// For a new visit, or after one.
+pub fn Space.anew(s: Space) -> Space { Space.new(s.sent) }
 
 priv const SPACE_ROWS: u64 = 200
 
@@ -203,7 +210,7 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
         }
     }
     // Whoever made room wants to have it, wherever they are.
-    if s.moved && s.at != .First && sought.is_empty() { out.sections.push(Section { title: "In the Trash", lines: [b.trash_line(t)] }) }
+    if t.binned && s.at != .First && sought.is_empty() { out.sections.push(Section { title: "In the Trash", lines: [b.trash_line(t)] }) }
     out.empty = if !query.trim_view().is_empty() { "Nothing here is called “$query”" } else if t.inside.busy { "Looking at what takes the space…" } else if t.inside.shut is .Some(.Private) { "macOS doesn’t let blast look in this folder" } else if t.inside.shut is .Some(_) { "This folder isn’t there any more" } else { "Nothing in here" }
     if !s.ticked.is_empty() { out.count = s.ticked_text(t) }
     out
@@ -228,7 +235,7 @@ priv fn Blast.safe_lines(b: Blast, t: SpaceNews) -> Vec<Line> {
 /// blast's own command empties it, and asks first.
 priv fn Blast.trash_line(b: Blast, t: SpaceNews) -> Line {
     let l = b.line_for(EMPTY_TRASH)
-    let row = blast.core.Row { title: "Trash", detail: if b.space.moved { "Empty it to free space" } else { "What you threw away" }, side: if t.trash > 0 { size_text(t.trash) } else { "" }, ..l.row }
+    let row = blast.core.Row { title: "Trash", detail: if t.binned { "Empty it to free space" } else { "What you threw away" }, side: if t.trash > 0 { size_text(t.trash) } else { "" }, ..l.row }
     let more: str = if t.trash_known { "" } else { " macOS doesn’t let blast see all that is in it." }
     Line { row, keys: false, learned: false, tick: .None, called: [(blast.core.Verb.Run, "Empty Trash")], note: "What is in the Trash still takes its space. Emptying it deletes that for good.$more", ..l }
 }
@@ -292,7 +299,7 @@ priv fn Space.weight_of(s: Space, paths: [str], t: SpaceNews) -> u64 {
     sum
 }
 
-priv fn SpaceNews.size_at(t: SpaceNews, path: str) -> u64 {
+fn SpaceNews.size_at(t: SpaceNews, path: str) -> u64 {
     for p in t.clearing.all { if p.path == path { return p.free } }
     for i in t.inside.items { if i.path == path { return match i.weight { .Some(w) => w.bytes, .None => 0 } } }
     0
@@ -349,9 +356,9 @@ pub fn Blast.do_disk(mut b: Blast, verb: blast.core.Verb, line: Line) {
             b.renew_space()
         }
         _ => {
-            let paths: Vec<str> = match b.space.told { .Some(t) => b.space.meant(key, t), .None => [] }
-            if paths.is_empty() { return }
-            b.start_here(.Clear(paths), verb, line)
+            let all: Vec<(str, u64)> = match b.space.told { .Some(t) => [(p.clone(), t.size_at(p)) for p in b.space.meant(key, t)], .None => [] }
+            if all.is_empty() { return }
+            b.start_here(.Clear(all), verb, line)
             b.said = "Moving…"
         }
     }
@@ -412,19 +419,19 @@ pub fn Blast.touch_space(mut b: Blast, input: blast.mac.panel.Input) { if input 
 pub fn Blast.land_space(mut b: Blast, move done: SpaceDone) {
     match move done {
         .Told(t) => {
-            if !b.on(.Disk) || t.path != b.space.path() { return }
+            if !b.on(.Disk) || t.path != b.space.path() || t.heard != b.space.sent { return }
             let busy = t.inside.busy
             b.space.told = .Some(move t)
             if b.awaits is .Some(_) { b.answered() } else { b.renew_space() }
             // The map grows with what is read.
             if busy { b.doubt_peek(); b.want_peek() }
         }
-        .Moved { key, out } => match move out {
+        .Moved { key, out, takes } => match move out {
             .Ok(out) => {
-                if !out.moved.is_empty() { b.space_went([m.from.clone() for m in out.moved]) }
+                if !out.moved.is_empty() { b.space_went([(t.0.clone(), t.1) for t in takes if out.moved.any({ m => m.from == t.0 })]) }
                 b.land_binned(key, out)
                 if out.moved.is_empty() { return }
-                if b.binned is .Some(bin) { b.binned = .Some(Bin { what: some_of([m.from.clone() for m in out.moved]), ..bin.clone() }) }
+                if b.binned is .Some(bin) { b.binned = .Some(Bin { what: some_of([m.from.clone() for m in out.moved]), row: key, ..bin.clone() }) }
                 // Return is still under the finger that said yes, and must not come to rest on what empties the Trash.
                 if b.state.phase is .Shown { picked, .. } && picked > 0 && b.picked() is .Some(l) && l.row.key == EMPTY_TRASH { b.apply(.Move { by: -1 }) }
                 if out.kept.is_empty() && b.is_open() { b.said = "Empty the Trash to free the space. ⌘Z puts it back" }
@@ -434,28 +441,58 @@ pub fn Blast.land_space(mut b: Blast, move done: SpaceDone) {
     }
 }
 
-/// Takes what went to the Trash off the rows, before the surveyor has heard of it.
-priv fn Blast.space_went(mut b: Blast, paths: [str]) {
+/// Takes what went to the Trash off the rows, before the surveyor has heard of it. That is told wherever the person is by
+/// now, since the surveyor keeps what it knows for a while.
+priv fn Blast.space_went(mut b: Blast, move all: Vec<(str, u64)>) {
     b.space.ticked = Map.new()
-    b.space.moved = true
-    let .Some(t) = std.mem.take(mut b.space.told) else { return }
-    b.jobs.push(.Space(.Went([(p.clone(), t.size_at(p)) for p in paths])))
-    t.trash += b.space.weight_of(paths, t)
-    t.days = [t.days.get_cloned(i) ?? "" for i in 0..t.inside.items.len() if !paths.any({ p => p == t.inside.items[i].path })]
-    t.inside.items.retain { i => !paths.any({ p => p == i.path }) }
-    t.clearing.all.retain { p => !paths.any({ g => blast.space.is_in(p.path, g) }) }
-    b.space.told = .Some(move t)
+    if std.mem.take(mut b.space.told) is .Some(t) {
+        t.binned = true
+        t.days = [t.days.get_cloned(i) ?? "" for i in 0..t.inside.items.len() if !all.any({ a => a.0 == t.inside.items[i].path })]
+        t.inside.items.retain { i => !all.any({ a => a.0 == i.path }) }
+        for p in t.clearing.all { let k = sort_place(p.sort); if k < t.clearing.free.len() && all.any({ a => blast.space.is_in(p.path, a.0) }) { t.clearing.free[k] -= std.num.min(p.free, t.clearing.free[k]) } }
+        t.clearing.all.retain { p => !all.any({ a => blast.space.is_in(p.path, a.0) }) }
+        for a in all { t.trash += a.1 }
+        b.space.told = .Some(move t)
+    }
+    b.doubt_peek()
+    b.tell_surveyor(.Went(move all))
+}
+
+/// What came back from the Trash. The rows come in order again, as this is the person's own doing, with the one picked that
+/// they took it from. Until the surveyor has answered, everything stays as it is.
+pub fn Blast.space_back(mut b: Blast, paths: [str], row: str) {
+    if paths.is_empty() { return }
+    b.tell_surveyor(.Back(paths.to_vec()))
+    if !b.on(.Disk) { return }
+    b.space.touched = false
+    b.doubt_peek()
+    b.awaits = .Some(b.state.turn)
+    // An open menu and a question are about the row that they were opened on.
+    if b.state.phase is .Shown { menu: .None, .. } { b.state.wanted = b.space.row_back(paths, row) }
+}
+
+/// The row to pick on this page when `paths` are back, which went from `row`: that one, if it is here and stands for some of
+/// them, or else the first of them that is here.
+priv fn Space.row_back(s: Space, paths: [str], row: str) -> str {
+    if s.at == .First && sort_of(row) is .Some(_) { return row.clone() }
+    let folder: str = match s.at { .Folder(path) => path.clone(), _ => match s.told { .Some(t) => t.home.clone(), .None => "" } }
+    let all: Vec<str> = [id_of(row)]
+    for p in paths { all.push(p.clone()) }
+    for p in all { if paths.any({ o => o == p }) && (s.at is .Sort(_) || (std.path.parent(p) ?? "") == folder) { return blast.core.key_of(.Disk, p) } }
+    ""
 }
 
 /// Shows what is known now. While nobody has touched the list it is in order. Then every row stays where it is.
 priv fn Blast.renew_space(mut b: Blast) {
     let fresh = b.space_page(b.query_now() ?? "")
     if b.space.touched && b.page.len() > 0 {
-        let titles = [s.title.clone() for s in fresh.sections]
+        // The headings say how much there is by now. New rows go by them, so that comes first.
+        for s in mut b.page.sections { for f in fresh.sections { if heading_of(f.title) == heading_of(s.title) { s.title = f.title.clone() } } }
+        if b.space.at is .Sort(_) && !fresh.sections.is_empty() && !b.page.sections.is_empty() { b.page.sections[0].title = fresh.sections[0].title.clone() }
+        // A row that only says how much there is of the rest goes with the last of it.
+        for s in mut b.page.sections { s.lines.retain { l => l.row.kind == .Disk || fresh.place_of(l.row.key) is .Some(_) } }
+        b.page.sections.retain { s => !s.lines.is_empty() }
         b.page.add(move fresh)
-        // The headings say how much there is by now.
-        for s in mut b.page.sections { for t in titles { if heading_of(t) == heading_of(s.title) { s.title = t.clone() } } }
-        if b.space.at is .Sort(_) && !titles.is_empty() && !b.page.sections.is_empty() { b.page.sections[0].title = titles[0].clone() }
     } else {
         b.page = move fresh
         // Whoever has picked nothing yet stays at the top, and whoever came back on their own row.
@@ -470,14 +507,16 @@ priv fn Blast.renew_space(mut b: Blast) {
 /// What a heading is about, without the numbers in it.
 priv fn heading_of(title: str) -> str { if title.starts_with(SAFE) { SAFE } else if title.starts_with(BIGGEST) { BIGGEST } else { title.clone() } }
 
-/// Tells the surveyor what came back from the Trash, and what is gone for good.
-pub fn Blast.space_back(mut b: Blast, paths: [str]) { if b.on(.Disk) { b.jobs.push(.Space(.Back(paths.to_vec()))) } }
-
+/// The Trash was emptied, from here or from anywhere else in blast.
 pub fn Blast.space_emptied(mut b: Blast) {
-    if !b.on(.Disk) { return }
-    b.space.moved = false
-    b.binned = .None
-    b.jobs.push(.Space(.Emptied))
+    b.tell_surveyor(.Emptied)
+    if b.on(.Disk) { b.binned = .None }
+}
+
+/// Tells the surveyor of something that changed. Whatever it said before it hears of that is out of date.
+priv fn Blast.tell_surveyor(mut b: Blast, move job: SpaceJob) {
+    b.space.sent += 1
+    b.jobs.push(.Space(move job))
 }
 
 // ---- beside the list
@@ -523,8 +562,10 @@ pub fn serve_space(jobs: std.sync.Channel<SpaceJob>, done: std.sync.Sink<Done>, 
     let (looker, open, path, most): (Option<blast.space.Looker>, bool, str, u64) = (.None, false, "", SPACE_ROWS)
     // Who has what open is asked once at every visit, the first time after some rows are there.
     let asked = false
+    // Something is known by now that has not been told, and how many changes were heard of: see `Space.sent`.
+    let (news, heard): (bool, u64) = (false, 0)
     loop {
-        let busy = open && looker is .Some(l) && (!l.is_done() || !asked)
+        let busy = open && looker is .Some(l) && (news || !l.is_done() || !asked)
         let job: Option<SpaceJob> = if busy { (move jobs.try_recv()).ok() } else if looker is .Some(_) && !open {
             match move jobs.recv_timeout(KEEP_NS) { .Ok(j) => .Some(move j), .Err(_) => { looker = .None; let _ = std.mem.trim_heap(); .None } }
         } else { try { Option.Some(jobs.recv()?) } catch { std.sync.ChannelClosed {} => return } }
@@ -547,8 +588,9 @@ pub fn serve_space(jobs: std.sync.Channel<SpaceJob>, done: std.sync.Sink<Done>, 
             if looker is .None { looker = .Some(blast.space.Looker.new(blast.space.Survey.new(home, others, blast.remove.has_full_access(home), (std.time.wall_ns() / 1_000_000_000).to_u32()))) }
             continue
         }
+        if job is .Some(.Went(_) | .Back(_) | .Emptied) { heard += 1 }
         let .Some(l) = std.mem.take(mut looker) else { continue }
-        // What somebody asked is always answered. Of a beat nobody hears when they have asked something else meanwhile.
+        // What somebody asked is answered at once. What a beat has found comes after whatever they have asked meanwhile.
         let beat = job is .None
         match move job {
             .Some(.Look { path: wanted, most: many }) => { path = move wanted; most = many }
@@ -557,17 +599,22 @@ pub fn serve_space(jobs: std.sync.Channel<SpaceJob>, done: std.sync.Sink<Done>, 
                 looker = .Some(move l)
                 continue
             }
-            .Some(.Went(paths)) => for (p, bytes) in paths { l.survey.went(p, .Some(blast.space.Weight { bytes, full: bytes, files: 1 })) }
-            .Some(.Back(paths)) => for p in paths { l.survey.came_back(p) }
-            .Some(.Emptied) => l.survey.emptied()
+            .Some(.Went(all)) => for (p, bytes) in all { l.went(p, bytes) }
+            // The last first, so that a folder is there again before what was in it.
+            .Some(.Back(paths)) => for i in 0..paths.len() { l.came_back(paths[paths.len() - 1 - i]) }
+            .Some(.Emptied) => l.emptied()
             .Some(.Open | .Close) => {}
             .None => if jobs.len() == 0 {
-                if !asked && l.survey.whole().files > 0 { l.survey.uses = who_uses(home); asked = true } else { l.work(std.perf.now_ns() + BEAT_NS, jobs) }
+                if !asked && l.survey.whole().files > 0 { l.survey.uses = who_uses(home); asked = true } else if !l.is_done() { l.work(std.perf.now_ns() + BEAT_NS, jobs) }
                 // A home folder with nothing in it has nothing open either.
                 if l.is_done() && l.survey.whole().files == 0 { asked = true }
             }
         }
-        if open && (!beat || jobs.len() == 0) { hand_back(done, .Space(.Told(tell_of(mut l, path, most, asked)))) }
+        news = true
+        if open && (!beat || jobs.len() == 0) {
+            hand_back(done, .Space(.Told(SpaceNews { heard, ..tell_of(mut l, path, most, asked) })))
+            news = false
+        }
         looker = .Some(move l)
     }
 }
@@ -590,7 +637,7 @@ priv fn tell_of(mut l: blast.space.Looker, path: str, most: u64, asked: bool) ->
     let (trash, known) = l.survey.trash()
     let (inside, today) = (l.inside(if path.is_empty() { home } else { path }, most, true), Today.now())
     let days: Vec<str> = [match i.weight { .Some(w) if w.time > 0 => today.day(w.time.to_i64() * 1_000_000_000), _ => "" } for i in inside.items]
-    SpaceNews { path: path.clone(), inside, clearing: if path.is_empty() && asked { l.survey.clearing() } else { blast.space.Clearing {} }, trash, trash_known: known, closed, names, home, days }
+    SpaceNews { path: path.clone(), inside, clearing: if path.is_empty() && asked { l.survey.clearing() } else { blast.space.Clearing {} }, trash, trash_known: known, binned: l.survey.has_binned(), closed, names, home, days }
 }
 
 /// What stands beside a folder or a file.
