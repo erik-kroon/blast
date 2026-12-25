@@ -13,6 +13,11 @@ pub enum Purpose {
     Blanks { line: Line, text: str }
     NewNote
     ChangeNote(blast.texts.Note)
+    /// What a script is given. One that asks first is not `sure` until the person has pressed twice.
+    Arguments { file: str, sure: bool }
+    Plugin(PluginFill)
+    /// What a plugin may do: what each tick stands for, and what was allowed before.
+    Permit { plugin: str, asks: Vec<str>, before: Vec<str> }
 }
 
 pub struct Filling {
@@ -22,6 +27,10 @@ pub struct Filling {
     pub needed: Vec<u64> = []
     /// What the fields held when it opened.
     pub was: Vec<str> = []
+    /// It opened with words that the person had typed already.
+    pub typed: bool = false
+    /// All of the text above the fields, when it is a long one. The form has the lines that show.
+    pub long: Option<LongText> = .None
 }
 
 /// What a form wants done after it heard something.
@@ -43,7 +52,13 @@ pub fn Filling.value(f: Filling, at: u64) -> str { f.form.fields[at].value.clone
 priv fn Filling.values(f: Filling) -> Vec<str> { [x.value.clone() for x in f.form.fields] }
 
 /// Whether leaving it would lose something.
-priv fn Filling.changed(f: Filling) -> bool { f.values() != f.was && f.form.fields.any({ x => !x.value.trim_view().is_empty() }) }
+priv fn Filling.changed(f: Filling) -> bool { (f.typed || f.values() != f.was) && f.form.fields.any({ x => !x.value.trim_view().is_empty() }) }
+
+/// Drops what nobody but the person may ever see. blast closes, and it stays nowhere.
+pub fn Filling.forget_secrets(mut f: Filling) { for x in mut f.form.fields { if x.kind == .Secret { x.value = "" } } }
+
+/// Whether something that was typed is still in it.
+pub fn Filling.is_worth_keeping(f: Filling) -> bool { f.form.fields.any({ x => !x.value.trim_view().is_empty() }) }
 
 /// Whether it is the person's own writing. The blanks of a snippet are for one paste, and may hold a secret.
 priv fn Filling.is_writing(f: Filling) -> bool { !(f.purpose is .Blanks { .. }) }
@@ -61,10 +76,12 @@ pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
             // On the way through the fields Return only goes on.
             .Return => return f.finish(0, true)
             .Space => f.turn(1, true)
+            .PageUp => f.page(-(blast.mac.panel.FORM_LINES.to_i64() - 1))
+            .PageDown => f.page(blast.mac.panel.FORM_LINES.to_i64() - 1)
             .Right => f.turn(1, false)
             .Left => f.turn(-1, false)
-            .PageUp | .PageDown => {}
         }
+        .Scrolled(by) => f.page(by)
         .Click { on, .. } => match on {
             .Cancel => return .Leave
             .Button(at) => return f.finish(at, false)
@@ -90,6 +107,14 @@ pub fn Filling.hear(mut f: Filling, input: blast.mac.panel.Input) -> Next {
 
 /// The blanks that were filled in. One left empty stands for what the snippet itself says it should be then.
 priv fn Filling.given(f: Filling) -> Vec<(str, str)> { [(x.id.clone(), x.value.clone()) for x in f.form.fields if !x.value.is_empty()] }
+
+/// Moves the long text above the fields.
+priv fn Filling.page(mut f: Filling, by: i64) {
+    let .Some(t) = std.mem.take(mut f.long) else { return }
+    t.scroll(by, blast.mac.panel.FORM_LINES)
+    f.form.paper = .Some(t.paper(blast.mac.panel.FORM_LINES))
+    f.long = .Some(move t)
+}
 
 /// The next field, and after the last the first.
 priv fn Filling.go(mut f: Filling, by: i64) {
@@ -141,7 +166,7 @@ pub fn Blast.leave_form(mut b: Blast) {
     f.form.trouble = ""
     f.form.busy = ""
     b.drafts.retain { d => d.form.id != f.form.id }
-    if f.changed() { b.drafts.push(f) }
+    if f.purpose is .Permit { .. } { b.left_permit(f) } else if f.changed() { b.drafts.push(f) }
 }
 
 /// blast's window goes. A click elsewhere is no reason to lose what someone wrote.
@@ -158,6 +183,7 @@ pub fn Blast.hear_form(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     let .Some(f) = std.mem.take(mut b.form) else { return false }
     let next = f.hear(input)
     if f.purpose is .Blanks { text, .. } { f.form.text = written_so_far(text, f.given(), b.now) }
+    if f.purpose is .Permit { .. } { f.name_permit() }
     b.form = .Some(f)
     match next {
         .Stay => {}
@@ -171,6 +197,14 @@ pub fn Blast.hear_form(mut b: Blast, input: blast.mac.panel.Input) -> bool {
 
 /// Hands what was typed to a worker. The form stays as it is until that has worked.
 priv fn Blast.submit(mut b: Blast, button: u64) {
+    if b.form is .Some(open) {
+        match open.purpose {
+            .Plugin(_) => { b.submit_plugin(); return }
+            .Permit { .. } => { b.submit_permit(button); return }
+            .Arguments { file, .. } => { b.submit_arguments(file.clone()); return }
+            _ => {}
+        }
+    }
     let .Some(f) = std.mem.take(mut b.form) else { return }
     let id = f.form.id.clone()
     f.form.trouble = ""
@@ -184,6 +218,7 @@ priv fn Blast.submit(mut b: Blast, button: u64) {
         }
         .NewNote => b.jobs.push(.Notes(.Create { title: f.value(0), text: f.value(1), form: id }))
         .ChangeNote(note) => b.jobs.push(.Notes(.Save { note: note.clone(), text: f.value(0), form: id }))
+        .Arguments { .. } | .Plugin(_) | .Permit { .. } => {}
     }
     b.form = .Some(f)
 }

@@ -34,6 +34,8 @@ pub enum Job {
     /// For the gauge: `serve_procs`.
     Procs(ProcJob)
     Remove(RemoveJob)
+    /// For the worker behind what the person adds: `serve_extras`.
+    Extra(ExtraJob)
     /// Which apps can open the file at a path.
     Openers(str)
     Peek(PeekJob)
@@ -63,6 +65,8 @@ pub enum Act {
     /// Has macOS ask about Accessibility.
     AllowWindows
     OpenWith { app: str, path: str }
+    /// Opens a file to change it: one that can run would only run.
+    EditText(str)
     /// Shows a file as Finder does for Space.
     QuickLook(str)
     Trash(Vec<str>)
@@ -106,6 +110,7 @@ pub enum Done {
     Clips(ClipDone)
     Procs(ProcDone)
     Remove(RemoveDone)
+    Extra(ExtraDone)
 }
 
 /// Why something did not happen, in one plain sentence, and what the person can do.
@@ -117,6 +122,8 @@ pub enum Fix {
     Again, AllowWindows, Automation, Clipboard
     /// It went well, only not where the person expects it. This shows them.
     Open
+    /// Nothing went wrong. The person marked it to be asked about first.
+    Sure
 }
 
 /// Which worker does a job. Jobs of one lane are done in order, so each has the company it can wait behind.
@@ -148,7 +155,7 @@ pub fn Job.lane(j: Job) -> Lane {
         .Draw { .. } => .Icons
         .Look { .. } | .Front { .. } => .Eyes
         .Do { act: .Place { .. }, .. } | .WindowOf { .. } => .Windows
-        .Do { .. } | .Tabs(_) | .Openers(_) | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) => .Hands
+        .Do { .. } | .Tabs(_) | .Openers(_) | .Files(_) | .Clips(_) | .Procs(_) | .Remove(_) | .Extra(_) => .Hands
         .Fetch => .Net
         .Peek(_) | .Rest => .Peek
     }
@@ -221,6 +228,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         // Workers with lanes of their own do these.
         .Files(_) => .Files(.Changed)
         .Clips(_) | .Procs(_) => .Clips(.Changed)
+        .Extra(_) => .Extra(.Handed)
         // `blast.mac.browser.work` does these, on a worker of its own.
         .Tabs(_) => .Tabs(.Permission(blast.mac.browser.permission()))
         .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
@@ -243,7 +251,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
 pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displays: [blast.windows.Display]) -> str
     needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
     match act {
-        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) | .OpenWith { .. } | .QuickLook(_) => {
+        .Open(_) | .Reveal(_) | .Quit { .. } | .System(_) | .OpenWith { .. } | .EditText(_) | .QuickLook(_) => {
             let said = try { ask_machine(act)? } catch {
                 blast.mac.apps.Refused { why } => fail Trouble { text: sentence(why), fix: if why.ends_with("Automation") { .Automation } else { .Again } }
                 Trouble { text, fix } => fail Trouble { text, fix }
@@ -291,6 +299,7 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
         }
         .System(id) => return blast.mac.apps.run(id)?
         .OpenWith { app, path } => blast.mac.apps.open_with(app, path)?
+        .EditText(path) => { let _ = blast.mac.apps.Machine.make(.Run { program: "/usr/bin/open", args: ["-t", path.clone()] })? }
         // Its window stays up for as long as the person likes, and nobody here waits for that.
         .QuickLook(path) => { let _ = blast.mac.apps.Machine.make(.Run { program: "/bin/sh", args: ["-c", "/usr/bin/qlmanage -p \"$$1\" >/dev/null 2>&1 &", "sh", path.clone()] })? }
         _ => {}

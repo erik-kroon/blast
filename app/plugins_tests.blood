@@ -1,0 +1,537 @@
+/// Plugins as the person meets them: rows, lists, pages and forms, the question about what they may do, and what is
+/// said when one misbehaves. The host is played by the test, so every answer comes when the test likes.
+namespace blast
+
+priv const MANIFEST: str = r#"{ "blast": 1, "name": "Demo", "commands": [{ "run": "list", "title": "Fruit List" }, { "run": "ask", "title": "Write to a Fruit", "text": "What about?" }],
+  "actions": [{ "run": "about", "title": "Tell Demo", "on": "selection" }, { "run": "fix", "title": "Fix This", "on": "selection", "when": "error" }, { "run": "about", "title": "Demo This File", "on": "file" }, { "run": "clip", "title": "Demo This Link", "on": "clip", "when": "link" }],
+  "permissions": ["copy", "open", "selection", "file", "clip"] }"#
+
+priv fn demo() -> blast.extend.Plugin { blast.extend.read_manifest("demo", "plugin.json", MANIFEST).0 ?? blast.extend.Plugin { id: "", name: "", detail: "", commands: [], actions: [], rows: .None, permissions: [], preferences: [] } }
+
+/// blast open with the demo plugin, and the person in an editor with this text selected.
+priv fn with_demo(selection: str) -> Blast needs { blast.mac.panel.Native } {
+    let b = ready()
+    hear_news(mut b, .Listed { plugins: [demo()], faults: [] })
+    open_it(mut b)
+    b.land(.Seen { opening: b.opening, seen: seen_with(if selection.is_empty() { .None } else { .Some(selection.clone()) }, .None), offers: [] })
+    b.jobs = []
+    b
+}
+
+priv fn hear_news(mut b: Blast, move n: blast.extend.PluginNews) needs { blast.mac.panel.Native } { b.land(.Extra(.Plugin(prepared(move n)))) }
+
+/// What the host was asked since the last look.
+priv fn asks(mut b: Blast) -> Vec<blast.extend.PluginAsk> {
+    let (out, left): (Vec<blast.extend.PluginAsk>, Vec<Job>) = ([], [])
+    for j in move std.mem.take(mut b.jobs) { if j is .Extra(.Ask(a)) { out.push(a.clone()) } else { left.push(j) } }
+    b.jobs = move left
+    out
+}
+
+/// The run that the host was asked for last: its number, its function and its input.
+priv fn asked_run(mut b: Blast) -> (u64, str, blast.extend.Input) {
+    for a in asks(mut b) { if a is .Run { run, name, input, .. } { return (run, name.clone(), input.clone()) } }
+    (0, "nothing", blast.extend.Input {})
+}
+
+/// The host's answer to `run`: what the function returned, as JSON.
+priv fn gives(mut b: Blast, run: u64, json: str) needs { blast.mac.panel.Native } {
+    let (shown, faults) = blast.extend.read_view("main.js", 1, json, ["list", "ask", "page", "send", "find", "eat"])
+    assert faults.is_empty()
+    hear_news(mut b, .Shown { run, plugin: "demo", shown, faults })
+}
+
+priv const FRUIT: str = r#"{ "title": "Fruit", "list": [{ "title": "Apple", "actions": [{ "title": "Open", "open": "https://example.com/a" }, { "title": "Read", "run": "page", "with": 1 }] }, { "title": "Bad\nPear", "detail": "\u001b[31mred", "words": "conference" }] }"#
+priv const FORM: str = r#"{ "title": "To the Fruit", "submit": "send", "with": { "id": 7 }, "text": "It said:\n\n**hello**", "form": [{ "id": "what", "title": "Message", "type": "area", "needed": true }, { "id": "how", "title": "How", "type": "choice", "options": ["Softly", "Loudly"], "value": "Softly" }, { "id": "pin", "title": "Password", "type": "secret" }] }"#
+
+/// blast with the form open, reached through the command that takes text.
+priv fn in_form() -> Blast needs { blast.mac.panel.Native } {
+    let b = with_demo("")
+    type_text(mut b, "write to")
+    press(mut b, .Return)
+    press(mut b, .Return)
+    let (run, _, _) = asked_run(mut b)
+    gives(mut b, run, FORM)
+    b
+}
+
+test "a command is found by its title and its plugin, and shows that it is at work until it answers" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        for query in ["fruit list", "demo fruit"] { type_text(mut b, query); assert b.page.rows().any({ r => r.key == "plugin:demo.list" && r.detail == "Demo" && r.side == "Plugin" }) }
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        assert b.view().crumb == "Fruit List" && b.view().empty.starts_with("Working…")
+        let (run, name, _) = asked_run(mut b)
+        assert name == "list"
+        gives(mut b, run, FRUIT)
+        assert b.view().crumb == "Fruit" && b.view().groups[0].title == "Demo" && titles(b) == ["Apple", "Bad Pear"] && b.page.rows()[1].detail == "red"
+        type_text(mut b, "confer")
+        assert titles(b) == ["Bad Pear"]
+        assert saves(b).len() == 1 && !saves(b)[0].contains("Pear")
+    }
+}
+
+test "a row has the actions that the plugin gave it, and one without any does nothing" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, FRUIT)
+        assert ["${a.title} ${a.keys}" for a in b.view().actions] == ["Open ↵", "Read ⌘↵"]
+        press(mut b, .Return)
+        assert asks(mut b)[0] is .Act { act: .Open("https://example.com/a"), .. } && acts(b).is_empty()
+        let _ = b.hear(.Chord("⌘↵"))
+        let (run, name, input) = asked_run(mut b)
+        assert name == "page" && input.with == "1"
+        gives(mut b, run, r#"{ "title": "Apple", "detail": "**bold** [x](https://e.com) <b>", "facts": [{ "title": "Kind", "value": "Fruit" }] }"#)
+        // Plain text: nothing in it means anything to blast.
+        assert b.view().reading is .Some(r) && r.paper.lines == ["**bold** [x](https://e.com) <b>"] && r.facts[0].value == "Fruit"
+        press(mut b, .Escape)
+        assert titles(b) == ["Apple", "Bad Pear"]
+        press(mut b, .Down)
+        press(mut b, .Return)
+        assert b.view().actions.is_empty() && asks(mut b).is_empty()
+        press(mut b, .Escape)
+        assert b.view().query == "fruit list"
+    }
+}
+
+test "`replace` takes the place of the list it came from, and Escape goes back past both" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, FRUIT)
+        let _ = b.hear(.Chord("⌘↵"))
+        gives(mut b, asked_run(mut b).0, r#"{ "title": "Fruit", "replace": true, "list": [{ "title": "Only Pear" }] }"#)
+        assert titles(b) == ["Only Pear"] && b.extras.layers.len() == 1
+        press(mut b, .Escape)
+        assert b.view().query == "fruit list" && b.extras.layers.is_empty()
+    }
+}
+
+test "a list that searches by itself keeps its rows until the new ones come, and only the last question counts" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, r#"{ "title": "Find", "search": "find", "list": [{ "title": "Old" }] }"#)
+        type_text(mut b, "p")
+        let (first, name, input) = asked_run(mut b)
+        assert name == "find" && input.query == "p" && titles(b) == ["Old"] && b.view().count == "Looking…"
+        type_text(mut b, "pe")
+        let all = asks(mut b)
+        assert all[0] is .Drop { run } && run == first
+        let second: u64 = match all[1] { .Run { run, .. } => run, _ => 0 }
+        gives(mut b, first, r#"{ "search": "find", "list": [{ "title": "Too Late" }] }"#)
+        assert titles(b) == ["Old"]
+        gives(mut b, second, r#"{ "search": "find", "list": [{ "title": "Pear" }, { "title": "Peach" }] }"#)
+        assert titles(b) == ["Pear", "Peach"] && b.view().query == "pe" && b.view().count == "2 rows"
+    }
+}
+
+test "a form asks for what is needed, scrolls its text, and sends every value" {
+    provide { blast.mac.panel.Native } {
+        let b = in_form()
+        assert b.view().form is .Some(f) && f.title == "To the Fruit" && f.paper is .Some(p) && p.lines == ["It said:", "", "**hello**"] && f.focus == 0
+        let _ = b.hear(.Chord("⌘↵"))
+        assert asks(mut b).is_empty() && b.view().form is .Some(f) && f.trouble == "Fill in “Message” first."
+        let _ = b.hear(.Filled { at: 0, text: "hello" })
+        let _ = b.hear(.Filled { at: 2, text: "1234" })
+        let _ = b.hear(.Chord("⌘↵"))
+        let (run, name, input) = asked_run(mut b)
+        assert name == "send" && input.with.contains("7") && [v.1.clone() for v in input.values] == ["hello", "Softly", "1234"]
+        assert b.view().form is .Some(f) && f.busy == "Working…"
+        let _ = b.hear(.Chord("⌘↵"))
+        assert asks(mut b).is_empty()
+        gives(mut b, run, r#"{ "done": "Sent" }"#)
+        assert b.view().form is .None && b.drafts.is_empty() && b.view().reading is .Some(_) && b.view().empty == "Sent"
+        press(mut b, .Return)
+        assert !b.is_open()
+    }
+}
+
+test "a long text above the fields scrolls with the page keys and the wheel, and typing stays where it is" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "write to")
+        press(mut b, .Return)
+        press(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, FORM.replace("**hello**", std.text.repeat("a line\\n", 100)))
+        for (input, want) in [(blast.mac.panel.Input.Key(.PageDown), 7u64), (.Scrolled(3), 10), (.Key(.PageUp), 3), (.Scrolled(-9), 0)] {
+            assert b.hear(input) && b.view().form is .Some(f) && f.paper is .Some(p) && p.before == want && p.lines.len() == 8 && f.focus == 0
+        }
+    }
+}
+
+test "what was typed outlasts Escape, another screen and closing, but for the password" {
+    provide { blast.mac.panel.Native } {
+        for way in ["escape", "hotkey", "elsewhere", "screen"] {
+            let b = in_form()
+            let _ = b.hear(.Filled { at: 0, text: "half a thought" })
+            let _ = b.hear(.Filled { at: 2, text: "secret" })
+            match way { "escape" => press(mut b, .Escape), "hotkey" => { let _ = b.hear(.Hotkey(1)) }, "elsewhere" => { let _ = b.hear(.Left) }, _ => b.apply(.Go { screen: .Notes }) }
+            assert b.form is .None && b.drafts.len() == 1
+            let closed = !b.is_open()
+            if closed { open_it(mut b) }
+            // The same command goes on with it, without running anything.
+            if way == "escape" { press(mut b, .Escape); press(mut b, .Escape) }
+            if way == "screen" { b.apply(.Go { screen: .Search }) }
+            type_text(mut b, "write to")
+            press(mut b, .Return)
+            assert asks(mut b).filter({ a => a is .Run { .. } }).is_empty()
+            assert b.form is .Some(f) && f.value(0) == "half a thought" && f.value(2) == (if closed { "" } else { "secret" })
+            // Cleared, it is gone.
+            for at in [0u64, 2] { let _ = b.hear(.Filled { at, text: "" }) }
+            let _ = b.hear(.Click { on: .Option { field: 1, at: 1 }, twice: false })
+        }
+    }
+}
+
+test "words typed on the way to a form count as typed, and are a row of their own once it was left" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "write to")
+        press(mut b, .Return)
+        type_text(mut b, "about pears")
+        press(mut b, .Return)
+        let (run, _, input) = asked_run(mut b)
+        assert input.query == "about pears"
+        gives(mut b, run, FORM.replace("\"needed\": true", "\"needed\": true, \"value\": \"about pears\""))
+        let _ = b.hear(.Hotkey(1))
+        open_it(mut b)
+        let rows = b.page.rows()
+        let .Some(at) = rows.find_index({ r => r.key.starts_with(DRAFT) }) else { assert false; return }
+        assert rows[at].title == "Go On With “To the Fruit”" && rows[at].detail == "about pears" && rows[at].side == "Not sent yet"
+        assert saves(b).is_empty() || !saves(b)[0].contains("pears")
+        b.pick(rows[at].key)
+        press(mut b, .Return)
+        assert b.form is .Some(f) && f.value(0) == "about pears"
+        press(mut b, .Escape)
+        b.pick(rows[at].key)
+        let _ = b.hear(.Chord("⌘⌫"))
+        assert b.drafts.is_empty() && !b.page.rows().any({ r => r.key.starts_with(DRAFT) }) && b.view().count == "Thrown away"
+    }
+}
+
+test "a form that fails keeps everything and says why, also when blast was closed meanwhile" {
+    provide { blast.mac.panel.Native } {
+        for closes in [false, true] {
+            let b = in_form()
+            let _ = b.hear(.Filled { at: 0, text: "hello" })
+            let _ = b.hear(.Chord("⌘↵"))
+            let run = asked_run(mut b).0
+            if closes { let _ = b.hear(.Hotkey(1)) }
+            hear_news(mut b, .Failed { run, plugin: "demo", why: "Error: no network\n    at send (main.js:3:4)" })
+            if closes {
+                assert b.drafts.len() == 1
+                open_it(mut b)
+                assert b.view().count.contains("no network") && b.page.rows().any({ r => r.key.starts_with(DRAFT) && r.side == "Not sent yet" })
+            } else { assert b.view().form is .Some(f) && f.trouble == "no network." && f.busy == "" && f.fields[0].value == "hello" }
+        }
+    }
+}
+
+test "an answer that is not the end keeps the form behind it, until something is done" {
+    provide { blast.mac.panel.Native } {
+        let b = in_form()
+        let _ = b.hear(.Filled { at: 0, text: "hello" })
+        let _ = b.hear(.Chord("⌘↵"))
+        gives(mut b, asked_run(mut b).0, r#"{ "title": "Not sent", "detail": "Why not", "actions": [{ "title": "Change It", "run": "ask", "with": 2 }] }"#)
+        assert b.view().reading is .Some(r) && r.title == "Not sent" && b.drafts.len() == 1
+        press(mut b, .Escape)
+        assert b.form is .Some(f) && f.value(0) == "hello"
+        let _ = b.hear(.Chord("⌘↵"))
+        gives(mut b, asked_run(mut b).0, r#"{ "title": "Not sent", "replace": true, "detail": "Why not", "actions": [{ "title": "Change It", "run": "ask", "with": 2 }] }"#)
+        press(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, FORM)
+        let _ = b.hear(.Filled { at: 0, text: "hello again" })
+        let _ = b.hear(.Chord("⌘↵"))
+        gives(mut b, asked_run(mut b).0, r#"{ "done": "Sent" }"#)
+        // Both forms are done now.
+        assert b.drafts.is_empty()
+    }
+}
+
+test "an answer that comes after blast closed is a row the next time" {
+    provide { blast.mac.panel.Native } {
+        let b = in_form()
+        let _ = b.hear(.Filled { at: 0, text: "hello" })
+        let _ = b.hear(.Chord("⌘↵"))
+        let run = asked_run(mut b).0
+        let _ = b.hear(.Hotkey(1))
+        gives(mut b, run, r#"{ "title": "Not sent", "detail": "Why not" }"#)
+        assert !b.is_open()
+        open_it(mut b)
+        assert b.page.sections[0].title == "Waits for you" && titles(b)[0] == "Not sent"
+        press(mut b, .Return)
+        assert b.view().reading is .Some(r) && r.paper.lines == ["Why not"]
+        // A command that nobody waited for says its last line then.
+        let c = with_demo("")
+        type_text(mut c, "fruit list")
+        press(mut c, .Return)
+        let other = asked_run(mut c).0
+        let _ = c.hear(.Hotkey(1))
+        gives(mut c, other, r#"{ "done": "All sent" }"#)
+        open_it(mut c)
+        assert c.view().count == "Fruit List: All sent"
+    }
+}
+
+test "Escape stops what is at work, and closing blast lets it go on" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        let run = asked_run(mut b).0
+        press(mut b, .Escape)
+        assert asks(mut b)[0] is .Drop { run: gone } && gone == run
+        gives(mut b, run, FRUIT)
+        assert b.view().query == "fruit list" && b.extras.layers.is_empty()
+        press(mut b, .Return)
+        let _ = asks(mut b)
+        let _ = b.hear(.Hotkey(1))
+        assert !asks(mut b).any({ a => a is .Drop { .. } })
+    }
+}
+
+test "a plugin that fails or hangs is said in words, with a way to try again, and nothing else changes" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        let (run, _, _) = asked_run(mut b)
+        // While it hangs, keys do what they always do.
+        type_text(mut b, "x")
+        assert b.view().query == "x"
+        type_text(mut b, "")
+        hear_news(mut b, .Failed { run, plugin: "demo", why: "the plugin stopped answering" })
+        assert b.view().reading is .Some(r) && r.paper.lines.contains("the plugin stopped answering.") && b.view().actions[0].title == "Try Again"
+        press(mut b, .Return)
+        let (again, name, _) = asked_run(mut b)
+        assert again != run && name == "list" && b.view().empty.starts_with("Working…")
+    }
+}
+
+test "a mistake in a plugin is told, and the version before it goes on" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        hear_news(mut b, .Faulty { plugin: "demo", faults: [blast.extend.fault(.BadJavaScript, "/p/demo/main.js", 3, "the JavaScript does not start: Unexpected token", "Correct this line")], kept: true })
+        assert b.view().count == "“Demo” has a mistake in it. the JavaScript does not start: Unexpected token. The version before it goes on."
+        assert b.page.rows().any({ r => r.key.starts_with(FAULT) && r.title.starts_with("main.js, line 3") })
+        type_text(mut b, "fruit list")
+        assert keys_shown(b)[0] == "plugin:demo.list"
+        hear_news(mut b, .Loaded { plugin: demo() })
+        type_text(mut b, "")
+        assert !b.page.rows().any({ r => r.key.starts_with(FAULT) })
+        hear_news(mut b, .Gone { plugin: "demo" })
+        type_text(mut b, "fruit list")
+        assert !keys_shown(b).contains("plugin:demo.list")
+    }
+}
+
+priv fn a_row(id: str, title: str, waiting: bool, made: i64) -> blast.extend.PluginRow { blast.extend.PluginRow { id: id.clone(), item: blast.extend.PluginItem { title: title.clone(), detail: "Garden", side: "Working", words: "", actions: [blast.extend.PluginAction { title: "Answer", does: .Run { name: "ask", with: "null" } }] }, waiting, made: std.time.Timestamp { ns: made } } }
+
+test "rows that wait come first, late ones move nothing, and one older than 30 seconds says how old it is" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        let before = keys_shown(b)
+        hear_news(mut b, .Rows { plugin: "demo", rows: [a_row("a", "Plan the beds", true, b.now), a_row("b", "Sleeps", false, b.now)], faults: [] })
+        assert keys_shown(b)[..before.len()].eq(before) && keys_shown(b).contains("plugin:demo/a") && !keys_shown(b).contains("plugin:demo/b")
+        let _ = b.hear(.Hotkey(1))
+        for (later, side) in [(0i64, "Working"), (30, "Working"), (31, "Working · 31 s old"), (60, "Working · 1 min old"), (7200, "Working · 2 h old"), (200_000, "Working · 2 days old")] {
+            let c = with_demo("")
+            hear_news(mut c, .Rows { plugin: "demo", rows: [a_row("a", "Plan the beds", true, c.now)], faults: [] })
+            let _ = c.hear(.Hotkey(1))
+            c.now += later * 1_000_000_000
+            open_it(mut c)
+            assert c.page.rows()[0].title == "Plan the beds" && c.page.rows()[0].side == side
+        }
+        open_it(mut b)
+        b.land(.Seen { opening: b.opening, seen: seen_with(.None, .None), offers: [] })
+        type_text(mut b, "sleeps")
+        assert keys_shown(b)[0] == "plugin:demo/b" && b.view().actions[0].title == "Answer"
+        press(mut b, .Return)
+        assert asked_run(mut b).1 == "ask" && saves(b).is_empty()
+    }
+}
+
+test "rows that grow old while blast is open say so by themselves" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        assert b.nap() is .None
+        hear_news(mut b, .Rows { plugin: "demo", rows: [a_row("a", "Plan the beds", true, b.now)], faults: [] })
+        assert b.nap() is .Some(s) && s <= 30.0
+        b.now += 31_000_000_000
+        b.tick()
+        assert b.page.rows().any({ r => r.side == "Working · 31 s old" })
+        let _ = b.hear(.Hotkey(1))
+        assert b.nap() is .None
+    }
+}
+
+test "rows that could not be made new stay, and say why" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        hear_news(mut b, .Rows { plugin: "demo", rows: [a_row("a", "Plan the beds", true, b.now)], faults: [] })
+        hear_news(mut b, .RowsFailed { plugin: "demo", why: "Error: T3 Code has quit" })
+        assert keys_shown(b).contains("plugin:demo/a") && titles(b).any({ t => t == "Demo: its rows could not be made new: T3 Code has quit" })
+        hear_news(mut b, .Rows { plugin: "demo", rows: [], faults: [] })
+        b.answer_again()
+        assert !keys_shown(b).contains("plugin:demo/a") && !titles(b).any({ t => t.contains("could not be made new") })
+    }
+}
+
+test "an action on something else appears only when it fits" {
+    provide { blast.mac.panel.Native } {
+        for (text, want) in [("plain words", "Tell Demo"), ("TypeError: x is not a function", "Tell Demo, Fix This")] {
+            let b = with_demo(text)
+            assert std.text.join([r.title.clone() for r in b.page.rows() if r.key.starts_with(OFFERED)], ", ") == want
+            assert !keys_shown(b).any({ k => k.contains("Error") || k.contains("plain") })
+        }
+        let b = with_demo("some text")
+        b.pick("${OFFERED}demo/0")
+        press(mut b, .Return)
+        let (_, name, input) = asked_run(mut b)
+        assert name == "about" && input.item == .Some(.Selection { text: "some text" })
+        // On a file, beside what blast does with files.
+        let c = in_files("notes", ["/w/notes.txt"])
+        hear_news(mut c, .Listed { plugins: [demo()], faults: [] })
+        c.land(.Seen { opening: c.opening, seen: seen_with(.None, .None), offers: [] })
+        let titles_of = [a.title.clone() for a in c.view().actions]
+        assert titles_of[0] == "Open" && titles_of[titles_of.len() - 1] == "Demo This File" && !titles_of.contains("Demo This Link")
+        let _ = c.hear(.Chord("⌘K"))
+        press(mut c, .PageDown)
+        press(mut c, .Return)
+        assert asked_run(mut c).2.item == .Some(.File { path: "/w/notes.txt" })
+        // One step back is the file search it was picked in.
+        press(mut c, .Escape)
+        assert c.on(.Files) && c.view().query == "notes"
+        // Its usual actions still ask first where they must.
+        let d = in_files("notes", ["/w/notes.txt"])
+        hear_news(mut d, .Listed { plugins: [demo()], faults: [] })
+        let _ = d.hear(.Chord("⌘⌫"))
+        assert d.view().ask is .Some(q) && q.agree == "Move to Trash" && acts(d).is_empty()
+    }
+}
+
+test "the question lists what the plugin asks for in blast's words, with nothing ticked, and Return is a no" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        let run = asked_run(mut b).0
+        let all: Vec<blast.extend.Permission> = [blast.extend.Permission { asks: a.clone(), text: blast.extend.permission_text(a), allowed: a == "open" } for a in ["open", "copy", "run:t3=/opt/a/very/long/path/that/does/not/fit/on/a/line/of/the/form/at/all/t3"]]
+        hear_news(mut b, .Asks { run, plugin: "demo", permission: "copy", all: all.clone() })
+        let .Some(f) = b.view().form else { assert false; return }
+        assert f.fields[0].title == "Put text on the clipboard" && [x.value.clone() for x in f.fields] == ["", "true", ""] && f.buttons[0].title == "Allow 1 of 3"
+        // What is too long for its line is there in full.
+        assert f.text.contains("/opt/a/very/long/path/that/does/not/fit/on/a/line/of/the/form/at/all/t3")
+        let _ = b.hear(.Chord("⌘↵"))
+        assert asks(mut b)[0] is .Declined { plugin: "demo" } && !b.jobs.any({ j => j is .Extra(.Allow { .. }) }) && b.form is .None
+        // A no is no reason to be silent the next time.
+        hear_news(mut b, .Asks { run, plugin: "demo", permission: "copy", all: all.clone() })
+        let _ = b.hear(.Key(.Space))
+        assert b.view().form is .Some(g) && g.buttons[0].title == "Allow 2 of 3"
+        let _ = b.hear(.Chord("⌘↵"))
+        assert b.jobs.any({ j => j is .Extra(.Allow { plugin, asks: yes }) && plugin == "demo" && yes == ["copy", "open"] })
+        // What was left out while the rest was allowed is not asked for by every run, but still for a pick.
+        b.jobs = []
+        hear_news(mut b, .Asks { run, plugin: "demo", permission: all[2].asks.clone(), all: all.clone() })
+        assert b.form is .None && asks(mut b)[0] is .Declined { .. }
+        hear_news(mut b, .Asks { run: 0, plugin: "demo", permission: all[2].asks.clone(), all: all.clone() })
+        assert b.form is .Some(_)
+        press(mut b, .Escape)
+        assert asks(mut b)[0] is .Declined { .. } && b.drafts.is_empty()
+    }
+}
+
+test "the question lies over a form that was sent, and the form is there after it" {
+    provide { blast.mac.panel.Native } {
+        let b = in_form()
+        let _ = b.hear(.Filled { at: 0, text: "hello" })
+        let _ = b.hear(.Chord("⌘↵"))
+        let run = asked_run(mut b).0
+        let all: Vec<blast.extend.Permission> = [blast.extend.Permission { asks: "copy", text: "Put text on the clipboard", allowed: false }]
+        for closes in [false, true] {
+            hear_news(mut b, .Asks { run, plugin: "demo", permission: "copy", all: all.clone() })
+            assert b.view().form is .Some(f) && f.title == "What “Demo” may do"
+            if closes { let _ = b.hear(.Hotkey(1)); assert b.drafts.len() == 1 && b.drafts[0].value(0) == "hello" } else {
+                press(mut b, .Escape)
+                assert b.view().form is .Some(f) && f.fields[0].value == "hello" && f.busy == "Working…"
+            }
+        }
+        // Nobody can be asked while blast is closed.
+        let _ = asks(mut b)
+        hear_news(mut b, .Asks { run, plugin: "demo", permission: "copy", all: all.clone() })
+        assert b.form is .None && asks(mut b)[0] is .Declined { .. }
+    }
+}
+
+test "what blast does for a plugin is done, answered, and can be tried again" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        hear_news(mut b, .Do { ticket: 5, plugin: "demo", act: .Copy("x") })
+        assert acts(b) == ["copy “x”"] && b.is_open()
+        b.land(.Did { key: "${TICKET}5", said: .Err(Trouble { text: "No." }) })
+        assert asks(mut b)[0] is .Did { ticket: 5, why: .Some(w) } && w == "No." && b.view().ask is .None
+        b.jobs = []
+        hear_news(mut b, .Do { ticket: 0, plugin: "demo", act: .Open("https://example.com") })
+        assert acts(b) == ["open https://example.com"] && !b.is_open()
+        b.land(.Did { key: SELECTED_LINK, said: .Err(Trouble { text: "No browser." }) })
+        b.jobs = []
+        press(mut b, .Return)
+        assert acts(b) == ["open https://example.com"]
+    }
+}
+
+test "what a plugin turned on is a row that turns it off, and keeps the Mac awake only as long" {
+    provide { blast.mac.panel.Native } {
+        let b = with_demo("")
+        hear_news(mut b, .On { plugin: "demo", title: "Awake until done", awake: true })
+        let order: u64 = match b.jobs[0] { .Extra(.StayAwake(o)) => o.id, _ => 0 }
+        assert order > 0 && keys_shown(b).contains("${SWITCH}demo")
+        b.jobs = []
+        b.pick("${SWITCH}demo")
+        press(mut b, .Return)
+        assert asks(mut b)[0] is .TurnOff { plugin: "demo" }
+        hear_news(mut b, .Off { plugin: "demo", why: .Some("T3 Code has quit") })
+        assert b.jobs.any({ j => j is .Extra(.Stop(id)) && id == order }) && !keys_shown(b).contains("${SWITCH}demo") && b.view().count.contains("T3 Code has quit")
+    }
+}
+
+test "a command waits to know where the person was, and goes without it once blast closes" {
+    provide { blast.mac.panel.Native } {
+        let b = ready()
+        hear_news(mut b, .Listed { plugins: [demo()], faults: [] })
+        open_it(mut b)
+        type_text(mut b, "fruit list")
+        press(mut b, .Return)
+        assert !asks(mut b).any({ a => a is .Run { .. } })
+        b.land(.Seen { opening: b.opening, seen: seen_with(.Some("chosen"), .None), offers: [] })
+        assert asks(mut b)[0] is .Run { context, .. } && context.selection == .Some("chosen") && context.folder == .Some("/private-folder")
+        let c = ready()
+        hear_news(mut c, .Listed { plugins: [demo()], faults: [] })
+        open_it(mut c)
+        type_text(mut c, "fruit list")
+        press(mut c, .Return)
+        let _ = c.hear(.Hotkey(1))
+        assert asks(mut c).any({ a => a is .Run { .. } })
+    }
+}
+
+test "only what the person saw is allowed, and it is sealed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = blast.extend.Folders { root: temp.path(), home: temp.path() }
+        std.sys.Fs.make_dir_all("${f.plugins()}/demo")?
+        std.sys.write_text("${f.plugins()}/demo/plugin.json", MANIFEST)?
+        let .Ok(g) = allow_plugin(f, "key", "demo", ["copy", "paste"]) else { assert false; return }
+        assert g.covers("demo", "copy") && !g.covers("demo", "paste") && !g.covers("demo", "open")
+        assert blast.extend.Grants.load(f, "key").covers("demo", "copy") && !blast.extend.Grants.load(f, "other").covers("demo", "copy")
+        assert allow_plugin(f, "key", "gone", ["copy"]) is .Err(_)
+        assert [p.allowed for p in g.permissions(demo(), [])] == [true, false, false, false, false]
+    }
+}

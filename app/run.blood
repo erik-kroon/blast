@@ -25,6 +25,7 @@ pub linear struct Lanes {
     priv finder: std.sync.Sink<FileJob>
     priv clips: std.sync.Sink<ClipJob>
     priv gauge: std.sync.Sink<ProcJob>
+    priv extras: std.sync.Sink<ExtraWork>
     pub done: std.sync.Channel<Done>
 }
 
@@ -57,6 +58,7 @@ pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { 
         let used = r.blast.hear(input)
         if input is .Chord(_) && !used { r.panel.pass() }
     }
+    r.blast.tick()
     r.wait_for_rows(lanes)
     let landed: u64 = 0
     while lanes.done.try_recv() is .Ok(done) {
@@ -89,6 +91,7 @@ pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Na
     let back = std.mem.replace(mut r.blast.step_back, 0)
     if r.stand is .Some(s) {
         s.log.push("press ⌘V")
+        if key.starts_with(TICKET) { lanes.answer(.Did { key, said: .Ok("") }) }
         return
     }
     // Only the main thread may ask which key types a v.
@@ -112,7 +115,7 @@ pub fn Running.stands_in_for(r: Running, job: Job) -> bool {
 }
 
 /// Whether a job looks at or changes anything beyond the lists of apps and blast's own files.
-pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch }
+pub fn Job.reaches_out(j: Job) -> bool { j is .Snippets(.Write { .. } | .Wait { .. }) | .Menus(_) | .Do { .. } | .Look { .. } | .Front { .. } | .WindowOf { .. } | .Tabs(_) | .Fetch | .Extra(.StayAwake(_)) }
 
 /// Every channel is unbounded, so handing out a job never waits.
 pub fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blast.mac.menus.Bars } {
@@ -121,6 +124,7 @@ pub fn Lanes.send(l: Lanes, move job: Job) needs { blast.mac.access.Access, blas
         .Files(what) => { let _ = l.finder.try_send(move what) }
         .Clips(what) => { let _ = l.clips.try_send(move what) }
         .Procs(what) => { let _ = l.gauge.try_send(move what) }
+        .Extra(what) => { let _ = l.extras.try_send(.Job(move what)) }
         // AppKit keeps the displays on this thread.
         .Menus(.Icons { turn, .. }) => { let _ = l.menus.try_send(Errand { job: .Menus(.Icons { turn, screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
         .Menus(.Press { choice, .. }) => { let _ = l.hands.try_send(Errand { job: .Menus(.Press { choice: choice.clone(), screens: blast.mac.menus.Bars.screens() }), displays: [] }) }
@@ -162,10 +166,11 @@ pub fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.finder)
     std.sync.Sink.close(l.clips)
     std.sync.Sink.close(l.gauge)
+    std.sync.Sink.close(l.extras)
 }
 
 pub fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, finder, clips, gauge, done } = move l
+    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, finder, clips, gauge, extras, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
@@ -178,6 +183,7 @@ pub fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move finder)
     std.sync.Sink.release(move clips)
     std.sync.Sink.release(move gauge)
+    std.sync.Sink.release(move extras)
     std.sync.Channel.release(move done)
 }
 
@@ -244,7 +250,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let peeks: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
     let tabs: std.sync.Channel<blast.mac.browser.Job> = std.sync.Channel.unbounded()
     let keepers = Keepers.new()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), done: std.sync.Channel.unbounded() }
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
     let gap = r.blast.settings.gap
     let watch = try blast.mac.apps.start_watch(at.home)
@@ -312,11 +318,12 @@ pub fn start(home: str, trial: Option<str>) -> u8
 }
 
 priv fn serve_person(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock, std.sys.Process } {
-    while !r.blast.quitting { let _ = turn(mut r, lanes, .None) }
+    while !r.blast.quitting { let _ = turn(mut r, lanes, r.blast.nap()) }
+    r.blast.stop_all_runs()
     r.panel.unbind()
     // What was learned last is still on its way to the disk.
     let end = std.perf.now_ns() + LAST_NS
-    while r.blast.saving > 0 && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
+    while (r.blast.saving > 0 || r.blast.any_run()) && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
 }

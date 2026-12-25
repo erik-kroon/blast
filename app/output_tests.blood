@@ -1,0 +1,187 @@
+/// Commands that run: what shows while they do, how they ended, and the worker with real programs of its own.
+namespace blast
+
+/// blast with `command` started after `>`, and its order.
+priv fn running(command: str) -> (Blast, u64) {
+    let b = ready()
+    open_it(mut b)
+    type_text(mut b, "> $command")
+    let _ = b.hear(.Key(.Return))
+    let id: u64 = 0
+    for j in b.jobs { if j is .Extra(.Start(o)) { id = o.id } }
+    b.jobs = []
+    (b, id)
+}
+
+priv fn prints(mut b: Blast, id: u64, name: str, n: u64) { b.land(.Extra(.Order(.Printed { id, parts: [stretch(name, n)], tail: Stretch {}, cut: false }))) }
+priv fn ends(mut b: Blast, id: u64, how: blast.extend.Ended) { b.land(.Extra(.Order(.Over { id, how, ms: 1500, said: "" }))) }
+priv fn stops(b: Blast) -> Vec<u64> { let out: Vec<u64> = []; for j in b.jobs { if j is .Extra(.Stop(id)) { out.push(id) } }; out }
+
+test "output shows as it arrives, at its end, and the bottom says how it stands" {
+    let (b, id) = running("make")
+    assert b.view().reading is .Some(r) && r.title == "make" && r.paper.of == 0 && b.view().empty == "Nothing printed yet" && b.view().count == "Running…"
+    prints(mut b, id, "a", 50)
+    assert b.view().reading is .Some(r) && r.paper.lines.len() == 19 && r.paper.lines[18] == "a 49" && r.paper.code
+    ends(mut b, id, .Well)
+    assert b.view().count == "Ended well after 1.5 s" && !b.view().failed
+    for (how, words) in [(blast.extend.Ended.Code(2), "Failed with code 2 after 1.5 s"), (.Killed, "Crashed after 1.5 s")] {
+        let (c, other) = running("make")
+        ends(mut c, other, how)
+        assert c.view().count == words && c.view().failed && c.view().empty == "It printed nothing"
+    }
+}
+
+test "the arrows, pages, Space and the wheel move the text, and Return never runs or stops anything" {
+    let (b, id) = running("make")
+    prints(mut b, id, "a", 100)
+    for (input, want) in [(blast.mac.panel.Input.Chord("⌘↑"), 0u64), (.Key(.Down), 1), (.Key(.Space), 19), (.Key(.PageDown), 37), (.Key(.PageUp), 19), (.Key(.Up), 18), (.Scrolled(3), 21), (.Chord("⌘↓"), 81)] {
+        assert b.hear(input)
+        assert b.view().reading is .Some(r) && r.paper.before == want
+    }
+    for _ in 0..2u64 { let _ = b.hear(.Key(.Return)) }
+    assert stops(b).is_empty() && !b.jobs.any({ j => j is .Extra(.Start(_)) }) && acts(b).len() == 2 && b.is_open()
+}
+
+test "a stop is asked for once, and one that was stopped has not failed" {
+    let (b, id) = running("sleep 100")
+    for _ in 0..2u64 { let _ = b.hear(.Chord("⌘.")) }
+    assert stops(b) == [id] && b.view().count == "Stopping…"
+    ends(mut b, id, .Killed)
+    assert b.view().count == "Stopped after 1.5 s" && !b.view().failed
+}
+
+test "leaving a command lets it go on, and it is the first row until it has been looked at" {
+    let (b, id) = running("sleep 100")
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().query == "> sleep 100" && stops(b).is_empty()
+    let _ = b.hear(.Hotkey(1))
+    open_it(mut b)
+    assert keys_shown(b)[0] == "$RUN$id" && b.page.rows()[0].side == "Running…"
+    let _ = b.hear(.Hotkey(1))
+    ends(mut b, id, .Code(1))
+    open_it(mut b)
+    assert b.page.rows()[0].side == "Failed with code 1 after 1.5 s"
+    let _ = b.hear(.Key(.Return))
+    assert b.view().reading is .Some(_)
+    let _ = b.hear(.Key(.Escape))
+    assert !keys_shown(b)[0].starts_with(RUN) && b.extras.runs.is_empty()
+}
+
+test "copying takes all that is kept, and running again takes the place of the old one" {
+    let (b, id) = running("ls")
+    prints(mut b, id, "a", 30)
+    ends(mut b, id, .Well)
+    let _ = b.hear(.Chord("⌘C"))
+    assert acts(b).len() == 1 && acts(b)[0].starts_with("copy “a 0\na 1\n") && acts(b)[0].contains("a 29")
+    b.jobs = []
+    let _ = b.hear(.Chord("⌘R"))
+    assert b.extras.runs.len() == 1 && b.extras.runs[0].id != id && b.view().count == "Running…"
+    let _ = b.hear(.Key(.Escape))
+    assert b.view().query == "> ls"
+}
+
+test "four commands at once are enough, and the fifth is told" {
+    let (b, _) = running("a")
+    for c in ["b", "c", "d"] {
+        let _ = b.hear(.Key(.Escape))
+        type_text(mut b, "> $c")
+        let _ = b.hear(.Key(.Return))
+    }
+    b.jobs = []
+    let _ = b.hear(.Key(.Escape))
+    type_text(mut b, "> e")
+    let _ = b.hear(.Key(.Return))
+    assert b.extras.runs.len() == 4 && !b.jobs.any({ j => j is .Extra(.Start(_)) }) && b.view().count.starts_with("4 commands are running already")
+}
+
+test "when more came at once than is kept, the lines before it go too, and the bottom says so" {
+    let (b, id) = running("yes")
+    prints(mut b, id, "old", 50)
+    b.land(.Extra(.Order(.Printed { id, parts: [stretch("new", 30)], tail: Stretch {}, cut: true })))
+    assert b.view().reading is .Some(r) && r.paper.of == 30 && r.paper.lines[18] == "new 29"
+    assert b.view().count == "Running… The first lines were let go"
+}
+
+test "blast ends everything it runs when it ends" {
+    let (b, id) = running("sleep 100")
+    b.extras.plugins.on = [TurnedOn { plugin: "x", title: "Awake", order: .Some(77) }]
+    b.stop_all_runs()
+    assert stops(b) == [id, 77] && b.any_run()
+}
+
+test "a time is said the way people say it" {
+    for (ms, want) in [(20u64, "20 ms"), (1500, "1.5 s"), (35_900, "35 s"), (125_000, "2 min 5 s"), (3_720_000, "1 h 2 min")] { assert time_taken(ms) == want }
+}
+
+// ---- the worker, with programs of the test's own
+
+/// What came of running `command` in `folder`, stopped after `within_ms`.
+priv fn really(command: str, folder: str, stop_after: u64, move script: Option<blast.extend.Script> = .None) -> Vec<OrderNews> needs { blast.mac.panel.Native, std.sys.Process, std.sys.Clock } {
+    let orders = std.sync.Channel.unbounded<Order>()
+    let around = blast.extend.Environment.of([("PATH", "/usr/bin:/bin"), ("HOME", folder.clone())])
+    let _ = orders.send(Order { id: 1, program: blast.extend.Program { path: "/bin/sh", args: ["-c", command.clone()], folder: folder.clone(), merged: script is .None }, script: move script })
+    std.sync.Channel.close(orders)
+    let end = std.sys.Clock.now() + stop_after * NS_PER_MS
+    let out: Vec<OrderNews> = []
+    serve_orders(orders, around, { _ => std.sys.Clock.now() > end }, { move n => out.push(move n) })
+    std.sync.Channel.release(move orders)
+    out
+}
+
+priv fn all_of(news: [OrderNews]) -> str {
+    let t = LongText { code: true }
+    for n in news { if n is .Printed { parts, tail, .. } { for p in parts { t.add(p.clone()) }; t.tail = tail.clone() } }
+    t.whole()
+}
+
+priv fn end_of(news: [OrderNews]) -> str { match news[news.len() - 1] { .Over { how: .Well, .. } => "well", .Over { how: .Code(c), .. } => "code $c", .Over { how: .Killed, .. } => "stopped", .Never { why, .. } => why.clone(), _ => "nothing" } }
+
+test "the worker gives all that a program prints, errors in their place, and how it ended" {
+    provide { std.sys.Host, blast.mac.panel.Native } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let news = really("echo one; echo two >&2; printf 'no end'; exit 3", temp.path(), 5000)
+        assert all_of(news) == "one\ntwo\nno end" && end_of(news) == "code 3"
+        assert end_of(really("true", temp.path(), 5000)) == "well"
+        assert end_of(really("kill -9 $$$$", temp.path(), 5000)) == "stopped"
+        assert end_of(really("true", "/no/such/folder", 5000)) == "Its file or its folder isn’t there any more."
+    }
+}
+
+test "output comes before the program is over" {
+    provide { std.sys.Host, blast.mac.panel.Native } {
+        let news = really("echo early; sleep 0.4; echo late", "/", 5000)
+        assert news[0] is .Printed { parts, .. } && parts[0].text == "early\n" && all_of(news) == "early\nlate\n"
+    }
+}
+
+test "a stop reaches what the program itself started" {
+    provide { std.sys.Host, blast.mac.panel.Native } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let from = std.sys.Clock.now()
+        let news = really("(sleep 2; touch '${temp.path()}/still-here') & sleep 30", temp.path(), 200)
+        assert end_of(news) == "stopped" && std.sys.Clock.now() - from < 2_000 * NS_PER_MS
+        std.sys.Clock.sleep(std.time.millis(2100))
+        assert !std.sys.Fs.exists("${temp.path()}/still-here")?
+    }
+}
+
+test "a program that prints without end neither fills the memory nor the queue" {
+    provide { std.sys.Host, blast.mac.panel.Native } {
+        let news = really("yes 'a line of this program'", "/", 600)
+        assert end_of(news) == "stopped" && news.len() < 40
+        for n in news { if n is .Printed { parts, .. } { let bytes: u64 = 0; for p in parts { bytes += p.text.len() }; assert bytes <= MOST_TEXT + 200_000 } }
+        assert news.any({ n => n is .Printed { cut: true, .. } })
+    }
+}
+
+test "a script that shows one line gives that line, and its errors only when it fails" {
+    provide { std.sys.Host, blast.mac.panel.Native } {
+        let one = script("c.sh", "Count", .Compact, false, [])
+        for (command, want) in [("echo a; echo b; echo oops >&2", "b"), ("echo oops >&2; exit 1", "oops"), ("exit 4", "Count failed with code 4")] {
+            let news = really(command, "/", 5000, .Some(one.clone()))
+            assert news.len() == 1 && news[0] is .Over { said, .. } && said == want
+        }
+    }
+}

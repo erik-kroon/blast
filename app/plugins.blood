@@ -1,0 +1,727 @@
+/// blast's side of plugins: what they add to the list, what runs of theirs came to, their forms, and the question
+/// about what they may do. The plugin host runs them, on a worker and in a process of its own, so nothing here waits
+/// for one. Whatever a plugin says is shown as plain text.
+namespace blast
+
+pub struct PluginDesk {
+    pub all: Vec<blast.extend.Plugin> = []
+    /// The rows that each keeps in the main list.
+    pub rows: Vec<(str, Vec<blast.extend.PluginRow>)> = []
+    pub runs: Vec<PluginRun> = []
+    pub next: u64 = 1
+    pub on: Vec<TurnedOn> = []
+    /// The mistakes in each.
+    pub faults: Vec<(str, Vec<blast.extend.Fault>)> = []
+    /// Answers to something the person sent, which came when blast was closed.
+    pub kept: Vec<(u64, Layer)> = []
+    /// What the person left out while they allowed the rest. Nobody asks for it again and again.
+    pub left_out: Vec<(str, str)> = []
+    /// Commands that wait to know where the person was.
+    pub held: Vec<PluginRun> = []
+    /// The form that the question about permissions lies over.
+    pub parked: Option<Filling> = .None
+}
+
+/// Something of a plugin's that works on in the background. `order` keeps the Mac awake for it.
+pub struct TurnedOn { pub plugin: str, pub title: str, pub order: Option<u64> = .None }
+
+/// A function of a plugin that runs for the person.
+pub struct PluginRun { pub id: u64, pub plugin: str, pub title: str, pub function: str, pub input: blast.extend.Input, pub from: From, pub wrote: Vec<str> = [] }
+
+/// What waits for it.
+@derive(Eq)
+pub enum From {
+    /// A layer of its own.
+    Layer
+    /// The form with this name, which was sent.
+    Form(str)
+    /// The list that shows, which looks for other rows.
+    Search
+}
+
+/// A plugin's form, and what becomes of what is typed in it.
+pub struct PluginFill {
+    pub plugin: str
+    pub submit: blast.extend.PluginAction
+    pub fields: Vec<blast.extend.PluginField>
+    /// What was run to get it. The same again finds what was typed the last time.
+    pub function: str
+    pub input: blast.extend.Input
+    /// The forms that led here, which are done when this one is.
+    pub wrote: Vec<str>
+    /// The title of what the plugin answered, when it was sent and that was not the end of it.
+    pub answered: str = ""
+}
+
+/// News of a plugin, made ready on a worker.
+pub enum PluginDone {
+    News(blast.extend.PluginNews)
+    Shown { run: u64, title: str, replace: bool, screen: Screened, faults: Vec<blast.extend.Fault> }
+}
+
+pub enum Screened { Nothing, Said(str), List(ListScreen), Page(PageScreen), Form { form: blast.extend.PluginForm, text: Stretch } }
+
+// ---- on a worker
+
+/// Makes plain text of what a plugin shows, finds the lines of what is long, and builds the index of a list.
+pub fn prepared(move n: blast.extend.PluginNews) -> PluginDone needs { blast.mac.panel.Native } {
+    match move n {
+        .Shown { run, shown, faults, .. } => {
+            let title: str = on_one_line(shown.title, 200)
+            let screen: Screened = match shown.view {
+                .Nothing => .Nothing
+                .Said(text) => .Said(on_one_line(text))
+                .List(l) => .List(list_screen(title, l))
+                .Detail(d) => .Page(PageScreen { title: title.clone(), text: LongText.of(stretch_from(readable(d.markdown.clone()), false), false), facts: [(on_one_line(f.0, 80), on_one_line(f.1)) for f in d.facts], actions: d.actions.clone() })
+                .Form(f) => .Form { text: if f.text.is_empty() { Stretch {} } else { stretch_from(readable(f.text.clone()), false) }, form: f.clone() }
+            }
+            .Shown { run, title: title.clone(), replace: shown.replace, screen: move screen, faults }
+        }
+        .Rows { plugin, rows, faults } => .News(.Rows { plugin, rows: [blast.extend.PluginRow { item: plain_item(r.item), ..r.clone() } for r in rows], faults })
+        other => .News(move other)
+    }
+}
+
+priv fn plain_item(i: blast.extend.PluginItem) -> blast.extend.PluginItem {
+    blast.extend.PluginItem { title: on_one_line(i.title), detail: on_one_line(i.detail), side: on_one_line(i.side, 80), actions: [blast.extend.PluginAction { title: on_one_line(a.title, 120), does: a.does.clone() } for a in i.actions], words: i.words.clone() }
+}
+
+priv fn list_screen(title: str, l: blast.extend.PluginList) -> ListScreen {
+    let items = [plain_item(i) for i in l.items]
+    let entries: Vec<blast.find.Entry> = []
+    // A plugin that searches by itself needs no index.
+    if l.search.is_empty() { for i in 0..items.len() { entries.push(blast.find.Entry { key: "plugin:/#$i", title: items[i].title.clone(), words: "${items[i].words} ${items[i].detail}" }) } }
+    let index = blast.find.Index.new()
+    index.put(.Plugin, move entries, .Private)
+    ListScreen { title: title.clone(), items: move items, index: move index, search: l.search.clone(), empty: on_one_line(l.empty) }
+}
+
+// ---- rows
+
+pub fn Blast.plugin(b: Blast, id: str) -> Option<view blast.extend.Plugin> {
+    let .Some(i) = b.extras.plugins.all.find_index({ p => p.id == id }) else { return .None }
+    b.extras.plugins.all.get_view(i)
+}
+
+pub fn Blast.plugin_name(b: Blast, id: str) -> str { match b.plugin(id) { .Some(p) => on_one_line(p.name, 80), .None => id.clone() } }
+
+/// Puts the commands of the plugins, and the rows they keep, into the search.
+priv fn Blast.put_plugins(mut b: Blast) {
+    let (entries, placed): (Vec<blast.find.Entry>, Vec<PluginPlace>) = ([], [])
+    for (f, plugin, command) in blast.extend.plugin_rows(b.extras.plugins.all) {
+        entries.push(blast.find.Entry { words: "${f.words} ${f.row.detail}", ..b.entry_of(f, "") })
+        placed.push(.Command { plugin, command })
+    }
+    for i in 0..b.extras.plugins.rows.len() {
+        let (id, rows): (str, view Vec<blast.extend.PluginRow>) = (b.extras.plugins.rows[i].0.clone(), b.extras.plugins.rows[i].1)
+        for j in 0..rows.len() {
+            entries.push(blast.find.Entry { key: blast.core.key_of(.Plugin, "$id/${rows[j].id}"), title: rows[j].item.title.clone(), words: "${rows[j].item.words} ${rows[j].item.detail}" })
+            placed.push(.Row { plugin: i, row: j })
+        }
+    }
+    b.extras.placed = move placed
+    b.find.put(.Plugin, move entries)
+    if b.extras.layers.is_empty() { b.catch_up() }
+}
+
+pub fn Blast.placed_line(b: Blast, at: PluginPlace) -> Option<Line> {
+    match at {
+        .Command { plugin, command } => .Some(b.command_of(b.extras.plugins.all[plugin], command))
+        .Row { plugin, row } => .Some(b.kept_line(b.extras.plugins.rows[plugin].0, b.extras.plugins.rows[plugin].1[row]))
+    }
+}
+
+priv fn Blast.command_of(b: Blast, p: blast.extend.Plugin, at: u64) -> Line {
+    let key = blast.core.key_of(.Plugin, "${p.id}.${p.commands[at].run}")
+    let keys = b.settings.keys_of(key)
+    Line { keys: !keys.is_empty(), row: blast.core.Row { kind: .Plugin, key, title: on_one_line(p.commands[at].title, 200), detail: on_one_line(p.name, 80), side: if keys.is_empty() { "Plugin" } else { keys } }, art: .Drawn(Tile.Plugin.icon()) }
+}
+
+/// A row that a plugin keeps in the list. It is never learned: its title can hold the person's own words.
+priv fn Blast.kept_line(b: Blast, plugin: str, r: blast.extend.PluginRow) -> Line {
+    let old = age(r.made.ns, b.now)
+    let side: str = if old.is_empty() { r.item.side.clone() } else if r.item.side.is_empty() { old } else { "${r.item.side} · $old" }
+    Line { row: blast.core.Row { kind: .Plugin, key: blast.core.key_of(.Plugin, "$plugin/${r.id}"), title: r.item.title.clone(), detail: r.item.detail.clone(), side }, art: .Drawn(Tile.Plugin.icon()), learned: false }
+}
+
+/// The rows that wait for the person, `most` of them.
+pub fn Blast.waiting_rows(b: Blast, most: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for (id, rows) in b.extras.plugins.rows { for r in rows { if r.waiting && out.len() < most { out.push(b.kept_line(id, r)) } } }
+    out
+}
+
+/// The command or the kept row with `key`.
+pub fn Blast.plugin_for(b: Blast, key: str) -> Option<Line> {
+    if key.starts_with(RUN) { return match b.run_at(number_in(key)) { .Some(i) => .Some(run_line(b.extras.runs[i])), .None => .None } }
+    for p in b.extras.plugins.all { for i in 0..p.commands.len() { if key == blast.core.key_of(.Plugin, "${p.id}.${p.commands[i].run}") { return .Some(b.command_of(p, i)) } } }
+    for (id, rows) in b.extras.plugins.rows { for r in rows { if key == blast.core.key_of(.Plugin, "$id/${r.id}") { return .Some(b.kept_line(id, r)) } } }
+    .None
+}
+
+/// The command that takes text and that the person calls `word`, by an alias from the settings.
+pub fn Blast.plugin_called(b: Blast, word: str) -> Option<Line> {
+    for p in b.extras.plugins.all { for i in 0..p.commands.len() { if !p.commands[i].text.is_empty() && b.calls(word, blast.core.key_of(.Plugin, "${p.id}.${p.commands[i].run}"), "") { return .Some(b.command_of(p, i)) } } }
+    .None
+}
+
+/// The actions of a kept row, or of a row in the plugin's list that shows.
+pub fn Blast.actions_in(b: Blast, key: str) -> Option<Vec<blast.extend.PluginAction>> {
+    if b.layer() is .Some(l) && l.over is .List(s) {
+        let head = "plugin:${l.plugin}/#"
+        if !key.starts_with(head) { return .None }
+        return match s.items.get_view(std.num.parse_u64(key[head.len()..]) ?? s.items.len()) { .Some(i) => .Some(i.actions.clone()), .None => .None }
+    }
+    for (id, rows) in b.extras.plugins.rows { for r in rows { if key == blast.core.key_of(.Plugin, "$id/${r.id}") { return .Some(r.item.actions.clone()) } } }
+    .None
+}
+
+/// The plugin whose row has `key`.
+priv fn Blast.plugin_in(b: Blast, key: str) -> str {
+    if b.layer() is .Some(l) && !l.plugin.is_empty() { return l.plugin.clone() }
+    for p in b.extras.plugins.all { if key.starts_with("plugin:${p.id}.") || key.starts_with("plugin:${p.id}/") { return p.id.clone() } }
+    ""
+}
+
+pub fn Blast.switch_rows(b: Blast) -> Vec<Line> { [Line { row: blast.core.Row { kind: .Plugin, key: "$SWITCH${o.plugin}", title: o.title.clone(), detail: b.plugin_name(o.plugin), side: "On" }, art: .Drawn(Tile.Cup.icon()), learned: false } for o in b.extras.plugins.on] }
+
+/// Answers that came while blast was closed.
+pub fn Blast.pages_kept(b: Blast) -> Vec<Line> {
+    [Line { row: blast.core.Row { kind: .Plugin, key: "$KEPT_PAGE${k.0}", title: match k.1.over { .Page(p) => p.title.clone(), .List(l) => l.title.clone(), _ => "An answer" }, detail: "${b.plugin_name(k.1.plugin)} answered while blast was closed" }, art: .Drawn(Tile.Plugin.icon()), learned: false } for k in b.extras.plugins.kept]
+}
+
+// ---- running them
+
+/// What was picked in the main list: a command.
+pub fn Blast.do_plugin_command(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    let id = id_of(line.row.key)
+    for p in b.extras.plugins.all.clone() {
+        for c in p.commands {
+            if id != "${p.id}.${c.run}" { continue }
+            let input = blast.extend.Input { query: line.gives.clone() }
+            // What was left half written goes on, before anything new is asked.
+            if line.gives.is_empty() && !b.has_asked(line) && b.reopen(p.id, c.run, input) { return }
+            if !c.text.is_empty() && line.gives.is_empty() && !b.has_asked(line) { b.ask_text(line, c.title, c.text); return }
+            b.run_plugin(p.id, on_one_line(c.title, 200), c.run, input, [])
+            return
+        }
+    }
+    b.gone(verb, line)
+}
+
+/// One of the actions that a plugin gave its row or its page.
+pub fn Blast.do_plugin_action(mut b: Blast, line: Line, at: u64) {
+    let plugin = b.plugin_in(line.row.key)
+    let wrote: Vec<str> = match b.layer() { .Some(l) => l.wrote.clone(), .None => [] }
+    let all: Vec<blast.extend.PluginAction> = if b.layer() is .Some(l) && l.over is .Page(p) { p.actions.clone() } else { b.actions_in(line.row.key) ?? [] }
+    if at >= all.len() { return }
+    match all[at].does {
+        .Run { name, with } => b.run_plugin(plugin, all[at].title, name, blast.extend.Input { with: with.clone() }, wrote)
+        // The host looks whether the plugin may, and has blast do it.
+        .Act(act) => b.jobs.push(.Extra(.Ask(.Act { plugin, act: act.clone() })))
+    }
+}
+
+/// What a plugin offers for a file, a process, a clip or the selected text.
+pub fn Blast.offer_for(mut b: Blast, line: Line, plugin: str, run: str, title: str) {
+    match line.row.kind {
+        // The list has only its start. The keeper of the clips reads the rest, and `land_clip_text` goes on.
+        .Clip => b.jobs.push(.Clips(.Whole { key: line.row.key.clone(), plugin: plugin.clone(), run: run.clone(), title: title.clone() }))
+        _ => if b.thing_of(line) is .Some(thing) { b.run_plugin(plugin, title, run, blast.extend.Input { item: .Some(thing) }, []) }
+    }
+}
+
+pub fn Blast.land_clip_text(mut b: Blast, plugin: str, run: str, title: str, text: Option<str>) {
+    let .Some(all) = text else { b.report("That item isn’t in your history any more"); return }
+    b.run_plugin(plugin, title, run, blast.extend.Input { item: .Some(.Clip { text: all.clone() }) }, [])
+}
+
+/// Runs a function for the person, and shows that it is at work until it has something else to show.
+pub fn Blast.run_plugin(mut b: Blast, plugin: str, title: str, function: str, input: blast.extend.Input, wrote: Vec<str>) {
+    if b.reopen(plugin, function, input) { return }
+    let run = b.extras.plugins.next
+    b.put_over(.Working { run, title: title.clone() }, plugin, wrote)
+    let _ = b.start_run_of(plugin, title, function, input, .Layer, wrote)
+}
+
+/// Hands a run to the host. It waits until blast knows where the person was, which takes a few milliseconds.
+pub fn Blast.start_run_of(mut b: Blast, plugin: str, title: str, function: str, input: blast.extend.Input, move from: From, wrote: Vec<str>) -> u64 {
+    let id = b.extras.plugins.next
+    b.extras.plugins.next += 1
+    let run = PluginRun { id, plugin: plugin.clone(), title: title.clone(), function: function.clone(), input: input.clone(), from: move from, wrote: wrote.clone() }
+    b.extras.plugins.runs.push(run.clone())
+    b.extras.plugins.held.push(move run)
+    if b.seen is .Some(_) || !b.is_open() { b.send_held() }
+    id
+}
+
+/// Sends what has waited for the front window's folder and the selected text.
+pub fn Blast.send_held(mut b: Blast) {
+    let context = match b.seen { .Some(s) => s.context.clone(), .None => blast.core.Context {} }
+    for r in move std.mem.take(mut b.extras.plugins.held) { b.jobs.push(.Extra(.Ask(.Run { run: r.id, plugin: r.plugin, name: r.function, input: r.input, context: context.clone() }))) }
+}
+
+/// Nobody waits for this run any more.
+pub fn Blast.drop_plugin_run(mut b: Blast, id: u64) {
+    if !b.extras.plugins.runs.any({ r => r.id == id }) { return }
+    b.extras.plugins.runs.retain { r => r.id != id }
+    if b.extras.plugins.held.any({ r => r.id == id }) { b.extras.plugins.held.retain { r => r.id != id }; return }
+    b.jobs.push(.Extra(.Ask(.Drop { run: id })))
+}
+
+/// The run `id`, which is over now.
+priv fn Blast.run_over(mut b: Blast, id: u64) -> Option<PluginRun> {
+    let .Some(i) = b.extras.plugins.runs.find_index({ r => r.id == id }) else { return .None }
+    b.extras.plugins.runs.try_remove(i)
+}
+
+/// Runs the same function with the same input again, in place of the page that says why it failed.
+pub fn Blast.try_again(mut b: Blast) {
+    let again: Option<PluginRun> = match b.layer() { .Some(l) => match l.over { .Page(p) => p.again.clone(), _ => .None }, .None => .None }
+    let .Some(r) = again else { return }
+    b.step_back_over()
+    b.run_plugin(r.plugin, r.title, r.function, r.input, r.wrote)
+}
+
+// ---- what comes back
+
+pub fn Blast.land_plugin(mut b: Blast, move done: PluginDone) {
+    match move done {
+        .News(n) => b.land_news(move n)
+        .Shown { run, title, replace, screen, faults } => if b.run_over(run) is .Some(r) {
+            b.note_faults(r.plugin, faults)
+            b.show_result(r, title, replace, move screen)
+        }
+    }
+}
+
+priv fn Blast.land_news(mut b: Blast, move n: blast.extend.PluginNews) {
+    match move n {
+        .Listed { plugins, faults } => {
+            b.extras.plugins.all = move plugins
+            b.extras.plugins.faults = if faults.is_empty() { [] } else { [("", faults)] }
+            b.put_plugins()
+        }
+        .Loaded { plugin } => {
+            let id = plugin.id.clone()
+            b.extras.plugins.all.retain { p => p.id != id }
+            b.extras.plugins.all.push(move plugin)
+            b.note_faults(id, [])
+            b.put_plugins()
+        }
+        .Gone { plugin } => {
+            b.extras.plugins.all.retain { p => p.id != plugin }
+            b.extras.plugins.rows.retain { r => r.0 != plugin }
+            b.note_faults(plugin, [])
+            b.put_plugins()
+        }
+        .Faulty { plugin, faults, kept } => {
+            let what: str = if faults.is_empty() { "" } else { " ${sentence(on_one_line(faults[0].what))}" }
+            b.note_faults(plugin, faults)
+            b.report("“${b.plugin_name(plugin)}” has a mistake in it.$what${if kept { " The version before it goes on." } else { "" }}")
+        }
+        .Rows { plugin, rows, faults } => {
+            b.note_faults(plugin, faults)
+            b.extras.plugins.rows.retain { r => r.0 != plugin }
+            if !rows.is_empty() { b.extras.plugins.rows.push((plugin, move rows)) }
+            b.put_plugins()
+        }
+        // The ones before stay, and say how old they are.
+        .RowsFailed { plugin, why } => b.note_faults(plugin, [blast.extend.Fault { code: "", file: "${b.plugin_name(plugin)}", line: 0, what: "its rows could not be made new: ${first_words(why)}", closest: .None, fix: "blast tries again the next time it opens" }])
+        .Failed { run, why, .. } => if b.run_over(run) is .Some(r) { b.show_failure(r, why) }
+        .Do { ticket, plugin, act } => b.do_for_plugin(ticket, plugin, act)
+        .On { plugin, title, awake } => b.turned_on(plugin, on_one_line(title, 200), awake)
+        .Off { plugin, why } => b.turned_off(plugin, why)
+        .Asks { run, plugin, permission, all } => b.ask_permission(run, plugin, permission, all)
+        .Refused { why, .. } => b.report(if why.contains("is not allowed yet") { "You haven’t allowed that, so nothing was done" } else { sentence(first_words(why)) })
+        // The run that was refused says so itself, and the log is for whoever writes the plugin. What a run shows
+        // comes as `PluginDone.Shown`.
+        .NotAllowed { .. } | .Said { .. } | .Start { .. } | .Shown { .. } => {}
+    }
+}
+
+/// What went wrong, without the place in the plugin's code that comes after it.
+pub fn first_words(why: str) -> str {
+    let lines = readable(why.clone()).trim().split("\n")
+    let first: str = lines[0].clone()
+    on_one_line(if first.starts_with("Error: ") { first["Error: ".len()..].clone() } else { first })
+}
+
+priv fn Blast.note_faults(mut b: Blast, plugin: str, faults: Vec<blast.extend.Fault>) {
+    let before = b.extras.plugins.faults.len()
+    b.extras.plugins.faults.retain { f => f.0 != plugin }
+    if !faults.is_empty() { b.extras.plugins.faults.push((plugin.clone(), faults.clone())) }
+    if (before > 0 || !faults.is_empty()) && b.extras.layers.is_empty() { b.catch_up() }
+}
+
+/// Whether the layer on top is the one that waits for `run`.
+priv fn Blast.waits_on(b: Blast, run: u64) -> bool { b.layer() is .Some(l) && l.over is .Working { run: now, .. } && now == run }
+
+priv fn Blast.show_result(mut b: Blast, r: PluginRun, title: str, replace: bool, move screen: Screened) {
+    let name: str = if title.is_empty() { r.title.clone() } else { title.clone() }
+    if screen is .Nothing | .Said(_) {
+        // Sent: nothing of what was typed is kept.
+        for id in r.wrote { b.form_done(id) }
+        if r.from is .Form(id) { b.form_done(id) }
+        let text: str = match screen { .Said(t) => t.clone(), _ => "" }
+        if !b.is_open() { if !text.is_empty() { b.report("${r.title}: $text") }; return }
+        if r.from == .Layer && !b.waits_on(r.id) { return }
+        if text.is_empty() { b.apply(.Hotkey); return }
+        b.drop_layers()
+        b.put_over(.Said { title: r.title.clone(), text }, r.plugin)
+        return
+    }
+    if r.from == .Search {
+        if b.layer() is .Some(l) && l.over is .List(s) && s.run == .Some(r.id) && screen is .List(_) { b.new_rows(move screen, name) }
+        return
+    }
+    let wrote = r.wrote.clone()
+    if r.from is .Form(id) { wrote.push(id.clone()); b.answer_to_form(id, name) }
+    if !b.is_open() {
+        // What was sent has an answer, and the person has to see it. Of the rest they thought better.
+        if r.from is .Form(_) { b.keep_page(r, name, move screen, wrote) }
+        return
+    }
+    if r.from == .Layer && !b.waits_on(r.id) { return }
+    b.lay(r, name, replace, move screen, wrote)
+}
+
+/// Shows what came in place of the layer that waited for it. With `replace`, the plugin's screen below goes too.
+priv fn Blast.lay(mut b: Blast, r: PluginRun, name: str, replace: bool, move screen: Screened, wrote: Vec<str>) {
+    if screen is .Form { form, text } {
+        if r.from == .Layer { b.step_back_over() }
+        if replace && b.shows_plugin(r.plugin) { b.step_back_over() }
+        b.open_plugin_form(r, name, form, text, wrote)
+        return
+    }
+    let over: Over = match move screen { .List(s) => .List(ListScreen { title: name.clone(), ..s }), .Page(p) => .Page(PageScreen { title: name.clone(), ..p }), _ => return }
+    if r.from is .Form(id) {
+        if replace && b.shows_plugin(r.plugin) { b.step_back_over() }
+        b.put_over(move over, r.plugin, wrote)
+        let n = b.extras.layers.len()
+        // One that takes the form's place leads back past it. What was typed is then among what is not finished.
+        if !replace && n > 0 { b.extras.layers[n - 1].form = id.clone() }
+        return
+    }
+    if !replace { b.replace_over(move over, wrote, true); return }
+    // It takes the place of two: the one that waited, and the one it was started from.
+    b.step_back_over()
+    if b.shows_plugin(r.plugin) { b.replace_over(move over, wrote, false) } else { b.put_over(move over, r.plugin, wrote) }
+}
+
+/// Whether a list or a page of `plugin` shows.
+priv fn Blast.shows_plugin(b: Blast, plugin: str) -> bool { b.layer() is .Some(l) && l.plugin == plugin && l.over is .List(_) | .Page(_) }
+
+/// Other rows for the list that shows. The pick and what was typed stay.
+priv fn Blast.new_rows(mut b: Blast, move screen: Screened, name: str) {
+    let .List(fresh) = move screen else { return }
+    let .Some(s) = b.take_list() else { return }
+    let search: str = if fresh.search.is_empty() { s.search.clone() } else { fresh.search.clone() }
+    b.put_list(ListScreen { asked: s.asked.clone(), title: name.clone(), search, ..fresh })
+    b.answer_again()
+}
+
+priv fn Blast.show_failure(mut b: Blast, r: PluginRun, why: str) {
+    // Who was asked a moment ago need not be sent to the settings.
+    let words: str = if why.contains(" is not allowed yet: allow ") { "It needs something that you haven’t allowed. Look under What It May Do." } else { sentence(first_words(why)) }
+    if r.from is .Form(id) { b.form_failed(id, words); return }
+    if !b.is_open() { b.report("${r.title} didn’t finish. $words"); return }
+    if r.from == .Search {
+        if !(b.layer() is .Some(l) && l.over is .List(s) && s.run == .Some(r.id)) { return }
+        if b.take_list() is .Some(s) { b.put_list(ListScreen { run: .None, ..s }) }
+        b.answer_again()
+        b.said = words
+        return
+    }
+    if !b.waits_on(r.id) { return }
+    let text = "“${r.title}” didn’t finish.\n\n$words\n\nIt is part of the plugin ${b.plugin_name(r.plugin)}. The rest of blast is not affected."
+    b.replace_over(.Page(PageScreen { title: r.title.clone(), text: LongText.of(short_text(text), false), again: .Some(r.clone()), failed: true }), r.wrote, false)
+}
+
+/// A text of blast's own whose lines are short enough already.
+priv fn short_text(text: str) -> Stretch {
+    let (lines, from): (Vec<(u32, u32)>, u64) = ([], 0)
+    for l in text.split("\n") {
+        // As long as the width allows whatever the letters are. Words are not cut.
+        let at: u64 = 0
+        while l.len() - at > WORDS_ACROSS {
+            let end = l.floor_char_boundary(at + WORDS_ACROSS)
+            let cut = match (try l[at..end].clone().rfind(" ")) { .Ok(i) if i > 0 => at + i + 1, _ => end }
+            lines.push(((from + at).to_u32(), (from + cut).to_u32()))
+            at = cut
+        }
+        lines.push(((from + at).to_u32(), (from + l.len()).to_u32()))
+        from += l.len() + 1
+    }
+    Stretch { text: text.clone(), lines: move lines }
+}
+
+priv const WORDS_ACROSS: u64 = 92
+
+/// Keeps an answer for when blast opens.
+priv fn Blast.keep_page(mut b: Blast, r: PluginRun, name: str, move screen: Screened, wrote: Vec<str>) {
+    let over: Over = match move screen { .List(s) => .List(ListScreen { title: name.clone(), ..s }), .Page(p) => .Page(PageScreen { title: name.clone(), ..p }), _ => return }
+    b.extras.plugins.kept.push((r.id, Layer { over: move over, plugin: r.plugin.clone(), wrote: wrote.clone() }))
+    b.catch_up()
+}
+
+/// What blast has to do for a plugin. Ticket 0 is an action that the person picked, and the rest the plugin's code
+/// waits for.
+priv fn Blast.do_for_plugin(mut b: Blast, ticket: u64, plugin: str, act: blast.extend.Act) {
+    let (kind, verb, text, does): (blast.core.Kind, blast.core.Verb, str, Act) = match act {
+        .Open(to) => (.Link, .Open, to.clone(), .Open(to.clone()))
+        .Copy(text) => (.Answer, .Copy, text.clone(), .Copy(text.clone()))
+        .Paste(text) => (.Answer, .Paste, text.clone(), .Paste(text.clone()))
+    }
+    if ticket > 0 {
+        // The app below has to have its keyboard back for a paste.
+        if act is .Paste(_) && b.is_open() { b.apply(.Hotkey) }
+        b.jobs.push(.Do { act: does, key: "$TICKET$ticket" })
+        return
+    }
+    // A line that knows by itself what it does, so that it can be tried again.
+    let key = if kind == .Link { SELECTED_LINK } else { blast.core.key_of(.Answer, "plugin") }
+    b.start(does, verb, Line { row: blast.core.Row { kind, key, title: b.plugin_name(plugin) }, art: .Drawn(Tile.Plugin.icon()), gives: text, learned: false })
+}
+
+/// What was done for a plugin's code has a key of its own.
+pub const TICKET: str = "plugin:+ticket/"
+
+/// Tells the plugin's code what came of what it asked for.
+pub fn Blast.did_for_plugin(mut b: Blast, key: str, said: Result<str, Trouble>) {
+    b.jobs.push(.Extra(.Ask(.Did { ticket: number_in(key), why: match said { .Ok(_) => .None, .Err(why) => .Some(why.text.clone()) } })))
+}
+
+priv fn Blast.turned_on(mut b: Blast, plugin: str, title: str, awake: bool) {
+    b.turned_off(plugin, .None)
+    let order: Option<u64> = if awake { .Some(b.next_order()) } else { .None }
+    if order is .Some(id) { b.jobs.push(.Extra(.StayAwake(Order { id, program: stay_awake() }))) }
+    b.extras.plugins.on.push(TurnedOn { plugin: plugin.clone(), title: title.clone(), order })
+    if b.extras.layers.is_empty() { b.catch_up() }
+}
+
+priv fn Blast.turned_off(mut b: Blast, plugin: str, why: Option<str>) {
+    let .Some(i) = b.extras.plugins.on.find_index({ o => o.plugin == plugin }) else { return }
+    let .Some(o) = b.extras.plugins.on.try_remove(i) else { return }
+    if o.order is .Some(id) { b.jobs.push(.Extra(.Stop(id))) }
+    if why is .Some(w) { b.report("“${o.title}” is over. ${sentence(first_words(w))}") }
+    if b.extras.layers.is_empty() && b.is_open() { b.answer_again() } else if !b.is_open() { b.catch_up() }
+}
+
+/// macOS keeps the Mac awake for as long as this runs. It ends with blast, whatever happens to that.
+priv fn stay_awake() -> blast.extend.Program { blast.extend.Program { path: "/bin/sh", args: ["-c", "exec /usr/bin/caffeinate -i -w $$PPID"], folder: "/" } }
+
+// ---- forms
+
+/// Goes on with the form that the same thing led to before, if something typed is still in it. With nothing typed
+/// this time, any text that was typed then will do.
+priv fn Blast.reopen(mut b: Blast, plugin: str, function: str, input: blast.extend.Input) -> bool {
+    let .Some(i) = b.drafts.find_index({ d => d.purpose is .Plugin(p) && p.plugin == plugin && p.function == function && p.input.with == input.with && p.input.item == input.item && (p.input.query == input.query || input.query.is_empty()) }) else { return false }
+    b.open_draft(i)
+    true
+}
+
+/// Opens the draft at `at` as it was left. While it is on its way, nothing can be sent twice.
+pub fn Blast.open_draft(mut b: Blast, at: u64) {
+    let .Some(f) = b.drafts.try_remove(at) else { return }
+    if !b.is_open() { b.apply(.Hotkey) }
+    f.form.busy = if b.extras.plugins.runs.any({ r => r.from == .Form(f.form.id.clone()) }) { "Working…" } else { "" }
+    b.said = ""
+    b.told = .None
+    b.form = .Some(f)
+}
+
+priv fn Blast.open_plugin_form(mut b: Blast, r: PluginRun, title: str, form: blast.extend.PluginForm, text: Stretch, wrote: Vec<str>) {
+    let (fields, needed): (Vec<blast.mac.panel.Field>, Vec<u64>) = ([], [])
+    for x in form.fields {
+        if x.needed { needed.push(fields.len()) }
+        let kind: blast.mac.panel.FieldKind = match x.kind { .Text => .Text, .Area => .Area, .Secret => .Secret, .Check => .Check, .Choice => .Choice }
+        fields.push(blast.mac.panel.Field { id: x.id.clone(), title: on_one_line(x.title, 200), kind, value: readable(x.value.clone()), hint: on_one_line(x.hint, 200), options: [on_one_line(o, 200) for o in x.options] })
+    }
+    let focus = fields.find_index({ x => x.kind.is_text() && x.value.is_empty() && needed.contains(fields.find_index({ y => y.id == x.id }) ?? 0) }) ?? (fields.find_index({ x => x.kind.is_text() }) ?? 0)
+    let id = "plugin-form:${b.extras.plugins.next}"
+    b.extras.plugins.next += 1
+    let long: Option<LongText> = if text.lines.is_empty() { .None } else { .Some(LongText.of(text.clone(), false)) }
+    let paper: Option<blast.mac.panel.Paper> = match long { .Some(t) => .Some(t.paper(blast.mac.panel.FORM_LINES)), .None => .None }
+    let made = blast.mac.panel.Form { id, title: title.clone(), paper, fields: move fields, focus, buttons: [blast.mac.panel.Action { title: on_one_line(form.submit.title, 60), keys: "⌘↵" }] }
+    let fill = PluginFill { plugin: r.plugin.clone(), submit: form.submit.clone(), fields: form.fields.clone(), function: r.function.clone(), input: r.input.clone(), wrote: wrote.clone() }
+    // Words that were typed on the way here are in it, or behind it. They count as typed.
+    b.open_form(Filling { purpose: .Plugin(move fill), form: made, needed: move needed, typed: !r.input.query.trim_view().is_empty() || !wrote.is_empty(), long })
+}
+
+/// Sends the form that is open. It stays as it is until the plugin has answered.
+pub fn Blast.submit_plugin(mut b: Blast) {
+    let .Some(f) = std.mem.take(mut b.form) else { return }
+    let .Plugin(p) = f.purpose.clone() else { b.form = .Some(f); return }
+    let values: Vec<(blast.extend.PluginField, str)> = []
+    for i in 0..p.fields.len() {
+        // The person picked a title that was shortened for them, and the plugin gets the whole one.
+        let at = if p.fields[i].kind == .Choice { f.form.fields[i].options.find_index({ o => o == f.value(i) }) } else { Option<u64>.None }
+        values.push((p.fields[i].clone(), match at { .Some(n) => p.fields[i].options[n].clone(), .None => f.value(i) }))
+    }
+    let (.Run { name, with }, id) = (p.submit.does, f.form.id.clone()) else { b.form = .Some(f); return }
+    let (plugin, title, wrote) = (p.plugin.clone(), f.form.title.clone(), p.wrote.clone())
+    let input = blast.extend.Input { values: move values, with: with.clone() }
+    f.form.trouble = ""
+    f.form.busy = "Working…"
+    b.form = .Some(f)
+    let _ = b.start_run_of(plugin, title, name.clone(), input, .Form(id), wrote)
+}
+
+/// The plugin answered a form with something other than that it is done. What was typed is kept behind the answer.
+priv fn Blast.answer_to_form(mut b: Blast, id: str, title: str) {
+    if b.form is .Some(f) && f.form.id == id { if std.mem.take(mut b.form) is .Some(open) { b.drafts.push(open) } }
+    for d in mut b.drafts {
+        if d.form.id != id { continue }
+        d.form.busy = ""
+        d.typed = true
+        if d.purpose is .Plugin(p) { d.purpose = .Plugin(PluginFill { answered: title.clone(), ..p.clone() }) }
+    }
+}
+
+/// Rows for the plugins' forms that were left with something in them. One that led to another is behind that one.
+pub fn Blast.unfinished_rows(b: Blast) -> Vec<Line> {
+    let (behind, out): (Vec<str>, Vec<Line>) = ([], [])
+    for d in b.drafts { if d.purpose is .Plugin(p) { behind.append_cloned(p.wrote) } }
+    for l in b.extras.layers { behind.append_cloned(l.wrote) }
+    for (_, l) in b.extras.plugins.kept { behind.append_cloned(l.wrote) }
+    for d in b.drafts {
+        let .Plugin(p) = d.purpose else { continue }
+        if behind.contains(d.form.id) { continue }
+        let sending = b.extras.plugins.runs.any({ r => r.from == .Form(d.form.id.clone()) })
+        let words = ""
+        for x in d.form.fields { if words.is_empty() && x.kind is .Text | .Area { words = on_one_line(x.value, 200) } }
+        let side: str = if sending { "On its way…" } else if p.answered.is_empty() { "Not sent yet" } else { "Not finished" }
+        out.push(Line { row: blast.core.Row { kind: .Plugin, key: "$DRAFT${number_after_colon(d.form.id)}", title: "Go On With “${on_one_line(d.form.title, 120)}”", detail: if p.answered.is_empty() { words } else { "${b.plugin_name(p.plugin)} answered “${p.answered}”" }, side }, art: .Drawn(Tile.Plugin.icon()), learned: false })
+    }
+    out
+}
+
+priv fn number_after_colon(id: str) -> str { match (try id.rsplit_once(":")) { .Ok(p) => p.after.clone(), .Err(_) => id.clone() } }
+
+/// Opens what a row of blast's own stands for: a draft, an answer that was kept, or what a plugin offers for the
+/// selected text.
+pub fn Blast.go_on_with(mut b: Blast, line: Line) {
+    let key = line.row.key
+    if key.starts_with(DRAFT) {
+        let id = "plugin-form:${key[DRAFT.len()..]}"
+        if b.drafts.find_index({ d => d.form.id == id }) is .Some(i) { b.open_draft(i) }
+        return
+    }
+    if key.starts_with(KEPT_PAGE) {
+        let n = number_in(key)
+        let .Some(i) = b.extras.plugins.kept.find_index({ k => k.0 == n }) else { return }
+        let .Some((_, l)) = b.extras.plugins.kept.try_remove(i) else { return }
+        let Layer { over, plugin, wrote, .. } = move l
+        b.put_over(move over, plugin, wrote)
+        return
+    }
+    let (.Some(seen), .Ok(cut)) = (b.seen.clone(), try key[OFFERED.len()..].clone().rsplit_once("/")) else { return }
+    let (.Some(text), .Some(p)) = (seen.context.selection, b.plugin(cut.before)) else { return }
+    let at = std.num.parse_u64(cut.after) ?? p.actions.len()
+    if at >= p.actions.len() { return }
+    let (id, title, run) = (p.id.clone(), on_one_line(p.actions[at].title, 120), p.actions[at].run.clone())
+    b.run_plugin(id, title, run, blast.extend.Input { item: .Some(.Selection { text }) }, [])
+}
+
+pub fn Blast.throw_away_draft(mut b: Blast, line: Line) {
+    let key = line.row.key
+    if key.starts_with(KEPT_PAGE) { let n = number_in(key); b.extras.plugins.kept.retain { k => k.0 != n } } else {
+        let id = "plugin-form:${key[DRAFT.len()..]}"
+        let wrote: Vec<str> = []
+        for d in b.drafts { if d.form.id == id && d.purpose is .Plugin(p) { wrote = p.wrote.clone() } }
+        wrote.push(id)
+        b.drafts.retain { d => !wrote.contains(d.form.id) }
+    }
+    b.answer_again()
+    b.said = "Thrown away"
+}
+
+// ---- what a plugin may do
+
+/// Asks the person what the plugin may do, in blast's own words, with nothing ticked that it does not have yet.
+priv fn Blast.ask_permission(mut b: Blast, run: u64, plugin: str, permission: str, all: Vec<blast.extend.Permission>) {
+    let again = b.extras.plugins.left_out.any({ l => l.0 == plugin && l.1 == permission })
+    // A pick that comes to nothing without it is worth asking about each time.
+    if !b.is_open() || all.is_empty() || run > 0 && again {
+        b.jobs.push(.Extra(.Ask(.Declined { plugin: plugin.clone() })))
+        if !b.is_open() { b.report("“${b.plugin_name(plugin)}” wants something that you haven’t allowed. Run it again to see what.") }
+        return
+    }
+    if std.mem.take(mut b.form) is .Some(under) {
+        if under.purpose is .Plugin(_) { b.extras.plugins.parked = .Some(under) } else { b.form = .Some(under); b.leave_form() }
+    }
+    b.form = .Some(permission_form(plugin, b.plugin_name(plugin), permission, all))
+}
+
+/// The question. What it needs now comes first, and `asks` holds exactly what each line stands for.
+pub fn permission_form(plugin: str, name: str, permission: str, all: Vec<blast.extend.Permission>) -> Filling {
+    let sorted: Vec<blast.extend.Permission> = [p.clone() for p in all if p.asks == permission]
+    for p in all { if p.asks != permission { sorted.push(p.clone()) } }
+    let text = "By itself, “$name” can only keep notes of its own. Tick what else it may do."
+    if !permission.is_empty() { text.push(" It needs the first one now.") }
+    // A long path does not fit beside its tick, and no part of what is allowed may be hidden.
+    for p in sorted { if p.text.len() > FITS_A_TICK { text.push("\n${readable(p.text.clone())}") } }
+    let fields = [blast.mac.panel.Field { id: p.asks.clone(), title: on_one_line(p.text, 500), kind: .Check, value: if p.allowed { "true" } else { "" } } for p in sorted]
+    let form = blast.mac.panel.Form { id: "permit:$plugin", title: "What “$name” may do", text, fields: move fields, buttons: [] }
+    let f = Filling { purpose: .Permit { plugin: plugin.clone(), asks: [p.asks.clone() for p in sorted], before: [p.asks.clone() for p in sorted if p.allowed] }, form }
+    f.name_permit()
+    f
+}
+
+/// About what fits on one line of the form.
+priv const FITS_A_TICK: u64 = 84
+
+/// Return does what the button says, so that says what is ticked. With nothing ticked it is a no.
+pub fn Filling.name_permit(mut f: Filling) {
+    let n: u64 = 0
+    for x in f.form.fields { if x.value == "true" { n += 1 } }
+    f.form.buttons = [blast.mac.panel.Action { title: if n == 0 { "Allow Nothing" } else if n == f.form.fields.len() { "Allow All of It" } else { "Allow $n of ${f.form.fields.len()}" }, keys: "⌘↵" }, blast.mac.panel.Action { title: if n == f.form.fields.len() { "Untick All" } else { "Tick All" }, keys: "⌘⇧A" }]
+}
+
+/// The person's answer: exactly the lines that were ticked, as the question had them.
+pub fn Blast.submit_permit(mut b: Blast, button: u64) {
+    let .Some(f) = std.mem.take(mut b.form) else { return }
+    let .Permit { plugin, asks, before } = f.purpose.clone() else { b.form = .Some(f); return }
+    if button == 1 {
+        let to: str = if f.form.fields.all({ x => x.value == "true" }) { "" } else { "true" }
+        for x in mut f.form.fields { x.value = to.clone() }
+        f.name_permit()
+        b.form = .Some(f)
+        return
+    }
+    let yes = [asks[i].clone() for i in 0..asks.len() if f.form.fields[i].value == "true"]
+    let same = yes.len() == before.len() && yes.all({ a => before.contains(a) })
+    b.extras.plugins.left_out.retain { l => l.0 != plugin }
+    // A plain no is no choice between them: the next run asks again.
+    if !same && !yes.is_empty() { for a in asks { if !yes.contains(a) { b.extras.plugins.left_out.push((plugin.clone(), a.clone())) } } }
+    b.back_to_parked()
+    b.jobs.push(.Extra(if same { .Ask(.Declined { plugin: plugin.clone() }) } else { .Allow { plugin: plugin.clone(), asks: yes } }))
+}
+
+/// Escape on the question is a no to whatever is new.
+pub fn Blast.left_permit(mut b: Blast, f: Filling) {
+    let .Permit { plugin, .. } = f.purpose else { return }
+    b.jobs.push(.Extra(.Ask(.Declined { plugin: plugin.clone() })))
+    if b.is_open() { b.back_to_parked() }
+}
+
+/// The form that the question lay over.
+priv fn Blast.back_to_parked(mut b: Blast) { if std.mem.take(mut b.extras.plugins.parked) is .Some(f) { b.form = .Some(f) } }
+
+pub fn Blast.land_allowed(mut b: Blast, plugin: str, grants: Result<blast.extend.Grants, str>) {
+    match grants {
+        .Ok(g) => b.jobs.push(.Extra(.Ask(.Allowed { grants: g.clone() })))
+        .Err(why) => { b.report(why); b.jobs.push(.Extra(.Ask(.Declined { plugin: plugin.clone() }))) }
+    }
+}
+
+/// Shows what the plugin of `line` may do, to change it.
+pub fn Blast.show_permits(mut b: Blast, line: Line) { let plugin = b.plugin_in(line.row.key); b.jobs.push(.Extra(.Ask(.Permissions { plugin }))) }
+
+/// For a worker: lets the plugin have exactly `asks`, and seals that with `key`.
+pub fn allow_plugin(f: blast.extend.Folders, key: [u8], plugin: str, asks: Vec<str>) -> Result<blast.extend.Grants, str> needs { std.sys.Fs } {
+    let .Some(p) = blast.extend.read_plugin(f.plugin(plugin)).plugin else { return .Err("That plugin has a mistake in it now, so nothing was allowed.") }
+    let g = blast.extend.Grants.load(f, key)
+    match (try g.allow(p, asks, f, key)) { .Ok(_) => .Ok(g), .Err(_) => .Err("blast can’t keep what you allowed, so nothing was.") }
+}

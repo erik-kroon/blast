@@ -89,6 +89,7 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             .AskPermission => { s.log.push("ask about Ardia"); .Permission(.Allowed) }
         })
         .Fetch => { s.log.push("download the rates"); .NotFetched }
+        .Extra(.StayAwake(_)) => { s.log.push("keep this Mac awake"); .Extra(.Handed) }
         .Snippets(what) => .Snippets(s.answer_snippet(what))
         .Menus(what) => .Menus(s.answer_menu(what))
         .Remove(.List { app, .. }) => .Remove(.Listed { key: app.key.clone(), found: .Err("This test has no home folder of its own."), running: false })
@@ -178,6 +179,7 @@ pub fn Act.words(a: Act) -> str {
         .Paste(text) => "paste “$text”"
         .AllowWindows => "ask about Accessibility"
         .OpenWith { app, path } => "open $path with $app"
+        .EditText(path) => "edit $path"
         .QuickLook(path) => "quick look at $path"
         .Trash(paths) => "trash ${std.text.join(paths, ", ")}"
         .Uninstall { app, paths, quits } => "uninstall ${app.name}, ${paths.len()} of its files${if quits { ", and have it quit" } else { "" }}"
@@ -202,6 +204,7 @@ pub const HELP_STEPS: str = """
   hold ⌘|⌘⇧|nothing       Hold modifier keys, or let them go
   click N, double N       Click the row with that number
   in APP                  Which app is in front from the next opening on
+  folder PATH             The folder it shows, or none
   select TEXT             The text that is selected there
   clip TEXT               What is on the clipboard, for a snippet that asks for it
   menus A/B/C, ...        The items in the front app's menus. Two spaces before a hotkey, and - before one that
@@ -219,6 +222,9 @@ pub const HELP_STEPS: str = """
   first, rows, said, asks, did    Print the first row, all rows, the line at the bottom, the question, and what
                           would have been done
   form                    Print the open form: its fields, which of them has the keyboard, and what is wrong
+  paper                   Print the text on the screen: its title, how it stands, and the lines that show
+  actions                 Print what can be done with the picked row, with a mark at the one in the open menu
+  until TEXT              Wait for a command or a plugin until TEXT is in the window, 6 seconds at most
   snap OUT.png [light]    Draw what the window shows into a file
   photo OUT.png           The same from the window itself, with macOS's own text fields in it
   light, dark, compact, roomy
@@ -265,6 +271,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
     let out = ""
     match word {
         "in" => s.app = rest.clone()
+        "folder" => s.folder = if rest.is_empty() { .None } else { .Some(rest.clone()) }
         "select" => s.selection = if rest.is_empty() { .None } else { .Some(rest.clone()) }
         "clip" => s.clipboard = rest.clone()
         "menus" => s.menus = if (std.num.parse_u64(rest) ?? 0) > 0 { large_menus(std.num.parse_u64(rest) ?? 0) } else { rest.split(", ") }
@@ -307,6 +314,13 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         }
         "photo" => if !(r.panel.photo() is .Some(png) && (try std.sys.Fs.write(rest, png)) is .Ok(_)) { out = "no picture" }
         "form" => out = form_text(v)
+        "paper" => out = paper_text(v)
+        "actions" => out = std.text.join(["${if v.menu == .Some(i) { ">" } else { " " }} ${v.actions[i].title} | ${v.actions[i].keys}" for i in 0..v.actions.len()], "\n")
+        "until" => {
+            let end = std.perf.now_ns() + 6_000_000_000
+            while !all_text(r.blast.view()).contains(rest) && std.perf.now_ns() < end { idle(mut r, lanes, 0.02) }
+            if !all_text(r.blast.view()).contains(rest) { out = "never saw “$rest”" }
+        }
         "light" => r.panel.wear(blast.mac.panel.LIGHT)
         "dark" => r.panel.wear(blast.mac.panel.DARK)
         "compact" => r.blast.settings.rows = .Compact
@@ -314,7 +328,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
         "copy" => if board is .Some(b) { copy_as_app(b, rest) } else { out = "no clipboard to copy to" }
         "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
-        "in" | "mine" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "in" | "mine" | "folder" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out
@@ -329,6 +343,22 @@ priv fn form_text(v: blast.mac.panel.View) -> str {
     if !f.busy.is_empty() { out.push("… ${f.busy}") }
     std.text.join(out, "\n")
 }
+
+/// The text that is read: its title and how it stands, the lines that show, and the facts.
+priv fn paper_text(v: blast.mac.panel.View) -> str {
+    let paper: Option<blast.mac.panel.Paper> = match (v.form, v.reading) { (.Some(f), _) => f.paper.clone(), (.None, .Some(r)) => .Some(r.paper.clone()), _ => .None }
+    let .Some(p) = paper else { return "nothing to read" }
+    let out: Vec<str> = []
+    if v.form is .None && v.reading is .Some(r) { out.push("[${r.title}] ${v.count}${if v.failed { " (failed)" } else { "" }}") }
+    if p.of == 0 { out.push(v.empty.clone()) }
+    for l in p.lines { out.push("| $l") }
+    if p.of > p.lines.len() { out.push("lines ${p.before + 1} to ${p.before + p.lines.len()} of ${p.of}") }
+    if v.form is .None && v.reading is .Some(r) { for f in r.facts { out.push("${f.name}: ${f.value}") } }
+    std.text.join(out, "\n")
+}
+
+/// Everything that is written in the window.
+priv fn all_text(v: blast.mac.panel.View) -> str { "${rows_text(v)}\n${form_text(v)}\n${paper_text(v)}\n${v.count}\n${match v.ask { .Some(q) => q.text.clone(), .None => "" }}" }
 
 /// Puts `text` on `board` without blast's own mark, so that the watcher takes it for another app's.
 priv fn copy_as_app(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } {

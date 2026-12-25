@@ -1,0 +1,280 @@
+/// Commands and scripts that run for the person: what they print as it arrives, how they ended, and a stop that
+/// reaches everything they started. One goes on when blast closes, and is first in the list until it has been seen.
+namespace blast
+
+/// What was run, to run it again.
+@derive(Eq)
+pub enum Ran {
+    /// After `>`.
+    Typed(str)
+    Saved { name: str, text: str }
+    Script { file: str, values: Vec<str> }
+}
+
+@derive(Eq)
+pub enum Going {
+    On
+    Stopping
+    Over { how: blast.extend.Ended, ms: u64 }
+    /// A signal ended it that the person did not send.
+    Crashed { ms: u64 }
+    /// Why it did not begin.
+    Never(str)
+}
+
+/// Something that runs, or ran and has not been looked at since.
+pub struct Started { pub id: u64, pub title: str, pub what: Ran, pub text: LongText, pub now: Going, pub shows: bool }
+
+/// For a worker.
+pub struct Order {
+    pub id: u64
+    pub program: blast.extend.Program
+    /// A script that shows one line in place of all it prints.
+    pub script: Option<blast.extend.Script> = .None
+    /// It is stopped after this long. The person's own commands may take for ever.
+    pub most_ms: Option<u64> = .None
+}
+
+pub enum OrderNews {
+    /// More whole lines, and what there is of the next one.
+    Printed { id: u64, parts: Vec<Stretch>, tail: Stretch, cut: bool }
+    /// `said` is the line that a script shows.
+    Over { id: u64, how: blast.extend.Ended, ms: u64, said: str }
+    Never { id: u64, why: str }
+}
+
+/// How many the person can have going at once.
+pub const MOST_RUNS: u64 = 4
+/// How many scripts that show a line in their row run at once, and for how long.
+priv const INLINE_AT_ONCE: u64 = 2
+priv const INLINE_MS: u64 = 30_000
+/// The workers there are while anything runs.
+pub const RUN_WORKERS: u64 = MOST_RUNS + INLINE_AT_ONCE
+
+/// How often a command that prints a lot is looked at, and how much of it is read in between. A program that
+/// prints without end then waits for blast, and not the other way round.
+priv const LOOK_MS: u64 = 50
+priv const BETWEEN_LOOKS: u64 = MOST_TEXT
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// What a program has printed since the main thread last heard of it.
+pub struct Printer {
+    /// As it came, from the last end of a line on.
+    held: str = ""
+    parts: Vec<Stretch> = []
+    bytes: u64 = 0
+    cut: bool = false
+    dirty: bool = false
+}
+
+/// A line this long is shown before it ends, and in pieces.
+priv const LONGEST_LINE: u64 = 65_536
+
+pub fn Printer.take(mut p: Printer, output: str) needs { blast.mac.panel.Native } {
+    p.dirty = true
+    p.held.push(output)
+    let end = match (try p.held.rfind("\n")) { .Ok(i) => i + 1, .Err(_) => if p.held.len() > LONGEST_LINE { p.held.len() } else { 0 } }
+    if end == 0 { return }
+    let rest: str = p.held[end..].clone()
+    let whole: str = p.held[..end].clone()
+    p.held = rest
+    let part = stretch_from(readable(whole), true)
+    p.bytes += part.text.len()
+    p.parts.push(move part)
+    while p.bytes > MOST_TEXT && p.parts.len() > 1 {
+        if p.parts.try_remove(0) is .Some(gone) { p.bytes -= gone.text.len() }
+        p.cut = true
+    }
+}
+
+/// Hands over what there is, and starts anew.
+pub fn Printer.news(mut p: Printer, id: u64) -> OrderNews needs { blast.mac.panel.Native } {
+    p.dirty = false
+    p.bytes = 0
+    .Printed { id, parts: std.mem.take(mut p.parts), tail: stretch_from(readable(p.held.clone()), true), cut: std.mem.replace(mut p.cut, false) }
+}
+
+/// Does orders until there are no more. `stopped` says that nobody wants the order any more, or blast is ending.
+pub fn serve_orders(orders: std.sync.Channel<Order>, e: blast.extend.Environment, stopped: u64 -> bool, tell: (move OrderNews) -> ()) needs { blast.mac.panel.Native, std.sys.Process, std.sys.Clock } {
+    loop {
+        let o = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        do_order(o, e, stopped, tell)
+    }
+}
+
+priv fn do_order(o: Order, e: blast.extend.Environment, stopped: u64 -> bool, tell: (move OrderNews) -> ()) needs { blast.mac.panel.Native, std.sys.Process, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    if stopped(o.id) { tell(.Over { id: o.id, how: .Killed, ms: 0, said: "" }); return }
+    let job = try { blast.extend.start(o.program, e)? } catch { std.sys.IoError { kind, .. } => { tell(.Never { id: o.id, why: why_not(kind) }); return } }
+    let (p, all): (Printer, blast.extend.Transcript) = (Printer {}, blast.extend.Transcript {})
+    let (looked, read): (u64, u64) = (0, 0)
+    let how: blast.extend.Ended = .Killed
+    loop {
+        let since = (std.sys.Clock.now() - looked) / NS_PER_MS
+        if p.dirty && since >= LOOK_MS { tell(p.news(o.id)); looked = std.sys.Clock.now(); read = 0; continue }
+        // It has printed more than anyone sees before the next look.
+        if read > BETWEEN_LOOKS { std.sys.Clock.sleep(std.time.millis((LOOK_MS - since).to_i64())); continue }
+        if stopped(o.id) || o.most_ms is .Some(most) && (std.sys.Clock.now() - began) / NS_PER_MS > most { job.stop(); tell_end(mut p, o, all, "", .Killed, began, tell); return }
+        match job.next(if p.dirty { LOOK_MS - since } else { LOOK_MS * 4 }) {
+            .Output(text) => {
+                read += text.len()
+                if o.script is .Some(_) { all.add(text) } else { p.take(text) }
+            }
+            .Quiet => {}
+            .Over(end) => { how = end; break }
+        }
+    }
+    let errors: str = if o.script is .Some(_) { job.errors() } else { "" }
+    job.close()
+    tell_end(mut p, o, all, errors, how, began, tell)
+}
+
+priv fn tell_end(mut p: Printer, o: Order, all: blast.extend.Transcript, errors: str, how: blast.extend.Ended, began: u64, tell: (move OrderNews) -> ()) needs { blast.mac.panel.Native, std.sys.Clock } {
+    if p.dirty { tell(p.news(o.id)) }
+    let said: str = match o.script { .Some(s) => on_one_line(s.says(all, errors, how)), .None => "" }
+    tell(.Over { id: o.id, how, ms: (std.sys.Clock.now() - began) / NS_PER_MS, said })
+}
+
+priv fn why_not(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "Its file or its folder isn’t there any more."
+        .Denied => "macOS doesn’t let blast start it."
+        _ => "macOS couldn’t start it."
+    }
+}
+
+// ---- on the main thread
+
+/// How it goes, for the bottom of its screen and the edge of its row.
+pub fn Going.words(g: Going) -> str {
+    match g {
+        .On => "Running…"
+        .Stopping => "Stopping…"
+        .Over { how: .Well, ms } => "Ended well after ${time_taken(ms)}"
+        .Over { how: .Code(code), ms } => "Failed with code $code after ${time_taken(ms)}"
+        .Over { how: .Killed, ms } => "Stopped after ${time_taken(ms)}"
+        .Crashed { ms } => "Crashed after ${time_taken(ms)}"
+        .Never(_) => "It didn’t start"
+    }
+}
+
+pub fn Going.is_over(g: Going) -> bool { !(g is .On | .Stopping) }
+pub fn Going.failed(g: Going) -> bool { g is .Never(_) | .Crashed { .. } || g is .Over { how: .Code(_), .. } }
+
+/// `20 ms`, `2.4 s`, `35 s`, `2 min 5 s`.
+pub fn time_taken(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 10_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    let s = ms / 1000
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min ${s % 60} s" } else { "${s / 3600} h ${s / 60 % 60} min" }
+}
+
+pub fn Blast.run_at(b: Blast, id: u64) -> Option<u64> { b.extras.runs.find_index({ r => r.id == id }) }
+
+/// A number for an order that nothing else has.
+pub fn Blast.next_order(mut b: Blast) -> u64 {
+    let id = b.extras.next_run
+    b.extras.next_run += 1
+    id
+}
+
+/// Runs `what` in the person's folder of choice, and shows what it prints.
+pub fn Blast.start_run(mut b: Blast, what: Ran) {
+    let going: u64 = 0
+    for r in b.extras.runs { if !r.now.is_over() { going += 1 } }
+    if going >= MOST_RUNS { b.report("$MOST_RUNS commands are running already. Stop one of them first"); return }
+    let home = b.extras.folders.home.clone()
+    let script: Option<blast.extend.Script> = match what { .Script { file, .. } => b.script_of(blast.core.key_of(.Script, file)), _ => .None }
+    let (title, program): (str, Option<blast.extend.Program>) = match what {
+        .Typed(command) => (on_one_line(command, 120), .Some(blast.extend.typed_program(command, home, b.extras.around)))
+        .Saved { name, text } => (on_one_line(name, 120), match b.extras.saved.find({ s => s.name == name }) { .Some(s) => .Some(s.program(text, home, b.extras.around)), .None => .None })
+        .Script { file, values } => match script { .Some(s) => (on_one_line(s.title, 120), (try s.program(values)).ok()), .None => (file.clone(), .None) }
+    }
+    let .Some(p) = program else { b.report("“$title” isn’t there any more, or needs something that is missing"); return }
+    let id = b.next_order()
+    let mode: blast.extend.Mode = match script { .Some(s) => s.mode, .None => .Full }
+    let shows = mode == .Full
+    b.extras.runs.push(Started { id, title: title.clone(), what: what.clone(), text: LongText { follows: true, code: true }, now: .On, shows })
+    b.jobs.push(.Extra(.Start(Order { id, program: p, script: if shows { .None } else { script } })))
+    if shows { b.put_over(.Output(id)); return }
+    if mode == .Silent { if b.is_open() { b.apply(.Hotkey) }; return }
+    if b.is_open() { b.catch_up(); b.said = "Running “$title”…" }
+}
+
+pub fn Blast.stop_run(mut b: Blast, id: u64) {
+    let .Some(i) = b.run_at(id) else { return }
+    if b.extras.runs[i].now != .On { return }
+    b.extras.runs[i].now = .Stopping
+    b.jobs.push(.Extra(.Stop(id)))
+}
+
+/// Ends all that runs, since blast is about to.
+pub fn Blast.stop_all_runs(mut b: Blast) {
+    for id in [r.id for r in b.extras.runs] { b.stop_run(id) }
+    for o in b.extras.plugins.on { if o.order is .Some(id) { b.jobs.push(.Extra(.Stop(id))) } }
+}
+
+pub fn Blast.any_run(b: Blast) -> bool { b.extras.runs.any({ r => !r.now.is_over() }) }
+
+pub fn Blast.land_order(mut b: Blast, move news: OrderNews) {
+    match move news {
+        .Printed { id, parts, tail, cut } => if b.run_at(id) is .Some(i) {
+            // More came at once than is kept, so nothing from before is.
+            if cut { b.extras.runs[i].text = LongText { follows: b.extras.runs[i].text.follows, code: true, cut: true } }
+            for p in move parts { b.extras.runs[i].text.add(move p) }
+            b.extras.runs[i].text.tail = move tail
+        }
+        .Over { id, how, ms, said } => if !b.inline_over(id, said) { b.run_ended(id, .Over { how, ms }, said) }
+        .Never { id, why } => if !b.inline_over(id, "") { b.run_ended(id, .Never(why), "") }
+    }
+}
+
+priv fn Blast.run_ended(mut b: Blast, id: u64, now: Going, said: str) {
+    let .Some(i) = b.run_at(id) else { return }
+    let crashed = now is .Over { how: .Killed, .. } && b.extras.runs[i].now == .On
+    b.extras.runs[i].now = if now is .Over { ms, .. } && crashed { .Crashed { ms } } else { now.clone() }
+    let (title, shows) = (b.extras.runs[i].title.clone(), b.extras.runs[i].shows)
+    if !shows {
+        b.extras.runs.retain { r => r.id != id }
+        let words: str = match now { .Never(why) => why.clone(), _ => if said.is_empty() { now.words() } else { said.clone() } }
+        b.report(if now.failed() || crashed { "“$title”: $words" } else { words })
+    }
+    // Only the last few that nobody has looked at are kept.
+    let over = [r.id for r in b.extras.runs if r.now.is_over()]
+    if over.len() > MOST_RUNS { let first = over[0]; if !b.shows_run(first) { b.extras.runs.retain { r => r.id != first } } }
+    if b.extras.layers.is_empty() { let told = b.said.clone(); if b.is_open() && !shows { b.answer_again() } else { b.catch_up() }; b.said = told }
+}
+
+priv fn Blast.shows_run(b: Blast, id: u64) -> bool { b.layer() is .Some(l) && l.over is .Output(now) && now == id }
+
+// ---- scripts that show a line in their own row
+
+/// Runs those whose line is older than they want, while blast shows.
+pub fn Blast.start_inline(mut b: Blast) {
+    if !b.is_open() { return }
+    let running: u64 = 0
+    for i in b.extras.inline { if i.order is .Some(_) { running += 1 } }
+    for s in b.extras.scripts.clone() {
+        if running == INLINE_AT_ONCE { return }
+        if s.mode != .Inline || s.confirm || s.arguments.any({ a => !a.optional }) { continue }
+        let at = b.extras.inline.find_index({ i => i.file == s.file }) ?? b.extras.inline.len()
+        if at == b.extras.inline.len() { b.extras.inline.push(Inline { file: s.file.clone(), said: "", at: 0, order: .None }) }
+        if b.extras.inline[at].order is .Some(_) || b.now - b.extras.inline[at].at < s.refresh_s.to_i64() * 1_000_000_000 { continue }
+        let .Ok(program) = try s.program([]) else { continue }
+        let id = b.next_order()
+        b.extras.inline[at].order = .Some(id)
+        b.extras.inline[at].at = b.now
+        b.jobs.push(.Extra(.Start(Order { id, program, script: .Some(s.clone()), most_ms: .Some(INLINE_MS) })))
+        running += 1
+    }
+}
+
+/// Whether `id` was the order of such a script. Then its line is in its row now.
+priv fn Blast.inline_over(mut b: Blast, id: u64, said: str) -> bool {
+    let .Some(i) = b.extras.inline.find_index({ i => i.order == .Some(id) }) else { return false }
+    b.extras.inline[i].order = .None
+    b.extras.inline[i].said = said.clone()
+    if b.extras.layers.is_empty() { b.catch_up() }
+    b.start_inline()
+    true
+}
