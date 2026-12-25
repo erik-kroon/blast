@@ -7,8 +7,6 @@ pub enum NoteJob {
     Names
     /// `opening` counts how often blast has opened.
     Read { opening: u64 }
-    /// `note buy milk`: one more line in the inbox.
-    Add { line: str, key: str }
     /// Read one note again, to change it or to copy all of it.
     Fetch { id: str, key: str, copy: bool }
     Create { title: str, text: str, form: str }
@@ -19,7 +17,6 @@ pub enum NoteJob {
 pub enum NoteDone {
     Named(Titles)
     Listed { opening: u64, all: Result<NoteList, str> }
-    Added { key: str, trouble: Option<Trouble> }
     Fetched { key: str, copy: bool, note: Result<blast.texts.Note, Trouble> }
     /// `beside` is set when another program had changed the file, and this version went beside it.
     Saved { form: str, all: NoteList, id: str, beside: bool }
@@ -35,9 +32,8 @@ pub struct NoteList { pub notes: blast.texts.Notes, pub whens: Vec<When> }
 @derive(Eq)
 pub struct Titles { pub folder: str = "", pub files: Vec<str> = [] }
 
-/// The row that makes a new one, and the one that adds a line to the inbox.
+/// The row that makes a new one.
 pub const NEW_NOTE: str = "note.new"
-pub const ADD_NOTE: str = "note.add"
 
 /// As many rows as anyone scrolls through. The rest are found by typing.
 priv const MOST_NOTES: u64 = 200
@@ -59,10 +55,6 @@ pub fn work_notes(job: NoteJob, desk: Desk) -> NoteDone needs { std.sys.Fs, std.
     match job {
         .Names => .Named(Titles { files: blast.texts.note_files(folder), folder })
         .Read { opening } => .Listed { opening, all: match unread(folder) { .Some(why) => .Err(why), .None => .Ok(list_notes(folder)) } }
-        .Add { line, key } => {
-            let done = try add_note(desk.folder, line)
-            .Added { key: key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(why) } }
-        }
         .Fetch { id, key, copy } => {
             let notes = blast.texts.Notes.open(folder)
             let note: Result<blast.texts.Note, Trouble> = match notes.find(id) {
@@ -97,10 +89,6 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
             if all is .Ok(l) { b.put_titles(titles_of(l)) }
             if opening == b.opening && b.is_open() { b.put_notes(all) }
         }
-        .Added { key, trouble } => {
-            let doing = b.done_with(key)
-            match trouble { .Some(why) => b.tell(why, doing), .None => b.jobs.push(.Notes(.Names)) }
-        }
         .Fetched { key, copy, note } => {
             let doing = b.done_with(key)
             match note {
@@ -113,7 +101,7 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
         .Saved { form, all, id, beside } => {
             b.form_done(form)
             b.put_titles(titles_of(all))
-            if !b.is_open() { return }
+            if !b.is_open() { b.say("Saved"); return }
             b.put_notes(.Ok(all))
             let key = blast.core.key_of(.Note, id)
             b.pick(key)
@@ -128,7 +116,7 @@ pub fn Blast.land_notes(mut b: Blast, move done: NoteDone) {
             match left {
                 .Ok(all) => {
                     b.put_titles(titles_of(all))
-                    if !b.is_open() { return }
+                    if !b.is_open() { b.say("Moved to the Trash"); return }
                     b.put_notes(.Ok(all))
                     // Rows only ever join while one looks, but this one the person took away.
                     b.answer_again()
@@ -205,21 +193,6 @@ pub fn Blast.note_line_for(b: Blast, key: str) -> Option<Line> {
     let file = id_of(key)
     if b.notes is .Some(.Ok(l)) && l.notes.find(file) is .Some(at) { return .Some(note_line(l, at, "")) }
     if b.titles.files.contains(file) { .Some(b.titled_note(file)) } else { .None }
-}
-
-/// `note buy milk` as a row that adds the line.
-pub fn quick_note(query: str) -> Option<Line> {
-    let low = query.trim_start().lower()
-    if !low.starts_with("note ") { return .None }
-    let line = query.trim_start()["note ".len()..].clone().trim()
-    if line.is_empty() { return .None }
-    .Some(Line { row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ADD_NOTE), title: "Add “$line”", detail: "to your inbox", side: "Note" }, art: .Drawn(Tile.Note.icon()), gives: line, learned: false })
-}
-
-pub fn Blast.add_note(mut b: Blast, line: Line) {
-    if b.is_open() { b.apply(.Hotkey) }
-    b.expect(.Run, line)
-    b.jobs.push(.Notes(.Add { line: line.gives.clone(), key: line.row.key.clone() }))
 }
 
 pub fn Blast.do_note(mut b: Blast, verb: blast.core.Verb, line: Line) {

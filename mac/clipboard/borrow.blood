@@ -1,0 +1,70 @@
+/// The clipboard, borrowed for a moment. Many apps do not say what is selected in them, and all of them copy it: so blast
+/// presses ⌘C, takes the text, and gives the clipboard back what was on it.
+///
+/// The watcher must not keep any of that. `Lent` is what the two agree by: a borrow holds it from the first look to the
+/// last, and the watcher looks only while it has it, so it never sees what lay there in between.
+namespace blast.mac.clipboard
+
+/// The change counts just before the last borrow and just after it. Both are 0 when there was none.
+@derive(Copy, Eq)
+pub struct Lent { pub from: i64 = 0, pub to: i64 = 0 }
+
+/// What came of a borrow.
+@derive(Eq, Show)
+pub enum Borrowed {
+    Text(str)
+    /// The app copied nothing, or no text.
+    Nothing
+    /// What it copied is marked as a secret, or is longer than `most`.
+    Withheld
+}
+
+/// The C key on most keyboards.
+pub const USUAL_C: u16 = 8
+
+/// How long an app has to copy, and how often to look whether it has.
+priv const COPY_NS: u64 = 300_000_000
+priv const LOOK_MS: i64 = 8
+/// The most of the person's own copy to hold meanwhile. A bigger one stays where it is, and blast does without.
+priv const MOST_HELD: u64 = 64_000_000
+
+/// Has the app in front copy what is selected, and takes the text, at most `most` bytes. `c` is the key that types a c
+/// while ⌘ is held, from `Keys.code_of` on the main thread.
+pub fn Board.borrow_copy(b: Board, c: u16, most: u64, mut lent: Lent) -> Borrowed needs { blast.mac.base.Cf, Pb, Pics, Keys, std.sys.Clock } fails { Trouble } {
+    if !Keys.allowed() { fail Trouble.NoAccess }
+    if b.access() is .Asks | .Denied { fail Trouble.Refused { why: "This app doesn’t say what is selected, and macOS keeps the clipboard from blast. Set blast to Always Allow for the clipboard in System Settings." } }
+    let held: Vec<Vec<blast.clips.Part>> = match b.read_to_return(MOST_HELD) {
+        .Ok(c) => c.pieces.clone()
+        .Err(.Empty) => []
+        // It could not be put back as it was, so it is not touched.
+        .Err(_) => fail Trouble.Refused { why: "This app doesn’t say what is selected, and blast leaves what is on the clipboard now alone." }
+    }
+    let from = b.count()
+    for p in presses_of(c) { Keys.press(p)? }
+    let got = b.await_copy(from, most)
+    if b.count() != from {
+        if held.is_empty() { let _ = Pb.clear(b.ref) } else { b.write(held)? }
+        lent = Lent { from, to: b.count() }
+    }
+    got
+}
+
+/// The text of the next copy, once it is there.
+priv fn Board.await_copy(b: Board, from: i64, most: u64) -> Borrowed needs { blast.mac.base.Cf, Pb, Pics, std.sys.Clock } {
+    let end = std.sys.Clock.now() + COPY_NS
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+        if b.count() == from { continue }
+        match b.read(blast.clips.App {}, most) {
+            .Ok(c) => {
+                let text = blast.clips.plain(c)
+                // Finder names the files it copies, and a name is not what anyone selected.
+                return if text.trim_view().is_empty() || !c.paths().is_empty() { .Nothing } else { .Text(text) }
+            }
+            // Some apps clear the clipboard first and fill it a moment later.
+            .Err(.Empty | .Changed) => {}
+            .Err(_) => return .Withheld
+        }
+    }
+    .Nothing
+}

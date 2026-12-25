@@ -45,6 +45,9 @@ pub struct Blast {
     pub notes: Option<Result<NoteList, str>> = .None
     pub notes_asked: u64 = 0
     pub titles: Titles = Titles {}
+    pub inbox: InboxDesk = InboxDesk {}
+    /// What was done, while the notice says it.
+    pub noticed: Option<Noticed> = .None
     pub menus: MenuDesk = MenuDesk {}
     pub extras: Extras = Extras {}
 
@@ -316,11 +319,12 @@ priv fn Blast.opened(mut b: Blast) {
     if b.settings.context { b.jobs.push(.Look { opening }) }
     b.jobs.push(.Front { opening })
     // The person may have allowed it since.
-    if b.permits.allowed.expand && !b.listens() { b.jobs.push(.Settings(.Facts)) }
+    if (b.permits.allowed.expand || b.permits.allowed.shift) && !b.listens() { b.jobs.push(.Settings(.Facts)) }
     if b.settings.find_tabs { b.jobs.push(.Tabs(.List { turn: opening })) }
     // Someone may have changed one in an editor.
     b.jobs.push(.Snippets(.Read))
     b.jobs.push(.Notes(.Names))
+    b.jobs.push(.Inbox(.Read { opening }))
     b.open_extras()
     // The person may have travelled: the calculator keeps the time zone it was built in.
     if b.calculator is .Some(_) && !b.fetching && b.now - b.reckoned_at > RECKON_AGAIN { b.jobs.push(.Reckon) }
@@ -343,6 +347,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.close_forms()
     b.close_extras()
     b.notes = .None
+    b.drop_inbox()
     b.drop_beside()
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
@@ -443,8 +448,10 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
             if b.answer_cli(key, said) { return }
+            let pasted = doing is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item
+            if pasted { b.pasted_items(said is .Ok(_)) }
             match said {
-                .Ok(words) => if b.is_open() { b.said = words.clone() }
+                .Ok(words) => b.say(if words.is_empty() && doing is .Some(d) { word_after(d.verb, d.line, 1) } else { words })
                 .Err(why) => b.tell(why, doing)
             }
         }
@@ -459,6 +466,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Emoji(what) => b.land_emoji(move what)
         .Snippets(what) => b.land_snippets(move what)
         .Notes(what) => b.land_notes(move what)
+        .Inbox(what) => b.land_inbox(move what)
         .Menus(what) => b.land_menus(move what)
         .Extra(what) => b.land_extra(move what)
         .Rested => {}
@@ -563,7 +571,7 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
                 b.put_tabs(move left)
                 b.answer_again()
             }
-            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else if b.is_open() { b.said = "Closed" }
+            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else { b.say("Closed") }
         }
         .Address { at, address } => match address {
             .Ok(text) => b.jobs.push(.Do { act: .Copy(text.clone()), key: at.key() })
@@ -614,7 +622,7 @@ pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
 pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
     let .Some(d) = move doing else { b.report(trouble.text); return }
     if !b.is_open() {
-        if b.now - d.at > SOON { b.report(trouble.text); return }
+        if b.now - d.at > SOON { b.report(trouble.text); b.warn(trouble.text); return }
         b.apply(.Hotkey)
     }
     b.told = .Some(Told { trouble: trouble.clone(), verb: d.verb, line: d.line.clone() })

@@ -115,10 +115,11 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         .Key(.Escape) if menu is .None && query.is_empty() => return b.step_back()
         .Key(.Up | .Down | .PageUp | .PageDown) | .Click { .. } => b.browsing = true
         .Chord("⌘Z") if b.binned is .Some(bin) && bin.fresh && (b.on(.Files) || b.on(.Uninstall) || bin.main && b.on(.Search)) => { b.put_back(); return true }
+        .Chord("⌘Z") if b.can_undo_item() => { b.undo_item(); return true }
         .Typed(text) => {
             if text == query { return false }
             let spaced = text == "$query " && menu is .None && b.keys_act(query)
-            let act: Option<u64> = match b.picked() { .Some(line) if spaced => space_action_of(line.row.kind, b.settings), _ => .None }
+            let act: Option<u64> = match b.picked() { .Some(line) if spaced => b.space_action_of(line.row.kind), _ => .None }
             if act is .Some(at) {
                 b.said = ""
                 for event in move do_action(at, .None) { b.apply(move event) }
@@ -126,6 +127,7 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
             }
             b.browsing = false
             if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
+            b.settle_item_undo()
         }
         _ => {}
     }
@@ -141,13 +143,14 @@ pub fn Blast.writes(b: Blast, chord: str) -> bool {
     let .Shown { query, menu: .None, .. } = b.state.phase else { return false }
     if b.extras.menu is .Some(_) || b.keys_act(query) || !TEXT_KEYS.any({ k => k == chord }) { return false }
     // A file that has just gone to the Trash is what ⌘Z is about, until something is typed.
-    !(chord == "⌘Z" && b.binned is .Some(bin) && bin.fresh)
+    !(chord == "⌘Z" && (b.binned is .Some(bin) && bin.fresh || b.can_undo_item()))
 }
 
-/// Quick Look goes by Space once Space is free, and by ⌘Y always, as in Finder.
-priv fn space_action_of(kind: blast.core.Kind, own: Settings) -> Option<u64> {
-    if space_action(kind, own) is .Some(at) { return .Some(at) }
-    own.ways.verbs(kind).find_index({ v => v == .QuickLook })
+/// Quick Look goes by Space once Space is free, and by ⌘Y always, as in Finder. So does marking something in the inbox as
+/// done, but only once the person has gone to the list: a space before the first word must change nothing.
+priv fn Blast.space_action_of(b: Blast, kind: blast.core.Kind) -> Option<u64> {
+    if space_action(kind, b.settings) is .Some(at) { return .Some(at) }
+    b.settings.ways.verbs(kind).find_index({ v => v == .QuickLook || v == .Finish && b.browsing })
 }
 
 /// What can be done with `line`: what `verbs` has for it, or else its own.
@@ -163,7 +166,7 @@ pub fn Blast.usual_actions(b: Blast, line: Line) -> Vec<blast.mac.panel.Action> 
     for (verb, name) in line.called { if verbs.find_index({ v => v == verb }) is .Some(at) { out[at].title = name.clone() } }
     // A key shows only where it does what it says.
     for i in 0..out.len() { if b.writes(out[i].keys) { out[i].keys = "" } }
-    if verbs.find_index({ v => v == .QuickLook }) is .Some(at) && at > 0 && b.keys_act(b.query_now() ?? "") { out[at].keys = SPACE.clone() }
+    if b.space_action_of(line.row.kind) is .Some(at) && at > 0 && b.keys_act(b.query_now() ?? "") { out[at].keys = SPACE.clone() }
     out
 }
 
@@ -173,6 +176,7 @@ priv fn Blast.step_back(mut b: Blast) -> bool {
         .Files => b.step_back_files()
         .Clipboard => b.step_back_clips()
         .Uninstall => b.step_back_removal()
+        .Inbox => b.step_back_inbox()
         _ => false
     }
 }
@@ -181,6 +185,7 @@ priv fn Blast.step_back(mut b: Blast) -> bool {
 pub fn Blast.choose(mut b: Blast, line: Line) {
     let id = id_of(line.row.key)
     let verb: blast.core.Verb = .Choose
+    if id.starts_with(INBOX_ROW) { b.choose_in_inbox(id[INBOX_ROW.len()..].clone(), line); return }
     if id.starts_with(COPIES) { b.step_into(.Named(id[COPIES.len()..].clone()), line.row.key); return }
     if id.starts_with(OPEN_WITH) {
         if b.files.last() is .Some(s) && s.step is .With { path, .. } {
@@ -229,7 +234,7 @@ pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
         b.binned = .Some(Bin { moved: out.moved.clone(), what: what.clone(), many: out.moved.len() > 1, main: b.on(.Search) })
         b.answered()
         b.renew_beside()
-        if b.is_open() { b.said = "$what is in the Trash. ⌘Z puts it back" }
+        b.say(if b.is_open() { "$what is in the Trash. ⌘Z puts it back" } else { "$what is in the Trash" })
     }
     if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }, doing) }
 }
@@ -247,5 +252,5 @@ pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
     if b.on(.Uninstall) && left_none { b.removal_undone() }
     b.answered()
     b.renew_beside()
-    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else if b.is_open() { b.said = if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" } }
+    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else { b.say(if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" }) }
 }

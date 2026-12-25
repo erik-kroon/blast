@@ -1,0 +1,478 @@
+/// The inbox: what the person comes across and wants to come back to. They add to it from any app without leaving it, and
+/// here they paste, tick off and sort it. The file is theirs, `Inbox.md` among their notes: see `blast.texts.Inbox`. A
+/// worker reads it anew for every change, and what blast knows of it is gone when its window closes.
+namespace blast
+
+pub enum InboxJob {
+    /// `opening` counts how often blast has opened.
+    Read { opening: u64 }
+    /// One more, in the section where new ones go. `form` is the form it was written in, or nothing.
+    Add { text: str, key: str, form: str }
+    Change { edit: blast.texts.InboxEdit, key: str, form: str }
+    /// From now on new ones go to this section, which is made if it is missing.
+    Into { section: str, key: str }
+    /// Looks for the text that is selected in the app in front.
+    Look
+}
+
+pub enum InboxDone {
+    Listed { opening: u64, all: Result<InboxList, str> }
+    Changed { key: str, form: str, now: Result<InboxNow, Trouble> }
+    /// `link` is the page it is from, or nothing.
+    Caught { what: Caught, link: str }
+}
+
+/// The inbox after a change, how to take that back, and how many it was about.
+pub struct InboxNow { pub list: InboxList, pub was: Vec<blast.texts.Was>, pub found: u64 }
+
+/// What came of looking for selected text.
+pub enum Caught {
+    Text(str)
+    Nothing
+    Secret
+    TooLong
+    /// The app does not say, so it has to copy it.
+    Unsure
+    Refused(Trouble)
+}
+
+pub struct InboxRow { pub entry: blast.texts.Entry, pub key: str, priv low: str }
+
+/// The inbox in the order in which it shows: by section, the newest first, and what is done at the end of its section.
+pub struct InboxList {
+    pub rows: Vec<InboxRow>
+    pub sections: Vec<str>
+    /// Where new ones go. Nothing for no section.
+    pub into: str
+}
+
+/// What the main thread knows of it.
+pub struct InboxDesk {
+    pub list: Option<Result<InboxList, str>> = .None
+    /// The keys of those that are ticked.
+    priv ticked: Vec<str> = []
+    /// While the person picks a section for these: them, the row it was asked for, and what was typed.
+    priv moving: Option<(Vec<blast.texts.Entry>, Line)> = .None
+    priv typed: str = ""
+    /// How to take the last change back, and whether ⌘Z is about that: until the person types something.
+    priv undo: Vec<blast.texts.Was> = []
+    priv fresh: bool = false
+    /// What is being pasted and is done once it is.
+    priv pasted: Vec<blast.texts.Entry> = []
+    /// Tells one addition from the next, so that each that fails can be tried again.
+    priv added: u64 = 0
+}
+
+/// Said when what is selected cannot be read without Accessibility.
+pub const CANT_SEE: Trouble = Trouble { text: "blast can’t see what you selected until you allow it under Accessibility.", fix: .AllowWindows }
+
+pub const ADD_ITEM: str = "inbox.add"
+pub const CATCH: str = "inbox.catch"
+/// Before the rows of the screen that are no entries.
+pub const INBOX_ROW: str = "inbox/"
+priv const TO_SECTION: str = "section/"
+priv const UNDO_ITEM: str = "choice:inbox/undo"
+
+/// As many rows as anyone scrolls through, and as many as the main search has. The rest are found by typing.
+priv const MOST_ITEMS: u64 = 200
+priv const MOST_BELOW: u64 = 3
+/// What the entries above the first section are under.
+priv const NO_SECTION: str = "Inbox"
+
+pub fn InboxList.of(i: blast.texts.Inbox, into: str) -> InboxList {
+    let (rows, sections): (Vec<InboxRow>, Vec<str>) = ([], [""])
+    sections.append_cloned(i.sections)
+    for s in sections {
+        for done in [false, true] {
+            for k in 0..i.entries.len() {
+                let e = i.entries[i.entries.len() - 1 - k].clone()
+                if e.section == s && e.done == done { rows.push(InboxRow { key: inbox_key(e), low: std.text.lower(e.text), entry: e }) }
+            }
+        }
+    }
+    InboxList { rows: move rows, sections: i.sections.clone(), into: into.clone() }
+}
+
+/// An entry has no name but what it says, and nobody's words belong in a key.
+priv fn inbox_key(e: blast.texts.Entry) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("${if e.done { "x" } else { "" }}\n${e.section}\n${e.text}"))
+    let id = std.bytes.Bytes.new()
+    for b in h.finish()[..8] { id.push_hex(b.to_u64(), 2, .Lower) }
+    blast.core.key_of(.Item, "${id.to_str() ?? ""}.${e.nth}")
+}
+
+// ---- the screen
+
+pub fn Blast.fill_inbox(mut b: Blast, query: str) -> Page {
+    let out = Page { crumb: "Inbox", hint: "Find or add something", split: true }
+    out.empty = "Reading your inbox…"
+    if b.inbox.list is .Some(.Err(why)) { out.empty = why.clone() }
+    let .Some(.Ok(l)) = b.inbox.list else { return out }
+    if b.inbox.moving is .Some(_) { return sections_page(l, query.trim(), true) }
+    if query == "#" || query.starts_with("# ") { return sections_page(l, query[1..].clone().trim(), false) }
+    if !l.into.is_empty() { out.hint = "Find, or add to “${l.into}”" }
+    let (words, shown): (Vec<str>, u64) = (std.text.split_whitespace(std.text.lower(query)), 0)
+    for r in l.rows {
+        if shown == MOST_ITEMS || !words.all({ w => r.low.contains(w) }) { continue }
+        let title: str = if r.entry.section.is_empty() { NO_SECTION } else { r.entry.section.clone() }
+        let last = out.sections.len()
+        if last == 0 || out.sections[last - 1].title != title { out.sections.push(Section { title, lines: [] }); last += 1 }
+        out.sections[last - 1].lines.push(b.item_line(r))
+        shown += 1
+    }
+    let ticked = b.inbox.ticked.len()
+    out.count = if ticked > 0 { "$ticked ticked" } else if words.is_empty() { to_do(l.rows.filter({ r => !r.entry.done }).len()) } else { results_text(shown) }
+    if !words.is_empty() { out.sections.push(Section { title: if shown == 0 { "Not in here yet" } else { "Add" }, lines: [add_line(query.trim(), l.into, shown > 0)] }); return out }
+    if b.shift_row() is .Some(line) { out.sections.push(Section { title: if shown == 0 { "Nothing here yet" } else { "Not set up yet" }, lines: [line.clone()] }) }
+    out.empty = "Nothing here yet"
+    out.more = "Type something and press Return. In any other app, select text and press ⇧ twice."
+    out
+}
+
+priv fn to_do(n: u64) -> str { if n == 0 { "Nothing left to do" } else { "$n to do" } }
+
+/// The row that turns on Shift twice, or says what it waits for. None once it works.
+priv fn Blast.shift_row(b: Blast) -> Option<Line> {
+    if !b.permits.allowed.shift { return .Some(Line { note: "Select text in any app and press ⇧ twice, and it is in here. For that, blast has to see when you press Shift. It sees no other key, and nothing in password fields.", ..choice("${INBOX_ROW}shift", "Catch text with Shift Shift", "From any app", .Inbox, "Turn On") }) }
+    if b.room.facts.accessibility { return .None }
+    .Some(Line { note: "macOS lets blast hear Shift and read what you selected once you allow it under Accessibility.", ..choice("${INBOX_ROW}allow", "Shift Shift isn’t ready yet", "It needs a permission", .Lock, "Allow…") })
+}
+
+/// `text` as a row that adds it. With `keys` it says how to without going there.
+pub fn add_line(text: str, into: str, keys: bool = false) -> Line {
+    Line {
+        row: blast.core.Row { kind: .Command, key: blast.core.key_of(.Command, ADD_ITEM), title: "Add “${on_one_line(text, 200)}”", detail: if into.is_empty() { "To your inbox" } else { "To “$into”" }, side: if keys { "⌘N" } else { "" } }
+        keys, art: .Drawn(Tile.Inbox.icon()), gives: text.clone(), learned: false, called: [(blast.core.Verb.Run, "Add")]
+    }
+}
+
+/// An entry as a row, wherever it shows.
+priv fn Blast.item_line(b: Blast, r: InboxRow) -> Line {
+    let e: view blast.texts.Entry = r.entry
+    let lines = e.text.split("\n")
+    let rest = std.text.join([l.trim() for l in lines[1..] if !l.trim_view().is_empty()], " ")
+    let (n, picked) = (if b.on(.Inbox) { b.inbox.ticked.len() } else { 0 }, b.inbox.ticked.contains(r.key))
+    let called: Vec<(blast.core.Verb, str)> = [(.Finish, if e.done { "Not Done After All" } else { "Mark as Done" }), (.Select, if picked { "Untick" } else { "Tick" }), (.TickAll, if n > 0 { "Untick All" } else { "Tick All" })]
+    if n > 1 { called = [(.Paste, "Paste $n as a List"), (.Copy, "Copy $n as a List"), (.Finish, "Mark $n as Done"), (.Merge, "Make One of $n"), (.MoveTo, "Move $n to a Section"), (.Remove, "Remove $n"), called[1].clone(), called[2].clone()] }
+    let line = Line {
+        row: blast.core.Row { kind: .Item, key: r.key.clone(), title: on_one_line(lines[0], 200), detail: on_one_line(if rest.is_empty() { plain_address(e.link) } else { rest }, 200), side: if e.done { "Done" } else { "" } }
+        art: .Drawn(if e.done { Tile.Done.quiet() } else if blast.clips.is_link(e.text) { Tile.Link.icon() } else if is_code(lines[0]) { Tile.Code.icon() } else { Tile.Text.icon() })
+        learned: false, gives: e.text.clone(), called
+        // A box that is always there would look like the one for what is done.
+        tick: if n == 0 { .None } else if picked { .Some(.On) } else { .Some(.Off) }
+    }
+    b.with_unsaved(line)
+}
+
+/// What stands beside the picked row.
+pub fn Blast.inbox_preview(b: Blast, line: Line) -> blast.mac.panel.Preview {
+    if b.inbox_entry(line.row.key) is .Some(e) {
+        let facts: Vec<blast.mac.panel.Fact> = []
+        if !e.section.is_empty() { facts.push(blast.mac.panel.Fact { name: "Section", value: e.section.clone() }) }
+        if !e.link.is_empty() { facts.push(blast.mac.panel.Fact { name: "From", value: plain_address(e.link) }) }
+        return blast.mac.panel.Preview { body: .Text(excerpt(e.text)), facts }
+    }
+    // What is about to be added is as good to read here as what is there already.
+    if line.row.kind == .Command { return blast.mac.panel.Preview { body: .Text(excerpt(line.gives)) } }
+    blast.mac.panel.Preview { body: .About { icon: b.icon_of(line.art), title: line.row.title.clone(), note: if line.note.is_empty() { line.row.detail.clone() } else { line.note.clone() } } }
+}
+
+/// The sections, to choose where something goes: what is `moving`, or everything new.
+priv fn sections_page(l: InboxList, name: str, moving: bool) -> Page {
+    let low = std.text.lower(name)
+    // Its own name first, then those that begin so, and those that only have it in them after the row for a new one.
+    let (exact, first, rest): (Vec<Line>, Vec<Line>, Vec<Line>) = ([], [], [])
+    let all: Vec<str> = [""]
+    all.append_cloned(l.sections)
+    for s in all {
+        let (title, n): (str, u64) = (if s.is_empty() { "No section" } else { s.clone() }, l.rows.filter({ r => r.entry.section == s && !r.entry.done }).len())
+        let own = std.text.lower(title)
+        if !own.contains(low) { continue }
+        let line = choice("$INBOX_ROW$TO_SECTION$s", title, to_do(n), .Folder, if moving { "Move Here" } else { "Add Here From Now On" })
+        if !moving && s == l.into { line.row.side = "New ones go here" }
+        line.note = if moving { "Moves there, below nothing newer." } else { "New ones go here from now on, wherever you add them." }
+        if own == low { exact.push(move line) } else if own.starts_with(low) { first.push(move line) } else { rest.push(move line) }
+    }
+    let none = exact.is_empty()
+    exact.append_move(move first)
+    if none && !name.is_empty() { exact.push(Line { note: "Makes the section, as a heading in the file.", ..choice("$INBOX_ROW$TO_SECTION$name", "New section “$name”", if moving { "Moves there" } else { "New ones go there from now on" }, .Folder, "Make It") }) }
+    exact.append_move(move rest)
+    Page { crumb: if moving { "Move" } else { "Inbox" }, hint: "Section", split: true, sections: [Section { title: if moving { "Move to" } else { "Add to" }, lines: move exact }] }
+}
+
+/// At most three that are not done and have words that begin as those of `query` do, newest first.
+pub fn Blast.inbox_found(b: Blast, query: str) -> Vec<Line> {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    // One letter begins a word of nearly everything.
+    if !b.settings.find_inbox || !words.any({ w => std.text.char_count(w) > 1 }) { return [] }
+    let .Some(.Ok(l)) = b.inbox.list else { return [] }
+    let out: Vec<Line> = []
+    for r in l.rows {
+        if r.entry.done || out.len() == MOST_BELOW || !words.all({ w => begins_word(r.low, w) }) { continue }
+        out.push(b.item_line(r))
+    }
+    out
+}
+
+/// Whether a word of `text` begins with `word`.
+priv fn begins_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(word, from) ?? return false
+        if at == 0 || text.byte(at - 1) < 128 && !std.text.is_ascii_alnum(text.byte(at - 1)) { return true }
+        from = at + 1
+    }
+    false
+}
+
+// ---- doing something
+
+priv fn Blast.inbox_entry(b: Blast, key: str) -> Option<blast.texts.Entry> {
+    let .Some(.Ok(l)) = b.inbox.list else { return .None }
+    match l.rows.find_index({ r => r.key == key }) { .Some(i) => .Some(l.rows[i].entry.clone()), .None => .None }
+}
+
+/// What an action on `line` is about: everything that is ticked, in the order in which it shows, or else that row.
+priv fn Blast.items_for(b: Blast, line: Line) -> Vec<blast.texts.Entry> {
+    if b.on(.Inbox) && !b.inbox.ticked.is_empty() && b.inbox.list is .Some(.Ok(l)) { return [r.entry.clone() for r in l.rows if b.inbox.ticked.contains(r.key)] }
+    // Asked again after blast had closed, all that is left is what it says.
+    [b.inbox_entry(line.row.key) ?? blast.texts.Entry.of(line.gives)]
+}
+
+/// The text that pasting or copying `line` gives, and that a plugin gets: several are a Markdown list.
+pub fn Blast.text_of_items(b: Blast, line: Line) -> str { blast.texts.as_list([e.text.clone() for e in b.items_for(line)]) }
+
+pub fn Blast.do_item(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    // These need the whole list.
+    if !b.on(.Inbox) && verb is .Select | .TickAll | .Merge | .MoveTo | .New {
+        b.apply(.Go { screen: .Inbox })
+        b.pick(line.row.key)
+    }
+    let which = b.items_for(line)
+    match verb {
+        .Copy => b.start(.Copy(b.text_of_items(line)), verb, line)
+        .Finish => { let on = which.any({ e => !e.done }); b.change_inbox(.Finish { which, on }, verb, line) }
+        .Remove => b.change_inbox(.Drop(which), verb, line)
+        .Merge => if which.len() < 2 { b.said = "Tick two or more first" } else { b.change_inbox(.Merge(which), verb, line) }
+        .MoveTo => {
+            b.inbox.typed = b.query_now() ?? ""
+            b.inbox.moving = .Some((which, line.clone()))
+            b.apply(.Typed { text: "" })
+        }
+        .Edit => b.open_form(item_form(line.row.key, "Edit", line.gives, .ChangeItem(which[0].clone())))
+        .New => { let typed = (b.query_now() ?? "").trim(); if typed.is_empty() { b.open_form(item_form("inbox.new", "Add to the Inbox", "", .NewItem)) } else { b.add_item(add_line(typed, "")) } }
+        .Select => { if b.inbox.ticked.contains(line.row.key) { b.inbox.ticked.retain { k => k != line.row.key } } else { b.inbox.ticked.push(line.row.key.clone()) }; b.answer_again() }
+        .TickAll => { b.inbox.ticked = if b.inbox.ticked.is_empty() { [r.key.clone() for r in b.page.rows() if r.kind == .Item] } else { [] }; b.answer_again() }
+        _ => {
+            // Marked done once ⌘V was pressed, and not when it could not be.
+            b.inbox.pasted = if b.settings.inbox_done { which } else { [] }
+            b.start(.Paste(b.text_of_items(line)), .Paste, line)
+        }
+    }
+}
+
+priv fn item_form(id: str, title: str, text: str, move purpose: Purpose) -> Filling {
+    Filling { purpose: move purpose, form: blast.mac.panel.Form { id: id.clone(), title: title.clone(), fields: [blast.mac.panel.Field { id: "text", title: "Text", kind: .Area, value: text.clone(), hint: "As many lines as you like" }], buttons: [blast.mac.panel.Action { title: "Save", keys: "⌘↵" }] }, needed: [0] }
+}
+
+/// Hands a change to a worker. blast does not end before it is on the disk.
+pub fn Blast.to_inbox(mut b: Blast, move job: InboxJob) { b.saving += 1; b.jobs.push(.Inbox(move job)) }
+
+priv fn Blast.change_inbox(mut b: Blast, move edit: blast.texts.InboxEdit, verb: blast.core.Verb, line: Line) {
+    b.expect(verb, line)
+    b.to_inbox(.Change { edit, key: line.row.key.clone(), form: "" })
+}
+
+/// Adds what `line` gives. On its own screen there may be more to add, and from anywhere else the person goes on with what
+/// they did.
+pub fn Blast.add_item(mut b: Blast, line: Line) {
+    if b.on(.Inbox) { b.apply(.Typed { text: "" }) } else if b.is_open() { b.apply(.Hotkey) }
+    b.put_item(line)
+}
+
+priv fn Blast.put_item(mut b: Blast, line: Line) {
+    b.inbox.added += 1
+    let own = Line { row: blast.core.Row { key: blast.core.key_of(.Command, "$ADD_ITEM/${b.inbox.added}"), ..line.row.clone() }, ..line.clone() }
+    b.expect(.Run, own)
+    b.to_inbox(.Add { text: own.gives.clone(), key: own.row.key.clone(), form: "" })
+}
+
+/// `note buy milk` in the main search as a row that adds the line.
+pub fn quick_note(query: str) -> Option<Line> {
+    let low = query.trim_start().lower()
+    if !low.starts_with("note ") { return .None }
+    let text = query.trim_start()["note ".len()..].clone().trim()
+    if text.is_empty() { .None } else { .Some(add_line(text, "")) }
+}
+
+/// Something was chosen among the rows that are no entries.
+pub fn Blast.choose_in_inbox(mut b: Blast, rest: str, line: Line) {
+    if rest == "shift" { b.jobs.push(.Settings(.Allow(.Shift(true)))); b.said = "On. Select text in any app and press ⇧ twice" }
+    if rest == "allow" { b.open_settings("inbox") }
+    if !rest.starts_with(TO_SECTION) { return }
+    let section = rest[TO_SECTION.len()..].clone()
+    let .Some((which, from)) = std.mem.take(mut b.inbox.moving) else {
+        b.apply(.Typed { text: "" })
+        b.expect(.Choose, line)
+        b.to_inbox(.Into { section, key: line.row.key.clone() })
+        return
+    }
+    b.apply(.Typed { text: b.inbox.typed.clone() })
+    b.change_inbox(.Move { which, section }, .MoveTo, from)
+}
+
+/// Escape on an empty text box: out of the sections, and then the ticks go.
+pub fn Blast.step_back_inbox(mut b: Blast) -> bool {
+    if std.mem.take(mut b.inbox.moving) is .Some((_, from)) {
+        b.apply(.Typed { text: b.inbox.typed.clone() })
+        b.pick(from.row.key)
+        return true
+    }
+    if b.inbox.ticked.is_empty() { return false }
+    b.inbox.ticked = []
+    b.answer_again()
+    true
+}
+
+/// Whether ⌘Z is about the inbox now.
+pub fn Blast.can_undo_item(b: Blast) -> bool { b.inbox.fresh && !b.inbox.undo.is_empty() && (b.on(.Inbox) || b.on(.Search)) }
+
+/// Takes the last change back.
+pub fn Blast.undo_item(mut b: Blast) { b.to_inbox(.Change { edit: .Undo(std.mem.take(mut b.inbox.undo)), key: UNDO_ITEM, form: "" }) }
+
+/// The person typed, so ⌘Z is about that now. Or they did something else that ⌘Z takes back.
+pub fn Blast.settle_item_undo(mut b: Blast) { b.inbox.fresh = false }
+
+/// ⌘V was pressed for what was picked, or could not be.
+pub fn Blast.pasted_items(mut b: Blast, worked: bool) {
+    let which = std.mem.take(mut b.inbox.pasted)
+    if worked && !which.is_empty() { b.to_inbox(.Change { edit: .Finish { which, on: true }, key: "", form: "" }) }
+}
+
+/// blast's window closes, and nothing of the inbox stays in it.
+pub fn Blast.drop_inbox(mut b: Blast) { b.inbox = InboxDesk { undo: std.mem.take(mut b.inbox.undo), fresh: b.inbox.fresh, pasted: std.mem.take(mut b.inbox.pasted), added: b.inbox.added } }
+
+// ---- catching
+
+/// Puts what is selected into the inbox. The app in front keeps the keyboard, and blast stays closed. With nothing
+/// selected the inbox opens, ready to be written in.
+pub fn Blast.catch_selected(mut b: Blast) {
+    if !b.is_open() { b.jobs.push(.Inbox(.Look)); return }
+    let selected: Option<str> = match b.seen { .Some(s) => s.context.selection.clone(), .None => .None }
+    match selected { .Some(text) => b.add_item(add_line(text, "")), .None => b.apply(.Go { screen: .Inbox }) }
+}
+
+priv fn Blast.land_caught(mut b: Blast, move what: Caught, link: str) {
+    match move what {
+        .Text(text) => b.put_item(add_line(if link.is_empty() { text } else { "${blast.texts.tidy(text)}\n<$link>" }, ""))
+        .Nothing => b.apply(.Go { screen: .Inbox })
+        .Unsure => b.jobs.push(.Clips(.Catch { copy: blast.mac.clipboard.USUAL_C, link: link.clone() }))
+        .Secret => b.warn("Couldn’t add that. blast doesn’t read password fields")
+        .TooLong => b.warn("Couldn’t add that. It’s too long for the inbox")
+        .Refused(why) => b.tell(why, .Some(Doing { verb: .Run, line: b.line_for(blast.core.key_of(.Command, CATCH)), at: b.now }))
+    }
+}
+
+// ---- what comes back
+
+pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
+    match move done {
+        .Listed { opening, all } => if opening == b.opening && b.is_open() {
+            b.put_inbox(move all)
+            // In the main search rows only join while one looks.
+            if b.on(.Inbox) { b.answer_again() } else { b.catch_up() }
+        }
+        .Caught { what, link } => b.land_caught(move what, link)
+        .Changed { key, form, now } => {
+            b.saving -= std.num.min(b.saving, 1)
+            let doing = b.done_with(key)
+            match move now {
+                .Err(why) => if form.is_empty() { if !b.answer_cli(key, .Err(why.clone())) { b.tell(why, doing) } } else { b.form_failed(form, why.text) }
+                .Ok(n) => {
+                    if !form.is_empty() { b.form_done(form) }
+                    let words = inbox_word(key, doing, n, form)
+                    if !n.was.is_empty() {
+                        b.inbox.undo = n.was.clone()
+                        b.inbox.fresh = true
+                        if b.is_open() { words.push(". ⌘Z takes it back") }
+                    }
+                    let added = key.contains(ADD_ITEM) || !form.is_empty()
+                    if b.is_open() {
+                        // The newest is the first of its section.
+                        let new = n.list.rows.find_index({ r => r.entry.section == n.list.into && !r.entry.done })
+                        let at: str = match new { .Some(i) => n.list.rows[i].key.clone(), .None => "" }
+                        b.put_inbox(.Ok(n.list))
+                        b.answer_again()
+                        if added && b.on(.Inbox) { b.pick(at) }
+                    }
+                    if !b.answer_cli(key, .Ok(words.clone())) { b.say(words) }
+                }
+            }
+        }
+    }
+}
+
+/// What there is to say of a change that worked.
+priv fn inbox_word(key: str, doing: Option<Doing>, n: InboxNow, form: str) -> str {
+    let into = n.list.into.clone()
+    if key == UNDO_ITEM { return if n.found == 0 { "It isn’t there any more" } else { "Back as it was" } }
+    if key.contains(TO_SECTION) && doing is .Some(d) && d.verb == .Choose { return if into.is_empty() { "New ones go to no section now" } else { "New ones go to “$into” now" } }
+    if key.contains(ADD_ITEM) || key == "note" || form == "inbox.new" { return if into.is_empty() { "Added to your inbox" } else { "Added to “$into”" } }
+    // Another program had changed that one, so both are there.
+    if !form.is_empty() { return if n.found == 0 { "It had changed meanwhile, so yours is a new one" } else { "Saved" } }
+    let .Some(d) = doing else { return "" }
+    if n.found == 0 { "That isn’t in your inbox any more" } else { word_after(d.verb, d.line, n.found) }
+}
+
+priv fn Blast.put_inbox(mut b: Blast, move all: Result<InboxList, str>) {
+    if all is .Ok(l) { b.inbox.ticked.retain { k => l.rows.any({ r => r.key == k }) } } else { b.inbox.ticked = [] }
+    b.inbox.list = .Some(all)
+}
+
+// ---- on a worker
+
+/// Where the section that new ones go to is kept. It is a word of the person's, and so not among the settings.
+priv fn into_path(folder: str) -> str { std.path.join(folder, "inbox-section.txt") }
+priv fn into_of(folder: str) -> str needs { std.sys.Fs } { (blast.extend.read_text(into_path(folder), 4096) ?? "").trim() }
+
+priv fn inbox_says(kind: std.sys.IoKind) -> str { if kind is .Other { code } && code == std.os.EBUSY { "Another program is writing in it all the time." } else { disk_says(kind) } }
+priv const NOT_TEXT: str = "The file holds something that isn’t text, so blast leaves it alone."
+
+pub fn work_inbox(job: InboxJob, desk: Desk) -> InboxDone needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Clock } {
+    let folder = notes_in(desk.folder)
+    match job {
+        .Read { opening } => .Listed { opening, all: try { .Ok(InboxList.of(blast.texts.read_inbox(folder)?, into_of(desk.folder))) } catch {
+            std.sys.IoError { kind, .. } => .Err("Your inbox can’t be read. ${inbox_says(kind)}")
+            std.Malformed { .. } => .Err("Your inbox can’t be read. $NOT_TEXT")
+        } }
+        .Add { text, key, form } => .Changed { key: key.clone(), form: form.clone(), now: changed(desk, .Add { text: text.clone(), link: "", section: into_of(desk.folder) }, "“${on_one_line(text, 60)}” isn’t in your inbox.") }
+        .Change { edit, key, form } => .Changed { key: key.clone(), form: form.clone(), now: changed(desk, edit, "Your inbox is as it was.") }
+        .Into { section, key } => .Changed { key: key.clone(), form: "", now: match (try save_file(into_path(desk.folder), section)) { .Ok(_) => changed(desk, .Section(section.clone()), "The section isn’t there."), .Err(why) => .Err(Trouble { text: "That can’t be kept. ${inbox_says(why.kind)}" }) } }
+        .Look => {
+            let (what, app) = blast.mac.access.selected()
+            // Worth keeping where it is known already, and no reason to wait.
+            let link: str = if app == "com.ardia.browser" && what is .Text(_) | .Unsure { blast.mac.browser.front_address() ?? "" } else { "" }
+            let secret = what is .Unsure && blast.mac.typing.Permit.secure()
+            .Caught { link, what: match what {
+                .Text(text) => .Text(text.clone())
+                .Nothing => .Nothing
+                .Secret => .Secret
+                .TooLong => .TooLong
+                // An app that does not say is not made to copy while some password field has the keyboard.
+                .Unsure => if secret { .Secret } else { .Unsure }
+                .NotAllowed => .Refused(CANT_SEE)
+            } }
+        }
+    }
+}
+
+priv fn changed(desk: Desk, edit: blast.texts.InboxEdit, failed: str) -> Result<InboxNow, Trouble> needs { std.sys.Fs } {
+    try {
+        let done = blast.texts.change_inbox(notes_in(desk.folder), edit)?
+        .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read(done.file), into_of(desk.folder)), was: done.was.clone(), found: done.found })
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(Trouble { text: "$failed ${inbox_says(kind)}" })
+        std.Malformed { .. } => .Err(Trouble { text: "$failed $NOT_TEXT" })
+    }
+}

@@ -11,6 +11,8 @@ pub struct Stand {
     pub folder: Option<str> = .None
     pub selection: Option<str> = .None
     pub allowed: bool = true
+    /// The app in front does not say what is selected, and has to copy it.
+    pub mute: bool = false
     pub tabs: Vec<blast.mac.browser.Tab> = []
     /// Why there are no tabs.
     pub no_tabs: Option<blast.mac.browser.Trouble> = .None
@@ -73,6 +75,8 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             let context = blast.core.Context { app: s.app.clone(), folder: s.folder.clone(), selection: s.selection.clone() }
             .Seen { opening, offers: match s.selection { .Some(text) => offers(text), .None => [] }, seen: blast.mac.access.Seen { context, pid: .Some(1), trouble: if s.allowed { .None } else { .Some(.NotAllowed) } } }
         }
+        .Inbox(.Look) => .Inbox(.Caught { link: "", what: if !s.allowed { .Refused(CANT_SEE) } else if s.mute { .Unsure } else { match s.selection { .Some(text) => .Text(text.clone()), .None => .Nothing } } })
+        .Clips(.Catch { link, .. }) => { s.log.push("press ⌘C"); .Inbox(.Caught { link: link.clone(), what: match s.selection { .Some(text) => .Text(text.clone()), .None => .Nothing } }) }
         .Front { opening } => .Front { opening, window: if s.allowed { .Some(blast.windows.WindowId { pid: 1, number: 7 }) } else { .None } }
         .WindowOf { app, key } => .WindowOf { key: key.clone(), app: app.name.clone(), window: if s.allowed { .Ok(blast.windows.WindowId { pid: 2, number: 8 }) } else { .Err(NOT_ALLOWED) } }
         .Tabs(what) => .Tabs(match what {
@@ -218,6 +222,9 @@ pub const HELP_STEPS: str = """
   in APP                  Which app is in front from the next opening on
   folder PATH             The folder it shows, or none
   select TEXT             The text that is selected there
+  mute                    The app in front does not say what is selected, so blast has it copy that
+  shift                   Press Shift twice
+  notice [OUT.png]        Print the notice that shows while blast is closed, or draw it into a file
   clip TEXT               What is on the clipboard, for a snippet that asks for it
   menus A/B/C, ...        The items in the front app's menus. Two spaces before a hotkey, and - before one that
                           is switched off. A number makes up that many
@@ -304,6 +311,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "refuse" => s.refuse = .Some(rest.clone())
         "forbid" => s.allowed = false
         "allow" => s.allowed = true
+        "mute" => s.mute = true
         "slow" => s.slow = true
         "late" => { s.slow = false; for done in move std.mem.take(mut s.late) { lanes.answer(move done) } }
         "did" => out = std.text.join(std.mem.take(mut s.log), "\n")
@@ -323,6 +331,11 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "press" => for name in rest.split(" ") { if !r.press_key(name) { out = "no key called $name" } }
         "hold" => { let _ = r.panel.replay(.Held { command: rest.contains("⌘"), shift: rest.contains("⇧") }) }
         "click" | "double" => { let _ = r.blast.hear(.Click { on: .Item(std.num.max(std.num.parse_u64(rest) ?? 1, 1) - 1), twice: word == "double" }) }
+        "shift" => r.blast.land(.Settings(.Heard(.Twice)))
+        "notice" => match r.blast.notice() {
+            .Some(n) => if rest.is_empty() { out = n.text.clone() } else if !(blast.mac.panel.notice_png(n, r.blast.settings.theme(r.blast.config.themes, r.mode), 2.0) is .Some(png) && (try std.sys.Fs.write(rest, png)) is .Ok(_)) { out = "no picture" }
+            .None => out = "no notice"
+        }
         "crash" => scope { std.tasks.Task.join_ok(fork { crash() }) }
         "settings" => r.blast.open_settings(rest)
         "use" => {
@@ -356,7 +369,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
         "copy" => if board is .Some(b) { if (try b.write_unmarked(rest.replace("\\n", "\n"))) is .Err(t) { out = t.why() } } else { out = "no clipboard to copy to" }
         "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
-        "in" | "mine" | "folder" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "mute" | "in" | "mine" | "folder" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out

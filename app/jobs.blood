@@ -20,8 +20,6 @@ pub enum Job {
     Reply { to: i32, reply: Reply }
     /// Reads the clipboard for a command that may.
     ReadCopied
-    /// Adds a line to the person's notes.
-    AddNote(str)
     /// Tells the person's hooks what happened, by names.
     Hook(blast.extend.Happened)
     /// Build the calculator, with the rates that were downloaded last.
@@ -40,6 +38,7 @@ pub enum Job {
     Emoji(EmojiJob)
     Snippets(SnippetJob)
     Notes(NoteJob)
+    Inbox(InboxJob)
     Menus(MenuJob)
     /// For the finder: `serve_finder`.
     Files(FileJob)
@@ -112,6 +111,7 @@ pub enum Done {
     Emoji(EmojiDone)
     Snippets(SnippetDone)
     Notes(NoteDone)
+    Inbox(InboxDone)
     Menus(MenuDone)
     /// What there is to say of it, or why it did not happen.
     Did { key: str, said: Result<str, Trouble> }
@@ -178,7 +178,9 @@ pub fn Job.lane(j: Job) -> Lane {
         .Settings(.SaveLayout(_)) | .Do { act: .Arrange(_), .. } => .Windows
         // The keychain and macOS's own questions can wait for the person.
         .Settings(.Allow(_)) | .Settings(.Permits) | .Settings(.AskTabs) | .Settings(.Login(_)) | .Settings(.OpenPlace { .. }) | .Settings(.Expand { .. }) | .Settings(.PutBack(_)) => .Hands
-        .Settings(_) | .AddNote(_) | .Hook(_) => .Files
+        .Settings(_) | .Hook(_) => .Files
+        // It waits for the app in front.
+        .Inbox(what) => if what is .Look { .Hands } else { .Files }
         .ReadCopied => .Hands
         // Whoever asked may read slowly, and nothing else waits in this lane for long.
         .Reply { .. } => .Net
@@ -234,7 +236,6 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Save(text) => .Saved(save(desk.folder, text))
         .Reply { to, reply } => { answer_on(to, reply); .Answered }
         .ReadCopied => .CopiedRead(try copied(blast.mac.clipboard.Board.general()))
-        .AddNote(line) => .Did { key: "note", said: try add_note(desk.folder, line) }
         // `serve_hook` does these.
         .Hook(_) => .Touched
         .Settings(what) => .Settings(work_settings(move what, desk, displays))
@@ -286,6 +287,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .Emoji(what) => .Emoji(work_emoji(what, desk.folder))
         .Snippets(what) => .Snippets(work_snippets(what, desk))
         .Notes(what) => .Notes(work_notes(what, desk))
+        .Inbox(what) => .Inbox(work_inbox(what, desk))
         .Menus(what) => .Menus(work_menus(move what))
         .Do { act, key } => {
             let said = try do_act(act, blast.mac.clipboard.Board.general(), mut desk, displays)
@@ -386,15 +388,6 @@ priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { bla
     let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why) }
     for w in all.windows { if app.id == .Some(w.app.clone()) && !w.minimized { return w.id } }
     fail Trouble { text: "${app.name} has no window open here." }
-}
-
-/// Where the notes are: with what blast itself keeps, as the note screen has them.
-pub fn add_note(folder: str, text: str) -> str needs { std.sys.Fs } fails { Trouble } {
-    try { let _ = blast.texts.change_inbox(notes_in(folder), .Add { text: text.clone(), link: "", section: "" })? } catch {
-        std.sys.IoError { kind, .. } => fail Trouble { text: "“$text” isn’t in your inbox. ${disk_says(kind)}" }
-        std.Malformed { .. } => fail Trouble { text: "“$text” isn’t in your inbox. The file ${blast.texts.INBOX}.md holds something that isn’t text, so blast leaves it alone." }
-    }
-    "Added to your inbox"
 }
 
 /// `why` as a whole sentence.
