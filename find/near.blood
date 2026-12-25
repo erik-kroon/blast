@@ -19,19 +19,24 @@ pub fn Index.near(x: Index, query: Query, now: u64, limit: u64) -> Vec<blast.cor
     if typed.len() < LEAST || typed.any({ c => c != ' ' && !is_alphabetic(c) }) { return [] }
     let hits: Vec<blast.core.Hit> = []
     let name: Vec<u32> = []
+    // One mistake brings in one letter at most, and a word has to start with the first or, swapped, the second.
+    let (letters, starts) = (query.mask & LETTERS, start_bit_of(query.text[0]) | start_bit_of(query.text[1]))
     for shelf in x.shelves {
         for at in 0..shelf.items.len() {
-            let item = shelf.items[at]
-            if item.order.is_empty() { continue }
-            name.clear()
-            push_letters(mut name, item.order)
-            let cost = match slip_at(typed, name) { .Some(0) => NEAR_FRONT, .Some(_) => NEAR_LATER, .None => {
-                if item.entry.words.is_empty() { continue }
+            let item: view Item = shelf.items[at]
+            let slip: Option<u64> = .None
+            if may_be(item.title_mask, letters, starts) {
+                name.clear()
+                push_letters(mut name, item.order)
+                slip = slip_at(typed, name)
+            }
+            let cost = match slip { .Some(0) => NEAR_FRONT, .Some(_) => NEAR_LATER, .None => NEAR_OTHER }
+            if slip is .None {
+                if !may_be(item.words_mask, letters, starts) { continue }
                 name.clear()
                 push_letters(mut name, folded(item.entry.words))
                 if slip_at(typed, name) is .None { continue }
-                NEAR_OTHER
-            } }
+            }
             let score = score_of(Rank { cost, named: cost != NEAR_OTHER, kind: x.place_of(shelf.kind), len: item.entry.title.len() })
             hits.push(blast.core.Hit { kind: shelf.kind, at: at.to_u32(), score: x.history.raise(query, item.entry.key, score, now) })
         }
@@ -40,6 +45,8 @@ pub fn Index.near(x: Index, query: Query, now: u64, limit: u64) -> Vec<blast.cor
     hits.truncate(limit)
     hits
 }
+
+@inline priv fn may_be(mask: u64, letters: u64, starts: u64) -> bool { mask & starts != 0 && (letters & ~mask).popcount() <= 1 }
 
 priv fn push_letters(mut out: Vec<u32>, text: [u8]) {
     let at: u64 = 0
