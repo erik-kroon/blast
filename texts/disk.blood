@@ -139,21 +139,32 @@ fn file_stem(title: str) -> str {
     if stem.is_empty() { "Untitled" } else { stem }
 }
 
-/// A file in a folder and what says whether it changed.
+/// A file, by its path inside the folder that was listed, and what says whether it changed.
 struct Listed { file: str, stamp: Stamp }
 
 @derive(Copy, Eq)
 struct Stamp { modified: i64, changed: i64, len: u64, inode: u64 }
 
+/// More names than this are not looked at, so that a folder that was chosen by mistake costs a moment and not minutes.
+priv const MOST_NAMES: u64 = 100_000
+
 /// The files of a folder that end in one of `endings`, hidden ones left out. A folder that isn't
-/// there has none.
-fn listed(folder: str, endings: [str]) -> Vec<Listed> needs { std.sys.Fs } {
-    let out: Vec<Listed> = []
-    for e in std.sys.Fs.list(folder) ?? [] {
-        if e.name.starts_with(".") || !has_ending(e.name, endings) { continue }
-        // Of the file a link leads to, not of the link.
-        let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(folder, e.name))) else { continue }
-        if s.kind is .File { out.push(Listed { file: e.name.clone(), stamp: Stamp { modified: s.modified.ns, changed: s.changed.ns, len: s.len, inode: s.inode } }) }
+/// there has none. With `deep`, those of the folders in it too, but for hidden ones and links to others, which can lead
+/// round in a circle.
+fn listed(folder: str, endings: [str], deep: bool = false) -> Vec<Listed> needs { std.sys.Fs } {
+    let (out, left, seen): (Vec<Listed>, Vec<str>, u64) = ([], [""], 0)
+    while (try left.pop()).ok() is .Some(inside) {
+        for e in std.sys.Fs.list(if inside.is_empty() { folder } else { std.path.join(folder, inside) }) ?? [] {
+            seen += 1
+            if seen > MOST_NAMES { return out }
+            if e.name.starts_with(".") { continue }
+            let file = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+            if e.kind is .Dir { if deep { left.push(file) }; continue }
+            if !has_ending(e.name, endings) { continue }
+            // Of the file a link leads to, not of the link.
+            let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(folder, file))) else { continue }
+            if s.kind is .File { out.push(Listed { file, stamp: Stamp { modified: s.modified.ns, changed: s.changed.ns, len: s.len, inode: s.inode } }) }
+        }
     }
     out
 }

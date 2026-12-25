@@ -26,6 +26,7 @@ pub linear struct Lanes {
     priv hands: std.sync.Sink<Errand>
     priv net: std.sync.Sink<Errand>
     priv peek: std.sync.Sink<Errand>
+    priv notes: std.sync.Sink<Errand>
     priv tabs: std.sync.Sink<blast.mac.browser.Job>
     priv room: std.sync.Sink<blast.mac.settings.Order>
     priv hooks: std.sync.Sink<blast.extend.Happened>
@@ -39,7 +40,7 @@ pub linear struct Lanes {
 }
 
 /// A job, and what it needs of the main thread: the displays, which only that one can ask for, and the settings.
-pub struct Errand { priv job: Job, priv displays: Vec<blast.windows.Display>, priv gap: f64, priv cycle: bool }
+pub struct Errand { priv job: Job, priv displays: Vec<blast.windows.Display>, priv gap: f64, priv cycle: bool, priv notes_at: str = "" }
 
 /// Where blast works from: whose Mac it is, where it keeps its own files, and where the person keeps theirs.
 pub struct Place {
@@ -193,13 +194,13 @@ pub fn Lanes.send(l: Lanes, move job: Job, s: Settings) needs { blast.mac.access
         other => {
             let lane = other.lane()
             let displays: Vec<blast.windows.Display> = if lane is .Windows { blast.mac.access.Access.displays() } else { [] }
-            let _ = l.of(lane).try_send(Errand { job: move other, displays: move displays, gap: s.gap, cycle: s.cycle })
+            let _ = l.of(lane).try_send(Errand { job: move other, displays: move displays, gap: s.gap, cycle: s.cycle, notes_at: s.notes_folder.clone() })
         }
     }
 }
 
 pub fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Sink<Errand> {
-    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Menus => l.menus, .Hands => l.hands, .Net => l.net, .Peek => l.peek }
+    match lane { .Files => l.files, .Icons => l.icons, .Eyes => l.eyes, .Windows => l.windows, .Menus => l.menus, .Hands => l.hands, .Net => l.net, .Peek => l.peek, .Notes => l.notes }
 }
 
 /// Puts an answer in the queue as a worker would.
@@ -224,6 +225,7 @@ pub fn Lanes.close(l: Lanes) {
     std.sync.Sink.close(l.hands)
     std.sync.Sink.close(l.net)
     std.sync.Sink.close(l.peek)
+    std.sync.Sink.close(l.notes)
     std.sync.Sink.close(l.tabs)
     std.sync.Sink.close(l.room)
     std.sync.Sink.close(l.hooks)
@@ -235,7 +237,7 @@ pub fn Lanes.close(l: Lanes) {
 }
 
 pub fn Lanes.release(move l: Lanes) {
-    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, tabs, room, hooks, finder, clips, gauge, rules, extras, done } = move l
+    let Lanes { files, icons, eyes, windows, menus, hands, net, peek, notes, tabs, room, hooks, finder, clips, gauge, rules, extras, done } = move l
     std.sync.Sink.release(move files)
     std.sync.Sink.release(move icons)
     std.sync.Sink.release(move eyes)
@@ -244,6 +246,7 @@ pub fn Lanes.release(move l: Lanes) {
     std.sync.Sink.release(move hands)
     std.sync.Sink.release(move net)
     std.sync.Sink.release(move peek)
+    std.sync.Sink.release(move notes)
     std.sync.Sink.release(move tabs)
     std.sync.Sink.release(move room)
     std.sync.Sink.release(move hooks)
@@ -269,6 +272,7 @@ priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, at: 
         defer blast.mac.base.Cf.pop(pool)
         desk.gap = e.gap
         desk.memory.steps = e.cycle
+        desk.notes_at = e.notes_at.clone()
         hand_back(done, work(move e.job, mut desk, e.displays))
     }
 }
@@ -356,7 +360,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let room: std.sync.Channel<blast.mac.settings.Order> = std.sync.Channel.unbounded()
     let hooks: std.sync.Channel<blast.extend.Happened> = std.sync.Channel.new(blast.extend.HOOKS_WAITING)
     let keepers = Keepers.new()
-    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), tabs: tabs.sink(), room: room.sink(), hooks: hooks.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), rules: keepers.rules.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
+    let lanes = Lanes { files: files.sink(), icons: icons.sink(), eyes: eyes.sink(), windows: windows.sink(), menus: menus.sink(), hands: hands.sink(), net: net.sink(), peek: peeks.sink(), notes: keepers.notes.sink(), tabs: tabs.sink(), room: room.sink(), hooks: hooks.sink(), finder: keepers.finds.sink(), clips: keepers.copies.sink(), gauge: keepers.gauges.sink(), rules: keepers.rules.sink(), extras: keepers.extras.sink(), done: std.sync.Channel.unbounded() }
     let done = lanes.done.sink()
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }
