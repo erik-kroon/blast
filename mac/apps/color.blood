@@ -5,13 +5,13 @@ namespace blast.mac.apps
 @target(os: "macos")
 pub shareable extern service ColorSys {
     fn is_main() -> i32 = "pthread_main_np"
-    fn on_main(queue: std.ffi.Ptr<u8>, context: blast.mac.base.Ref, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>) = "dispatch_async_f"
+    fn on_main(queue: std.ffi.Ptr<u8>, context: mackit.base.Ref, work: std.ffi.CFn<fn(Option<mackit.base.Ref>) -> ()>) = "dispatch_async_f"
     @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
     @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>
-    @c_symbol("blast_apps_show_sampler") fn show_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>
-    @c_symbol("blast_apps_picked") fn picked_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> ()>
-    @objc_class("NSColorSampler") fn sampler_class() -> blast.mac.base.Ref
-    @objc("showSamplerWithSelectionHandler:") fn show(sampler: blast.mac.base.Ref, block: blast.mac.base.Ref)
+    @c_symbol("blast_apps_show_sampler") fn show_work() -> std.ffi.CFn<fn(Option<mackit.base.Ref>) -> ()>
+    @c_symbol("blast_apps_picked") fn picked_work() -> std.ffi.CFn<fn(Option<mackit.base.Ref>, Option<mackit.base.Ref>) -> ()>
+    @objc_class("NSColorSampler") fn sampler_class() -> mackit.base.Ref
+    @objc("showSamplerWithSelectionHandler:") fn show(sampler: mackit.base.Ref, block: mackit.base.Ref)
 }
 
 priv const CANCELLED: u32 = 0
@@ -23,8 +23,8 @@ priv const BLOCK_OWN: u64 = 32
 /// An Objective-C block that calls `blast_apps_picked`, with the pipe to answer on. It is laid out as a
 /// global block, which nobody copies or frees, and it is left in place because macOS may still hold it
 /// when the answer comes: 56 bytes for each time the picker is used.
-priv fn answer_block(write: i32) -> blast.mac.base.Ref needs { blast.mac.base.Cf, ColorSys } {
-    let block = blast.mac.base.Cf.calloc(56, 1)
+priv fn answer_block(write: i32) -> mackit.base.Ref needs { mackit.base.Cf, ColorSys } {
+    let block = mackit.base.Cf.calloc(56, 1)
     let out = std.bytes.Bytes.new()
     out.push_u64_le(ColorSys.block_class().raw())
     // `BLOCK_IS_GLOBAL`
@@ -35,11 +35,11 @@ priv fn answer_block(write: i32) -> blast.mac.base.Ref needs { blast.mac.base.Cf
     // The description: a reserved word and the size of the block.
     out.push_u64_le(0)
     out.push_u64_le(40)
-    let _ = blast.mac.base.Cf.put(block, out.view_of())
+    let _ = mackit.base.Cf.put(block, out.view_of())
     block
 }
 
-priv fn pick_color() -> str needs { ColorSys, std.os.Libc, blast.mac.base.Cf } fails { Refused } {
+priv fn pick_color() -> str needs { ColorSys, std.os.Libc, mackit.base.Cf } fails { Refused } {
     // Waiting there would stop the picker that it waits for.
     if ColorSys.is_main() != 0 { fail Refused { why: "The color picker was started on Blast's main thread" } }
     let pipe = open_pipe()?
@@ -53,33 +53,33 @@ priv fn pick_color() -> str needs { ColorSys, std.os.Libc, blast.mac.base.Cf } f
 priv fn hex_of(rgb: u32) -> str { "#${std.enc.hex_str_in([(rgb >> 16).to_u8(), (rgb >> 8).to_u8(), rgb.to_u8()], .Upper)}" }
 
 @c_fn("blast_apps_show_sampler")
-pub fn on_show_sampler(block: Option<blast.mac.base.Ref>) {
+pub fn on_show_sampler(block: Option<mackit.base.Ref>) {
     let .Some(answer) = block else { return }
-    provide { blast.mac.base.Native, ColorSys } {
-        let sampler = blast.mac.base.Cf.new(ColorSys.sampler_class())
+    provide { mackit.kit.Native, ColorSys } {
+        let sampler = mackit.base.Cf.new(ColorSys.sampler_class())
         ColorSys.show(sampler, answer)
         // macOS keeps it until the person is done.
-        blast.mac.base.Cf.release(sampler)
+        mackit.base.Cf.release(sampler)
     }
 }
 
 /// `color` is nothing when the person pressed Escape.
 @c_fn("blast_apps_picked")
-pub fn on_picked(block: Option<blast.mac.base.Ref>, color: Option<blast.mac.base.Ref>) {
+pub fn on_picked(block: Option<mackit.base.Ref>, color: Option<mackit.base.Ref>) {
     let .Some(me) = block else { return }
-    provide { blast.mac.base.Native, ColorSys, std.os.Libc } {
+    provide { mackit.kit.Native, ColorSys, std.os.Libc } {
         let raw = [0u8; 4]
-        let _ = blast.mac.base.Cf.get(mut raw[0..4], me.offset(BLOCK_OWN), 4)
+        let _ = mackit.base.Cf.get(mut raw[0..4], me.offset(BLOCK_OWN), 4)
         let _ = match packed(color) { .Some(rgb) => send(word_at(raw, 0).to_i32(), PICKED, rgb), .None => send(word_at(raw, 0).to_i32(), CANCELLED, 0) }
     }
 }
 
 /// A color as `0xRRGGBB` in sRGB.
-priv fn packed(color: Option<blast.mac.base.Ref>) -> Option<u32> needs { blast.mac.base.Cf, blast.mac.base.Kit } {
+priv fn packed(color: Option<mackit.base.Ref>) -> Option<u32> needs { mackit.base.Cf, mackit.kit.AppKit } {
     let .Some(any) = color else { return .None }
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    let .Some(c) = any.rgba() else { return .None }
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let .Some(c) = mackit.kit.rgba_of(any) else { return .None }
     .Some(byte_of(c[0]) << 16 | byte_of(c[1]) << 8 | byte_of(c[2]))
 }
 

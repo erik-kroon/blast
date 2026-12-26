@@ -7,12 +7,12 @@ namespace blast.mac.access
 pub shareable extern service Mac {
     /// Not in Apple's headers, though window managers have linked it for years.
     fn window_number(e: Element, mut out: u32) -> i32 = "_AXUIElementGetWindow"
-    @objc("isVoiceOverEnabled") fn voice_over(workspace: blast.mac.base.Ref) -> u8
-    @objc("activateWithOptions:") fn activate(app: blast.mac.base.Ref, options: u64) -> u8
-    @objc("deviceDescription") fn device(screen: blast.mac.base.Ref) -> blast.mac.base.Ref
-    fn display_uuid(display: u32) -> Option<blast.mac.base.Ref> = "CGDisplayCreateUUIDFromDisplayID"
-    fn uuid_text(alloc: Option<blast.mac.base.Ref>, uuid: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CFUUIDCreateString"
-    fn sysctl(@ptr name: [i32], count: u32, to: Option<blast.mac.base.Ref>, mut size: u64, new: Option<blast.mac.base.Ref>, new_size: u64) -> i32 = "sysctl"
+    @objc("isVoiceOverEnabled") fn voice_over(workspace: mackit.base.Ref) -> u8
+    @objc("activateWithOptions:") fn activate(app: mackit.base.Ref, options: u64) -> u8
+    @objc("deviceDescription") fn device(screen: mackit.base.Ref) -> mackit.base.Ref
+    fn display_uuid(display: u32) -> Option<mackit.base.Ref> = "CGDisplayCreateUUIDFromDisplayID"
+    fn uuid_text(alloc: Option<mackit.base.Ref>, uuid: mackit.base.Ref) -> Option<mackit.base.Ref> = "CFUUIDCreateString"
+    fn sysctl(@ptr name: [i32], count: u32, to: Option<mackit.base.Ref>, mut size: u64, new: Option<mackit.base.Ref>, new_size: u64) -> i32 = "sysctl"
     fn process_info(pid: i32, kind: i32, arg: u64, @ptr mut to: [u8], size: i32) -> i32 = "proc_pidinfo"
     /// Not in Apple's headers. Activity Monitor and the privacy prompts go by it.
     fn responsible(pid: i32) -> i32 = "responsibility_get_pid_responsible_for_pid"
@@ -21,21 +21,21 @@ pub shareable extern service Mac {
 }
 
 /// Everything here is about to be handed on, so it lives until the caller closes its pool.
-pub layer Access.Live: Access needs { blast.mac.base.Cf, blast.mac.base.Kit, blast.mac.base.Ax, Mac } {
+pub layer Access.Live: Access needs { mackit.base.Cf, mackit.kit.AppKit, mackit.kit.Ax, Mac } {
     fn front() -> Option<App> { live_front() }
     fn apps() -> Vec<App> { live_apps() }
     fn displays() -> Vec<blast.windows.Display> { live_displays() }
-    fn open() -> Pool { Pool { held: .Some(blast.mac.base.Cf.push()) } }
-    fn close(pool: Pool) { if pool.held is .Some(p) { blast.mac.base.Cf.pop(p) } }
-    fn app(pid: i32) -> Option<Element> { match blast.mac.base.element_of_app(pid) { .Some(e) => .Some(element(e)), .None => .None } }
+    fn open() -> Pool { Pool { held: .Some(mackit.base.Cf.push()) } }
+    fn close(pool: Pool) { if pool.held is .Some(p) { mackit.base.Cf.pop(p) } }
+    fn app(pid: i32) -> Option<Element> { match mackit.kit.element_of_app(pid) { .Some(e) => .Some(element(e)), .None => .None } }
     fn read(e: Element, names: [str], wait: u64) -> Vec<Value> fails { Refused } { live_read(e, names, wait)? }
     fn write(e: Element, name: str, value: Value, wait: u64) fails { Refused } { live_write(e, name, value, wait)? }
-    fn can_write(e: Element, name: str, wait: u64) -> bool fails { Refused } { e.ref().can_tell(name, wait) catch { d => fail refused(d) } }
+    fn can_write(e: Element, name: str, wait: u64) -> bool fails { Refused } { mackit.kit.can_tell(e.ref(), name, wait) catch { d => fail refused(d) } }
     fn act(e: Element, action: str, wait: u64) fails { Refused } {
-        e.ref().act(action, wait) catch { d => fail refused(d) }
+        mackit.kit.act(e.ref(), action, wait) catch { d => fail refused(d) }
     }
     fn number(e: Element, wait: u64) -> u32 {
-        e.ref().patience(wait)
+        mackit.kit.patience(e.ref(), wait)
         let id: u32 = 0
         if Mac.window_number(e, mut id) == 0 { id } else { 0 }
     }
@@ -47,107 +47,107 @@ pub layer Access.Live: Access needs { blast.mac.base.Cf, blast.mac.base.Kit, bla
     fn typed(tty: u32) -> u64 { live_typed(tty) }
 }
 
-priv fn refused(d: blast.mac.base.Deaf) -> Refused { match d { .NotAllowed => .Barred(.Everywhere), .Gone => .Gone, .Silent => .Silent, .Unwilling => .Unwilling } }
+priv fn refused(d: mackit.kit.Deaf) -> Refused { match d { .NotAllowed => .Barred(.Everywhere), .Gone => .Gone, .Silent => .Silent, .Unwilling => .Unwilling } }
 
-priv fn Element.ref(e: Element) -> blast.mac.base.Ref { blast.mac.base.ref_at(e.raw) }
-priv fn element(r: blast.mac.base.Ref) -> Element { Element { raw: r.address() } }
+priv fn Element.ref(e: Element) -> mackit.base.Ref { mackit.base.ref_at(e.raw) }
+priv fn element(r: mackit.base.Ref) -> Element { Element { raw: r.address() } }
 
-priv fn live_read(e: Element, names: [str], wait: u64) -> Vec<Value> needs { blast.mac.base.Cf, blast.mac.base.Ax } fails { Refused } {
-    let answers = e.ref().ask(names, wait) catch { d => fail refused(d) }
+priv fn live_read(e: Element, names: [str], wait: u64) -> Vec<Value> needs { mackit.base.Cf, mackit.kit.Ax } fails { Refused } {
+    let answers = mackit.kit.ask(e.ref(), names, wait) catch { d => fail refused(d) }
     [value_of(answers.at(i)) for i in 0..names.len()]
 }
 
 /// An attribute the app does not have comes back as an error value, which reads as `Nothing`.
-priv fn value_of(o: blast.mac.base.Ref) -> Value needs { blast.mac.base.Cf, blast.mac.base.Ax } {
+priv fn value_of(o: mackit.base.Ref) -> Value needs { mackit.base.Cf, mackit.kit.Ax } {
     if o.text() is .Some(t) { return .Text(t.clone()) }
     if o.flag() is .Some(on) { return .Flag(on) }
-    if o.is_element() { return .One(element(o)) }
-    if o.is_list() { return .Many([element(e) for e in o.elements()]) }
-    if o.point() is .Some(p) { return .Point { x: p.x, y: p.y } }
-    if o.size() is .Some(s) { return .Size { w: s.w, h: s.h } }
-    if o.span() is .Some(r) { return .Range { from: r.at.to_u64(), count: r.len.to_u64() } }
+    if mackit.kit.is_element(o) { return .One(element(o)) }
+    if o.is_list() { return .Many([element(e) for e in mackit.kit.elements_in(o)]) }
+    if mackit.kit.point_in(o) is .Some(p) { return .Point { x: p.x, y: p.y } }
+    if mackit.kit.size_in(o) is .Some(s) { return .Size { w: s.w, h: s.h } }
+    if mackit.kit.span_in(o) is .Some(r) { return .Range { from: r.at.to_u64(), count: r.len.to_u64() } }
     .Nothing
 }
 
-priv fn live_write(e: Element, name: str, value: Value, wait: u64) needs { blast.mac.base.Cf, blast.mac.base.Ax } fails { Refused } {
-    let made: Option<blast.mac.base.Ref> = match value {
-        .Flag(on) => .Some(blast.mac.base.flag(on))
-        .Point { x, y } => blast.mac.base.position(blast.mac.base.Point { x, y })
-        .Size { w, h } => blast.mac.base.extent(blast.mac.base.Size { w, h })
+priv fn live_write(e: Element, name: str, value: Value, wait: u64) needs { mackit.base.Cf, mackit.kit.Ax } fails { Refused } {
+    let made: Option<mackit.base.Ref> = match value {
+        .Flag(on) => .Some(mackit.base.flag(on))
+        .Point { x, y } => mackit.kit.position(mackit.kit.Point { x, y })
+        .Size { w, h } => mackit.kit.extent(mackit.kit.Size { w, h })
         _ => .None
     }
     let .Some(v) = made else { fail .Unwilling }
-    e.ref().tell(name, v, wait) catch { d => fail refused(d) }
+    mackit.kit.tell(e.ref(), name, v, wait) catch { d => fail refused(d) }
 }
 
-priv fn app_of(app: blast.mac.base.Ref) -> App needs { blast.mac.base.Cf, blast.mac.base.Kit } {
-    App { pid: blast.mac.base.Kit.pid(app), id: blast.mac.base.text_of(blast.mac.base.Kit.bundle(app)) ?? "", name: blast.mac.base.text_of(blast.mac.base.Kit.name(app)) ?? "" }
+priv fn app_of(app: mackit.base.Ref) -> App needs { mackit.base.Cf, mackit.kit.AppKit } {
+    App { pid: mackit.kit.AppKit.pid(app), id: mackit.base.text_of(mackit.kit.AppKit.bundle(app)) ?? "", name: mackit.base.text_of(mackit.kit.AppKit.name(app)) ?? "" }
 }
 
 /// blast itself can be in front, with its settings open. It has no menu bar, and the app that shows its own
 /// is the one the person came from.
-priv fn live_front() -> Option<App> needs { blast.mac.base.Cf, blast.mac.base.Kit } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    let own = blast.mac.base.Cf.own_pid()
-    for found in [blast.mac.base.Kit.frontmost(blast.mac.base.workspace()), blast.mac.base.Kit.menu_owner(blast.mac.base.workspace())] { if found is .Some(app) { if blast.mac.base.Kit.pid(app) != own { return .Some(app_of(app)) } } }
+priv fn live_front() -> Option<App> needs { mackit.base.Cf, mackit.kit.AppKit } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let own = mackit.base.Cf.own_pid()
+    for found in [mackit.kit.AppKit.frontmost(mackit.kit.workspace()), mackit.kit.AppKit.menu_owner(mackit.kit.workspace())] { if found is .Some(app) { if mackit.kit.AppKit.pid(app) != own { return .Some(app_of(app)) } } }
     .None
 }
 
-priv fn live_apps() -> Vec<App> needs { blast.mac.base.Cf, blast.mac.base.Kit } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    let list = blast.mac.base.Kit.running(blast.mac.base.workspace())
-    let own = blast.mac.base.Cf.own_pid()
+priv fn live_apps() -> Vec<App> needs { mackit.base.Cf, mackit.kit.AppKit } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let list = mackit.kit.AppKit.running(mackit.kit.workspace())
+    let own = mackit.base.Cf.own_pid()
     let out: Vec<App> = []
     for i in 0..list.count() {
         let app = list.at(i)
         // `NSApplicationActivationPolicyRegular`. A question to blast itself would run its own AppKit code
         // on this thread, and AppKit belongs to the main one.
-        if blast.mac.base.Kit.policy(app) == 0 && blast.mac.base.Kit.pid(app) != own { out.push(app_of(app)) }
+        if mackit.kit.AppKit.policy(app) == 0 && mackit.kit.AppKit.pid(app) != own { out.push(app_of(app)) }
     }
     out
 }
 
-priv fn live_activate(pid: i32) -> bool needs { blast.mac.base.Cf, blast.mac.base.Kit, Mac } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    match blast.mac.base.Kit.with_pid(blast.mac.base.Kit.c_running(), pid) { .Some(app) => Mac.activate(app, 0) != 0, .None => false }
+priv fn live_activate(pid: i32) -> bool needs { mackit.base.Cf, mackit.kit.AppKit, Mac } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    match mackit.kit.AppKit.with_pid(mackit.kit.AppKit.c_running(), pid) { .Some(app) => Mac.activate(app, 0) != 0, .None => false }
 }
 
-priv fn live_voice_over() -> bool needs { blast.mac.base.Cf, blast.mac.base.Kit, Mac } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    Mac.voice_over(blast.mac.base.workspace()) != 0
+priv fn live_voice_over() -> bool needs { mackit.base.Cf, mackit.kit.AppKit, Mac } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    Mac.voice_over(mackit.kit.workspace()) != 0
 }
 
-priv fn live_displays() -> Vec<blast.windows.Display> needs { blast.mac.base.Cf, blast.mac.base.Kit, Mac } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    let list = blast.mac.base.Kit.screens(blast.mac.base.Kit.c_screen())
+priv fn live_displays() -> Vec<blast.windows.Display> needs { mackit.base.Cf, mackit.kit.AppKit, Mac } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let list = mackit.kit.AppKit.screens(mackit.kit.AppKit.c_screen())
     let out: Vec<blast.windows.Display> = []
     if list.count() == 0 { return out }
     // The first is always the main one, the one with the menu bar.
-    let main_height = blast.mac.base.Kit.frame(list.at(0)).h
+    let main_height = mackit.kit.AppKit.frame(list.at(0)).h
     for i in 0..list.count() {
         let s = list.at(i)
         out.push(blast.windows.Display {
             id: display_id(s) ?? ""
-            name: blast.mac.base.text_of(blast.mac.base.Kit.name(s)) ?? ""
-            frame: turned(blast.mac.base.Kit.frame(s), main_height)
-            usable: turned(blast.mac.base.Kit.usable(s), main_height)
+            name: mackit.base.text_of(mackit.kit.AppKit.name(s)) ?? ""
+            frame: turned(mackit.kit.AppKit.frame(s), main_height)
+            usable: turned(mackit.kit.AppKit.usable(s), main_height)
         })
     }
     out
 }
 
-priv fn turned(r: blast.mac.base.Rect, main_height: f64) -> blast.windows.Rect { blast.windows.flipped(blast.windows.Rect { x: r.x, y: r.y, w: r.w, h: r.h }, main_height) }
+priv fn turned(r: mackit.kit.Rect, main_height: f64) -> blast.windows.Rect { blast.windows.flipped(blast.windows.Rect { x: r.x, y: r.y, w: r.w, h: r.h }, main_height) }
 
-priv fn display_id(screen: blast.mac.base.Ref) -> Option<str> needs { blast.mac.base.Cf, Mac } {
-    let .Some(number) = Mac.device(screen).value(blast.mac.base.pooled("NSScreenNumber")) else { return .None }
-    let .Some(uuid) = Mac.display_uuid(blast.mac.base.Cf.whole_in(number).to_u32()) else { return .None }
-    let text = Mac.uuid_text(.None, blast.mac.base.Cf.later(uuid))
-    match text { .Some(t) => blast.mac.base.text_of(.Some(blast.mac.base.Cf.later(t))), .None => .None }
+priv fn display_id(screen: mackit.base.Ref) -> Option<str> needs { mackit.base.Cf, Mac } {
+    let .Some(number) = Mac.device(screen).value(mackit.base.pooled("NSScreenNumber")) else { return .None }
+    let .Some(uuid) = Mac.display_uuid(mackit.base.Cf.whole_in(number).to_u32()) else { return .None }
+    let text = Mac.uuid_text(.None, mackit.base.Cf.later(uuid))
+    match text { .Some(t) => mackit.base.text_of(.Some(mackit.base.Cf.later(t))), .None => .None }
 }
 
 /// `struct kinfo_proc`: its size, and where the fields that are read lie.
@@ -162,7 +162,7 @@ priv const FRONT_AT: u64 = 576
 
 /// Every process in one call. `proc_pidinfo` would refuse the `login` between a terminal and its shell,
 /// which runs as root.
-priv fn live_processes() -> Vec<Process> needs { blast.mac.base.Cf, Mac } {
+priv fn live_processes() -> Vec<Process> needs { mackit.base.Cf, Mac } {
     let out: Vec<Process> = []
     // `CTL_KERN`, `KERN_PROC`, `KERN_PROC_ALL`.
     let name: [i32; 4] = [1, 14, 0, 0]
@@ -171,10 +171,10 @@ priv fn live_processes() -> Vec<Process> needs { blast.mac.base.Cf, Mac } {
     // Room for the ones that start in between.
     size += 32 * PROCESS_BYTES
     let bytes: Vec<u8> = std.Vec.filled(size, 0)
-    let memory = blast.mac.base.Cf.calloc(size, 1)
-    defer blast.mac.base.Cf.free(memory)
+    let memory = mackit.base.Cf.calloc(size, 1)
+    defer mackit.base.Cf.free(memory)
     if Mac.sysctl(name[0..4], 4, .Some(memory), mut size, .None, 0) != 0 { return out }
-    let _ = blast.mac.base.Cf.get(mut bytes.items.slice_mut(0, size), memory, size)
+    let _ = mackit.base.Cf.get(mut bytes.items.slice_mut(0, size), memory, size)
     for i in 0..size / PROCESS_BYTES {
         let p: [u8] = bytes.view_of()[i * PROCESS_BYTES..(i + 1) * PROCESS_BYTES]
         out.push(Process {
