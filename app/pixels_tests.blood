@@ -1,0 +1,86 @@
+namespace blast
+
+/// Every picture by its name: those of the tiles, then those of the window commands.
+priv fn pictures() -> Vec<(str, blast.mac.panel.Pixels)> {
+    let out = [("$t", blast.pixels.of(t)) for t in EVERY_TILE]
+    for p in blast.windows.positions() { out.push((p.id.clone(), blast.pixels.of_window(p.how))) }
+    out
+}
+
+test "no tile is missing from the list" (seed: u64, mut t: std.Tape) {
+    for _ in 0..500u64 { let some = t.draw<Tile>(); assert "$some ${EVERY_TILE.any({ e => e == some })}" == "$some true" }
+}
+
+test "a picture leaves its margin free, stands in the middle and has as much ink as the others" {
+    for (name, p) in pictures() {
+        let (left, right, top, bottom, ink): (u64, u64, u64, u64, u64) = (15, 0, 15, 0, 0)
+        for y in 0..16u64 { for x in 0..16u64 { if p.is_ink(x, y) {
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+            top = std.num.min(top, y)
+            bottom = std.num.max(bottom, y)
+            ink += 1
+        } } }
+        assert "$name ${left >= 1 && top >= 1 && right <= 14 && bottom <= 14}" == "$name true"
+        // At most one pixel off.
+        assert "$name ${left + right >= 13 && left + right <= 17 && top + bottom >= 13 && top + bottom <= 17}" == "$name true"
+        assert "$name $ink ${ink >= 32 && ink <= 128}" == "$name $ink true"
+    }
+}
+
+test "what is inside a picture has ink around it, without a gap" {
+    for (name, p) in pictures() {
+        for y in 1..15u64 { for x in 1..15u64 {
+            if !p.is_inside(x, y) { continue }
+            for (i, j) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] { assert "$name at $x, $y ${p.is_ink(i, j) || p.is_inside(i, j)}" == "$name at $x, $y true" }
+        } }
+    }
+}
+
+test "no two pictures are the same, but for a window in the center" {
+    let all = pictures()
+    for i in 0..all.len() { for j in 0..i { if all[i].1 == all[j].1 { assert "${all[j].0} ${all[i].0}" == "Tile.Center window.center" } } }
+}
+
+/// From which column to which the window in the picture of `id` goes, counted inside the frame, and from which row to which.
+priv fn window_in(id: str) -> ((u64, u64), (u64, u64)) {
+    let .Some(how) = blast.windows.position(id) else { return ((0, 0), (0, 0)) }
+    let p = blast.pixels.of_window(how)
+    let (left, right, top, bottom): (u64, u64, u64, u64) = (12, 0, 10, 0)
+    for y in 0..10u64 { for x in 0..12u64 { if p.is_ink(x + 2, y + 3) { left = std.num.min(left, x); right = std.num.max(right, x + 1); top = std.num.min(top, y); bottom = std.num.max(bottom, y + 1) } } }
+    ((left, right), (top, bottom))
+}
+
+test "halves, thirds and fourths end where they do on the display" {
+    // Inside the frame are 12 by 10 pixels. One stays free beside it.
+    assert window_in("window.left-half") == ((1, 6), (1, 9)) && window_in("window.right-half") == ((6, 11), (1, 9))
+    assert window_in("window.top-half") == ((1, 11), (1, 5)) && window_in("window.bottom-half") == ((1, 11), (5, 9))
+    assert window_in("window.center-half") == ((3, 9), (1, 9)) && window_in("window.bottom-right") == ((6, 11), (5, 9))
+    assert [window_in("window.$w").0 for w in ["left-third", "center-third", "right-third"]] == [(1u64, 4u64), (4, 8), (8, 11)]
+    assert [window_in("window.$w").0 for w in ["left-two-thirds", "center-two-thirds", "right-two-thirds"]] == [(1u64, 8u64), (2, 10), (4, 11)]
+    assert [window_in("window.$w").0 for w in ["first-fourth", "second-fourth", "third-fourth", "last-fourth"]] == [(1u64, 3u64), (3, 6), (6, 9), (9, 11)]
+    assert [window_in("window.$w").0 for w in ["left-three-fourths", "right-three-fourths"]] == [(1u64, 9u64), (3, 11)]
+    assert window_in("window.maximize") == ((1, 11), (1, 9)) && window_in("window.almost-maximize") == ((2, 10), (2, 8))
+}
+
+test "the left half is the agreed picture" {
+    let .Some(how) = blast.windows.position("window.left-half") else { assert false; return }
+    assert blast.pixels.of_window(how) == blast.mac.panel.sketch("""
+        ................
+        ................
+        .##############.
+        .#++++++++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#+#####++++++#.
+        .#++++++++++++#.
+        .##############.
+        ................
+        ................
+        """)
+}
