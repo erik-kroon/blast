@@ -2,10 +2,14 @@
 /// has a new index made. The finder in `files.blood` owns the index and says what of it matters.
 ///
 /// Programs change thousands of folders a minute on a Mac where software is built, and nobody looks while blast is
-/// hidden. macOS keeps the names of what changed, for days. So a hidden blast lists nothing. Once a minute it compares two numbers,
-/// and only when so much has happened that telling it would keep somebody waiting, it has macOS tell the names and
-/// keeps those that the index holds. When blast opens, only the last stretch is left to tell, and the folders are listed,
+/// hidden. macOS keeps the names of what changed, for days. So a hidden blast lists nothing. Three times a minute it compares
+/// two numbers, and only when so much has happened that telling it would keep somebody waiting, it has macOS tell the names
+/// and keeps those that the index holds. When blast opens, only the last stretch is left to tell, and the folders are listed,
 /// the latest first: that is where the file is that somebody saved a moment ago.
+///
+/// No stream of macOS's is trusted for long. The service behind them can end and start anew, and then those from before are
+/// silent for good, and nobody is told. So each opening begins its own, and while blast shows, a quiet one is replaced every few
+/// seconds.
 namespace blast
 
 /// For the follower.
@@ -28,9 +32,10 @@ pub struct BuildJob {
 /// How long to wait for macOS to report a change before looking at the lane again, while blast shows.
 priv const FOLLOW_MS: u64 = 1000
 /// How often a hidden blast looks how much has happened.
-priv const HEAR_NS: u64 = 60_000_000_000
-/// How long macOS may take to tell the names. It is known to take a minute after a busy day, and to say nothing at all while it
-/// is starting again itself.
+priv const HEAR_NS: u64 = 20_000_000_000
+/// How long a quiet stream is trusted.
+priv const TRUST_NS: u64 = 5_000_000_000
+/// How long macOS may take to tell the names when much has happened. After a busy day it can be a minute.
 priv const TELL_NS: u64 = 300_000_000_000
 /// How many folders are listed before looking for newer changes.
 priv const LISTED_AT_ONCE: u64 = 256
@@ -47,14 +52,16 @@ struct Follower {
     told: bool = false
     /// The index is another one since the last look at the lane.
     anew: bool = false
+    /// How long a quiet stream is trusted.
+    trust: u64 = TRUST_NS
     /// macOS told nothing the last time, or not all. It gets a rest before it is asked again.
     mute: bool = false
 }
 
 /// Keeps the finder's index right until its lane closes.
 /// The ignore files need the variables of this program, and only the main thread may read those: `vars` has them.
-pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope, vars: std.sys.EnvMap) needs { Hands, std.sys.Fs, std.sys.Clock } {
-    let f = Follower { scope: scope.clone() }
+pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope, vars: std.sys.EnvMap, trust: u64 = TRUST_NS) needs { blast.files.Asks, std.sys.Fs, std.sys.Clock } {
+    let f = Follower { scope: scope.clone(), trust }
     let _ = blast.files.give_way(.Thread)
     provide { std.sys.Env.Fixed(vars.clone()) } {
         loop {
@@ -95,39 +102,45 @@ priv fn Follower.hear(mut f: Follower, move job: FollowJob) {
 }
 
 /// Goes on from the mark. While blast shows it lists what is due and stays; hidden, it is over once macOS has told all.
-priv fn Follower.follow(mut f: Follower, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>) needs { Hands, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn Follower.follow(mut f: Follower, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>) needs { blast.files.Asks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let .Some(mark) = f.mark else { return }
     f.anew = false
+    let patience = if mark.is_far() { TELL_NS } else { f.trust }
     let live = match move (try blast.files.Live.open(f.scope, mark)) {
         .Ok(l) => l
         .Err(.NotAllowed) => { f.mute = true; return }
         .Err(.Lost) => { f.lose(finder); return }
     }
     defer blast.files.Live.close(move live)
-    let end = std.perf.now_ns() + TELL_NS
+    // When it was opened, renewed, or last had anything to say.
+    let heard = std.perf.now_ns()
     loop {
         while jobs.try_recv() is .Ok(job) { f.hear(move job) }
         if f.anew || jobs.is_closed() { return }
-        if live.caught_up() { f.mark = .Some(live.mark()) }
-        if !f.shown && (live.caught_up() || std.perf.now_ns() > end) { f.mute = !live.caught_up(); return }
+        if live.caught_up() {
+            f.mark = .Some(live.mark())
+            if !f.shown { return }
+            if f.due.is_empty() && !f.told { f.told = true; let _ = finder.try_send(.CaughtUp) }
+        }
         let working = f.shown && !f.due.is_empty()
-        match move live.next(if working { 0 } else { FOLLOW_MS }) {
+        match move live.next(if working { 0 } else { std.num.min(FOLLOW_MS, f.trust / 1_000_000) }) {
             .Over => { f.mute = true; return }
             .Named(changed) => {
+                heard = std.perf.now_ns()
                 let _ = finder.try_send(.Named(move changed))
                 let .Some(s) = f.answer(jobs) else { return }
                 f.owe(s.due)
                 if s.lost || f.due.len() > blast.files.MOST_FOLDERS { f.lose(finder); return }
-                if s.folded { live.unfold() }
+                if s.folded { live.renew() }
             }
             .Quiet => if working {
                 live.list(f.latest()) { move part => { let _ = finder.try_send(.Take(move part)) } }
                 let _ = finder.try_send(.Owed)
                 let .Some(s) = f.answer(jobs) else { return }
                 f.owe(s.due)
-            } else if f.shown && live.caught_up() && !f.told {
-                f.told = true
-                let _ = finder.try_send(.CaughtUp)
+            } else {
+                let silent = std.perf.now_ns() - heard
+                if live.caught_up() { if silent > f.trust { heard = std.perf.now_ns(); live.renew() } } else if silent > patience { f.mute = true; return }
             }
         }
     }
@@ -159,7 +172,7 @@ fn Follower.latest(mut f: Follower) -> Vec<blast.files.Due> {
 }
 
 /// What changed until now can't be known. From here on it can.
-priv fn Follower.lose(mut f: Follower, finder: std.sync.Sink<FileJob>) needs { Hands, std.sys.Clock } {
+priv fn Follower.lose(mut f: Follower, finder: std.sync.Sink<FileJob>) needs { blast.files.Asks, std.sys.Clock } {
     f.due = []
     f.mark = .Some(blast.files.mark_now(f.scope))
     let _ = finder.try_send(.Lost)
@@ -167,16 +180,16 @@ priv fn Follower.lose(mut f: Follower, finder: std.sync.Sink<FileJob>) needs { H
 
 // The maker.
 
-/// How often it looks whether the Mac has time, while something waits for that.
+/// How often it looks whether the Mac has time, plugged in or with nothing to do, while something waits for that.
 priv const TIME_NS: u64 = 300_000_000_000
 
 /// Has an index made for each order, until its lane closes.
-pub fn serve_maker(orders: std.sync.Channel<BuildJob>, finder: std.sync.Sink<FileJob>, helper: str, home: str, folder: str) needs { Hands, std.sys.Fs, std.sys.Process } {
+pub fn serve_maker(orders: std.sync.Channel<BuildJob>, finder: std.sync.Sink<FileJob>, helper: str, home: str, folder: str) needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Process } {
     let path = index_path(folder)
     let next: Option<BuildJob> = .None
     loop {
         let order = next ?? (try { orders.recv()? } catch { std.sync.ChannelClosed {} => return })
-        if order.can_wait && !blast.files.has_time() {
+        if order.can_wait && !(blast.procs.is_plugged() || blast.files.is_calm()) {
             next = .Some(match move orders.recv_timeout(TIME_NS) { .Ok(newer) => newer, .Err(_) => order })
             if orders.is_closed() { return }
             continue

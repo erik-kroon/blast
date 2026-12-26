@@ -1,0 +1,64 @@
+/// A stand-in for the part of macOS that tells what changed, for tests. A sandbox has none, and nobody may end the real one
+/// to see what follows. This one can fall silent, as the real one does for every stream from before it was started anew.
+namespace blast.files
+
+pub struct Stage {
+    /// The number of the last change.
+    pub latest: u64 = 1000
+    pub record: u64 = 7
+    /// What it remembers: the number and the folder.
+    pub past: Vec<(u64, str)> = []
+    /// The pipes of the streams that still hear of changes.
+    pub open: Vec<i32> = []
+    /// How many streams were begun.
+    pub begun: u64 = 0
+    /// It begins streams and never says a word.
+    pub mute: bool = false
+}
+
+/// How a change goes through the pipe: see `on_changed`.
+priv fn packed(path: str, id: u64, flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(path.len().to_u32())
+    out.push_u32_le(flags)
+    out.push_u64_le(id)
+    out.push_str(path)
+    out.into_vec()
+}
+
+priv fn write_to(fd: i32, bytes: [u8]) needs { FsEvents } { let _ = FsEvents.send(fd, bytes) }
+
+/// `folder` changes. Whoever still hears it is told.
+pub fn Stage.change(mut s: Stage, folder: str) needs { FsEvents } {
+    s.latest += 1
+    s.past.push((s.latest, folder.clone()))
+    for fd in s.open { write_to(fd, packed(folder, s.latest, 0)) }
+}
+
+/// The service ends and another one begins: it counts anew, and every stream there is stays open and silent.
+pub fn Stage.start_anew(mut s: Stage) {
+    s.latest = 10
+    s.record += 1
+    s.past = []
+    s.open = []
+}
+
+/// Only the streams fall silent. The numbers go on.
+pub fn Stage.fall_silent(mut s: Stage) { s.open = [] }
+
+pub layer Teller.Staged(move stage: Shared<Mutex<Stage>>): Teller needs { FsEvents } {
+    fn latest() -> u64 { Shared.with_mutex(stage) { s => s.latest } }
+    fn record(_scope: Scope) -> u64 { Shared.with_mutex(stage) { s => s.record } }
+    fn begin(_scope: Scope, since: u64, to: i32) -> Option<Stream> {
+        Shared.with_mutex(stage) { mut s =>
+            s.begun += 1
+            if !s.mute {
+                for (id, folder) in s.past { if id > since { write_to(to, packed(folder, id, 0)) } }
+                write_to(to, packed("/", 0, HISTORY_DONE))
+                s.open.push(to)
+            }
+        }
+        .Some(Stream { stream: to.to_u64() })
+    }
+    fn end(move s: Stream) { Shared.with_mutex(stage) { mut all => all.open.retain { fd => fd.to_u64() != s.stream } } }
+}
