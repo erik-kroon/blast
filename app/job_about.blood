@@ -1,0 +1,213 @@
+/// What there is to know of a job before anyone does it, said once: who does it, what of the person's it touches, whether it
+/// only asks, and whether blast must outlive it. Every job is named here, down to the last kind of each, so the compiler asks
+/// about a new one. Whoever has to tell jobs apart asks `Job.about`, and keeps no list of its own.
+namespace blast
+
+@derive(Copy, Eq)
+pub struct About {
+    pub lane: Lane
+    pub touches: Touches
+    /// The rows on the screen wait for its answer, or it tells the worker what has to come before such a question. It changes
+    /// nothing, and goes ahead of the window: see `Running.wait_for_rows`.
+    pub asks: bool = false
+    /// The person counts on it, and it would be lost if blast ended first. It is counted from `Blast.take_jobs` until its worker
+    /// says `Done.Over`.
+    pub owed: bool = false
+}
+
+/// Which worker does a job. Jobs of one lane are done in order, so each has the company it can wait behind.
+@derive(Copy, Eq)
+pub enum Lane {
+    /// Files of blast's own, and the lists.
+    Files
+    Icons
+    /// What was in front. It has 50 ms, so nothing slow may be before it.
+    Eyes
+    /// One window command at a time: each needs what the last one remembers.
+    Windows
+    /// Other apps' menus. An app that hangs costs seconds, so nobody waits behind it.
+    Menus
+    /// Several workers. Emptying a full Trash takes minutes, and the color picker waits for the person.
+    Hands
+    Net
+    /// Previews. A slow one holds up only the next.
+    Peek
+    // The rest have a worker of their own, which holds something between its jobs.
+    /// Ardia's tabs.
+    Tabs
+    /// The settings window.
+    Room
+    /// The person's hooks.
+    Hooks
+    /// The index of files: `serve_finder`.
+    Finder
+    /// The clipboard's history: `serve_clips`.
+    Clips
+    /// The processes and this Mac: `serve_gauge`.
+    Gauge
+    /// What takes the space: `serve_space`.
+    Space
+    /// What the person adds: `serve_extras`.
+    Extras
+}
+
+/// The lanes whose workers can do any job that `work` does.
+pub const SHARED: [Lane; 8] = [.Files, .Icons, .Eyes, .Windows, .Menus, .Hands, .Net, .Peek]
+
+/// What of the person's a job sees or changes, the least first.
+@derive(Copy, Eq)
+pub enum Touches {
+    /// What is nobody's own: the apps that are here, an icon, a sum.
+    Nothing
+    /// blast's folder and the person's folder for it. A test and a picture have both of their own.
+    Folders
+    /// What runs on this Mac, and what macOS allows blast. It only looks. No picture tells of it.
+    State
+    /// The person's files. A test sees them only in a home folder that was made for it.
+    Files
+    /// Other apps, the clipboard, the network, and how this Mac is set. In a test a stand-in answers.
+    Others
+}
+
+priv fn by(lane: Lane, touches: Touches) -> About { About { lane, touches } }
+priv fn About.asking(a: About) -> About { About { asks: true, ..a } }
+priv fn About.owing(a: About) -> About { About { owed: true, ..a } }
+
+pub fn Job.about(j: Job) -> About {
+    match j {
+        .List | .Reckon | .LookAtApps => by(.Files, .Nothing)
+        .Recall | .ReadConfig => by(.Files, .Folders)
+        .Save(_) | .ChangeConfig(_) => by(.Files, .Folders).owing()
+        // Whoever asked may read slowly, and nothing else waits in this lane for long.
+        .Reply { .. } => by(.Net, .Nothing).owing()
+        .Fetch => by(.Net, .Others)
+        .Draw { .. } => by(.Icons, .Nothing)
+        .Look { .. } | .Front { .. } => by(.Eyes, .Others)
+        .WindowOf { .. } => by(.Windows, .Others)
+        .ReadCopied | .Switches { .. } | .LastOpened { .. } => by(.Hands, .Others)
+        .Openers(_) => by(.Hands, .Files)
+        .Free | .WhoHas { .. } => by(.Hands, .State)
+        // It shares a list on the disk with `Act.Pause`.
+        .Paused => by(.Files, .State)
+        // The dictionary is macOS's own.
+        .Define(_) => by(.Hands, .Nothing)
+        .Rest => by(.Peek, .Nothing)
+        .Hook(_) => by(.Hooks, .Folders)
+        .Tabs(_) => by(.Tabs, .Others)
+        .Do { act, .. } => act.about()
+        .Settings(what) => what.about()
+        .Emoji(what) => match what {
+            .Open => by(.Files, .Folders)
+            .Used(_) | .Tone(_) => by(.Files, .Folders).owing()
+            .Draw { .. } => by(.Icons, .Nothing)
+        }
+        .Snippets(what) => match what {
+            .Read => by(.Files, .Folders)
+            .Add { .. } | .Change { .. } | .Trash { .. } => by(.Files, .Folders).owing()
+            // One that reads the clipboard waits for the app that made the copy.
+            .Write { .. } | .Wait { .. } => by(.Hands, .Others)
+        }
+        // One worker for them all, as its desk keeps what the notes say. It never reads for longer than some 20 ms at a time.
+        .Notes(what) => match what {
+            .List(_) => by(.Files, .Folders).asking()
+            .Names { .. } | .Find(_) | .Peek { .. } | .Fetch { .. } => by(.Files, .Folders)
+            .Create { .. } | .Save { .. } | .Trash { .. } => by(.Files, .Folders).owing()
+        }
+        .Inbox(what) => match what {
+            .Read { .. } => by(.Files, .Folders)
+            .Add { .. } | .Change { .. } | .Into { .. } => by(.Files, .Folders).owing()
+            // It waits for the app in front.
+            .Look => by(.Hands, .Others)
+        }
+        .Menus(what) => match what {
+            .Read { .. } | .Icons { .. } | .Drop(_) => by(.Menus, .Others)
+            .Press { .. } => by(.Hands, .Others)
+        }
+        .Peek(what) => match what {
+            .File { .. } => by(.Peek, .Files)
+            .Icon { .. } | .Picture { .. } => by(.Peek, .Nothing)
+        }
+        .Remove(what) => match what { .List { .. } | .Count { .. } => by(.Hands, .Files) }
+        .Files(what) => match what {
+            .Find(_) => by(.Finder, .Files).asking()
+            .Wake | .Shown(_) | .Within(_) | .Rebuild | .Built(_) | .Named(_) | .Take(_) | .Owed | .CaughtUp | .Lost => by(.Finder, .Files)
+        }
+        .Clips(what) => what.about()
+        .Extra(what) => what.about()
+        .Procs(what) => match what {
+            // From one of its screens to another it closes the one first. Told the other way round, it would stop looking.
+            .Awake(_) | .Open | .Ports | .Mac | .Close | .Look | .Ask => by(.Gauge, .State).asking()
+            .Keep(_) => by(.Gauge, .State)
+        }
+        .Space(what) => match what {
+            // What went or came back has to be told before the question that comes after it.
+            .Open | .Close | .Look { .. } | .Went(_) | .Back(_) | .Emptied => by(.Space, .Files).asking()
+            .Map { .. } => by(.Space, .Files)
+        }
+    }
+}
+
+/// A test only does those to files and processes of its own: see `Stand.may_do`.
+priv fn Act.about(a: Act) -> About {
+    match a {
+        .Place { .. } | .Arrange(_) => by(.Windows, .Others)
+        // Half of it done would leave files in the Trash that ⌘Z knows nothing of.
+        .Trash(_) | .Clear(_) | .PutBack(_) | .Uninstall { .. } => by(.Hands, .Others).owing()
+        // It shares a list on the disk with `Job.Paused`.
+        .Pause { .. } => by(.Files, .Others).owing()
+        .Copy(_) | .CopyFile(_) | .Format { .. } => by(.Hands, .Others).owing()
+        .Open(_) | .Reveal(_) | .Quit { .. } | .Hide(_) | .System(_) | .Paste(_) | .AllowWindows | .OpenWith { .. } | .EditText(_) | .QuickLook(_) | .End { .. } => by(.Hands, .Others)
+    }
+}
+
+priv fn SettingsJob.about(j: SettingsJob) -> About {
+    match j {
+        // In a test these ask macOS nothing: see `Desk.apart`.
+        .Facts | .Given => by(.Files, .State)
+        // The keychain and macOS's own questions can wait for the person.
+        .Permits => by(.Hands, .State)
+        .Allow(_) => by(.Hands, .State).owing()
+        .Login(_) | .PutBack(_) => by(.Hands, .Others).owing()
+        .AskTabs | .OpenPlace { .. } | .Expand { .. } => by(.Hands, .Others)
+        .SaveLayout(_) => by(.Windows, .Others).owing()
+        .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .KeepPast(_) => by(.Files, .Folders).owing()
+        .Show(_) => by(.Room, .State)
+    }
+}
+
+/// A test has a clipboard and a history of its own: see `Running.own_board`.
+pub fn ClipJob.about(j: ClipJob) -> About {
+    match j {
+        .Find(_) => by(.Clips, .Folders).asking()
+        // It presses ⌘C in the app in front.
+        .Catch { .. } => by(.Clips, .Others)
+        .Add(_) | .Pin { .. } | .Delete { .. } | .SaveSnippet { .. } | .Clear => by(.Clips, .Folders).owing()
+        .Open | .Peek { .. } | .Thumb { .. } | .Use { .. } | .Lend { .. } | .Formats { .. } | .Whole { .. } | .Rules(_) => by(.Clips, .Folders)
+    }
+}
+
+pub fn ExtraJob.about(j: ExtraJob) -> About {
+    match j {
+        .StayAwake(_) => by(.Extras, .Others)
+        // What was started would go on without blast.
+        .Remember(_) | .Unlearn(_) | .Stop(_) => by(.Extras, .Folders).owing()
+        // What a test types after `>` is run, in the test's own folder.
+        .Read | .Start(_) | .Ask(_) => by(.Extras, .Folders)
+    }
+}
+
+// ---- what is under way
+
+/// Takes all that is to be handed out now. What blast must outlive counts from here on.
+pub fn Blast.take_jobs(mut b: Blast) -> Vec<Job> {
+    let all = std.mem.take(mut b.jobs)
+    for j in all { if j.about().owed { b.owes += 1 } }
+    move all
+}
+
+/// How much that the person counts on is not done yet. blast does not end before this is nothing.
+pub fn Blast.still_owed(b: Blast) -> u64 {
+    let n = b.owes
+    for j in b.jobs { if j.about().owed { n += 1 } }
+    n
+}

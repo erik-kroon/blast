@@ -84,7 +84,7 @@ const startForm = (s) => {
     { id: "model", title: "Model", type: "choice", options: s.models.map((m) => m.label), value: s.model },
     ...(s.places.length ? [{ id: "place", title: "Other folder", type: "text", value: s.place, hint: "Instead of the project above" }] : []),
     { id: "base", title: "New worktree from", type: "text", value: s.base, hint: "The branch that a new worktree starts from" },
-    { id: "show", title: "Show this project's threads in blast", type: "check", value: s.show !== false },
+    { id: "show", title: "Show this project's threads in Blast", type: "check", value: s.show !== false },
   ];
   return {
     title: s.title, replace: s.again === true, submit: "launch", button: "Start Agent", with: { ...s, again: true, open: false }, summary: s.open ? "" : summary(s),
@@ -229,7 +229,7 @@ const row = (t, blast, can, side) => ({
   actions: actions(t, blast, can),
 });
 
-const CHOOSE = { title: "Choose the projects that blast shows", detail: "The t3 command cannot list them", actions: [{ title: "Show a Project", run: "follow" }] };
+const CHOOSE = { title: "Choose the projects that Blast shows", detail: "The t3 command cannot list them", actions: [{ title: "Show a Project", run: "follow" }] };
 
 exports.threads = async (input, blast) => {
   const projects = input.trial ? sample.projects : await followed(blast);
@@ -353,7 +353,7 @@ exports.projects = async (input, blast) => {
   const projects = input.trial ? sample.projects : await followed(blast);
   const can = await abilities(input, blast);
   return {
-    title: "Projects that blast shows",
+    title: "Projects that Blast shows",
     list: [
       ...projects.map((p) => ({
         title: p.name, detail: atHome(p.folder),
@@ -373,7 +373,7 @@ exports.follow = async (input, blast) => {
     title: "Show a Project", replace: kept.folder !== undefined, submit: "keep", button: "Show Project",
     form: [
       { id: "folder", title: "Its folder, as in T3 Code", type: "text", value: front, needed: true, hint: "Such as ~/code/garden" },
-      { id: "name", title: "Its name in blast", type: "text", value: kept.name || "", hint: "Empty: the folder's name" },
+      { id: "name", title: "Its name in Blast", type: "text", value: kept.name || "", hint: "Empty: the folder's name" },
     ],
   };
 };
@@ -381,7 +381,7 @@ exports.follow = async (input, blast) => {
 exports.keep = async (input, blast) => {
   const folder = visible(input.values.folder).trim().replace(/(.)\/+$/, "$1");
   const name = line(input.values.name, 200) || lastPart(folder);
-  if (input.trial) return { done: "blast shows the threads of " + name };
+  if (input.trial) return { done: "Blast shows the threads of " + name };
   try {
     const threads = await t3.list(blast, { folder: folder[0] === "-" ? "./" + folder : folder, name });
     await remember(blast, { folder, name }, (threads[0] || {}).projectId, true);
@@ -389,7 +389,7 @@ exports.keep = async (input, blast) => {
     const add = await adding(blast, e, { folder, name });
     return page("Not added", e, add.more, [{ title: "Change It", run: "follow", with: { folder, name } }, e.kind === "gone" && (await t3.abilities(blast))("app") && { title: "Open the Folder in T3 Code", run: "openProject", with: { folder, name } }, add.action]);
   }
-  return { done: "blast shows the threads of " + name };
+  return { done: "Blast shows the threads of " + name };
 };
 
 exports.forget = async (input, blast) => {
@@ -447,7 +447,7 @@ exports.awake = async (input, blast) => {
   if (!projects.length) return { title: "Stay Awake", list: [CHOOSE] };
   try {
     const busy = await working(blast, projects);
-    if (!busy) return { done: "No agent is working in the projects that blast shows" };
+    if (!busy) return { done: "No agent is working in the projects that Blast shows" };
     await blast.storage.set("watch", { busy: busy.folder, failed: false });
     await blast.turnOn({ title: "Awake until the agents finish", run: "watch", every: TICK, awake: true });
   } catch (e) {

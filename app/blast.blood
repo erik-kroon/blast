@@ -33,7 +33,8 @@ pub struct Blast {
     /// Where the person was when they left for the settings, with the way there, and their way back while it lasts.
     pub left_from: Vec<blast.core.Spot> = []
     pub returning: Option<Returning> = .None
-    pub saving: u64 = 0
+    /// How many jobs that blast must outlive are with a worker: see `Blast.still_owed`.
+    priv owes: u64 = 0
     /// Files for whoever drags a row away, which only the main thread can hand to macOS.
     pub giving: Vec<str> = []
     /// The row whose text is on the clipboard and waits for ⌘V, which only the main thread can press, and how
@@ -153,15 +154,6 @@ priv struct Moving {
     key: str
 }
 
-/// Something that was asked of a worker, to be asked again if it fails.
-pub struct Doing { verb: blast.core.Verb, line: Line, at: i64 }
-
-/// Something that did not happen, shown over the rows until the person answers.
-pub struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
-
-/// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
-/// from whatever the person does by then.
-priv const SOON: i64 = 3_000_000_000
 /// How old the calculator may be when blast opens: an hour.
 priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
@@ -186,9 +178,6 @@ pub fn Blast.secs(b: Blast) -> u64 { std.num.max(b.now, 0).to_u64() / 1_000_000_
 pub fn Blast.report(mut b: Blast, news: str) {
     if b.is_open() { b.said = news.clone() } else if !b.news.contains(news) { b.news.push(news.clone()) }
 }
-
-/// Everything there is to say at the moment, or the next time blast opens.
-pub fn Blast.news_now(b: Blast) -> str { if b.is_open() { b.said.clone() } else { std.text.join(b.news, " ") } }
 
 /// Whether an answer to a calculation may still come.
 pub fn Blast.reckoning(b: Blast) -> bool { b.calculator is .None || b.fetching }
@@ -249,7 +238,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         b.apply(.Move { by, round: !b.held_down })
         return true
     }
-    if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf() || b.leave_this_mac()) { return true }
+    if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf()) { return true }
     if b.must_wait(input) { b.later.push(input.clone()); return true }
     if b.hear_way(input) { return true }
     if b.take_key(input) { return true }
@@ -275,7 +264,6 @@ priv fn Blast.hear_hotkey(mut b: Blast, id: u32) {
         b.apply(.Hotkey)
         return
     }
-    if key == blast.core.key_of(.Command, THIS_MAC) && b.is_open() && b.mac.open { b.apply(.Hotkey); return }
     let line = b.line_for(key)
     b.press(line, b.usual(line))
 }
@@ -330,13 +318,12 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             .Hide => b.closed()
             .Load { screen, query, turn } => {
                 b.leave_form()
-                if screen != .Search { b.drop_layers(); b.shelf = .None; b.go_on_from_this_mac() }
+                if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
-                if screen == .Search { b.come_back_to_this_mac(query) }
                 b.end_question()
                 let page = b.fill(screen, query)
                 // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
-                if b.awaits is .None || screen != .Search || b.mac.open { b.page = move page }
+                if b.awaits is .None || screen != .Search { b.page = move page }
                 // The rows of a tool whose worker is still looking come with `answered`.
                 if b.awaits is .None { b.show_rows(turn) }
             }
@@ -424,7 +411,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.close_forms()
     b.close_extras()
     b.noted.leave()
-    b.close_this_mac()
+    b.mac.rest()
     b.jobs.push(.Procs(.Awake(false)))
     b.drop_inbox()
     b.procs = Procs.new()
@@ -481,11 +468,6 @@ priv fn Blast.want_icon(mut b: Blast, path: str) {
 
 /// What a worker found or did.
 pub fn Blast.land(mut b: Blast, move done: Done) {
-    b.take_in(move done)
-    if !b.pending.is_empty() { b.answer_finished() }
-}
-
-priv fn Blast.take_in(mut b: Blast, move done: Done) {
     match move done {
         .Listed { apps, panes, folders } => {
             if folders != b.folders { b.folders = move folders; b.put_folders() }
@@ -504,10 +486,7 @@ priv fn Blast.take_in(mut b: Blast, move done: Done) {
             }
             .Err(why) => b.report(why)
         }
-        .Saved(why) => {
-            b.saving -= std.num.min(b.saving, 1)
-            if why is .Some(w) { b.report(w) }
-        }
+        .Saved(why) => if why is .Some(w) { b.report(w) }
         .Reckoned { calculator, at, local } => {
             b.calculator = .Some(calculator)
             b.local = local
@@ -529,31 +508,24 @@ priv fn Blast.take_in(mut b: Blast, move done: Done) {
         }
         .Switches { opening, all } => b.land_switches(opening, all)
         .Front { opening, window } => if opening == b.opening && b.is_open() { b.front = window }
-        .WindowOf { key, app, window } => {
-            let doing = b.done_with(key)
-            match window {
-                .Ok(window) => if b.is_open() {
-                    b.moving = .Some(Moving { app: app.clone(), window, from: b.query_now() ?? "", key: key.clone() })
-                    b.apply(.Typed { text: "" })
-                }
-                .Err(why) => b.tell(why, doing)
+        .WindowOf { key, app, window } => match window {
+            .Ok(window) => {
+                b.went(key, .Done(""))
+                if !b.is_open() { return }
+                b.moving = .Some(Moving { app: app.clone(), window, from: b.query_now() ?? "", key: key.clone() })
+                b.apply(.Typed { text: "" })
             }
+            .Err(why) => b.went(key, .Failed(why))
         }
         .Tabs(told) => b.land_tabs(move told)
         .Did { key, said } if key.starts_with(TICKET) => b.did_for_plugin(key, said)
         .Did { key, said } => {
-            let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
             b.switch_used(key)
-            if b.answer_cli(key, said) { return }
-            let pasted = doing is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item
-            if pasted { b.pasted_items(said is .Ok(_)) }
+            if b.begun(key) is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item { b.pasted_items(said is .Ok(_)) }
             if key == EMPTY_TRASH && said is .Ok(_) { b.space_emptied() }
-            if key.starts_with("proc:") && b.on(.Search) { b.jobs.push(.Procs(.Look)) }
-            match said {
-                .Ok(words) => b.say(if words.is_empty() && doing is .Some(d) { word_after(d.verb, d.line, 1) } else { words })
-                .Err(why) => b.tell(why, doing)
-            }
+            if key.starts_with("proc:") && (b.on(.Search) || b.on(.ThisMac)) { b.jobs.push(.Procs(.Look)) }
+            b.went(key, Went.of(said))
         }
         .Ready { key } => b.pasting = .Some(key)
         .Configured(found) => match move found { .Ok(c) => b.take_config(c), .Err(why) => b.report(why.text) }
@@ -562,7 +534,7 @@ priv fn Blast.take_in(mut b: Blast, move done: Done) {
         .Asked { to, request } => b.asked(to, request)
         .CopiedRead(text) => b.copied_read(text)
         .Hooked(news) => b.land_hook(news)
-        .Answered => b.saving -= std.num.min(b.saving, 1)
+        .Over => b.owes -= std.num.min(b.owes, 1)
         .Emoji(what) => b.land_emoji(move what)
         .Snippets(what) => b.land_snippets(move what)
         .Notes(what) => b.land_notes(move what)
@@ -627,15 +599,14 @@ pub fn Blast.list_commands(mut b: Blast) {
     b.commands = [c.clone() for c in blast.core.commands() if !(c.does is .Ask)]
     b.commands.append_move(shelf_commands())
     b.commands.append_move(page_commands())
-    b.commands.append_move(vitals_commands())
-    if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
-    if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let blast Move Windows", "accessibility permission allow")) }
+    if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let Blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
+    if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let Blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
     let entries: Vec<blast.find.Entry> = []
     if b.settings.find_commands {
         for c in b.commands {
             let e = b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)
-            if is_beside_tool(c.id) && !e.title.is_empty() { e.within = "blast" }
+            if is_beside_tool(c.id) && !e.title.is_empty() { e.within = "Blast" }
             // With all of a shelf in the search, a row for it would be one too many.
             entries.push(if shelf_called(c.id) is .Some(s) && b.settings.shows_of(s) == .All { blast.find.Entry { title: "", words: "", ..e } } else { e })
         }
@@ -666,23 +637,19 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
             }
             b.catch_up()
         }
-        .Focused { at, trouble } => {
-            let doing = b.done_with(at.key())
-            if trouble is .Some(why) { b.tell(tab_trouble(why), doing) }
-        }
+        .Focused { at, trouble } => b.went(at.key(), match trouble { .Some(why) => .Failed(tab_trouble(why)), .None => .Done("") })
         .Closed { at, trouble } => {
-            let doing = b.done_with(at.key())
             // Either way it is not there any more.
             if trouble is .None | .Some(.Gone) {
                 let left = [t.clone() for t in b.tabs if t.at != at]
                 b.put_tabs(move left)
                 b.answer_again()
             }
-            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else { b.say("Closed") }
+            b.went(at.key(), if trouble is .Some(why) && why != .Gone { .Failed(tab_trouble(why)) } else { .Done("Closed") })
         }
         .Address { at, address } => match address {
             .Ok(text) => b.jobs.push(.Do { act: .Copy(text.clone()), key: at.key() })
-            .Err(why) => { let doing = b.done_with(at.key()); b.tell(tab_trouble(why), doing) }
+            .Err(why) => b.went(at.key(), .Failed(tab_trouble(why)))
         }
         .Permission(_) => {}
     }
@@ -717,54 +684,6 @@ pub fn Blast.answer_again(mut b: Blast) {
 pub fn Blast.pick(mut b: Blast, key: str) {
     let .Shown { picked, menu: .None, .. } = b.state.phase else { return }
     if b.state.rows.find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() - picked.to_i64() }) }
-}
-
-/// Takes back that a worker was asked to do something to `key`.
-pub fn Blast.is_doing(b: Blast, key: str) -> bool { b.doing.any({ d => d.line.row.key == key }) }
-
-pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
-    let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
-    (try b.doing.swap_remove(i)).ok()
-}
-
-/// Shows why something did not happen, and opens blast to say so if the pick was only just made.
-pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
-    let .Some(d) = move doing else { b.report(trouble.text); return }
-    if b.answer_cli(d.line.row.key, .Err(trouble.clone())) { return }
-    if !b.is_open() {
-        if b.now - d.at > SOON { b.report(trouble.text); b.warn(trouble.text); return }
-        b.apply(.Hotkey)
-    }
-    b.told = .Some(Told { trouble: trouble.clone(), verb: d.verb, line: d.line.clone() })
-}
-
-/// The person's answer to what went wrong. False when they went on typing instead.
-priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool {
-    match input {
-        // Whoever holds Return for too long has not said yes.
-        .Key(.Return) if b.held_down => {}
-        .Key(.Return) | .Click { on: .Agree, .. } => {
-            let .Some(told) = std.mem.take(mut b.told) else { return true }
-            let line = match told.trouble.fix {
-                .Again | .Open | .Sure => { b.press(told.line, told.verb); return true }
-                .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
-                .Automation => b.line_for(AUTOMATION)
-                .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
-            }
-            b.press(line, b.usual(line))
-        }
-        .Key(.Escape) | .Click { on: .Cancel, .. } => b.told = .None
-        .Left => b.apply(.Hotkey)
-        .Typed(text) => {
-            // The text box says so again when nothing was typed.
-            if b.box_says() != text {
-                b.told = .None
-                return false
-            }
-        }
-        _ => {}
-    }
-    true
 }
 
 /// Records a pick, unless it came from what the person had selected.
@@ -815,5 +734,4 @@ priv fn Blast.save(mut b: Blast) {
     if !b.recalled { b.unsaved = true; return }
     b.unsaved = false
     b.jobs.push(.Save(b.find.history.write(b.secs())))
-    b.saving += 1
 }

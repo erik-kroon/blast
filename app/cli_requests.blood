@@ -7,15 +7,11 @@ namespace blast
 
 /// A question that waits for a worker.
 priv struct Pending { to: i32, on: Waits }
+@derive(Eq)
 priv enum Waits { Key(str), Sum(str), Copied }
 
-
-
-/// Has a worker write an answer. blast does not end before it is written, or `blast blast.quit` would get none.
-priv fn Blast.reply(mut b: Blast, to: i32, reply: Reply) {
-    b.saving += 1
-    b.jobs.push(.Reply { to, reply: reply.clone() })
-}
+/// Has a worker write an answer.
+priv fn Blast.reply(mut b: Blast, to: i32, reply: Reply) { b.jobs.push(.Reply { to, reply: reply.clone() }) }
 
 /// Answers the question on the connection `to`, now or later.
 pub fn Blast.asked(mut b: Blast, to: i32, r: Request) {
@@ -39,8 +35,8 @@ priv fn Blast.answer_now(mut b: Blast, to: i32, r: Request) -> Option<Reply> {
             return .None
         }
         "note" => {
-            b.pending.push(Pending { to, on: .Key("note") })
-            b.to_inbox(.Add { text, key: "note", form: "" })
+            let key = b.put_item(add_line(text, ""))
+            b.pending.push(Pending { to, on: .Key(key) })
             return .None
         }
         "run" => return b.run_key(to, a.args[1], a.yes)
@@ -89,16 +85,10 @@ priv fn Blast.run_key(mut b: Blast, to: i32, given: str, yes: bool) -> Option<Re
     let verb = b.usual(line)
     if b.asks_too(key) { line.sure = true }
     if (line.sure || blast.core.asks_first(line.row.kind, verb, key, b.settings.ways, false)) && !yes { return .Some(failure(.NeedsYes, "“${line.row.title}” asks first, so say --yes when the person has agreed.", "blast ${if key.starts_with("cmd:") { item_name(key) } else { "run $key" }} --yes")) }
-    let news = b.news_now()
+    // Asked before anything is done: it can be over, or have failed, at once.
+    b.pending.push(Pending { to, on: .Key(key) })
     b.carry_out(verb, line)
-    // Whatever kind of thing it is, blast remembers it until a worker says how it went.
-    if b.is_doing(key) {
-        b.pending.push(Pending { to, on: .Key(key) })
-        return .None
-    }
-    let said = b.news_now()
-    if said != news { return .Some(failure(.NotAvailable, said, "")) }
-    .Some(done_reply(key, ""))
+    .None
 }
 
 priv fn done_reply(key: str, said: str) -> Reply { Reply { text: if said.is_empty() { "Done." } else { said.clone() }, data: "{\"key\":${std.json.encode(key)},\"said\":${std.json.encode(said)}}" } }
@@ -109,21 +99,23 @@ priv fn Blast.known_line(b: Blast, key: str) -> Option<Line> {
     .Some(b.line_for(key))
 }
 
-/// A worker is done with the row with `key`. True when that answered a command, and the window has nothing to say.
-pub fn Blast.answer_cli(mut b: Blast, key: str, said: Result<str, Trouble>) -> bool {
+/// Whether a command waits to hear of the row with `key`.
+pub fn Blast.is_asked(b: Blast, key: str) -> bool { b.pending.any({ p => p.on is .Key(k) && k == key }) }
+
+/// Tells the command that asked for the row with `key` how it went. False when none did.
+pub fn Blast.answer_cli(mut b: Blast, key: str, how: Went) -> bool {
     let .Some(i) = b.pending.find_index({ p => p.on is .Key(k) && k == key }) else { return false }
     let to = b.pending[i].to
     b.pending = [b.pending[j].clone() for j in 0..b.pending.len() if j != i]
-    b.reply(to, match said {
-        .Ok(words) => done_reply(key, words)
-        .Err(why) => failure(if why.fix is .Again { .Failed } else { .NotAllowed }, why.text, match why.fix { .Again => "", _ => "The person can allow it: blast blast.settings, then Permissions" })
+    b.reply(to, match how {
+        .Done(words) => done_reply(key, words)
+        .Failed(why) => match why.fix {
+            .Again | .Open | .Sure | .Nothing => failure(.Failed, why.text, "")
+            .AllowWindows | .Automation | .Clipboard => failure(.NotAllowed, why.text, "The person can allow it: blast blast.settings, then Permissions")
+        }
+        .TakenBack => failure(.TakenBack, "Blast asked the person for more, and they left it.", "")
     })
     true
-}
-
-/// Tells a command that what it asked for is done, when nobody had anything to say of it.
-pub fn Blast.answer_finished(mut b: Blast) {
-    for key in [k.clone() for p in b.pending if p.on is .Key(k) && !b.is_doing(k)] { let _ = b.answer_cli(key, .Ok("")) }
 }
 
 /// The clipboard was read for the command line.
@@ -146,7 +138,7 @@ priv fn Blast.status_reply(b: Blast) -> Reply {
     let f: view Facts = b.room.facts
     let screen: str = match b.state.phase { .Hidden => "", .Shown { screen, .. } | .Asking { screen, .. } => screen_name(screen) }
     let lines = [
-        "blast $VERSION is running${if screen.is_empty() { ", hidden" } else { ", showing $screen" }}."
+        "Blast $VERSION is running${if screen.is_empty() { ", hidden" } else { ", showing $screen" }}."
         "${b.settings.hotkeys[0].keys} opens it."
     ]
     let out: Vec<str> = [l.clone() for l in lines]
@@ -159,5 +151,5 @@ priv fn Blast.status_reply(b: Blast) -> Reply {
 }
 
 pub fn screen_name(s: blast.core.Screen) -> str {
-    match s { .Search => "search", .Files => "files", .Clipboard => "clipboard", .Processes => "processes", .Ports => "ports", .Uninstall => "uninstall", .Menus => "menus", .Emoji => "emoji", .Snippets => "snippets", .Notes => "notes", .Inbox => "inbox", .Disk => "disk" }
+    match s { .Search => "search", .Files => "files", .Clipboard => "clipboard", .Processes => "processes", .Ports => "ports", .Uninstall => "uninstall", .Menus => "menus", .Emoji => "emoji", .Snippets => "snippets", .Notes => "notes", .Inbox => "inbox", .Disk => "disk", .ThisMac => "this-mac" }
 }
