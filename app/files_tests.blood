@@ -163,6 +163,17 @@ test "a file goes to the Trash after a yes, leaves the list, and comes back with
     assert keys_shown(b).len() == 2
 }
 
+test "a file with the name of one that went to the Trash shows once the index has caught up" {
+    let b = in_files("a", ["/h/one.txt", "/h/two.txt"])
+    b.files_went(["/h/one.txt"])
+    b.ask_files_again()
+    find_files(mut b, ["/h/one.txt", "/h/two.txt"])
+    assert keys_shown(b) == ["file:/h/two.txt"]
+    b.land(.Files(.CaughtUp))
+    find_files(mut b, ["/h/one.txt", "/h/two.txt"])
+    assert keys_shown(b) == ["file:/h/one.txt", "file:/h/two.txt"]
+}
+
 test "a file that would not go stays on the list with the reason" {
     let b = in_files("a", ["/h/one.txt"])
     to_row(mut b)
@@ -282,6 +293,33 @@ test "the finder's rows say how many other folders hold a name" {
         assert [l.row.detail.clone() for l in used] == ["~/in/old4"] && used[0].row.side == "14 Nov 2023"
         let .Found { lines: all, .. } = found(mut ix, FileAsk { turn: 1, query: "old3", named: .Some("readme.md"), most: 60 }, home) else { assert false; return }
         assert all.len() == 1 && all[0].row.detail == "~/in/old3"
+    }
+}
+
+test "what was saved a moment before blast opened becomes a row once the index has caught up" {
+    // In file search, with a name and with nothing typed.
+    for text in ["plan", ""] {
+        let b = in_files(text, [])
+        b.land(.Files(.CaughtUp))
+        if text.is_empty() { assert b.jobs.any({ j => j is .LastOpened { .. } }) } else { assert asked_files(b).len() == 1 && asked_files(b)[0].query == "plan" }
+    }
+    // Among the results of the main search.
+    provide { blast.mac.panel.Native } {
+        let b = mangos("[search]\nfiles = 2\n")
+        type_text(mut b, "mango")
+        b.land(.Files(.Found { turn: find_asks(b)[0].turn, lines: [], more: false }))
+        b.jobs = []
+        b.land(.Files(.CaughtUp))
+        assert find_asks(b).len() == 1
+        b.land(.Files(.Found { turn: find_asks(b)[0].turn, lines: [file_row("/a/mango.txt")], more: false }))
+        assert keys_shown(b).contains("file:/a/mango.txt")
+        // Closed, nobody asks for anything, and the workers know.
+        b.jobs = []
+        b.apply(.Hotkey)
+        assert b.jobs.any({ j => j is .Files(.Shown(false)) })
+        b.jobs = []
+        b.land(.Files(.CaughtUp))
+        assert b.jobs.is_empty()
     }
 }
 

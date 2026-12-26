@@ -68,6 +68,9 @@ pub enum Job {
     Peek(PeekJob)
     /// The window went: give memory back.
     Rest
+    /// See whether apps came or went, and whether a new blast is there. Each opening and closing asks, so that it does not
+    /// matter for long when nobody said so.
+    LookAtApps
     /// The one that changes something. It only ever comes from an `Effect.Do`. `key` is the row it was for.
     Do { act: Act, key: str }
 }
@@ -205,7 +208,7 @@ pub enum Lane {
 
 pub fn Job.lane(j: Job) -> Lane {
     match j {
-        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) => .Files
+        .List | .Recall | .Save(_) | .Reckon | .ReadConfig | .ChangeConfig(_) | .LookAtApps => .Files
         // One worker for both, as its desk keeps what the notes say. It never reads for longer than some 20 ms at a time.
         .Notes(_) => .Files
         // They share a list on the disk.
@@ -252,12 +255,14 @@ pub struct Desk {
     pub notes_at: str = ""
     /// Where things go in place of the person's Trash. Only blast's real folder has none.
     pub bin: Option<str>
+    /// The watch over the app folders.
+    pub watch: Option<blast.mac.apps.Watch> = .None
 }
 
 pub fn Desk.new(home: str, folder: str, gap: f64) -> Desk { Desk { home: home.clone(), folder: folder.clone(), root: root_in(home), gap, memory: blast.windows.Memory.new(), notes: blast.texts.Notes.new(), bin: if folder == folder_in(home) { .None } else { .Some(std.path.join(folder, "Trash")) } } }
 
 /// The same places, with nothing remembered.
-pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), notes: blast.texts.Notes.new(), notes_at: d.notes_at.clone(), bin: d.bin.clone() } }
+pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folder.clone(), root: d.root.clone(), plugins: d.plugins.clone(), apart: d.apart, gap: d.gap, program: d.program.clone(), memory: blast.windows.Memory.new(), notes: blast.texts.Notes.new(), notes_at: d.notes_at.clone(), bin: d.bin.clone(), watch: d.watch } }
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
@@ -309,6 +314,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
         .WindowOf { app, key } => .WindowOf { key, app: app.name.clone(), window: try window_of(app) }
         .Openers(path) => .Files(.Openers { lines: openers_of(path), path })
         .LastOpened { opening, folders } => .Files(.Opened { opening, files: last_opened(folders) })
+        .LookAtApps => { if desk.watch is .Some(w) { blast.mac.apps.ask(w) }; .Rested }
         .Rest => {
             // The other workers let go of theirs meanwhile.
             std.sys.Clock.sleep(std.time.millis(200))

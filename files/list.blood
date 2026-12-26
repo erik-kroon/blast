@@ -11,6 +11,9 @@ priv const CHUNK: u64 = 32_768
 @target(os: "macos")
 pub shareable extern service Policy {
     fn set(kind: i32, reach: i32, value: i32) -> i32 = "setiopolicy_np"
+    fn thread_class(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn priority(which: i32, who: u32, how: i32) -> i32 = "setpriority"
+    fn load(@ptr mut out: [f64], count: i32) -> i32 = "getloadavg"
 }
 
 /// Which threads a promise holds for.
@@ -23,6 +26,21 @@ pub fn never_download(reach: Reach) -> bool needs { Policy } {
     if !(std.os.target() is .MacOs) { return false }
     // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, and IOPOL_MATERIALIZE_DATALESS_FILES_OFF.
     Policy.set(3, if reach == .Process { 0 } else { 1 }, 1) == 0
+}
+
+/// Lets whatever the person does go first. A thread gives way where others want the same core or disk. A whole process stays
+/// in the background, on the slow cores, which can take many times as long. `false` when macOS refuses.
+pub fn give_way(reach: Reach) -> bool needs { Policy } {
+    if !(std.os.target() is .MacOs) { return false }
+    // QOS_CLASS_UTILITY, and PRIO_DARWIN_PROCESS with PRIO_DARWIN_BG.
+    match reach { .Thread => Policy.thread_class(0x11, 0) == 0, .Process => Policy.priority(4, 0, 0x1000) == 0 }
+}
+
+/// Whether hardly anything has run on this Mac for a minute.
+pub fn is_calm() -> bool needs { Policy } {
+    let load = [99.0f64]
+    let _ = Policy.load(mut load[0..1], 1)
+    load[0] < 2.0
 }
 
 /// One name in a folder.
@@ -229,7 +247,7 @@ priv fn joined(folder: [u8], name: [u8]) -> Vec<u8> {
 }
 
 /// Lists everything in `s`, a level at a time, each level on every core.
-priv fn list_tree(s: Scope) -> Tree needs { std.sys.Fs, std.sys.Env, Mac, std.tasks.Tasks } {
+priv fn list_tree(s: Scope) -> Tree needs { std.sys.Fs, std.sys.Env, Asks, std.tasks.Tasks } {
     let t = Tree { roots: s.roots.clone() }
     let rules: Vec<walk.RootIgnore> = []
     let states: Vec<walk.DirIgnore> = []

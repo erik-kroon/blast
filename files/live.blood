@@ -1,40 +1,66 @@
 /// Keeps an open index right while files change. Runs on a worker, because it waits and reads disks.
 ///
-/// macOS names the folders that changed, not what changed in them. Each is listed again, and
-/// `Index.take` compares the listing with what it knows. A folder that is new, or whose ignore files
-/// changed, is listed with everything under it.
+/// macOS names the folders that changed, not what changed in them. On a Mac where programs are built those are
+/// thousands a minute, and nearly all of them lie in folders that the index leaves out. So the index is asked first,
+/// which costs no look at the disk, and only the folders that it holds are listed again. `Index.take` compares
+/// a listing with what it knows. A folder that is new, or whose ignore files changed, is listed with everything under it.
 ///
-/// The worker owns the `Live` and the main thread owns the `Index`:
+/// The worker owns the `Live` and somebody else owns the `Index`:
 ///
-///     worker: live.next(wait)          -> listings, sent to the main thread
-///     main:   index.take(listings)     -> folders to list in full, sent to the worker
-///     worker: live.list_under(folder)  -> listings, sent to the main thread
+///     worker: live.next(wait)     -> the folders that macOS names, sent to the owner
+///     owner:  index.sift(changed) -> those that are to be listed, sent back
+///     worker: live.list(due)      -> listings, sent to the owner in parts
+///     owner:  index.take(part), and after the last one index.owed() -> what is to be listed whole, sent back
 ///
-/// Whoever has both can call `Index.follow`, which does all three.
+/// Whoever has both can call `Index.follow`, which does all of it.
 ///
-/// When changes were lost, or `Index.is_worn`: the worker calls `rebuild`, the main thread
-/// `Index.reopen`, and the worker `Live.restart` with the new `Index.mark`. Searching goes on meanwhile.
+/// Nobody has to keep a `Live` open. macOS remembers what changed, so the next one goes on from `Live.mark`.
 namespace blast.files
 
 /// Older than this, macOS may have forgotten some of the changes, and listing is as quick as catching up.
 priv const LONGEST_GAP: u64 = 7 * 86_400
 /// More changed folders than this at once are slower to list one by one than to list everything.
-priv const MOST_FOLDERS: u64 = 20_000
+pub const MOST_FOLDERS: u64 = 20_000
+/// How many folders are listed before the owner of the index gets them.
+priv const PART: u64 = 256
+/// How many changes are sifted at once.
+priv const NAMED: u64 = 8192
+/// So many of macOS's events are some seconds of a Mac where software is built. To tell a whole minute of that takes macOS up to
+/// a second, while somebody waits.
+priv const MOST_BEHIND: u64 = 200_000
 
 /// Why changes cannot be followed from an index's mark.
 @derive(Copy, Eq, Show)
 pub enum Unfollowed {
     /// Too long ago, or macOS started a new record. Build the index again.
     Lost
-    /// macOS does not let this program watch files.
+    /// macOS does not let this program watch files, or cannot just now.
     NotAllowed
 }
 
 pub enum News {
     Quiet
-    Folders(Vec<Listing>)
-    /// Some changes can never be known. Build the index again.
-    Lost
+    Named(Vec<Changed>)
+    /// The stream has broken. Another one can go on from `Live.mark`.
+    Over
+}
+
+/// A folder to list again.
+pub struct Due {
+    pub path: str
+    /// With everything under it.
+    pub whole: bool
+    /// The number of its last change. The latest go first, because that is what a person looks for.
+    pub id: u64
+}
+
+/// What is left of the changes that macOS named.
+pub struct Sifted {
+    pub due: Vec<Due> = []
+    /// macOS folded some that happen now into one. `Live.renew` has it name them all.
+    pub folded: bool = false
+    /// Some can never be known. Build the index again.
+    pub lost: bool = false
 }
 
 /// One step down from a chosen folder.
@@ -51,103 +77,99 @@ struct Lister {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-pub linear struct Live { lister: Lister, events: Events }
+pub linear struct Live {
+    lister: Lister
+    events: Events
+    /// Where macOS's record stood when this was opened, and the mark that it goes on from.
+    from: Mark
+    since: Mark
+    /// Another stream is to go on from `from`.
+    renewed: bool = false
+}
 
 /// Whether macOS can no longer say what changed between `mark` and `now`.
 fn Mark.is_lost(mark: Mark, now: Mark) -> bool {
     mark.event == 0 || mark.event > now.event || mark.record != now.record || now.at.saturating_sub(mark.at) > LONGEST_GAP
 }
 
+/// Whether so much has happened since `mark` that catching up from there would keep somebody waiting, or the numbers began anew.
+/// It asks for one number and costs nothing.
+pub fn Mark.is_far(mark: Mark) -> bool needs { Teller } {
+    let now = Teller.latest()
+    now != 0 && (now > mark.event + MOST_BEHIND || now < mark.event)
+}
+
 /// Follows every change since `mark`, which an index gives with `Index.mark`.
-pub fn Live.open(s: Scope, mark: Mark) -> Live needs { std.sys.Clock, Mac } fails { Unfollowed } {
+pub fn Live.open(s: Scope, mark: Mark) -> Live needs { std.sys.Clock, Asks } fails { Unfollowed } {
     let now = now_mark(s)
     // Asking for a new index would not help where macOS says nothing at all.
     if now.event == 0 { fail .NotAllowed }
     if mark.is_lost(now) { fail .Lost }
     let _ = never_download(.Thread)
-    let .Some(events) = Events.open(s, mark.event) else { fail .NotAllowed }
-    Live { lister: Lister { scope: s.clone() }, events: move events }
+    let .Some(events) = Events.open(s, mark.event, now.event) else { fail .NotAllowed }
+    Live { lister: Lister { scope: s.clone() }, events: move events, from: now, since: mark }
 }
 
-/// Follows from `mark` instead, after a new index was built. Without this the changes made while it was
-/// built would be missed.
-pub fn Live.restart(mut l: Live, mark: Mark) needs { std.sys.Clock, Mac } fails { Unfollowed } {
+/// Follows from `mark` instead, after a new index was built.
+pub fn Live.restart(mut l: Live, mark: Mark) needs { std.sys.Clock, Asks } fails { Unfollowed } {
     let new = Live.open(l.lister.scope, mark)?
     Live.close(std.mem.replace(mut l, move new))
 }
 
-pub fn Live.close(move l: Live) needs { Mac } {
+pub fn Live.close(move l: Live) needs { Asks } {
     let Live { events, .. } = move l
     Events.close(move events)
 }
 
-/// Waits up to `wait_ms` for changes and lists the folders they name.
-pub fn Live.next(mut l: Live, wait_ms: u64) -> News needs { std.sys.Fs, std.sys.Env, Mac } {
+/// Where macOS's record stands now, to follow from. What happened before is let go.
+pub fn mark_now(s: Scope) -> Mark needs { std.sys.Clock, Asks } { now_mark(s) }
+
+/// Whether all that had changed when it was opened has been told.
+pub fn Live.caught_up(l: Live) -> bool { l.events.caught_up && !l.renewed }
+
+/// What the next `Live` goes on from. Some of it may be told twice, and that changes nothing.
+pub fn Live.mark(l: Live) -> Mark { if l.events.caught_up { l.from } else { l.since } }
+
+/// Has another stream tell again what changed since this was opened, as the past. `next` begins it once this one's past is told.
+/// That is for changes that macOS folded into one, since it names the past exactly. And it is for a stream that has fallen
+/// silent: macOS's service can end and start anew, and then the streams from before never speak again, and nobody says so.
+pub fn Live.renew(mut l: Live) { l.renewed = true }
+
+/// Waits up to `wait_ms` for changes. Nothing is looked at yet.
+pub fn Live.next(mut l: Live, wait_ms: u64) -> News needs { std.sys.Clock, Asks } {
+    let from = l.from
+    if l.renewed && l.events.caught_up && (try l.restart(from)) is .Err(_) { return .Over }
     let changed: Vec<Changed> = []
-    if !l.events.next(wait_ms, mut changed) { return .Lost }
-    if changed.is_empty() { return .Quiet }
+    let past = !l.events.caught_up
+    if !l.events.next(wait_ms, mut changed) { return .Over }
     // Changes come in bursts. Taking a burst at once lists each of its folders once.
-    loop {
+    while changed.len() < NAMED && !(past && l.events.caught_up) {
         let before = changed.len()
-        if before > MOST_FOLDERS * 4 { return .Lost }
-        if !l.events.next(20, mut changed) { return .Lost }
+        if !l.events.next(20, mut changed) { return .Over }
         if changed.len() == before { break }
     }
-    match l.lister.look(changed) {
-        .None => .Lost
-        .Some(out) => if out.is_empty() { .Quiet } else { .Folders(move out) }
-    }
+    if changed.is_empty() { .Quiet } else { .Named(move changed) }
 }
 
-/// Lists every folder that `changed` names, once. `.None` when only a new index can tell what changed.
-fn Lister.look(mut l: Lister, changed: [Changed]) -> Option<Vec<Listing>> needs { std.sys.Fs, std.sys.Env, Mac } {
+/// Lists the folders in `due`, and hands the listings to `take` in parts: a folder before the ones in it.
+pub fn Live.list(mut l: Live, move due: Vec<Due>, take: (move Vec<Listing>) -> ()) needs { std.sys.Fs, std.sys.Env, Asks } { l.lister.list(move due, take) }
+
+fn Lister.list(mut l: Lister, move due: Vec<Due>, take: (move Vec<Listing>) -> ()) needs { std.sys.Fs, std.sys.Env, Asks } {
+    // Ignore files may have changed since the last time.
     l.rules.clear()
     l.trail.clear()
-    let folders: Map<Vec<u8>, bool> = Map.new()
-    for c in changed {
-        if c.lost { return .None }
-        let .Some(root) = l.scope.root_of(c.path) else {
-            // Above every chosen folder, all of them may have changed.
-            if c.all_under { return .None }
-            continue
-        }
-        if c.all_under && c.path.len() == l.scope.roots[root].len() { return .None }
-        if l.is_hidden(c.path, root) { continue }
-        folders.insert(c.path.clone(), c.all_under || (folders.lookup(c.path) ?? false))
-    }
-    if folders.len() > MOST_FOLDERS { return .None }
-    let paths = folders.keys()
-    paths.sort_by { a, b => std.bytes.cmp(a, b) }
+    due.sort_by { a, b => a.path.cmp(b.path) }
     let out: Vec<Listing> = []
-    for p in paths {
-        if folders.lookup(p) ?? false { l.list_all(p, mut out) } else { l.list_one(p, mut out) }
+    for d in due {
+        if d.whole { l.list_all(d.path, mut out, take) } else { l.list_one(d.path, mut out) }
+        if out.len() >= PART { take(std.mem.take(mut out)) }
     }
-    .Some(out)
-}
-
-/// Lists `folder` and everything under it, each folder before the ones in it.
-pub fn Live.list_under(mut l: Live, folder: str) -> Vec<Listing> needs { std.sys.Fs, std.sys.Env, Mac } {
-    let out: Vec<Listing> = []
-    l.lister.list_all(folder, mut out)
-    out
-}
-
-/// Whether a name on the way from the chosen folder starts with a dot or is one to skip, and so was never listed.
-priv fn Lister.is_hidden(l: Lister, path: [u8], root: u32) -> bool {
-    if !l.scope.library && l.scope.home_library != "" && inside(path, l.scope.home_library) && !inside(l.scope.roots[root], l.scope.home_library) { return true }
-    let rel = under(path, l.scope.roots[root])
-    let from: u64 = 0
-    while from < rel.len() {
-        let to = std.bytes.find_byte(rel, from, rel.len(), '/')
-        if !l.scope.hidden && rel[from] == '.' || l.scope.skips(rel[from..to]) { return true }
-        from = to + 1
-    }
-    false
+    if !out.is_empty() { take(move out) }
 }
 
 /// Walks from the chosen folder to the folder above `rel`, reading ignore files on the way. `false`
 /// when something on the way, or the folder itself, is left out of the index.
-priv fn Lister.walk_to(mut l: Lister, root: u32, rel: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, Mac } {
+priv fn Lister.walk_to(mut l: Lister, root: u32, rel: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, Asks } {
     while l.rules.len() < l.scope.roots.len() { l.rules.push(.None) }
     if l.rules[root] is .None {
         let own = root_rules(l.scope, l.scope.roots[root])
@@ -200,7 +222,7 @@ priv fn rules_after(trail: [Step], start: walk.DirIgnore) -> view walk.DirIgnore
 }
 
 /// Lists the folder at `path` as it is now.
-priv fn Lister.list_one(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std.sys.Fs, std.sys.Env, Mac } {
+priv fn Lister.list_one(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std.sys.Fs, std.sys.Env, Asks } {
     let .Some(root) = l.scope.root_of(path) else { return }
     let rel: Vec<u8> = std.slice.to_vec(under(path, l.scope.roots[root]))
     if !l.walk_to(root, rel) { out.push(missing(path)); return }
@@ -211,13 +233,13 @@ priv fn Lister.list_one(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs 
 priv fn missing(path: [u8]) -> Listing { Listing { path: std.slice.to_vec(path), there: false, deep: false, held: Held {} } }
 
 /// Nothing when the disk would not say, in which case what is known stays.
-priv fn listing_of(s: Scope, path: [u8], rel: [u8], own: walk.RootIgnore, rules: walk.DirIgnore, deep: bool, mut buf: std.bytes.Bytes) -> Option<Listing> needs { Mac } {
+priv fn listing_of(s: Scope, path: [u8], rel: [u8], own: walk.RootIgnore, rules: walk.DirIgnore, deep: bool, mut buf: std.bytes.Bytes) -> Option<Listing> needs { Asks } {
     try { .Some(Listing { path: std.slice.to_vec(path), there: true, deep, held: list_folder(s, path, rel, own, rules, mut buf)? }) } catch {
         std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { .Some(missing(path)) } else { .None }
     }
 }
 
-fn Lister.list_all(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std.sys.Fs, std.sys.Env, Mac } {
+priv fn Lister.list_all(mut l: Lister, path: [u8], mut out: Vec<Listing>, take: (move Vec<Listing>) -> ()) needs { std.sys.Fs, std.sys.Env, Asks } {
     let .Some(root) = l.scope.root_of(path) else { return }
     let top = l.scope.roots[root].clone()
     if !l.walk_to(root, under(path, top)) { out.push(missing(path)); return }
@@ -231,24 +253,27 @@ fn Lister.list_all(mut l: Lister, path: [u8], mut out: Vec<Listing>) needs { std
             if one.held.rules is .Some(next) { state = states.len().to_u32(); states.push(next.clone_state()) }
             for i in one.held.items { if i.enter { jobs.push(Job { path: joined(one.path, one.held.name(i)), root, state }) } }
             out.push(one)
+            if out.len() >= PART { take(std.mem.take(mut out)) }
         }
         at += 1
     }
 }
 
 /// Waits up to `wait_ms` for changes and takes them all in. `false` when the index has to be built again.
-pub fn Index.follow(mut ix: Index, mut l: Live, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, Mac } {
-    let listings: Vec<Listing> = match l.next(wait_ms) {
+pub fn Index.follow(mut ix: Index, mut l: Live, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Asks } {
+    let sifted: Sifted = match move l.next(wait_ms) {
         .Quiet => return true
-        .Lost => return false
-        .Folders(some) => some
+        .Over => return false
+        .Named(changed) => ix.sift(move changed)
     }
+    if sifted.lost { return false }
+    if sifted.folded { l.renew() }
+    let due = std.mem.take(mut sifted.due)
     // Listing a new folder can meet newer ones, but not without end.
     for _ in 0u64..16 {
-        let more = ix.take(move listings)
-        listings = []
-        if more.is_empty() { return true }
-        for f in more { listings.append_move(l.list_under(f)) }
+        if due.is_empty() { break }
+        l.list(std.mem.take(mut due)) { move part => ix.take(move part) }
+        due = ix.owed()
     }
     true
 }

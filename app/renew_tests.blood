@@ -183,3 +183,45 @@ test "the new blast opens the window again at the same page, behind what the per
     for j in b.jobs { if j is .Settings(.Show(.Again(v))) { shown.push(v.title.clone()) }; assert !(j is .Settings(.Show(.Open(_)))) }
     assert shown == ["Windows"] && b.room.open && b.jobs.any({ j => j is .Settings(.Facts) })
 }
+
+test "a new blast and a new app are noticed when the window opens or closes, though nobody said a word" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.mac.apps.WatchSys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path().clone()
+        // Neither folder is among the watched ones when the watch begins, so it hears nothing of what comes.
+        let exe = temp.join("elsewhere")?
+        install(exe, "#!/bin/sh\nexit 0\n", 0o755)?
+        let .Some(build) = build_at(exe) else { assert false; return }
+        let w = blast.mac.apps.start_watch(home)?
+        let at = Place { home: home.clone(), folder: home.clone(), root: home.clone(), environment: test_environment(home), own: .Some(Program { exe: exe.clone(), build }) }
+        let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+        let (out, seen): (std.sync.Sink<Done>, Vec<str>) = (done.sink(), [])
+        scope {
+            let watching = fork { serve_changes(w, out, at) }
+            blast.mac.apps.ask(w)
+            seen.push(if done.recv_timeout(300_000_000) is .Err(_) { "quiet" } else { "something" })
+            let _ = try std.sys.Fs.make_dir_all("$home/Applications/Pen.app/Contents")
+            let _ = try std.sys.write_text("$home/Applications/Pen.app/Contents/Info.plist", "x")
+            let _ = try install(exe, "#!/bin/sh\n[ \"$$1\" = version ]\n", 0o755)
+            seen.push(if done.recv_timeout(300_000_000) is .Err(_) { "quiet" } else { "something" })
+            blast.mac.apps.ask(w)
+            for _ in 0..2u64 { seen.push(match move done.recv_timeout(5_000_000_000) { .Ok(.Moved) => "an app", .Ok(.Replaced) => "a new blast", _ => "?" }) }
+            // It is said once, however often the window opens until the new one can begin.
+            blast.mac.apps.ask(w)
+            seen.push(if done.recv_timeout(1_500_000_000) is .Err(_) { "quiet" } else { "something" })
+            blast.mac.apps.stop_watch(w)
+            watching.join_ok()
+        }
+        std.sync.Sink.release(move out)
+        std.sync.Channel.release(move done)
+        assert seen == ["quiet", "quiet", "an app", "a new blast", "quiet"]
+    }
+    // And each opening and closing asks.
+    let b = ready()
+    for _ in 0..2u64 {
+        b.jobs = []
+        let _ = b.hear(.Hotkey(1))
+        assert b.jobs.any({ j => j is .LookAtApps })
+    }
+}

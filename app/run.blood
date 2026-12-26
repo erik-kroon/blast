@@ -51,10 +51,14 @@ pub struct Place {
     pub plugins: str = ""
     /// This is a test: see `Desk.apart`.
     pub apart: bool = false
+    /// A bench wrote the index of files, and none of them is there.
+    pub made_up: bool = false
     /// The variables that hooks, commands, scripts and plugins get.
     pub environment: blast.extend.Environment
     /// The app's own program, which an install can replace. Nothing in a test.
     pub own: Option<Program> = .None
+    /// The watch over the app folders, while blast runs.
+    pub watch: Option<blast.mac.apps.Watch> = .None
 }
 
 /// How wide a row's icon is, in pixels of a 2x display. macOS shrinks it on a 1x one.
@@ -110,7 +114,7 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     // Hidden, it draws what the next show needs. Shown, it is drawn before anyone sees it.
     r.panel.draw(r.blast.view())
     for p in gone { blast.mac.base.Cf.release(p) }
-    if open && !r.shown { r.panel.show() }
+    if open && !r.shown { r.panel.show(); r.panel.look_front() }
     let given = std.mem.take(mut r.blast.giving)
     if !given.is_empty() { let _ = r.panel.drag_out(given) }
     if std.mem.replace(mut r.blast.select_text, false) && open { r.panel.select_text() }
@@ -189,7 +193,7 @@ pub fn Job.reaches_out(j: Job) -> bool {
         .Procs(_) | .Free | .WhoHas { .. } | .Paused => false
         // The dictionary is macOS's own, and the word is the test's.
         .Define(_) => false
-        .List | .Recall | .Save(_) | .ReadConfig | .ChangeConfig(_) | .Reply { .. } | .Hook(_) | .Reckon | .Draw { .. } | .Emoji(_) | .Notes(_) | .Rest => false
+        .List | .Recall | .Save(_) | .ReadConfig | .ChangeConfig(_) | .Reply { .. } | .Hook(_) | .Reckon | .Draw { .. } | .Emoji(_) | .Notes(_) | .Rest | .LookAtApps => false
     }
 }
 
@@ -284,6 +288,7 @@ priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, at: 
     desk.root = at.root.clone()
     desk.plugins = at.plugins.clone()
     desk.apart = at.apart
+    desk.watch = at.watch
     desk.program = std.sys.Process.self_path() ?? ""
     loop {
         let e = try { errands.recv()? } catch { std.sync.ChannelClosed {} => break }
@@ -300,13 +305,24 @@ priv fn serve_tabs(jobs: std.sync.Channel<blast.mac.browser.Job>, done: std.sync
     blast.mac.browser.work(jobs) { move d => hand_back(done, .Tabs(move d)) }
 }
 
-/// Tells the main thread each time the app folders change, until the watch ends,
-/// and when a new blast is among them.
-priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>, own: Option<Program>) needs { blast.mac.panel.Native, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    while blast.mac.apps.next_change(w) is .Some(change) {
-        if !(change is .Folders) { continue }
-        hand_back(done, .Moved)
-        if own is .Some(o) && was_replaced(o) { hand_back(done, .Replaced) }
+/// How long to look on after something came or went, and how often. An app arrives in pieces, and its description can be
+/// among the last.
+priv const LOOK_ON_NS: u64 = 30_000_000_000
+priv const LOOK_ON_MS: u64 = 1_000
+
+/// Tells the main thread each time the apps are not as they were, until the watch ends, and once when a new blast is among them.
+priv fn serve_changes(w: blast.mac.apps.Watch, done: std.sync.Sink<Done>, at: Place) needs { blast.mac.panel.Native, blast.mac.apps.WatchSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // The print of what was listed, that of the last look, and until when to look on.
+    let (listed, last, until, told): (u64, u64, u64, bool) = (w.print, w.print, 0, false)
+    loop {
+        let why = blast.mac.apps.wait(w, if std.perf.now_ns() < until { .Some(LOOK_ON_MS) } else { .None })
+        if why == .Stopped { return }
+        let now = blast.mac.apps.folders_print(at.home)
+        if why == .Folders || now != last { until = std.perf.now_ns() + LOOK_ON_NS }
+        // Listing takes long, so an app that is still being copied is listed once it is whole. Whoever opens blast wants it now.
+        if now != listed && (now == last || why == .Asked) { listed = now; hand_back(done, .Moved) }
+        last = now
+        if !told && at.own is .Some(o) && was_replaced(o) { told = true; hand_back(done, .Replaced) }
     }
 }
 
@@ -389,6 +405,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
     let watch = try blast.mac.apps.start_watch(at.home)
     if watch is .Err(why) { r.blast.report("${sentence(why.why)} New apps show once blast starts again.") }
     let good = false
+    let at = Place { watch: match watch { .Ok(w) => .Some(w), .Err(_) => .None }, ..at.clone() }
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         all.push_linear(fork { serve(files, done, at) })
@@ -404,7 +421,7 @@ pub fn with_workers(mut r: Running, at: Place, part: Part) -> bool
         all.push_linear(fork { serve_hook(hooks, done, at) })
         all.push_linear(fork { serve_asked(files, done, at.folder) })
         all.push_linear(fork { serve_config(files, done, at.root) })
-        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done, at.own) }) }
+        if watch is .Ok(w) { all.push_linear(fork { serve_changes(w, done, at) }) }
         r.hand_out(lanes)
         good = play_with_keepers(part, mut r, lanes, move keepers, done, at)
         lanes.close()

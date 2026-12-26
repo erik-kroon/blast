@@ -1,0 +1,239 @@
+/// What keeps the index of files right: the follower, which hears from macOS which folders changed, and the maker, which
+/// has a new index made. The finder in `files.blood` owns the index and says what of it matters.
+///
+/// Programs change thousands of folders a minute on a Mac where software is built, and nobody looks while blast is
+/// hidden. macOS keeps the names of what changed, for days. So a hidden blast lists nothing. Three times a minute it compares
+/// two numbers, and only when so much has happened that telling it would keep somebody waiting, it has macOS tell the names
+/// and keeps those that the index holds. When blast opens, only the last stretch is left to tell, and the folders are listed,
+/// the latest first: that is where the file is that somebody saved a moment ago.
+///
+/// No stream of macOS's is trusted for long. The service behind them can end and start anew, and then those from before are
+/// silent for good, and nobody is told. So each opening begins its own, and while blast shows, a quiet one is replaced every few
+/// seconds.
+namespace blast
+
+/// For the follower.
+pub enum FollowJob {
+    /// This index is the one to keep right.
+    Follow { mark: blast.files.Mark, scope: blast.files.Scope }
+    Shown(bool)
+    /// The answer to `FileJob.Named` and to `FileJob.Owed`.
+    Due(blast.files.Sifted)
+}
+
+/// For the maker.
+@derive(Eq)
+pub struct BuildJob {
+    pub scope: blast.files.Scope
+    /// Nobody waits for it. It is made in the background, once the Mac has time.
+    pub can_wait: bool = false
+}
+
+/// How long to wait for macOS to report a change before looking at the lane again, while blast shows.
+priv const FOLLOW_MS: u64 = 1000
+/// How often a hidden blast looks how much has happened.
+priv const HEAR_NS: u64 = 20_000_000_000
+/// How long a quiet stream is trusted.
+priv const TRUST_NS: u64 = 5_000_000_000
+/// How long macOS may take to tell the names when much has happened. After a busy day it can be a minute.
+priv const TELL_NS: u64 = 300_000_000_000
+/// How many folders are listed before looking for newer changes.
+priv const LISTED_AT_ONCE: u64 = 256
+
+/// What the follower knows.
+struct Follower {
+    /// Up to where all changes are taken in or in `due`.
+    mark: Option<blast.files.Mark> = .None
+    scope: blast.files.Scope
+    shown: bool = false
+    /// Folders to list, by path: whether with everything under them, and the number of their last change.
+    due: Map<str, (bool, u64)> = []
+    /// Whoever looks has been told that the index is right.
+    told: bool = false
+    /// The index is another one since the last look at the lane.
+    anew: bool = false
+    /// How long a quiet stream is trusted.
+    trust: u64 = TRUST_NS
+    /// macOS told nothing the last time, or not all. It gets a rest before it is asked again.
+    mute: bool = false
+}
+
+/// Keeps the finder's index right until its lane closes.
+/// The ignore files need the variables of this program, and only the main thread may read those: `vars` has them.
+pub fn serve_follower(jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>, scope: blast.files.Scope, vars: std.sys.EnvMap, trust: u64 = TRUST_NS) needs { blast.files.Asks, std.sys.Fs, std.sys.Clock } {
+    let f = Follower { scope: scope.clone(), trust }
+    let _ = blast.files.give_way(.Thread)
+    provide { std.sys.Env.Fixed(vars.clone()) } {
+        loop {
+            if f.mark is .None {
+                let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+                f.hear(move job)
+                continue
+            }
+            // Hidden, there is only something to do when much has happened. That can be right at the start, after a night of builds.
+            if f.mute || !f.shown && !(f.mark is .Some(m) && m.is_far()) {
+                match move jobs.recv_timeout(if f.shown { FOLLOW_MS * 1_000_000 } else { HEAR_NS }) {
+                    .Ok(job) => f.hear(move job)
+                    .Err(_) => if jobs.is_closed() { return }
+                }
+                f.mute = false
+                continue
+            }
+            f.follow(jobs, finder)
+            if jobs.is_closed() { return }
+        }
+    }
+}
+
+priv fn Follower.hear(mut f: Follower, move job: FollowJob) {
+    match move job {
+        .Follow { mark, scope } => {
+            // What was due for the old index is in the new one, or macOS tells it again.
+            f.mark = .Some(mark)
+            f.scope = move scope
+            f.due = []
+            f.anew = true
+            f.told = false
+        }
+        .Shown(on) => { f.shown = on; f.told = false }
+        // Nobody asked.
+        .Due(_) => {}
+    }
+}
+
+/// Goes on from the mark. While blast shows it lists what is due and stays; hidden, it is over once macOS has told all.
+priv fn Follower.follow(mut f: Follower, jobs: std.sync.Channel<FollowJob>, finder: std.sync.Sink<FileJob>) needs { blast.files.Asks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(mark) = f.mark else { return }
+    f.anew = false
+    let patience = if mark.is_far() { TELL_NS } else { f.trust }
+    let live = match move (try blast.files.Live.open(f.scope, mark)) {
+        .Ok(l) => l
+        .Err(.NotAllowed) => { f.mute = true; return }
+        .Err(.Lost) => { f.lose(finder); return }
+    }
+    defer blast.files.Live.close(move live)
+    // When it was opened, renewed, or last had anything to say.
+    let heard = std.perf.now_ns()
+    loop {
+        while jobs.try_recv() is .Ok(job) { f.hear(move job) }
+        if f.anew || jobs.is_closed() { return }
+        if live.caught_up() {
+            f.mark = .Some(live.mark())
+            if !f.shown { return }
+            if f.due.is_empty() && !f.told { f.told = true; let _ = finder.try_send(.CaughtUp) }
+        }
+        let working = f.shown && !f.due.is_empty()
+        match move live.next(if working { 0 } else { std.num.min(FOLLOW_MS, f.trust / 1_000_000) }) {
+            .Over => { f.mute = true; return }
+            .Named(changed) => {
+                heard = std.perf.now_ns()
+                let _ = finder.try_send(.Named(move changed))
+                let .Some(s) = f.answer(jobs) else { return }
+                f.owe(s.due)
+                if s.lost || f.due.len() > blast.files.MOST_FOLDERS { f.lose(finder); return }
+                if s.folded { live.renew() }
+            }
+            .Quiet => if working {
+                live.list(f.latest()) { move part => { let _ = finder.try_send(.Take(move part)) } }
+                let _ = finder.try_send(.Owed)
+                let .Some(s) = f.answer(jobs) else { return }
+                f.owe(s.due)
+            } else {
+                let silent = std.perf.now_ns() - heard
+                if live.caught_up() { if silent > f.trust { heard = std.perf.now_ns(); live.renew() } } else if silent > patience { f.mute = true; return }
+            }
+        }
+    }
+}
+
+/// Waits for the finder's answer. Nothing when there will be none, or when it was about another index.
+fn Follower.answer(mut f: Follower, jobs: std.sync.Channel<FollowJob>) -> Option<blast.files.Sifted> {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+        if job is .Due(s) { return if f.anew { .None } else { .Some(s.clone()) } }
+        f.hear(move job)
+    }
+}
+
+fn Follower.owe(mut f: Follower, due: [blast.files.Due]) {
+    for d in due {
+        let (whole, id) = f.due.lookup(d.path) ?? (false, 0)
+        f.due.insert(d.path.clone(), (whole || d.whole, std.num.max(id, d.id)))
+    }
+}
+
+/// Takes the folders that changed last out of what is due.
+fn Follower.latest(mut f: Follower) -> Vec<blast.files.Due> {
+    let all = [blast.files.Due { path: e.0.clone(), whole: e.1.0, id: e.1.1 } for e in f.due.entries()]
+    all.sort_by { a, b => b.id.cmp(a.id) }
+    all.truncate(LISTED_AT_ONCE)
+    for d in all { let _ = f.due.remove(d.path) }
+    all
+}
+
+/// What changed until now can't be known. From here on it can.
+priv fn Follower.lose(mut f: Follower, finder: std.sync.Sink<FileJob>) needs { blast.files.Asks, std.sys.Clock } {
+    f.due = []
+    f.mark = .Some(blast.files.mark_now(f.scope))
+    let _ = finder.try_send(.Lost)
+}
+
+// The maker.
+
+/// How often it looks whether the Mac has time, plugged in or with nothing to do, while something waits for that.
+priv const TIME_NS: u64 = 300_000_000_000
+
+/// Has an index made for each order, until its lane closes.
+pub fn serve_maker(orders: std.sync.Channel<BuildJob>, finder: std.sync.Sink<FileJob>, helper: str, home: str, folder: str) needs { Hands, blast.mac.base.Cf, std.sys.Fs, std.sys.Process } {
+    let path = index_path(folder)
+    let next: Option<BuildJob> = .None
+    loop {
+        let order = next ?? (try { orders.recv()? } catch { std.sync.ChannelClosed {} => return })
+        if order.can_wait && !(blast.procs.is_plugged() || blast.files.is_calm()) {
+            next = .Some(match move orders.recv_timeout(TIME_NS) { .Ok(newer) => newer, .Err(_) => order })
+            if orders.is_closed() { return }
+            continue
+        }
+        let _ = finder.try_send(.Built(list_files(helper, order.scope, path, home, order.can_wait)))
+        // Whatever was ordered of the same meanwhile is there now.
+        next = .None
+        while orders.try_recv() is .Ok(newer) { if newer.scope != order.scope { next = .Some(newer) } }
+    }
+}
+
+/// Where `blast-index` is: beside blast itself.
+pub fn index_helper() -> str needs { std.sys.Process } { std.path.join(std.path.parent(std.sys.Process.self_path() ?? "/blast") ?? "/", "blast-index") }
+
+/// Runs `blast-index` and tells what macOS kept from it.
+priv fn list_files(helper: str, scope: blast.files.Scope, path: str, home: str, quietly: bool) -> Result<ListedFiles, str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(helper) ?? false) { return .Err("A part of blast is missing: there is no blast-index beside it. Install blast again.") }
+    if scope.roots.is_empty() { return .Err("Your home folder isn’t there.") }
+    let cmd = std.sys.command(helper)
+    if quietly { std.sys.arg(mut cmd, "--quietly") }
+    for a in scope.args(path) { std.sys.arg(mut cmd, a) }
+    let said = try { std.sys.Process.run(cmd)?.stdout.clone() } catch {
+        std.sys.Nonzero { .. } => return .Err("blast-index couldn’t write the list. The disk may be full.")
+        std.sys.IoError { .. } => return .Err("macOS wouldn’t run blast-index.")
+    }
+    .Ok(ListedFiles { closed: closed_in(said), names: shut_folders(home) })
+}
+
+/// The number before `closed` in what `blast-index` prints.
+priv fn closed_in(said: str) -> u64 {
+    for part in said.split(",") {
+        let words = std.text.split_whitespace(part)
+        if words.len() == 2 && words[1] == "closed" { return std.num.parse_u64(words[0]) ?? 0 }
+    }
+    0
+}
+
+/// The folders right in the home folder that macOS keeps from blast, the ones a person would miss.
+priv fn shut_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(home) ?? [] {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "Library" { continue }
+        if (try std.sys.Fs.list("$home/${e.name}")) is .Err(_) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}

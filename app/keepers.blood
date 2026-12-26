@@ -1,4 +1,4 @@
-/// The workers of the tool screens: one that finds files and one that follows their changes, one that keeps the
+/// The workers of the tool screens: one that finds files, one that follows their changes and one that has their index made, one that keeps the
 /// clipboard's history, one that watches for copies, one that reads the processes, and one that
 /// finds out what takes the space. They have lanes of their own, because each holds
 /// something between its jobs.
@@ -7,6 +7,7 @@ namespace blast
 pub linear struct Keepers {
     pub finds: std.sync.Channel<FileJob>
     priv follows: std.sync.Channel<FollowJob>
+    priv makes: std.sync.Channel<BuildJob>
     pub copies: std.sync.Channel<ClipJob>
     pub gauges: std.sync.Channel<ProcJob>
     pub surveys: std.sync.Channel<SpaceJob>
@@ -16,14 +17,16 @@ pub linear struct Keepers {
     // These hand work to each other too.
     priv finder: std.sync.Sink<FileJob>
     priv follower: std.sync.Sink<FollowJob>
+    priv maker: std.sync.Sink<BuildJob>
     priv keeper: std.sync.Sink<ClipJob>
 }
 
 pub fn Keepers.new() -> Keepers {
     let finds: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
     let follows: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
+    let makes: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
     let copies: std.sync.Channel<ClipJob> = std.sync.Channel.unbounded()
-    Keepers { finder: finds.sink(), follower: follows.sink(), keeper: copies.sink(), gauges: std.sync.Channel.unbounded(), surveys: std.sync.Channel.unbounded(), rules: std.sync.Channel.unbounded(), extras: std.sync.Channel.unbounded(), finds: move finds, follows: move follows, copies: move copies }
+    Keepers { finder: finds.sink(), follower: follows.sink(), maker: makes.sink(), keeper: copies.sink(), gauges: std.sync.Channel.unbounded(), surveys: std.sync.Channel.unbounded(), rules: std.sync.Channel.unbounded(), extras: std.sync.Channel.unbounded(), finds: move finds, follows: move follows, makes: move makes, copies: move copies }
 }
 
 /// The clipboard that blast watches and pastes from, or none when macOS keeps it out of reach. A test has one
@@ -39,7 +42,7 @@ priv fn Running.own_board(mut r: Running) -> Vec<blast.mac.clipboard.Board> need
 /// Plays `part` with these workers at their places, and stops them after it.
 pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepers, done: std.sync.Sink<Done>, at: Place) -> bool
     needs { Hands, blast.mac.panel.Native, Ticks, blast.mac.settings.Run, blast.mac.settings.Keychain, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let Keepers { finds, follows, copies, gauges, surveys, rules, extras, finder, follower, keeper } = move k
+    let Keepers { finds, follows, makes, copies, gauges, surveys, rules, extras, finder, follower, maker, keeper } = move k
     let boards = r.own_board()
     let from: Option<str> = match r.stand { .Some(s) => .Some(s.app.clone()), .None => .None }
     let (home, folder) = (at.home.clone(), at.folder.clone())
@@ -54,12 +57,13 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
     let lent = std.sync.Shared.new_mutex<blast.mac.clipboard.Lent>(blast.mac.clipboard.Lent {})
     // Apps lie beside the home folder. Those of this Mac are no test's business.
     let beside_home: Vec<str> = if at.apart { [] } else { ["/Applications"] }
-    let good = false
+    let (good, made_up) = (false, at.made_up)
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         all.push_linear(fork { serve_extras(extras, news, done, added) })
-        all.push_linear(fork { serve_finder(finds, follower, done, scope, folder, whose) })
-        all.push_linear(fork { serve_follower(follows, finder, scope, vars, helper, home, folder) })
+        all.push_linear(fork { serve_finder(finds, follower, maker, done, scope, folder, whose, made_up) })
+        all.push_linear(fork { serve_follower(follows, finder, scope, vars) })
+        all.push_linear(fork { serve_maker(makes, finder, helper, home, folder) })
         all.push_linear(fork { serve_clips(copies, done, boards, folder, clips.limits, lent) })
         all.push_linear(fork { serve_copies(rules, clips, boards, from, keeper, done, folder, lent) })
         all.push_linear(fork { serve_gauge(gauges, done, home, at.apart) })
@@ -68,6 +72,7 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
         // Closed, each stops once it has done what it was given.
         std.sync.Sink.close(finder)
         std.sync.Sink.close(follower)
+        std.sync.Sink.close(maker)
         std.sync.Sink.close(keeper)
         std.sync.Channel.close(rules)
         std.sync.Channel.close(gauges)
@@ -79,9 +84,11 @@ pub fn play_with_keepers(part: Part, mut r: Running, lanes: Lanes, move k: Keepe
     if r.stand is .Some(_) { for b in boards { b.discard() } }
     std.sync.Sink.release(move finder)
     std.sync.Sink.release(move follower)
+    std.sync.Sink.release(move maker)
     std.sync.Sink.release(move keeper)
     std.sync.Channel.release(move finds)
     std.sync.Channel.release(move follows)
+    std.sync.Channel.release(move makes)
     std.sync.Channel.release(move copies)
     std.sync.Channel.release(move rules)
     std.sync.Channel.release(move gauges)

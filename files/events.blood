@@ -5,8 +5,13 @@
 /// every path it has seen, and answers any lost event with "list the whole root again".
 ///
 /// The callback runs on macOS's thread and only writes to a pipe. When the reader falls behind, the
-/// pipe fills and the callback waits, so nothing is dropped here: macOS then folds events together
-/// itself and says which folder to list again.
+/// pipe fills and the callback waits, so nothing is dropped here.
+///
+/// What macOS tells of the past is exact, however much it is. What it tells as it happens is not: from about
+/// a thousand folders at once it folds them into "everything under your home folder may have changed". Asking for the
+/// same stretch again as the past brings back every name, so nobody has to list a home folder for that.
+///
+/// Never call `FSEventsGetLastEventIdForDeviceBeforeTime`: it brought macOS's own service down on macOS 27.3.
 namespace blast.files
 
 @derive(Copy) @repr(C) priv struct StreamInfo { version: i64, info: u64, retain: u64, release: u64, describe: u64 }
@@ -34,16 +39,17 @@ pub shareable extern service FsEvents {
     fn pipe(mut ends: Ends) -> i32 = "pipe"
     fn control(fd: i32, what: i32, ...value: i32) -> i32 = "fcntl"
     fn length(text: u64) -> u64 = "strlen"
-    fn send(fd: i32, from: u64, count: u64) -> i64 = "write"
-    fn send_head(fd: i32, from: [u8]) -> i64 = "write"
+    fn copy(@ptr mut to: [u8], from: u64, count: u64) -> u64 = "memcpy"
+    fn send(fd: i32, from: [u8]) -> i64 = "write"
     @c_symbol("blast_files_changed") fn changed() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64)>
     @c_symbol("blast_files_nothing") fn nothing() -> std.ffi.CFn<fn(u64)>
 }
 
 /// `kFSEventStreamCreateFlagNoDefer | WatchRoot`: the first change comes at once, later ones together.
 priv const HOW: u32 = 0x2 | 0x4
-/// Seconds macOS may gather changes for. A change is promised within two.
-priv const GATHER: f64 = 0.5
+/// Seconds macOS may gather changes for. It takes its time with the past as well: with half a second here, a busy hour
+/// is told in four times the time.
+priv const GATHER: f64 = 0.05
 priv const UTF8: u32 = 0x0800_0100
 /// `F_SETNOSIGPIPE`.
 priv const QUIET_PIPE: i32 = 73
@@ -51,12 +57,16 @@ priv const QUIET_PIPE: i32 = 73
 /// `kFSEventStreamEventFlag*`.
 priv const LIST_ALL_UNDER: u32 = 0x1
 priv const NUMBERS_RESTARTED: u32 = 0x8
-priv const HISTORY_DONE: u32 = 0x10
+const HISTORY_DONE: u32 = 0x10
 priv const ROOT_MOVED: u32 = 0x20
 
 /// A folder whose contents changed.
 struct Changed {
     path: Vec<u8>
+    /// Its number: later changes have higher ones.
+    id: u64 = 0
+    /// It happened before the stream was opened, and macOS tells that exactly.
+    past: bool = true
     /// macOS lost track of what changed below it.
     all_under: bool
     /// The old event numbers mean nothing any more, or a chosen folder itself moved.
@@ -64,7 +74,16 @@ struct Changed {
 }
 
 /// An open stream of changes.
-linear struct Events { stream: u64, queue: u64, read: i32, write: i32, texts: Vec<u64>, got: std.bytes.Bytes }
+linear struct Events {
+    stream: Stream
+    read: i32
+    write: i32
+    got: std.bytes.Bytes
+    /// The number of the last change before it was opened. Later ones can come among the past, and folded.
+    begun: u64
+    /// All that changed before it was opened has been told.
+    caught_up: bool = false
+}
 
 /// One event as it goes through the pipe: how long the path is, the flags, the number, the path.
 priv const HEAD: u64 = 16
@@ -78,34 +97,57 @@ pub fn on_nothing(_context: u64) {}
 pub fn on_changed(_stream: u64, fd: u64, count: u64, paths: u64, flags: u64, ids: u64) {
     if !(std.os.target() is .MacOs) { return }
     provide { FsEvents, std.Unsafe } {
+        let sizes: Vec<u64> = Vec.with_capacity(count)
+        let whole: u64 = 0
         for i in 0..count {
-            let path = std.ffi.Ptr.from_raw<u64>(paths).read_at(i)
-            let bits = std.ffi.Ptr.from_raw<u32>(flags).read_at(i)
-            let id = std.ffi.Ptr.from_raw<u64>(ids).read_at(i)
-            let size = FsEvents.length(path)
-            let head: [u8; 16] = [0u8; 16]
-            for b in 0u64..4 {
-                head[b] = (size >> b * 8 & 255).to_u8()
-                head[b + 4] = (bits >> (b * 8).to_u32() & 255).to_u8()
-            }
-            for b in 0u64..8 { head[b + 8] = (id >> b * 8 & 255).to_u8() }
-            // A failed write means the reader closed its end, and nobody is waiting for the rest.
-            if FsEvents.send_head(fd.to_i32(), head) != 16 { return }
-            let sent: u64 = 0
-            while sent < size {
-                let n = FsEvents.send(fd.to_i32(), path + sent, size - sent)
-                if n <= 0 { return }
-                sent += n.to_u64()
-            }
+            sizes.push(FsEvents.length(std.ffi.Ptr.from_raw<u64>(paths).read_at(i)))
+            whole += HEAD + sizes[i]
+        }
+        // All in one piece. A write for each would be most of what a busy hour costs.
+        let all = std.bytes.Bytes.zeroed(whole)
+        let at: u64 = 0
+        for i in 0..count {
+            let size = sizes[i]
+            all.put_u64_le(at, std.ffi.Ptr.from_raw<u32>(flags).read_at(i).to_u64() << 32 | size)
+            all.put_u64_le(at + 8, std.ffi.Ptr.from_raw<u64>(ids).read_at(i))
+            let _ = FsEvents.copy(mut all.slice_mut(at + HEAD, at + HEAD + size), std.ffi.Ptr.from_raw<u64>(paths).read_at(i), size)
+            at += HEAD + size
+        }
+        let sent: u64 = 0
+        while sent < whole {
+            let n = FsEvents.send(fd.to_i32(), all.view_of()[sent..])
+            // The reader closed its end, and nobody is waiting for the rest.
+            if n <= 0 { return }
+            sent += n.to_u64()
         }
     }
 }
 
-/// Where macOS's record stands now, for a listing that is about to start.
-fn now_mark(s: Scope) -> Mark needs { std.sys.Clock, std.os.Libc, FsEvents } {
-    if !(std.os.target() is .MacOs) { return Mark { at: seconds() } }
-    Mark { event: FsEvents.latest(), record: record_of(s), at: seconds() }
+/// What was begun, for whoever began it to end.
+pub struct Stream { stream: u64 = 0, queue: u64 = 0, texts: Vec<u64> = [] }
+
+/// Who tells what changed. That is macOS. A test has a stand-in, `Teller.Staged`, which can fall silent as macOS does once its
+/// service was started anew.
+pub shareable service Teller {
+    /// The number of the last change so far. 0 when nothing is told here, as inside a sandbox.
+    fn latest() -> u64
+    /// One number for the event records of every disk that holds a chosen folder.
+    fn record(s: Scope) -> u64
+    /// Writes every change under the chosen folders after the one numbered `since` into the pipe `to`: first the past, then
+    /// `HISTORY_DONE`, and then what happens. Nothing when it will not.
+    fn begin(s: Scope, since: u64, to: i32) -> Option<Stream>
+    fn end(move s: Stream)
 }
+
+pub layer Teller.MacOs: Teller needs { std.os.Libc, FsEvents } {
+    fn latest() -> u64 { if std.os.target() is .MacOs { FsEvents.latest() } else { 0 } }
+    fn record(s: Scope) -> u64 { record_of(s) }
+    fn begin(s: Scope, since: u64, to: i32) -> Option<Stream> { begin_stream(s, since, to) }
+    fn end(move s: Stream) { end_stream(move s) }
+}
+
+/// Where the record of changes stands now, for a listing that is about to start.
+fn now_mark(s: Scope) -> Mark needs { std.sys.Clock, Teller } { Mark { event: Teller.latest(), record: Teller.record(s), at: seconds() } }
 
 fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
 
@@ -124,17 +166,12 @@ priv fn record_of(s: Scope) -> u64 needs { FsEvents, std.os.Libc } {
     all
 }
 
-/// Starts reporting every folder that changed after event `since` under the chosen folders. `.None`
-/// when macOS refuses, as it does inside a sandbox.
-fn Events.open(s: Scope, since: u64) -> Option<Events> needs { std.os.Libc, FsEvents } {
-    if !(std.os.target() is .MacOs) || s.roots.is_empty() { return .None }
-    let ends = Ends { read: -1, write: -1 }
-    if FsEvents.pipe(mut ends) != 0 { return .None }
-    let _ = FsEvents.control(ends.write, QUIET_PIPE, 1)
-    for fd in [ends.read, ends.write] { let _ = FsEvents.control(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) }
+/// macOS refuses inside a sandbox.
+priv fn begin_stream(s: Scope, since: u64, to: i32) -> Option<Stream> needs { FsEvents } {
+    if !(std.os.target() is .MacOs) { return .None }
     let texts = [FsEvents.text(0, r, UTF8, 0) for r in s.roots]
     let paths = FsEvents.list(0, texts, 0)
-    let info = StreamInfo { version: 0, info: ends.write.to_u64(), retain: 0, release: 0, describe: 0 }
+    let info = StreamInfo { version: 0, info: to.to_u64(), retain: 0, release: 0, describe: 0 }
     let stream = FsEvents.create(0, FsEvents.changed(), info, paths, since, GATHER, HOW)
     FsEvents.drop_ref(paths)
     // `~/Library` changes all the time. macOS leaves it out before it wakes us.
@@ -145,14 +182,40 @@ fn Events.open(s: Scope, since: u64) -> Option<Events> needs { std.os.Libc, FsEv
         let _ = FsEvents.leave_out(stream, left_out)
         FsEvents.drop_ref(left_out)
     }
-    let queue = FsEvents.queue(c"blast.files", 0)
-    let e = Events { stream, queue, read: ends.read, write: ends.write, texts: move texts, got: std.bytes.Bytes.new() }
+    let out = Stream { stream, queue: FsEvents.queue(c"blast.files", 0), texts: move texts }
     if stream != 0 {
-        FsEvents.deliver_on(stream, queue)
-        if FsEvents.start(stream) != 0 { return .Some(move e) }
+        FsEvents.deliver_on(stream, out.queue)
+        if FsEvents.start(stream) != 0 { return .Some(out) }
     }
-    Events.close(move e)
+    end_stream(move out)
     .None
+}
+
+priv fn end_stream(move s: Stream) needs { FsEvents } {
+    if !(std.os.target() is .MacOs) { return }
+    if s.stream != 0 {
+        FsEvents.stop(s.stream)
+        FsEvents.invalidate(s.stream)
+        FsEvents.wait_for(s.queue, 0, FsEvents.nothing())
+        FsEvents.release_stream(s.stream)
+    }
+    FsEvents.release_queue(s.queue)
+    for t in s.texts { FsEvents.drop_ref(t) }
+}
+
+/// Starts reporting every folder that changed after event `since` under the chosen folders, `now` being the last one so far.
+/// `.None` when nobody tells.
+fn Events.open(s: Scope, since: u64, now: u64) -> Option<Events> needs { std.os.Libc, FsEvents, Teller } {
+    if s.roots.is_empty() { return .None }
+    let ends = Ends { read: -1, write: -1 }
+    if FsEvents.pipe(mut ends) != 0 { return .None }
+    let _ = FsEvents.control(ends.write, QUIET_PIPE, 1)
+    for fd in [ends.read, ends.write] { let _ = FsEvents.control(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) }
+    let .Some(stream) = Teller.begin(s, since, ends.write) else {
+        for fd in [ends.read, ends.write] { std.os.close_quiet(std.os.from_raw(fd)) }
+        return .None
+    }
+    .Some(Events { stream, read: ends.read, write: ends.write, got: std.bytes.Bytes.new(), begun: now })
 }
 
 /// Waits up to `wait_ms` for changes and adds them to `out`. `false` when the stream has broken.
@@ -168,11 +231,12 @@ fn Events.next(mut e: Events, wait_ms: u64, mut out: Vec<Changed>) -> bool needs
         let size = std.bytes.load_u32_le(raw, at).to_u64()
         if raw.len() - at < HEAD + size { break }
         let flags = std.bytes.load_u32_le(raw, at + 4)
-        if flags & HISTORY_DONE == 0 {
+        if flags & HISTORY_DONE != 0 { e.caught_up = true } else {
             let path = raw[at + HEAD..at + HEAD + size]
             if path.len() > 1 && path.ends_with(b"/") { path = path[0..path.len() - 1] }
+            let id = std.bytes.load_u64_le(raw, at + 8)
             out.push(Changed {
-                path: std.slice.to_vec(path), all_under: flags & LIST_ALL_UNDER != 0
+                path: std.slice.to_vec(path), id, past: id <= e.begun, all_under: flags & LIST_ALL_UNDER != 0
                 lost: flags & (NUMBERS_RESTARTED | ROOT_MOVED) != 0
             })
         }
@@ -183,17 +247,9 @@ fn Events.next(mut e: Events, wait_ms: u64, mut out: Vec<Changed>) -> bool needs
 }
 
 /// Ends the stream. The reading end goes first, so a callback that waits on a full pipe returns.
-fn Events.close(move e: Events) needs { std.os.Libc, FsEvents } {
-    let Events { stream, queue, read, write, texts, got: _ } = move e
-    if !(std.os.target() is .MacOs) { return }
+fn Events.close(move e: Events) needs { std.os.Libc, Teller } {
+    let Events { stream, read, write, .. } = move e
     std.os.close_quiet(std.os.from_raw(read))
-    if stream != 0 {
-        FsEvents.stop(stream)
-        FsEvents.invalidate(stream)
-        FsEvents.wait_for(queue, 0, FsEvents.nothing())
-        FsEvents.release_stream(stream)
-    }
-    FsEvents.release_queue(queue)
+    Teller.end(move stream)
     std.os.close_quiet(std.os.from_raw(write))
-    for t in texts { FsEvents.drop_ref(t) }
 }

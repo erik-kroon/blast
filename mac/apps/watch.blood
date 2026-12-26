@@ -1,156 +1,117 @@
-/// Hearing that apps were installed, updated, removed, started or quit. macOS tells blast, so nothing
-/// polls. The observer class is adapted from Blood Type's `libs/os/mac_observer.blood` (MIT).
+/// Hearing that apps were installed, updated or removed.
+///
+/// The kernel itself says when something comes into one of four folders or leaves it. macOS's service for file changes would say
+/// more, but it can end and start anew. Then whoever listened before hears nothing any more, and is not told. What the
+/// kernel does not say, such as an update inside an app, is found by looking: `ask` has that done, and blast asks each time its
+/// window opens and closes.
 namespace blast.mac.apps
-
-@derive(Copy, Eq, Show)
-pub enum Change {
-    /// The app folders changed: list `apps` and `panes` again, and `forget` the icons.
-    Folders
-    /// An app started, or a helper of one, with this process number. `running` lists the apps.
-    Started(i32)
-    Ended(i32)
-}
 
 /// A watch that is running. Give it back to `stop_watch`.
 @derive(Copy)
-pub struct Watch { priv pipe: Pipe, priv stream: blast.mac.base.Ref, priv queue: blast.mac.base.Ref, priv observer: blast.mac.base.Ref }
+pub struct Watch {
+    priv queue: i32
+    /// The folders that are there, or -1.
+    priv folders: [i32; 4]
+    /// The `folders_print` when the watch began.
+    pub print: u64
+}
 
-/// `FSEventStreamContext`
+/// Why a wait is over.
+@derive(Copy, Eq, Show)
+pub enum Stir {
+    /// Something came into a folder, or left it.
+    Folders
+    /// Somebody called `ask`.
+    Asked
+    /// Nothing happened for as long as was to be waited.
+    Quiet
+    Stopped
+}
+
+/// `struct kevent`
 @derive(Copy) @repr(C)
-priv struct Told { version: u64 = 0, info: u64, retain: u64 = 0, release: u64 = 0, describe: u64 = 0 }
+priv struct KernelEvent { id: u64 = 0, kind: i16 = 0, what: u16 = 0, which: u32 = 0, data: i64 = 0, tag: u64 = 0 }
 
 @target(os: "macos")
 pub shareable extern service WatchSys {
-    fn stream(alloc: Option<blast.mac.base.Ref>, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>, u64, u64, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> ()>, told: Told, paths: blast.mac.base.Ref, since: u64, latency: f64, flags: u32) -> Option<blast.mac.base.Ref> = "FSEventStreamCreate"
-    fn set_queue(stream: blast.mac.base.Ref, queue: Option<blast.mac.base.Ref>) = "FSEventStreamSetDispatchQueue"
-    fn start(stream: blast.mac.base.Ref) -> u8 = "FSEventStreamStart"
-    fn stop(stream: blast.mac.base.Ref) = "FSEventStreamStop"
-    fn invalidate(stream: blast.mac.base.Ref) = "FSEventStreamInvalidate"
-    fn let_go(stream: blast.mac.base.Ref) = "FSEventStreamRelease"
-    fn queue(name: std.ffi.CStr, kind: Option<blast.mac.base.Ref>) -> blast.mac.base.Ref = "dispatch_queue_create"
-    fn drop_queue(queue: blast.mac.base.Ref) = "dispatch_release"
-    fn wait_for(queue: blast.mac.base.Ref, context: Option<blast.mac.base.Ref>, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>) = "dispatch_sync_f"
-    @c_symbol("blast_apps_folders") fn folders_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, u64, u64, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> ()>
-    @c_symbol("blast_apps_nothing") fn nothing_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>
-    @c_symbol("blast_apps_running") fn running_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, u64) -> ()>
-    fn find_class(name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "objc_lookUpClass"
-    fn new_class(super: blast.mac.base.Ref, name: std.ffi.CStr, extra: u64) -> Option<blast.mac.base.Ref> = "objc_allocateClassPair"
-    fn add_method(class: blast.mac.base.Ref, selector: blast.mac.base.Ref, work: std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>, u64) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
-    fn register(class: blast.mac.base.Ref) = "objc_registerClassPair"
-    fn create(class: blast.mac.base.Ref, extra: u64) -> Option<blast.mac.base.Ref> = "class_createInstance"
-    fn selector(name: std.ffi.CStr) -> blast.mac.base.Ref = "sel_registerName"
-    @objc_class("NSObject") fn object_class() -> blast.mac.base.Ref
-    @objc("addObserver:forKeyPath:options:context:") fn observe(workspace: blast.mac.base.Ref, observer: blast.mac.base.Ref, key: blast.mac.base.Ref, options: u64, context: u64)
-    @objc("removeObserver:forKeyPath:") fn forget(workspace: blast.mac.base.Ref, observer: blast.mac.base.Ref, key: blast.mac.base.Ref)
+    fn queue() -> i32 = "kqueue"
+    fn turn(queue: i32, change: KernelEvent, changes: i32, mut event: KernelEvent, room: i32, @ptr limit: Option<[i64]>) -> i32 = "kevent"
 }
 
-priv const FOLDERS: u32 = 1
-priv const STARTED: u32 = 2
-priv const ENDED: u32 = 3
+/// `EVFILT_VNODE` and `EVFILT_USER`, `EV_ADD | EV_CLEAR`, `NOTE_DELETE | NOTE_WRITE | NOTE_LINK | NOTE_RENAME`, `NOTE_TRIGGER`.
+priv const A_FILE: i16 = -4
+priv const OWN: i16 = -10
+priv const ADD: u16 = 0x21
+priv const CONTENTS: u32 = 0x33
+priv const TRIGGER: u32 = 0x0100_0000
 
-/// Starts watching the folders that `apps` and `panes` read, and the apps that come and go. Main
-/// thread: macOS reports apps there, while blast's event loop runs.
-pub fn start_watch(home: str) -> Watch needs { blast.mac.base.Cf, PlistSys, IconSys, WatchSys, std.os.Libc } fails { Refused } {
-    // What is in `/System` changes only with a restart.
-    watch_folders(["/Applications", "$home/Applications", "/Library/PreferencePanes", "$home/Library/PreferencePanes"])?
-}
+priv const ASK: u64 = 1
+priv const STOP: u64 = 2
 
-priv fn watch_folders(folders: [str]) -> Watch needs { blast.mac.base.Cf, PlistSys, IconSys, WatchSys, std.os.Libc } fails { Refused } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    let .Some(class) = observer_class() else { fail Refused { why: "macOS wouldn't say when apps start" } }
-    let .Some(observer) = WatchSys.create(class, 0) else { fail Refused { why: "macOS wouldn't say when apps start" } }
-    let pipe = open_pipe()?
-    let queue = WatchSys.queue(c"blast.apps", .None)
-    // From now on, a second's changes at a time, with the paths as an array of strings.
-    let made = WatchSys.stream(.None, WatchSys.folders_work(), Told { info: pipe.write.to_u64() }, text_array(folders), 0xFFFF_FFFF_FFFF_FFFF, 1.0, 1)
-    let .Some(stream) = made else { fail Refused { why: "macOS wouldn't say when app folders change" } }
-    WatchSys.set_queue(stream, .Some(queue))
-    let w = Watch { pipe, stream, queue, observer }
-    // `NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld`. The notifications of starting and
-    // quitting leave out every app without a Dock icon; this list has them all.
-    if list_key() is .Some(key) {
-        WatchSys.observe(IconSys.workspace(IconSys.workspace_class()), observer, key, 3, pipe.write.to_u64())
-        blast.mac.base.Cf.release(key)
+/// Starts watching the folders that `apps` and `panes` read.
+pub fn start_watch(home: str) -> Watch needs { WatchSys, std.sys.Fs } fails { Refused } { watch_folders(watched_folders(home))? }
+
+/// What is in `/System` changes only with a restart.
+priv fn watched_folders(home: str) -> Vec<str> { ["/Applications", "$home/Applications", "/Library/PreferencePanes", "$home/Library/PreferencePanes"] }
+
+/// Four of them at most. One that is not there is only looked at.
+priv fn watch_folders(folders: [str]) -> Watch needs { WatchSys, std.sys.Fs } fails { Refused } {
+    let queue = WatchSys.queue()
+    if queue < 0 { fail Refused { why: "macOS wouldn't say when app folders change" } }
+    for id in [ASK, STOP] { let _ = tell(queue, KernelEvent { id, kind: OWN, what: ADD }) }
+    let open: [i32; 4] = [-1i32; 4]
+    for i in 0..std.num.min(folders.len(), 4) {
+        let .Ok(folder) = move (try std.sys.Fs.open(folders[i], .Read)) else { continue }
+        open[i] = std.os.into_raw(move folder)
+        let _ = tell(queue, KernelEvent { id: open[i].to_u64(), kind: A_FILE, what: ADD, which: CONTENTS })
     }
-    if WatchSys.start(stream) == 0 {
-        stop_watch(w)
-        close_end(pipe.read)
-        fail Refused { why: "macOS wouldn't say when app folders change" }
-    }
-    w
+    // Whatever changes from here on is heard, so the print comes after.
+    Watch { queue, folders: open, print: print_of(folders, true) }
 }
 
-priv fn list_key() -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf } { blast.mac.base.string("runningApplications") }
-
-/// The next change, or nothing after `stop_watch`. Waits, so give it a worker of its own.
-pub fn next_change(w: Watch) -> Option<Change> needs { std.os.Libc } {
-    let .Some((kind, value)) = receive(w.pipe.read) else { close_end(w.pipe.read); return .None }
-    match kind { STARTED => .Some(.Started(value.to_i32())), ENDED => .Some(.Ended(value.to_i32())), _ => .Some(.Folders) }
+priv fn tell(queue: i32, change: KernelEvent) -> bool needs { WatchSys } {
+    let nothing = KernelEvent {}
+    WatchSys.turn(queue, change, 1, mut nothing, 0, .None) >= 0
 }
 
-/// Ends the watch, and the wait in `next_change`. Main thread.
-pub fn stop_watch(w: Watch) needs { blast.mac.base.Cf, IconSys, WatchSys, std.os.Libc } {
-    let pool = blast.mac.base.Cf.push()
-    defer blast.mac.base.Cf.pop(pool)
-    if list_key() is .Some(key) {
-        WatchSys.forget(IconSys.workspace(IconSys.workspace_class()), w.observer, key)
-        blast.mac.base.Cf.release(key)
-    }
-    blast.mac.base.Cf.release(w.observer)
-    WatchSys.stop(w.stream)
-    WatchSys.invalidate(w.stream)
-    WatchSys.let_go(w.stream)
-    // A report under way on the queue still writes to the pipe, so wait it out before closing that.
-    WatchSys.wait_for(w.queue, .None, WatchSys.nothing_work())
-    WatchSys.drop_queue(w.queue)
-    close_end(w.pipe.write)
+/// Waits until there is a reason to look, for `limit_ms` at most. Give it a worker of its own. After `.Stopped` the watch is over.
+pub fn wait(w: Watch, limit_ms: Option<u64>) -> Stir needs { WatchSys, std.os.Libc } {
+    let (event, none) = (KernelEvent {}, KernelEvent {})
+    let limit: Vec<i64> = match limit_ms { .Some(ms) => [(ms / 1000).to_i64(), (ms % 1000 * 1_000_000).to_i64()], .None => [] }
+    if WatchSys.turn(w.queue, none, 0, mut event, 1, if limit.is_empty() { .None } else { .Some(limit.view_of()) }) <= 0 { return .Quiet }
+    if event.kind != OWN { return .Folders }
+    if event.id == ASK { return .Asked }
+    std.os.close_quiet(std.os.from_raw(w.queue))
+    for f in w.folders { if f >= 0 { std.os.close_quiet(std.os.from_raw(f)) } }
+    .Stopped
 }
 
-@c_fn("blast_apps_nothing")
-pub fn on_nothing(_context: Option<blast.mac.base.Ref>) {}
+/// Has whoever waits look again, whether or not anybody said that something changed.
+pub fn ask(w: Watch) needs { WatchSys } { let _ = tell(w.queue, KernelEvent { id: ASK, kind: OWN, which: TRIGGER }) }
 
-@c_fn("blast_apps_folders")
-pub fn on_folders(_stream: Option<blast.mac.base.Ref>, write: u64, count: u64, paths: Option<blast.mac.base.Ref>, flags: Option<blast.mac.base.Ref>, _ids: Option<blast.mac.base.Ref>) {
-    let .Some(marks) = flags else { return }
-    provide { blast.mac.base.Cf, PlistSys, std.os.Libc } {
-        let pool = blast.mac.base.Cf.push()
-        defer blast.mac.base.Cf.pop(pool)
-        let list = as_list(paths)
-        for i in 0..std.num.min(count, list.len()) {
-            let raw = [0u8; 4]
-            let _ = blast.mac.base.Cf.get(mut raw[0..4], marks.offset(i * 4), 4)
-            if matters(as_text(.Some(list[i])) ?? "", word_at(raw, 0)) { let _ = send(write.to_i32(), FOLDERS, 0); return }
+/// Ends the watch, and the `wait`.
+pub fn stop_watch(w: Watch) needs { WatchSys } { let _ = tell(w.queue, KernelEvent { id: STOP, kind: OWN, which: TRIGGER }) }
+
+/// One number for all that decides what `apps` and `panes` find in the watched folders. To list every app and draw its
+/// icon again takes 170 ms, and this takes one or two, so whoever thinks that something changed compares it first.
+pub fn folders_print(home: str) -> u64 needs { std.sys.Fs } { print_of(watched_folders(home), true) }
+
+priv fn print_of(folders: [str], deeper: bool) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    for folder in folders {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if e.name.starts_with(".") || !(e.kind is .Dir | .Symlink) { continue }
+            let path = "$folder/${e.name}"
+            if !e.name.ends_with(".app") && !e.name.ends_with(".prefPane") {
+                if deeper { all ^= print_of([path], false) }
+                continue
+            }
+            // Its own folder, what lies beside its description, and that.
+            for part in ["", "/Contents", "/Contents/Info.plist"] {
+                let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path$part")) else { continue }
+                all ^= std.hash.xxh64("$path$part ${s.inode} ${s.modified.ns} ${s.len}", 0)
+            }
         }
     }
-}
-
-/// Whether a change in the folder `path` can change the list. An app writing inside itself doesn't,
-/// except beside its description.
-priv fn matters(path: str, flags: u32) -> bool {
-    // `MustScanSubDirs`, `UserDropped`, `KernelDropped`, `RootChanged`: macOS isn't sure what changed.
-    if flags & 0x27 != 0 { return true }
-    let inside = try { "$path/".split_once(".app/")?.after.clone() } catch { std.NotFound { .. } => return true }
-    let rest = inside.replace("/", "")
-    rest.is_empty() || rest == "Contents"
-}
-
-priv fn observer_class() -> Option<blast.mac.base.Ref> needs { WatchSys } {
-    if WatchSys.find_class(c"BlastAppsObserver") is .Some(made) { return .Some(made) }
-    let .Some(class) = WatchSys.new_class(WatchSys.object_class(), c"BlastAppsObserver", 0) else { return .None }
-    let _ = WatchSys.add_method(class, WatchSys.selector(c"observeValueForKeyPath:ofObject:change:context:"), WatchSys.running_work(), c"v@:@@@^v")
-    WatchSys.register(class)
-    .Some(class)
-}
-
-/// The list of running apps changed: `change` holds those that came and those that went.
-@c_fn("blast_apps_running")
-pub fn on_running(_me: Option<blast.mac.base.Ref>, _selector: Option<blast.mac.base.Ref>, _key: Option<blast.mac.base.Ref>, _of: Option<blast.mac.base.Ref>, change: Option<blast.mac.base.Ref>, write: u64) {
-    provide { blast.mac.base.Cf, PlistSys, AppSys, std.os.Libc } {
-        let pool = blast.mac.base.Cf.push()
-        defer blast.mac.base.Cf.pop(pool)
-        let .Some(lists) = as_dict(change) else { return }
-        for app in as_list(dict_value(lists, "new")) { let _ = send(write.to_i32(), STARTED, AppSys.pid(app).to_u32()) }
-        for app in as_list(dict_value(lists, "old")) { let _ = send(write.to_i32(), ENDED, AppSys.pid(app).to_u32()) }
-    }
+    all
 }

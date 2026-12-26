@@ -1,0 +1,240 @@
+/// How the workers that keep the index right share the work. What macOS reports is tried with `blast bench hidden`, because it
+/// reports nothing inside a sandbox.
+namespace blast
+
+priv fn due(path: str, id: u64) -> blast.files.Due { blast.files.Due { path: path.clone(), whole: false, id } }
+
+test "the folders that changed last are listed first, and one that changed twice is listed once" {
+    let f = Follower { scope: blast.files.Scope { roots: ["/r"] } }
+    f.owe([due("/r/$i", i) for i in 0u64..600])
+    f.owe([due("/r/3", 9000), blast.files.Due { whole: true, ..due("/r/4", 1) }])
+    let first = f.latest()
+    assert first.len() == LISTED_AT_ONCE && first[0].path == "/r/3" && first[1].path == "/r/599" && first[255].path == "/r/345"
+    let left = [f.latest(), f.latest()]
+    assert left[1].len() == 88 && f.latest().is_empty()
+    assert left[1].any({ d => d.path == "/r/4" && d.whole && d.id == 4 })
+}
+
+test "an answer about the old index is dropped once there is a new one" {
+    let f = Follower { scope: blast.files.Scope { roots: ["/r"] } }
+    let jobs: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
+    f.owe([due("/r/a", 1)])
+    let _ = jobs.try_send(.Shown(true))
+    let _ = jobs.try_send(.Due(blast.files.Sifted { due: [due("/r/b", 2)] }))
+    assert f.answer(jobs) is .Some(s) && s.due.len() == 1 && f.shown
+    let _ = jobs.try_send(.Follow { mark: blast.files.Mark { event: 5 }, scope: blast.files.Scope { roots: ["/q"] } })
+    let _ = jobs.try_send(.Due(blast.files.Sifted { due: [due("/r/b", 2)] }))
+    assert f.answer(jobs) is .None && f.due.is_empty() && f.scope.roots == ["/q"] && f.mark == .Some(blast.files.Mark { event: 5 })
+    std.sync.Channel.release(move jobs)
+}
+
+/// What the finder has sent to the follower and to the maker after `said`, with an index of one file.
+priv fn finder_sends(home: str, move said: Vec<FileJob>) -> (Vec<FollowJob>, Vec<BuildJob>) needs { blast.mac.panel.Native, blast.files.Mac, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/in/sub")?
+    std.sys.write_text("$home/in/sub/a.txt", "x")?
+    let scope = blast.files.Scope.of(["$home/in"])
+    let _ = blast.files.build(scope, index_path(home))?
+    let jobs: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
+    let follows: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
+    let makes: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    let (follower, maker, main) = (follows.sink(), makes.sink(), done.sink())
+    let _ = jobs.try_send(.Wake)
+    for s in move said { let _ = jobs.try_send(move s) }
+    std.sync.Channel.close(jobs)
+    serve_finder(jobs, follower, maker, main, scope, home, home, false)
+    let (out, orders): (Vec<FollowJob>, Vec<BuildJob>) = ([], [])
+    while follows.try_recv() is .Ok(j) { out.push(move j) }
+    while makes.try_recv() is .Ok(o) { orders.push(move o) }
+    std.sync.Sink.release(move follower)
+    std.sync.Sink.release(move maker)
+    std.sync.Sink.release(move main)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move follows)
+    std.sync.Channel.release(move makes)
+    std.sync.Channel.release(move done)
+    (out, orders)
+}
+
+test "while nobody looks a new index can wait, and once somebody does it can't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let (hidden, waits) = finder_sends(home, [.Lost, .Lost])?
+        assert hidden.len() == 1 && hidden[0] is .Follow { .. } && [w.can_wait for w in waits] == [true]
+        let (_, looked) = finder_sends(home, [.Lost, .Shown(true), .Lost, .Shown(false), .Shown(true)])?
+        assert [w.can_wait for w in looked] == [true, false]
+        let (_, shown) = finder_sends(home, [.Shown(true), .Lost])?
+        assert [w.can_wait for w in shown] == [false]
+        // New rules are never put off, and what was made for the old ones is no answer to them.
+        let (_, changed) = finder_sends(home, [.Lost, .Within(FileRules { folders: ["$home/in"], skip: ["b"], hidden: false }), .Built(.Ok(ListedFiles {})), .Rebuild])?
+        assert [w.can_wait for w in changed] == [true, false] && changed[1].scope.skip == ["b"]
+    }
+}
+
+test "the finder says which of the named folders are to be listed, before anything is read from the disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let named = [blast.files.Changed { path: std.bytes.of_str("$home/in/$f"), all_under: false, lost: false } for f in ["sub", "target/debug", "target/debug/deps"]]
+        let (sent, _) = finder_sends(home, [.Named(named), .Owed])?
+        assert sent.len() == 3 && sent[1] is .Due(s) && [d.path.clone() for d in s.due] == ["$home/in/sub"]
+        assert sent[2] is .Due(o) && o.due.is_empty()
+    }
+}
+
+/// The paths that the finder has for `name` now.
+priv fn found_now(jobs: std.sync.Channel<FileJob>, done: std.sync.Channel<Done>, name: str) -> Vec<str> {
+    let _ = jobs.try_send(.Find(FileAsk { turn: 77, query: name.clone(), most: 60 }))
+    while done.recv_timeout(5_000_000_000) is .Ok(d) { if d is .Files(.Found { lines, .. }) { return [id_of(l.row.key) for l in lines if l.row.kind == .File] } }
+    ["no answer"]
+}
+
+/// Whether the finder has just one file called `name` within two seconds.
+priv fn comes(jobs: std.sync.Channel<FileJob>, done: std.sync.Channel<Done>, name: str) -> bool {
+    let end = std.perf.now_ns() + 2_000_000_000
+    while std.perf.now_ns() < end { if found_now(jobs, done, name).len() == 1 { return true } }
+    false
+}
+
+priv fn caught_up(done: std.sync.Channel<Done>) -> bool {
+    while done.recv_timeout(5_000_000_000) is .Ok(d) { if d is .Files(.CaughtUp) { return true } }
+    false
+}
+
+priv fn save_in(home: str, name: str) needs { std.sys.Fs } { let _ = try std.sys.write_text("$home/in/sub/$name", "x") }
+
+/// Runs the finder and the follower on a made-up folder, and `f` with what goes in and what comes out. After that a new index
+/// is made and handed over, and `f` goes on, with `true`. Answers those of its steps that did not hold.
+priv fn with_file_workers(home: str, f: (std.sync.Channel<FileJob>, std.sync.Channel<Done>, std.sync.Channel<BuildJob>, bool) -> Vec<(str, bool)>) -> Vec<str>
+    needs { blast.mac.panel.Native, blast.files.Asks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/in/sub")?
+    save_in(home, "first.txt")
+    let scope = blast.files.Scope.of(["$home/in"])
+    let _ = blast.files.build(scope, index_path(home))?
+    let jobs: std.sync.Channel<FileJob> = std.sync.Channel.unbounded()
+    let follows: std.sync.Channel<FollowJob> = std.sync.Channel.unbounded()
+    let makes: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    let (finder, follower, maker, main, vars) = (jobs.sink(), follows.sink(), makes.sink(), done.sink(), std.sys.Env.snapshot())
+    let _ = jobs.try_send(.Wake)
+    let steps: Vec<(str, bool)> = []
+    scope {
+        let one = fork { serve_finder(jobs, follower, maker, main, scope, home, home, false) }
+        let two = fork { serve_follower(follows, finder, scope, vars, 100_000_000) }
+        steps = f(jobs, done, makes, false)
+        if (try blast.files.build(scope, index_path(home))) is .Ok(_) { let _ = jobs.try_send(.Built(.Ok(ListedFiles {}))) }
+        steps.append_move(f(jobs, done, makes, true))
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(follows)
+        one.join_ok()
+        two.join_ok()
+    }
+    std.sync.Sink.release(move finder)
+    std.sync.Sink.release(move follower)
+    std.sync.Sink.release(move maker)
+    std.sync.Sink.release(move main)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move follows)
+    std.sync.Channel.release(move makes)
+    std.sync.Channel.release(move done)
+    [s.0.clone() for s in steps if !s.1]
+}
+
+/// `folder` changes, and macOS notes it.
+priv fn note_change(world: Shared<Mutex<blast.files.Stage>>, folder: str) needs { blast.files.Asks } { world.with_mutex { mut s => s.change(folder) } }
+
+test "a stream that never speaks again leaves nothing stale past the next opening, nor for long while blast is open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let world = Shared.new_mutex<blast.files.Stage>(blast.files.Stage {})
+        defer Shared.release_mutex(move world)
+        let wrong: Vec<str> = []
+        provide { blast.files.Teller.Staged(world.share()) } {
+            wrong = with_file_workers(home) { jobs, done, _, over =>
+                let out: Vec<(str, bool)> = []
+                if over { return out }
+                let _ = jobs.try_send(.Shown(true))
+                out.push(("it catches up", caught_up(done)))
+                // The stream falls silent while blast is open, and the person saves a file.
+                world.with_mutex { mut s => s.fall_silent() }
+                save_in(home, "second.txt")
+                note_change(world, "$home/in/sub")
+                out.push(("found while blast is open", comes(jobs, done, "second.txt")))
+                // And while it is hidden.
+                let _ = jobs.try_send(.Shown(false))
+                world.with_mutex { mut s => s.fall_silent() }
+                save_in(home, "third.txt")
+                note_change(world, "$home/in/sub")
+                out.push(("a hidden blast lists nothing", found_now(jobs, done, "third.txt").is_empty()))
+                let _ = jobs.try_send(.Shown(true))
+                out.push(("found at the next opening", caught_up(done) && found_now(jobs, done, "third.txt").len() == 1))
+                out
+            }?
+        }
+        assert wrong == []
+    }
+}
+
+test "when macOS's service starts anew, what is saved from then on is found, and a new index brings the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let world = Shared.new_mutex<blast.files.Stage>(blast.files.Stage {})
+        defer Shared.release_mutex(move world)
+        let wrong: Vec<str> = []
+        provide { blast.files.Teller.Staged(world.share()) } {
+            wrong = with_file_workers(home) { jobs, done, makes, made =>
+                if made { return [("the new index has all", comes(jobs, done, "unheard.txt") && comes(jobs, done, "later.txt"))] }
+                let out: Vec<(str, bool)> = []
+                let _ = jobs.try_send(.Shown(true))
+                out.push(("it catches up", caught_up(done)))
+                let _ = jobs.try_send(.Shown(false))
+                let _ = try std.sys.Fs.make_dir_all("$home/in/other")
+                let _ = try std.sys.write_text("$home/in/other/unheard.txt", "x")
+                world.with_mutex { mut s => s.start_anew() }
+                let _ = jobs.try_send(.Shown(true))
+                // Somebody looks, so the new index is made at once.
+                out.push(("a new index in a hurry", makes.recv_timeout(2_000_000_000) is .Ok(order) && !order.can_wait))
+                out.push(("it goes on from here", caught_up(done)))
+                save_in(home, "later.txt")
+                note_change(world, "$home/in/sub")
+                out.push(("what is saved now is found", comes(jobs, done, "later.txt")))
+                out.push(("what nobody told is not", found_now(jobs, done, "unheard.txt").is_empty()))
+                out
+            }?
+        }
+        assert wrong == []
+    }
+}
+
+test "a service that says nothing at all is asked again until it does, and the old list answers meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, blast.mac.panel.Native, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let world = Shared.new_mutex<blast.files.Stage>(blast.files.Stage { mute: true })
+        defer Shared.release_mutex(move world)
+        let wrong: Vec<str> = []
+        provide { blast.files.Teller.Staged(world.share()) } {
+            wrong = with_file_workers(home) { jobs, done, _, over =>
+                let out: Vec<(str, bool)> = []
+                if over { return out }
+                save_in(home, "new.txt")
+                note_change(world, "$home/in/sub")
+                let _ = jobs.try_send(.Shown(true))
+                out.push(("the old list answers", found_now(jobs, done, "first.txt").len() == 1 && found_now(jobs, done, "new.txt").is_empty()))
+                world.with_mutex { mut s => s.mute = false }
+                out.push(("found once it speaks", caught_up(done) && found_now(jobs, done, "new.txt").len() == 1))
+                out.push(("asked with a rest in between", world.with_mutex({ mut s => s.begun }) < 5))
+                out
+            }?
+        }
+        assert wrong == []
+    }
+}
