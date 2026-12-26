@@ -19,9 +19,9 @@ A launcher for macOS. One box finds your apps, files, notes and settings, and an
 
 ## Why Blast
 
-**It keeps up with you.** The window is there 4 ms after the hotkey, and 99 of 100 key presses are done in under 4 ms. A 120 Hz display shows a new picture every 8 ms.
+**It keeps up with you.** A key press takes about 1.3 ms, and the window is there 4 to 6 ms after the hotkey. A 120 Hz display shows a new picture every 8 ms.
 
-**Hidden, it rests.** It takes 31 MB of memory and 0.03% of one core, even while other programs keep writing files.
+**Hidden, it rests.** It takes 30 MB of memory and 0.03% of one core, even while other programs keep writing files.
 
 **It understands what you type.** `:3000` finds the server on that port, `quit safari` quits it, and `days until 1 june` counts them. There is no tool to open first.
 
