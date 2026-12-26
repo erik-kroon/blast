@@ -152,7 +152,7 @@ All permissions are in **Settings › Permissions**. Each one is optional, and b
 macOS also asks before blast may tell Finder or System Events to do something, such as emptying the Trash.
 
 > [!TIP]
-> macOS ties permissions to an app's signature. If you have a signing certificate, build with `scripts/bundle --sign "NAME"` and your permissions last through every new build. Without one you have to give them again after each build.
+> macOS ties permissions to an app's signature. Sign blast with a certificate, and your permissions last through every new build. Without one you have to give them again after each build. One that you make yourself will do: open **Keychain Access › Certificate Assistant › Create a Certificate**, name it `blast`, and choose the type **Code Signing**. Then build with `scripts/bundle --sign blast --install`, and choose **Always Allow** when macOS asks about the key.
 
 To use blast from the terminal, add this to your shell's profile:
 
