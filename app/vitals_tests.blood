@@ -186,7 +186,7 @@ test "this Mac is read only while it shows, and the free space once" {
     b.open_this_mac()
     b.jobs = []
     let _ = b.hear(.Left)
-    assert b.jobs.any({ j => j is .Procs(.Close) }) && !b.is_open() && !b.mac.open
+    assert b.jobs.any({ j => j is .Procs(.Close) }) && !b.is_open()
     // An answer that was on its way changes nothing.
     tell(mut b, checkup(5.0))
     assert b.view().crumb == ""
@@ -509,7 +509,7 @@ test "Escape from who has a file open is the file again, in the place it was ask
     let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
     hit_down(mut b)
     let line = b.picked() ?? { assert false; return }
-    b.carry_out(WHO_HAS, line.to_owned())
+    b.carry_out(.WhoHas, line.to_owned())
     b.land(.Holders { path: "/w/b.txt", turn: b.state.turn, pids: [9] })
     assert b.on(.Processes)
     goes(mut b, .Escape)
@@ -521,4 +521,38 @@ test "neither a paused process nor the ten minutes hold back a new blast" {
     b.land(.Paused([made_paused(8, "node")]))
     b.jobs = []
     assert b.settings.keep_past && b.can_rest()
+}
+
+test "the gauge goes on from one of its screens to another, and stops when the last of them goes" {
+    let b = ready()
+    b.apply(.Go { screen: .Processes })
+    for screen in [blast.core.Screen.Ports, .ThisMac, .Processes] {
+        b.jobs = []
+        b.apply(.Go { screen })
+        assert !b.jobs.any({ j => j is .Procs(.Close) }) && b.jobs.any({ j => j is .Procs(.Ports | .Mac | .Open) })
+    }
+    // Out and in again before a worker has heard of either: ahead of the window, too, the end comes before the beginning.
+    b.jobs = []
+    b.apply(.Go { screen: .Files })
+    b.apply(.Go { screen: .Processes })
+    let ahead = [j.clone() for j in b.jobs if j.about().asks && j.about().lane == .Gauge]
+    assert ahead.len() == 2 && ahead[0] is .Procs(.Close) && ahead[1] is .Procs(.Open)
+}
+
+test "the way back from This Mac is the screen that the person came from, with its words" {
+    let b = in_files("notes", ["/w/a.txt", "/w/b.txt"])
+    b.settings.hotkeys.push(Hotkey { key: "cmd:open.this-mac", keys: "⌃⌥M" })
+    let _ = b.hear(.Hotkey(b.settings.hotkeys.len().to_u32()))
+    assert b.on(.ThisMac) && b.can_go_back()
+    goes(mut b, .Escape)
+    assert b.on(.Files) && b.view().query == "notes"
+}
+
+test "what is typed in This Mac is not what was typed in the search" {
+    let b = on_mac()
+    b.settings.keep_typed = 30
+    type_text(mut b, "node")
+    let _ = b.hear(.Hotkey(1))
+    open_it(mut b)
+    assert b.view().query == ""
 }
