@@ -38,13 +38,9 @@ pub struct State {
     pub trail: Vec<Spot> = []
     /// What stands in the text box came along from another spot, and nothing was typed since.
     pub carried: bool = false
-    /// The row to pick as soon as it is there: the one that the person left from.
-    pub wanted: str = ""
     pub rows: Vec<Row> = []
     /// Counts questions asked. An answer that carries an older number is dropped.
     pub turn: u64 = 0
-    /// The question has rows of its own by now. Later ones for it bring them up to date.
-    pub answered: bool = false
     pub ways: Ways = Ways {}
     /// What can be done with the picked row, best first, and while the menu is open only what it still shows. The app says
     /// it before each event that looks at it, since it knows the row.
@@ -76,14 +72,17 @@ pub enum Event {
     Go { screen: Screen, query: str = "", pick: str = "" }
     /// Opens the window at the last of these, with the others to go back to.
     Resume { trail: Vec<Spot> }
-    Landed { turn: u64, rows: Vec<Row> }
+    /// The rows for the question with this number. The `first` ones start at the top, and later ones bring those up to date.
+    /// `back` is the key of a row to pick if it is among them.
+    Landed { turn: u64, rows: Vec<Row>, first: bool, back: str = "" }
 }
 
 @derive(Eq)
 pub enum Effect {
     Show
     Hide
-    Load { screen: Screen, query: str, turn: u64 }
+    /// `back` is the key of the row to come back to, if there is one.
+    Load { screen: Screen, query: str, turn: u64, back: str = "" }
     Do { verb: Verb, key: str }
     /// `key` was picked for `query`.
     Learn { query: str, key: str }
@@ -125,8 +124,8 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
         .Return => if s.phase is .Asking { .. } { s.agree() } else { s.choose() }
         .Do { verb } => s.act(verb)
         .Escape => s.back()
-        .Landed { turn, rows } => {
-            if turn == s.turn && !(s.phase is .Hidden) { s.take_rows(move rows) }
+        .Landed { turn, rows, first, back } => {
+            if turn == s.turn && !(s.phase is .Hidden) { s.take_rows(move rows, first, back) }
             []
         }
     }
@@ -134,12 +133,10 @@ pub fn update(mut s: State, move event: Event) -> Vec<Effect> {
 
 /// The first rows for a question start at the top. After that the pick stays on its row wherever that goes, so
 /// that Return still does what it was about to do, or on the row that took its place.
-priv fn State.take_rows(mut s: State, move rows: Vec<Row>) {
+priv fn State.take_rows(mut s: State, move rows: Vec<Row>, first: bool, back: str) {
     let old = std.mem.replace(mut s.rows, move rows)
-    let first = !std.mem.replace(mut s.answered, true)
     let (.Shown { picked: at, .. } | .Asking { picked: at, .. }) = s.phase.clone() else { return }
-    if !s.wanted.is_empty() && s.rows.find_index({ r => r.key == s.wanted }) is .Some(to) && s.phase.clone() is .Shown { screen, query, menu, .. } {
-        s.wanted = ""
+    if !back.is_empty() && s.rows.find_index({ r => r.key == back }) is .Some(to) && s.phase.clone() is .Shown { screen, query, menu, .. } {
         s.phase = .Shown { screen, query, picked: to, menu }
         return
     }
@@ -164,11 +161,9 @@ pub fn State.spot(s: State) -> Option<Spot> {
 
 priv fn State.ask(mut s: State, screen: Screen, query: str, pick: str) -> Vec<Effect> {
     s.turn += 1
-    s.answered = false
     s.carried = false
-    s.wanted = pick.clone()
     s.phase = .Shown { screen, query: query.clone(), picked: 0, menu: .None }
-    [.Load { screen, query: query.clone(), turn: s.turn }]
+    [.Load { screen, query: query.clone(), turn: s.turn, back: pick.clone() }]
 }
 
 priv fn State.hide(mut s: State) -> Vec<Effect> {
@@ -214,7 +209,6 @@ priv fn stepped(at: u64, by: i64, count: u64, round: bool) -> u64 {
 }
 
 priv fn State.move_by(mut s: State, by: i64, round: bool) {
-    s.wanted = ""
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
     s.phase = match menu {
         .Some(m) => .Shown { screen, query, picked, menu: .Some(Menu { at: stepped(m.at, by, s.can.len(), round), ..m }) }
@@ -223,7 +217,6 @@ priv fn State.move_by(mut s: State, by: i64, round: bool) {
 }
 
 priv fn State.toggle_menu(mut s: State) {
-    s.wanted = ""
     let .Shown { screen, query, picked, menu } = s.phase.clone() else { return }
     let open = menu is .None && picked < s.rows.len() && !s.can.is_empty()
     s.phase = .Shown { screen, query, picked, menu: if open { .Some(Menu {}) } else { .None } }
