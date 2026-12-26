@@ -23,7 +23,7 @@ For a newer version, run `git pull` and `scripts/bundle --install` again. A Blas
 
 ## Keep your permissions
 
-macOS ties the permissions you give an app to its signature. Without a certificate every build has a new one, so macOS forgets what Blast may do, though its list still shows Blast as allowed. Blast says so when that happens. Take it off the list with the minus button and add it again.
+macOS ties the permissions you give an app to its signature. Without a certificate every build has a new one, so macOS forgets what Blast may do, though its list still shows Blast as allowed. Blast says so when that happens. Choose **Allow…** there: it takes the old entry off the list, and you allow Blast once more.
 
 A certificate that you make yourself ends that:
 
