@@ -51,7 +51,7 @@ Every hotkey and every action’s key can change: **Settings › Hotkeys**, or [
 
 | Type | Get |
 | --- | --- |
-| a name, or its first letters, such as `vsc` | apps, settings, commands, notes, snippets, links and more |
+| a name, or its first letters, such as `vsc` | apps, settings, commands, notes, snippets, links and more. An app with a dot under its icon is open |
 | `safair` | Safari. One typing mistake is fine |
 | `15% of 340` | 51 |
 | `72f in c` | 22.222222 °C |
