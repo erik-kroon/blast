@@ -37,6 +37,18 @@ A certificate that you make yourself ends that:
 
 It is not signed with a certificate from Apple yet, so macOS stops it the first time on a Mac that downloads it. Open **System Settings › Privacy & Security** there and choose **Open Anyway**.
 
+With a membership in Apple's Developer Program that goes away. Once per Mac:
+
+1. In **Keychain Access › Certificate Assistant** choose **Request a Certificate From a Certificate Authority**, and save the request to disk.
+2. At [developer.apple.com](https://developer.apple.com/account/resources/certificates/add) make a **Developer ID Application** certificate from it, and open what you download.
+3. Make an app-specific password at [account.apple.com](https://account.apple.com), then run `xcrun notarytool store-credentials blast` and give it that.
+
+Then every release is one command. It signs Blast, has Apple check the app and the disk image, which takes some minutes, and puts Apple's answer into both:
+
+```sh
+scripts/bundle --sign "Developer ID Application" --notarize blast
+```
+
 ## Work on it
 
 ```sh
