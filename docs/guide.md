@@ -4,6 +4,8 @@ All of Blast, for looking things up. You need none of it to begin: open Blast wi
 
 [Keys](#keys) · [What you can type](#what-you-can-type) · [The tools](#the-tools) · [Snippets](#snippets) · [Inbox and notes](#inbox-and-notes) · [Hotkeys, aliases, pins](#hotkeys-aliases-pins) · [Permissions](#permissions) · [What Blast sees](#what-blast-sees) · [From the terminal](#from-the-terminal) · [For agents](#for-agents) · [Plugins](#plugins)
 
+The first time, three rows help you to begin: the keys that open Blast, opening it at login, and the permission to move windows and paste. Press <kbd>Esc</kbd> to skip them. They don’t come back, and all three are in Settings.
+
 ## Keys
 
 ### From any app

@@ -2,6 +2,12 @@
 
 Everything you can change in the settings window is also a line in a text file, and the other way round. Blast notices a saved file within three seconds, so there is nothing to restart.
 
+- **How it looks:** the theme, the icons, the shape of the picked row, how much of the desktop shows through, how close the rows are.
+- **What it does:** what Return does with each kind of result, the keys of every action, what shows when Blast opens, what search finds, and what comes when it finds nothing.
+- **What asks first:** questions whose answer Blast can take back can go. What can’t be undone always asks.
+
+In Blast, <kbd>⌘</kbd> <kbd>,</kbd> opens Settings, and <kbd>⌘</kbd> <kbd>F</kbd> finds a setting there by any word. Blast’s own search finds them too: type `row height`.
+
 [Files](#files) · [settings.toml](#settingstoml) · [Every setting](#every-setting) · [One thing at a time](#one-thing-at-a-time) · [Themes](#themes) · [Quicklinks](#quicklinks) · [Shell commands](#shell-commands) · [Scripts](#scripts) · [Hooks](#hooks) · [Every command](#every-command)
 
 ## Files
@@ -183,7 +189,7 @@ An editor that knows JSON schemas can complete and check it: `settings.schema.js
 | `keys.quick_look` | Quick Look. | keys with `command`, or `"none"` | `"command+y"` |
 | `keys.copy_path` | Copy path. | keys with `command`, or `"none"` | `"shift+command+c"` |
 | `keys.paste_path` | Paste path. | keys with `command`, or `"none"` | `"shift+command+v"` |
-| `keys.open_with` | Open with…. | keys with `command`, or `"none"` | `"shift+command+o"` |
+| `keys.open_with` | Open with… | keys with `command`, or `"none"` | `"shift+command+o"` |
 | `keys.trash` | Move to Trash. | keys with `command`, or `"none"` | `"command+delete"` |
 | `keys.move_window` | Move an app’s window. | keys with `command`, or `"none"` | `"command+m"` |
 | `keys.search_menus` | Search an app’s menus. | keys with `command`, or `"none"` | `"command+f"` |
@@ -203,6 +209,10 @@ An editor that knows JSON schemas can complete and check it: `settings.schema.js
 | `keys.merge` | Make one of what is ticked. | keys with `command`, or `"none"` | `"command+j"` |
 | `keys.section` | Move to a section. | keys with `command`, or `"none"` | `"command+m"` |
 | `keys.remove` | Remove from the inbox. | keys with `command`, or `"none"` | `"command+delete"` |
+| `keys.pause` | Pause a process. | keys with `command`, or `"none"` | `"shift+command+p"` |
+| `keys.open_port` | Open a port in the browser. | keys with `command`, or `"none"` | `"command+return"` |
+| `keys.who_has` | See what has a file open. | keys with `command`, or `"none"` | `"none"` |
+| `keys.menu_bar` | Show a reading in the menu bar. | keys with `command`, or `"none"` | `"command+m"` |
 
 ## One thing at a time
 
@@ -220,7 +230,7 @@ A hotkey is one or more of `control`, `option`, `shift` and `command`, and a key
 
 ## Themes
 
-Make one in **Settings › Appearance › Make your own**, or in the terminal:
+Make one in **Settings › Appearance › Make your own**. You pick three colors, and Settings wears them while you choose. Or in the terminal:
 
 ```sh
 blast theme moss 0d130f e8f2e6 5fc27a --other
@@ -319,9 +329,9 @@ An executable file in `hooks/EVENT/` runs after that event, for 10 seconds at mo
 
 These are the names for `[items."NAME"]` and for [the terminal](guide.md#from-the-terminal). `note` adds a line to the inbox, and has a name here too.
 
-| | |
+| Group | Commands |
 | --- | --- |
-| Open a tool | `open.files` Search Files<br>`open.clipboard` Clipboard History<br>`open.processes` Processes<br>`open.ports` Ports<br>`open.disk` Disk Space<br>`open.uninstall` Uninstall App<br>`open.menus` Search Menu Items<br>`open.emoji` Emoji and Symbols<br>`open.snippets` Snippets<br>`open.notes` Notes<br>`open.inbox` Inbox |
+| Open a tool | `open.files` Search Files<br>`open.clipboard` Clipboard History<br>`open.processes` Processes<br>`open.ports` Ports<br>`open.this-mac` This Mac<br>`open.disk` Disk Space<br>`open.uninstall` Uninstall App<br>`open.menus` Search Menu Items<br>`open.emoji` Emoji and Symbols<br>`open.snippets` Snippets<br>`open.notes` Notes<br>`open.inbox` Inbox |
 | Inbox | `inbox.catch` Add Selected Text to the Inbox |
 | Windows | `window.left-half` Left Half<br>`window.right-half` Right Half<br>`window.top-half` Top Half<br>`window.bottom-half` Bottom Half<br>`window.top-left` Top Left Quarter<br>`window.top-right` Top Right Quarter<br>`window.bottom-left` Bottom Left Quarter<br>`window.bottom-right` Bottom Right Quarter<br>`window.left-third` Left Third<br>`window.center-third` Center Third<br>`window.right-third` Right Third<br>`window.left-two-thirds` Left Two Thirds<br>`window.center-two-thirds` Center Two Thirds<br>`window.right-two-thirds` Right Two Thirds<br>`window.first-fourth` First Fourth<br>`window.second-fourth` Second Fourth<br>`window.third-fourth` Third Fourth<br>`window.last-fourth` Last Fourth<br>`window.left-three-fourths` Left Three Fourths<br>`window.right-three-fourths` Right Three Fourths<br>`window.maximize` Maximize<br>`window.almost-maximize` Almost Maximize<br>`window.maximize-height` Maximize Height<br>`window.maximize-width` Maximize Width<br>`window.center` Center<br>`window.center-half` Center Half<br>`window.larger` Make Larger<br>`window.smaller` Make Smaller<br>`window.next-display` Next Display<br>`window.previous-display` Previous Display<br>`window.full-screen` Toggle Full Screen<br>`window.minimize` Minimize<br>`window.restore` Restore |
 | Your Mac | `system.lock` Lock Screen<br>`system.sleep` Sleep<br>`system.sleep-displays` Sleep Displays<br>`system.screen-saver` Start Screen Saver<br>`system.log-out` Log Out<br>`system.restart` Restart<br>`system.shut-down` Shut Down<br>`system.empty-trash` Empty Trash<br>`system.dark-mode` Toggle Dark Mode<br>`system.mute` Toggle Mute<br>`system.volume-up` Volume Up<br>`system.volume-down` Volume Down<br>`system.wifi` Toggle Wi-Fi<br>`system.bluetooth` Toggle Bluetooth<br>`system.keep-awake` Keep Awake<br>`system.pick-color` Pick Color<br>`system.eject-all` Eject All Disks<br>`system.show-desktop` Show Desktop<br>`system.hide-others` Hide Other Apps<br>`system.quit-all` Quit All Apps |

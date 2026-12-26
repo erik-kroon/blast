@@ -47,7 +47,7 @@ scripts/bundle --install
 open /Applications/Blast.app
 ```
 
-To move windows and paste for you, Blast needs your permission. The rest works without. You find it in **System Settings › Privacy & Security**:
+To move windows and paste for you, Blast needs one permission. The rest works without. It is in **System Settings › Privacy & Security**:
 
 - From macOS 27.3 on, under **System & App Protection Override**. You can also choose only some apps for Blast to control.
 - Before that, under **Accessibility**.
@@ -86,7 +86,7 @@ Now type these:
 - **Arrange** windows in 33 ways, with hotkeys, and bring back a whole layout.
 - **Clean up**: uninstall an app with all it leaves behind, and quit what holds a port or uses your CPU.
 
-**Disk Space** shows what takes the room, and what is safe to clear because it is made again by itself.
+**Disk Space** shows what takes the room, and what is safe to clear.
 
 <p align="center">
 <picture>
@@ -108,7 +108,7 @@ The [guide](docs/guide.md) has every key and every tool.
 
 ## Make it yours
 
-<kbd>⌘</kbd> <kbd>,</kbd> opens Settings. Everything in there is also a plain file in `~/.config/blast/`, to read, copy and keep in git. For the terminal, add this to your `~/.zshrc`:
+<kbd>⌘</kbd> <kbd>,</kbd> opens Settings. What you change there is plain text in `~/.config/blast/`, to read, copy and keep in git. For the terminal, add this to your `~/.zshrc`:
 
 ```sh
 alias blast=/Applications/Blast.app/Contents/MacOS/blast
@@ -161,7 +161,7 @@ exports.toss = () => ({ done: Math.random() < 0.5 ? "Heads" : "Tails" });
 EOF
 ```
 
-Go on with [settings and files](docs/settings.md), [writing a plugin](extend/PLUGINS.md), or [the terminal](docs/guide.md#from-the-terminal). Or let your coding agent do it: `blast skill` prints a guide for it.
+Next: [settings and files](docs/settings.md), [writing a plugin](extend/PLUGINS.md), [the terminal](docs/guide.md#from-the-terminal). Or let your coding agent do it: `blast skill` prints a guide for it.
 
 ## Privacy
 
@@ -169,7 +169,7 @@ Go on with [settings and files](docs/settings.md), [writing a plugin](extend/PLU
 
 - There is no account, no telemetry and no sync.
 - Blast uses the network by itself for one thing: a public table of exchange rates, once a day at most, and only after you type an amount of money.
-- What you copy and what you pick stays on your Mac. Copies that an app marks as a password are never kept.
+- What you copy and what you pick stay on your Mac. Copies that an app marks as a password are never kept.
 - Files that you remove go to the Trash, so you can put them back.
 - A plugin can do nothing outside Blast until you allow it, one website or program at a time.
 
@@ -178,13 +178,13 @@ The guide says [what Blast sees, and when](docs/guide.md#what-blast-sees).
 ## What it doesn’t do
 
 - It runs on Macs with Apple silicon only. There will be no Windows or Linux version.
-- There will be no AI chat, no accounts, no cloud sync and no extension store.
+- There will be no AI chat and no extension store.
 - It can search the open tabs of one browser, Ardia.
 - It is young: version 0.1.0, in English, and not signed by Apple.
 
 ## Build it, change it
 
-`blood test` runs all tests, and [Building](docs/building.md) has the rest. Found a bug, or something that feels slow? Open an issue and say which Mac and which macOS you have. Slow counts as a bug.
+[Building](docs/building.md) has all of it, and `blood test` runs the tests. Found a bug? Open an issue and say which Mac and which macOS you have. Slow counts as a bug.
 
 ## License
 
