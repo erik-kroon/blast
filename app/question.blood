@@ -1,0 +1,168 @@
+/// The question on the screen: what a person asked with a letter or a way in, and all that belongs to that. There is one at a
+/// time and it is replaced whole, so nothing of one question reaches the next: no answer, and no key pressed for its rows.
+///
+/// Nothing here waits, draws or knows a tool. `tools.blood` puts on the screen what this decides.
+namespace blast
+
+pub struct Question {
+    /// Its number, as `blast.core.State.turn` has it, and that of the opening it was asked in. Workers hand them back, and
+    /// `Blast.is_late` goes by them. While blast is closed there is no question, and nothing has the number 0.
+    pub turn: u64 = 0
+    pub opening: u64 = 0
+    priv rows: Rows = .Here
+    /// None of its rows have shown, so the next ones start at the top.
+    pub first: bool = true
+    /// The key of the row that the person is coming back to, until it is there or they move.
+    pub back: str = ""
+    /// What was pressed for rows that are still to come.
+    priv held: Vec<blast.mac.panel.Input> = []
+    /// The person has gone from the text to the rows, and the keys are the picked row's: see `Blast.keys_act`.
+    pub among: bool = false
+    /// They have done something since the rows came, or since these were asked for once more.
+    pub touched: bool = false
+    /// How many rows were asked for, once that is more than the first page, and whether those are on their way.
+    priv asked: u64 = 0
+    priv paging: bool = false
+    /// A worker has said what it found and looks on.
+    pub looks_on: bool = false
+    /// The gauge was asked about it.
+    pub gauged: bool = false
+    pub beside: Beside = Beside {}
+}
+
+@derive(Copy, Eq)
+priv enum Rows {
+    Here
+    /// A worker gives them within a few milliseconds, and what is pressed for them waits.
+    Awaited
+    /// They can take longer than anyone waits for, since this moment. A key for a row that nobody has seen does nothing.
+    Later(i64)
+}
+
+/// Files and notes for a question of the main search. They come a moment later and go below, so nothing waits for them.
+pub struct Beside {
+    /// Their workers were asked. Until one has answered, there is nothing of it here.
+    pub asked: bool = false
+    /// How much else was found for it.
+    pub others: u64 = 0
+    pub files: Option<Vec<Line>> = .None
+    /// Notes with the words in them, below everything that was found by its name.
+    pub notes: Option<Vec<Line>> = .None
+}
+
+/// How rows come to a question that has some. `Blast.way` says which way a screen has. The first ones are always `Whole`.
+@derive(Copy, Eq)
+pub enum Way {
+    /// All at once, in the order they have now. The pick goes along with its row.
+    Whole
+    /// What shows stays where it is, and more goes below it.
+    Below
+    /// The same rows, brought up to date where they stand, also those that are over. New ones go below.
+    InPlace
+}
+
+/// A list that comes in pages: how many rows the first one has, and how many there are at most.
+@derive(Copy)
+pub struct Paging { pub first: u64, pub most: u64 }
+
+/// How near the last row the pick is when the next page is asked for.
+priv const NEAR_END: u64 = 12
+
+/// How long after it began to wait a frame can still have rows that come `Later`, in nanoseconds.
+priv const WITHOUT_WAIT: i64 = 10_000_000
+
+pub fn Question.new(turn: u64, opening: u64, back: str = "") -> Question { Question { turn, opening, back: back.clone() } }
+
+/// Rows show, and the pick is on the one with the key `at`. On their own row, nobody is on the way back any more.
+pub fn Question.show(mut q: Question, at: str) { q.first = false; if q.back == at { q.back = "" } }
+
+/// Its rows are with a worker, also when they were here before. They come in their order then.
+pub fn Question.wait(mut q: Question) { q.rows = .Awaited; q.touched = false }
+
+/// Its rows are with a worker that began at `since` and may take its time.
+pub fn Question.wait_long(mut q: Question, since: i64) { q.rows = .Later(since) }
+
+/// Whether keys that are about a row have to wait.
+pub fn Question.waits(q: Question) -> bool { q.rows == .Awaited }
+
+/// It has rows already, whoever was asked for more of them just now, so no key waits for those.
+pub fn Question.stay(mut q: Question) { if q.waits() { q.rows = .Here } }
+
+/// Whether the rows are likely to come before the next frame is due, so that it can have them.
+pub fn Question.expects(q: Question, now: i64) -> bool { match q.rows { .Here => false, .Awaited => true, .Later(since) => now - since < WITHOUT_WAIT } }
+
+/// Keeps a key until the rows come.
+pub fn Question.hold(mut q: Question, input: blast.mac.panel.Input) { q.held.push(input.clone()) }
+
+/// The rows are here. Answers the keys that waited for them, or nothing when the question had its rows before.
+pub fn Question.come(mut q: Question) -> Option<Vec<blast.mac.panel.Input>> {
+    q.paging = false
+    if std.mem.replace(mut q.rows, .Here) == .Here { return .None }
+    .Some(std.mem.take(mut q.held))
+}
+
+/// Notes what the person does. With something over the rows, such as a menu, the arrows are not about them. The pointer over
+/// a row is only a look: no row may move away from under it, and the keys stay the text's.
+pub fn Question.note(mut q: Question, input: blast.mac.panel.Input, over: bool) {
+    if input is .Click { .. } | .RightClick(_) || !over && input is .Key(.Up | .Down | .PageUp | .PageDown) { q.among = true }
+    if input is .Key(_) | .Click { .. } | .RightClick(_) | .Chord(_) | .Scrolled(_) | .Over { .. } { q.touched = true }
+}
+
+/// Whether everyone who was asked has answered. Until then, nothing found does not mean that there is nothing.
+pub fn Question.is_certain(q: Question) -> bool { !q.waits() && !q.looks_on && !(q.beside.asked && (q.beside.files is .None || q.beside.notes is .None)) }
+
+/// The files and the notes that are here. Notes wait for the files, because a row that shows never moves.
+pub fn Question.found_beside(q: Question) -> (Vec<Line>, Vec<Line>) {
+    if q.beside.files is .Some(files) { (files.clone(), q.beside.notes.clone() ?? []) } else { ([], []) }
+}
+
+/// How many rows to ask for.
+pub fn Question.depth(q: Question, p: Paging) -> u64 { std.num.max(q.asked, p.first) }
+
+/// Whether the next page is due, with the pick at `picked` of `shown` rows. Then `depth` has it from now on.
+pub fn Question.goes_on(mut q: Question, picked: u64, shown: u64, p: Paging) -> bool {
+    let now = q.depth(p)
+    if q.paging || now >= p.most || picked + NEAR_END < shown { return false }
+    q.paging = true
+    q.asked = std.num.min(now * 3, p.most)
+    true
+}
+
+// ---- answers
+
+/// Whether `done` answers something that nobody asks any more. Every answer goes by here before anyone takes it in, and all
+/// are named, so that the compiler asks about a new one. What an answer is about, such as the app whose files were listed, is
+/// for its tool to compare.
+pub fn Blast.is_late(b: Blast, done: Done) -> bool {
+    match done {
+        .Files(.Found { turn, .. }) | .Clips(.Found { turn, .. }) | .Notes(.Listed { turn, .. } | .Unread { turn, .. } | .Found { turn, .. }) | .Holders { turn, .. } => turn != b.question.turn
+        .Seen { opening, .. } | .Front { opening, .. } | .Switches { opening, .. } | .Tabs(.Listed { turn: opening, .. }) | .Inbox(.Listed { opening, .. }) | .Runs { opening, .. } | .Files(.Opened { opening, .. }) => opening != b.question.opening
+        .Menus(.Read { turn, .. }) => !b.menus.is_of_now(turn) || turn != b.menus.turn
+        // They are the same whichever app is in front.
+        .Menus(.Icons { turn, .. }) => !b.menus.is_of_now(turn)
+        .Space(.Told(news)) => !b.on(.Disk) || !b.space.asks(news)
+        // These are worth something whenever they come.
+        .Files(.Listing | .Making | .Ready { .. } | .Failed(_) | .Changed | .CaughtUp | .Openers { .. }) => false
+        .Clips(.Changed | .Withdrawn { .. } | .NotWithdrawn | .Broken(_) | .Unsaved | .Access(_) | .Loaded { .. } | .Formats { .. } | .Whole { .. } | .Lent(_)) => false
+        .Notes(.Named { .. } | .Fetched { .. } | .Saved { .. } | .NotSaved { .. } | .Trashed { .. }) | .Inbox(.Changed { .. } | .Caught { .. }) => false
+        .Menus(.Pressed { .. } | .Dropped) | .Space(.Moved { .. }) | .Tabs(.Focused { .. } | .Closed { .. } | .Address { .. } | .Permission(_)) => false
+        .Listed { .. } | .Defined { .. } | .Moved | .Recalled(_) | .Saved(_) | .Reckoned { .. } | .NotFetched | .Drawn { .. } | .WindowOf { .. } | .Replaced => false
+        .Emoji(_) | .Snippets(_) | .Did { .. } | .Ready { .. } | .Configured(_) | .Touched | .Settings(_) | .Asked { .. } | .CopiedRead(_) | .Hooked(_) | .Over => false
+        .Peeked(_) | .Rested | .Binned { .. } | .Restored(_) | .Procs(_) | .Free(_) | .Paused(_) | .Remove(_) | .Extra(_) => false
+    }
+}
+
+// ---- what takes long enough to be said
+
+/// What the window waits for, in its words, and since when. It outlives a question: whoever types on has waited all along.
+pub struct Waiting { priv what: str = "", priv since: i64 = 0 }
+
+/// How long something has to take before blast shows that it is at work, in nanoseconds. Most of it is over by then, and
+/// words that come and go at once are only a flicker.
+pub const NOTICED: i64 = 150_000_000
+
+/// `what` is nothing when the window waits for nothing.
+pub fn Waiting.note(mut w: Waiting, what: str, now: i64) { if w.what != what { w = Waiting { what: what.clone(), since: now } } }
+
+/// How much longer it is too early to say so. Nothing when it is not, or there is nothing to say.
+pub fn Waiting.early(w: Waiting, now: i64) -> Option<i64> { if w.what.is_empty() || now - w.since >= NOTICED { .None } else { .Some(w.since + NOTICED - now) } }

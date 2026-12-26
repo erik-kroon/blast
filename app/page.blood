@@ -1,7 +1,8 @@
 /// What a screen shows for one query. Every screen fills the same `Page`, and `Blast.view` draws it.
 ///
-/// To add a screen, fill its page in `Blast.fill`, do what its rows can do in `Blast.carry_out`, and give it
-/// a `Job` for whatever has to wait. The compiler names each of those places when a kind or a job is new.
+/// To add a screen, fill its page in `Blast.fill`, say in `Blast.ask` who has its rows and in `Blast.way` how more of them
+/// come, do what its rows can do in `Blast.carry_out`, and give it a `Job` for whatever has to wait. The compiler names each
+/// of those places when a screen, a kind or a job is new.
 namespace blast
 
 /// What is drawn before a row.
@@ -40,7 +41,12 @@ pub struct Line {
 }
 
 @derive(Eq)
-pub struct Section { pub title: str, pub lines: Vec<Line> }
+pub struct Section {
+    pub title: str
+    pub lines: Vec<Line>
+    /// What the heading is about, where its words change with its rows.
+    pub about: str = ""
+}
 
 @derive(Eq)
 pub struct Page {
@@ -63,6 +69,10 @@ pub struct Page {
     pub beside: bool = false
     /// How much was found, where the rows alone do not say it.
     pub count: str = ""
+    /// What stands over rows that come later, where that is not their own heading.
+    pub news: str = ""
+    /// The row that the pick begins on, where that need not be the first.
+    pub starts: Option<u64> = .None
 }
 
 /// The heading over the way on to other places.
@@ -111,7 +121,7 @@ pub fn Page.add(mut p: Page, move fresh: Page) {
                 .None => lines.push(move l)
             }
         }
-        if !lines.is_empty() { late.push(Section { title: s.title.clone(), lines: move lines }) }
+        if !lines.is_empty() { late.push(Section { title: s.title.clone(), lines: move lines, about: s.about.clone() }) }
     }
     if late.is_empty() {
         // Still nothing, though perhaps for another reason by now.
@@ -126,4 +136,40 @@ pub fn Page.add(mut p: Page, move fresh: Page) {
         let last = p.sections.len()
         if last > 0 && p.sections[last - 1].title == s.title { p.sections[last - 1].lines.append_move(move s.lines) } else { p.sections.push(move s) }
     }
+}
+
+/// Takes in `fresh`, the same rows as they are now. Each is brought up to date where it stands, `left` says what becomes of
+/// one that `fresh` does not have, and new ones go below.
+pub fn Page.renew(mut p: Page, move fresh: Page, left: (move Line) -> Option<Line>) {
+    // Hundreds of rows once a second, perhaps between two keys: each is looked up, not searched for.
+    let (places, news): (Map<str, u64>, Vec<Option<Line>>) = (Map.new(), [])
+    let ends: Vec<(str, str, u64)> = []
+    for s in move fresh.sections {
+        for l in move s.lines { places.insert(l.row.key.clone(), news.len()); news.push(.Some(move l)) }
+        ends.push((s.title.clone(), s.about.clone(), news.len()))
+    }
+    for s in mut p.sections {
+        if !s.about.is_empty() && ends.find_index({ e => e.1 == s.about }) is .Some(i) { s.title = ends[i].0.clone() }
+        let lines: Vec<Line> = Vec.with_capacity(s.lines.len())
+        for l in move std.mem.take(mut s.lines) {
+            let now: Option<Line> = match places.lookup(l.row.key) { .Some(at) => std.mem.take(mut news[at]), .None => .None }
+            if now is .None { now = left(move l) }
+            if move now is .Some(n) { lines.push(move n) }
+        }
+        s.lines = move lines
+    }
+    p.sections.retain { s => !s.lines.is_empty() }
+    let (rest, at): (Page, u64) = (Page { hint: "" }, 0)
+    for (title, about, end) in ends {
+        let lines: Vec<Line> = []
+        while at < end {
+            let new = std.mem.take(mut news[at])
+            if move new is .Some(l) { lines.push(move l) }
+            at += 1
+        }
+        if !lines.is_empty() { rest.sections.push(Section { title: if fresh.news.is_empty() { title.clone() } else { fresh.news.clone() }, lines: move lines, about: about.clone() }) }
+    }
+    p.add(move rest)
+    p.count = fresh.count.clone()
+    p.empty = fresh.empty.clone()
 }

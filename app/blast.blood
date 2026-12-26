@@ -117,8 +117,7 @@ pub struct Blast {
     pub pages: i64 = 0
     /// Shown at the bottom until the next key: what a command had to say.
     priv said: str = ""
-    /// What the window waits for, and since when, in nanoseconds since 1970: see `note_wait`.
-    pub waits: Option<(str, i64)> = .None
+    pub waiting: Waiting = Waiting {}
     /// To be said when blast next opens.
     priv news: Vec<str> = []
     priv told: Option<Told> = .None
@@ -131,15 +130,9 @@ pub struct Blast {
 
     /// The tool screen that shows, or `.Search`.
     priv visited: blast.core.Screen = .Search
-    /// The question whose rows a worker is still looking for, by its turn, and the keys that wait for them.
-    priv awaits: Option<u64> = .None
-    priv later: Vec<blast.mac.panel.Input> = []
-    /// The row to pick when they come: the one a step was taken from.
-    /// The person goes through the rows and does not type.
-    priv browsing: bool = false
+    pub question: Question = Question {}
     priv peek: Peek
     priv binned: Option<Bin> = .None
-    pub beside: Beside = Beside {}
     pub files: Files
     pub clips: Clips
     pub procs: Procs
@@ -199,7 +192,7 @@ priv fn Blast.land_hook(mut b: Blast, news: blast.extend.HookNews) {
 /// Something the person did. False when it means nothing to blast, so that the text box can have it.
 pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     // Whoever does something with the last word of a plugin wants to keep it.
-    if !(input is .Mode(_) | .Woken | .Front(_)) { b.extras.word_until = .None }
+    if !(input is .Mode(_) | .Woken | .Front(_) | .Over { .. }) { b.extras.word_until = .None }
     match input {
         .Held(keys) => {
             b.held_since = if keys.is_empty() { .None } else if b.held.is_empty() { .Some(b.now) } else { b.held_since }
@@ -222,6 +215,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         .Mode(_) | .Woken => return true
         .Front(app) => { b.hear_front(app); return true }
         .Dragged(at) => { b.drag(at); return true }
+        .Over { at, menu } => { b.point_at(at, menu); return true }
         .Hotkey(id) => { b.hear_hotkey(id); return true }
         _ => {}
     }
@@ -243,7 +237,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         return true
     }
     if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf()) { return true }
-    if b.must_wait(input) { b.later.push(input.clone()); return true }
+    if b.question.waits() && b.needs_rows(input) { b.question.hold(input); return true }
     if input is .Key(.Return) && b.has_slipped() { b.said = "That row has just gone, so nothing was done"; return true }
     if b.hear_way(input) { return true }
     if b.take_key(input) { return true }
@@ -273,6 +267,13 @@ pub struct Slip {
 /// Longer than it takes to see that a row has changed and to stop a finger.
 priv const SLIP_NS: i64 = 700_000_000
 
+/// `rows` are about to show. The first ones for a question take no row from anyone.
+pub fn Blast.note_slip(mut b: Blast, turn: u64, rows: [blast.core.Row]) {
+    let before: str = if b.slip.turn == turn && !b.question.first && b.state.spot() is .Some(s) { s.key.clone() } else { "" }
+    b.slip.turn = turn
+    if !before.is_empty() && before != b.slip.own && !rows.any({ r => r.key == before }) { b.slip.at = .Some(b.now) }
+}
+
 /// Whether the pick has just come to lie on another row. Asked once: the next Return is for what shows now.
 priv fn Blast.has_slipped(mut b: Blast) -> bool {
     if !(b.state.phase is .Shown { menu: .None, .. }) { return false }
@@ -299,13 +300,15 @@ pub fn Blast.press(mut b: Blast, line: Line, verb: blast.core.Verb) {
     let s = blast.core.State { turn: b.state.turn, ways: b.settings.ways.clone() }
     let _ = blast.core.update(mut s, .Hotkey)
     let turn = s.turn
-    let _ = blast.core.update(mut s, .Landed { turn, rows: [line.row.clone()] })
+    let _ = blast.core.update(mut s, .Landed { turn, rows: [line.row.clone()], first: true })
     let effects = blast.core.update(mut s, .Do { verb })
     if s.phase is .Asking { .. } {
         let was_open = b.is_open()
         b.page = Page { hint: HINT, sections: [Section { title: "", lines: [line.clone()] }] }
         b.state = move s
         if !was_open { b.opened() }
+        b.question = Question.new(b.state.turn, b.opening)
+        b.question.show(line.row.key)
         b.want_icons()
         return
     }
@@ -322,35 +325,25 @@ pub fn Blast.apply(mut b: Blast, move event: blast.core.Event) {
     if was_open == b.is_open() { return }
     if was_open { b.keep_typed(typed); return }
     let before = b.typed_before()
-    if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Typed { text: before }); b.select_text = true }
-}
-
-/// Lets go of all that is about the question before: what it waits for, the keys that were pressed for its rows, and that the
-/// person was among them. A Return for one question must never do something to the next.
-priv fn Blast.end_question(mut b: Blast) {
-    b.awaits = .None
-    b.later = []
-    b.browsing = false
+    if !before.is_empty() && b.state.phase is .Shown { screen: .Search, query: "", .. } { b.do_event(.Ask { query: before }); b.select_text = true }
 }
 
 priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
     b.state.ends_work = b.visited == .Uninstall && b.removal.ends_app()
     // Most keys are letters, and those look at no row.
     if event is .Menu | .Return || event is .Move { .. } && b.state.phase is .Shown { menu: .Some(_), .. } { b.state.can = b.can_now() }
+    // Whoever moves is on their way to somewhere else.
+    if event is .Move { .. } | .Menu { b.question.back = "" }
     for effect in blast.core.update(mut b.state, move event) {
         match effect {
             .Show => b.opened()
             .Hide => b.closed()
-            .Load { screen, query, turn } => {
+            .Load { screen, query, turn, back } => {
                 b.leave_form()
                 if screen != .Search { b.drop_layers(); b.shelf = .None }
                 b.visit(screen)
-                b.end_question()
-                let page = b.fill(screen, query)
-                // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
-                if b.awaits is .None || screen != .Search { b.page = move page }
-                // The rows of a tool whose worker is still looking come with `answered`.
-                if b.awaits is .None { b.show_rows(turn) }
+                b.question = Question.new(turn, b.opening, back)
+                b.begin(screen, query)
             }
             .Learn { query, key } => b.learn(query, key)
             .Do { verb, key } => {
@@ -382,17 +375,6 @@ priv fn Blast.line_picked(b: Blast, key: str) -> Line {
     if b.picked() is .Some(l) && l.row.key == key { return l.to_owned() }
     if b.page.place_of(key) is .Some((i, j)) { return b.page.sections[i].lines[j].clone() }
     b.line_for(key)
-}
-
-pub fn Blast.show_rows(mut b: Blast, turn: u64) {
-    let rows = b.page.rows()
-    // The first rows for a question take no row from anyone.
-    let before: str = if b.slip.turn == turn && b.state.spot() is .Some(s) { s.key.clone() } else { "" }
-    b.slip.turn = turn
-    if !before.is_empty() && before != b.slip.own && !rows.any({ r => r.key == before }) { b.slip.at = .Some(b.now) }
-    let _ = blast.core.update(mut b.state, .Landed { turn, rows })
-    b.want_icons()
-    b.ask_switches()
 }
 
 priv fn Blast.opened(mut b: Blast) {
@@ -448,11 +430,10 @@ priv fn Blast.closed(mut b: Blast) {
     b.drop_inbox()
     b.procs = Procs.new()
     b.words = Words {}
-    b.drop_beside()
     b.drop_menus()
     if b.glyphs_asked is .Some(_) { b.drop_glyphs() }
     b.visit(.Search)
-    b.end_question()
+    b.question = Question {}
     b.tabs = []
     b.find.put(.Tab, [])
     b.standing = Standing {}
@@ -461,27 +442,6 @@ priv fn Blast.closed(mut b: Blast) {
     b.jobs.push(.Files(.Shown(false)))
     b.jobs.push(.LookAtApps)
     b.jobs.push(.Rest)
-}
-
-/// Answers the question on the screen again, now that a source knows more. Nothing that shows moves.
-pub fn Blast.catch_up(mut b: Blast) {
-    let (screen, query): (blast.core.Screen, str) = match b.state.phase {
-        .Hidden => {
-            b.page = b.fill(.Search, "")
-            b.want_icons()
-            return
-        }
-        .Shown { screen, query, .. } | .Asking { screen, query, .. } => (screen, query.clone())
-    }
-    // `answered` brings all that is known.
-    if b.awaits is .Some(_) { return }
-    if b.layer() is .Some(_) { b.answer_again(); return }
-    // A tool hears from its own worker.
-    if b.tool_page(screen, query) is .Some(_) { return }
-    let fresh = b.fill(screen, query)
-    b.page.add(move fresh)
-    let turn = b.state.turn
-    b.show_rows(turn)
 }
 
 /// Asks for the icons on the page that are not here yet.
@@ -500,6 +460,7 @@ priv fn Blast.want_icon(mut b: Blast, path: str) {
 
 /// What a worker found or did.
 pub fn Blast.land(mut b: Blast, move done: Done) {
+    if b.is_late(done) { return }
     match move done {
         .Listed { apps, panes, folders } => {
             if folders != b.folders { b.folders = move folders; b.put_folders() }
@@ -530,7 +491,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         }
         .NotFetched => { b.fetching = false; b.catch_up(); b.sums_again() }
         .Drawn { path, picture } => b.pictures.keep(path, picture)
-        .Seen { opening, seen, offers } => if opening == b.opening && b.is_open() {
+        .Seen { seen, offers, .. } => {
             let refused = seen.trouble is .Some(.Barred(_))
             b.seen = .Some(seen)
             b.offers = move offers
@@ -538,14 +499,14 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
             if refused != b.no_windows { b.no_windows = refused; b.list_commands() }
             b.show_seen()
         }
-        .Switches { opening, all } => b.land_switches(opening, all)
-        .Front { opening, window } => if opening == b.opening && b.is_open() { b.front = window }
+        .Switches { all, .. } => b.land_switches(all)
+        .Front { window, .. } => b.front = window
         .WindowOf { key, app, window } => match window {
             .Ok(window) => {
                 b.went(key, .Done(""))
                 if !b.is_open() { return }
                 b.moving = .Some(Moving { app: app.clone(), window, from: b.query_now() ?? "", key: key.clone() })
-                b.apply(.Typed { text: "" })
+                b.apply(.Ask { query: "" })
             }
             .Err(why) => b.went(key, .Failed(why))
         }
@@ -581,8 +542,8 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Clips(what) => b.land_clips(move what)
         .Procs(what) => b.land_procs(move what)
         .Free(space) => b.land_free(space)
-        .Runs { opening, all } => if opening == b.opening { b.runs = move all; b.mark_open() }
-        .Holders { path, turn, pids } => b.land_holders(path, turn, pids)
+        .Runs { all, .. } => { b.runs = move all; b.mark_open() }
+        .Holders { path, pids, .. } => b.land_holders(path, pids)
         .Paused(all) => b.land_paused(move all)
         .Remove(what) => b.land_removal(move what)
         .Space(what) => b.land_space(move what)
@@ -663,8 +624,7 @@ priv fn own_command(id: str, title: str, words: str) -> blast.core.Command {
 
 priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
     match move done {
-        .Listed { turn, tabs } => {
-            if turn != b.opening || !b.is_open() { return }
+        .Listed { tabs, .. } => {
             match tabs {
                 .Ok(tabs) => { b.no_tabs = .None; b.put_tabs(tabs.clone()) }
                 .Err(why) => if b.no_tabs != .Some(why) { b.no_tabs = .Some(why); b.list_commands() }
@@ -702,16 +662,6 @@ priv fn plain_address(address: str) -> str {
     for head in ["https://", "http://", "www."] { if out.starts_with(head) { out = out[head.len()..].clone() } }
     if out.ends_with("/") { out = out[..out.len() - 1].clone() }
     out
-}
-
-/// The same question from the start, for when the person took something away and the rows may move.
-pub fn Blast.answer_again(mut b: Blast) {
-    let .Shown { screen, query, .. } = b.state.phase.clone() else { return }
-    b.page = b.fill(screen, query)
-    let turn = b.state.turn
-    b.show_rows(turn)
-    let rows = b.state.rows.len()
-    if b.state.phase is .Shown { picked, .. } && picked >= rows { b.apply(.Move { by: -1 }) }
 }
 
 /// Moves the pick to the row with `key`, if it shows.

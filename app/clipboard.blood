@@ -88,7 +88,6 @@ pub struct Clips {
     /// The last answer.
     priv sections: Vec<Section> = []
     priv more: bool = false
-    priv most: u64 = CLIPS_ASKED
     priv formatting: Option<Formatting> = .None
     /// The one kind that shows, until the screen goes.
     priv only: Option<blast.clips.Kind> = .None
@@ -103,9 +102,7 @@ priv fn place_of_kind(kind: Option<blast.clips.Kind>) -> Option<u64> { match kin
 
 pub fn Clips.new() -> Clips { Clips {} }
 
-/// How many items one answer has. The list asks for more when the pick comes near its end.
-priv const CLIPS_ASKED: u64 = 100
-priv const MOST_CLIPS: u64 = 10_000
+priv const CLIP_PAGES: Paging = Paging { first: 100, most: 10_000 }
 
 pub const CLIP_ACCESS: str = "clip-access"
 pub const OPEN_CLIPS: str = "open-clips"
@@ -118,15 +115,10 @@ pub const THUMB_OF: str = "clip/"
 
 priv fn Clips.is_shut(c: Clips) -> bool { c.access is .Asks | .Denied }
 
-pub fn Blast.fill_clips(mut b: Blast, query: str) -> Page {
-    if b.clips.formatting is .Some(_) { return b.clips_page(query) }
-    b.clips.most = CLIPS_ASKED
-    b.ask_clips(query)
-    b.awaits = .Some(b.state.turn)
-    b.clips_page(query)
-}
+/// A question begins. The format tools are looked up once, for the item.
+pub fn Blast.begin_clips(mut b: Blast) { if b.clips.formatting is .None { b.ask_clips(); b.question.wait() } }
 
-priv fn Blast.ask_clips(mut b: Blast, query: str) { b.jobs.push(.Clips(.Find(ClipAsk { turn: b.state.turn, query: query.clone(), most: b.clips.most, only: b.clips.only }))) }
+pub fn Blast.ask_clips(mut b: Blast) { b.jobs.push(.Clips(.Find(ClipAsk { turn: b.question.turn, query: b.query_now() ?? "", most: b.question.depth(CLIP_PAGES), only: b.clips.only }))) }
 
 pub fn Blast.clips_page(b: Blast, query: str) -> Page {
     let out = Page { crumb: "Clipboard", hint: "Search what you copied, Tab for one kind", beside: b.settings.preview_clips }
@@ -147,7 +139,9 @@ pub fn Blast.clips_page(b: Blast, query: str) -> Page {
     if place_of_kind(b.clips.only) is .Some(i) { out.crumb = ONE_KIND[i].1.clone(); out.hint = "Search copied $kind, Tab for the next kind" }
     out.sections = b.clips.sections.clone()
     if b.clips.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show older items", "", .More, "Show More")] }) }
-    if b.awaits is .None {
+    // What was copied last is below what is pinned.
+    if query.is_empty() { out.starts = .Some(b.clips.first()) }
+    if !b.question.waits() {
         if b.clips.only is .Some(_) { out.empty = if query.trim_view().is_empty() { "No $kind copied yet" } else { "Nothing here matches “$query”" }; out.more = "Escape shows everything." } else if query.trim_view().is_empty() { out.empty = "Nothing copied yet"; out.more = "What you copy from now on shows here." } else { out.empty = "Nothing you copied matches “$query”" }
         if !b.settings.clips { out.sections.push(Section { title: "Turned off", lines: [choice(CLIPS_OFF, "Keep clipboard history", "New copies aren’t kept", .Allow, "Open Settings")] }) } else if b.paused_for() is .Some(left) { out.sections.push(Section { title: "Paused", lines: [choice(CLIPS_PAUSED, "Keep what you copy again", "Paused, $left", .Clipboard, "Resume")] }) } else if b.clips.is_shut() { out.sections.push(Section { title: "Not set up yet", lines: [access_line()] }) }
     }
@@ -170,47 +164,40 @@ pub fn Clips.first(c: Clips) -> u64 {
 
 priv const PINNED: str = "Pinned"
 
-pub fn Blast.want_more_clips(mut b: Blast, picked: u64) {
-    if !b.clips.more || b.clips.most >= MOST_CLIPS || b.clips.formatting is .Some(_) || picked + NEAR_END < b.page.len() { return }
-    b.clips.more = false
-    b.clips.most = std.num.min(b.clips.most * 3, MOST_CLIPS)
-    b.ask_clips(b.query_now() ?? "")
-}
-
 pub fn Blast.land_clips(mut b: Blast, move done: ClipDone) {
     let here = b.on(.Clipboard)
     match move done {
-        .Found { turn, sections, more } => {
-            if turn != b.state.turn || !here || b.clips.formatting is .Some(_) { return }
+        .Found { sections, more, .. } => {
+            if b.clips.formatting is .Some(_) { return }
             b.clips.broken = .None
             b.clips.sections = move sections
             b.clips.more = more
-            b.answered()
+            b.answered(.Clipboard)
         }
-        .Changed => if here && b.awaits is .None && b.clips.formatting is .None { b.ask_clips(b.query_now() ?? "") }
+        .Changed => if here && !b.question.waits() && b.clips.formatting is .None { b.ask_clips() }
         .Withdrawn { key } => {
             if b.peek.shows(key) { b.drop_peek() }
             for s in mut b.clips.sections { s.lines.retain { l => l.row.key != key } }
             b.clips.sections.retain { s => !s.lines.is_empty() }
-            if b.clips.formatting is .Some(f) && f.key == key { b.clips.formatting = .None; if here { b.apply(.Typed { text: "" }) }; return }
+            if b.clips.formatting is .Some(f) && f.key == key { b.clips.formatting = .None; if here { b.apply(.Ask { query: "" }) }; return }
             if !here || b.clips.formatting is .Some(_) { return }
-            if b.awaits is .None { b.answered() }
-            b.ask_clips(b.query_now() ?? "")
+            b.catch_up()
+            b.ask_clips()
         }
         .NotWithdrawn => b.report("Blast can’t take a secret out of your clipboard history. Delete it there yourself")
         .Broken(why) => {
             b.clips.broken = .Some(why)
-            if here { b.answered() }
+            b.answered(.Clipboard)
         }
         .Unsaved => b.report("Blast can’t save what you copy. The disk may be full")
         .Access(now) => {
             b.clips.access = now
-            if here { b.answered() }
+            if here { b.catch_up() }
         }
         .Loaded { key, preview, bytes } => b.jobs.push(.Peek(.Picture { key, preview, bytes: move bytes }))
         .Formats { key, lines } => if b.clips.formatting is .Some(f) && f.key == key {
             b.clips.formatting = .Some(Formatting { lines: .Some(lines), ..f.clone() })
-            if here { b.answered() }
+            if here { b.catch_up() }
         }
         .Whole { plugin, run, title, text } => b.land_clip_text(plugin, run, title, text)
         .Lent(paths) => b.giving = paths
@@ -225,7 +212,7 @@ pub fn Blast.do_clip(mut b: Blast, verb: blast.core.Verb, line: Line) {
         .Format => {
             b.jobs.push(.Clips(.Formats { key: key.clone() }))
             b.clips.formatting = .Some(Formatting { key, title: line.row.title.clone(), query: b.query_now() ?? "", lines: .None })
-            b.apply(.Typed { text: "" })
+            b.apply(.Ask { query: "" })
         }
         .SaveSnippet => { b.expect(verb, line); b.jobs.push(.Clips(.SaveSnippet { key })) }
         _ => {
@@ -252,13 +239,14 @@ pub fn Blast.take_clip_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
 
 priv fn Blast.show_kind(mut b: Blast, only: Option<blast.clips.Kind>, query: str) {
     b.clips.only = only
-    b.apply(.Typed { text: query.clone() })
+    b.apply(.Ask { query: query.clone() })
 }
 
 /// Lets go of what showed, when the screen goes.
 pub fn Clips.leave(mut c: Clips) {
     c.formatting = .None
     c.sections = []
+    c.more = false
     c.only = .None
 }
 
@@ -269,7 +257,7 @@ pub fn Blast.step_back_clips(mut b: Blast) -> bool {
         b.show_kind(.None, "")
         return true
     }
-    b.apply(.Typed { text: f.query.clone(), pick: f.key.clone() })
+    b.apply(.Ask { query: f.query.clone(), pick: f.key.clone() })
     true
 }
 

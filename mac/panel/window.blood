@@ -41,6 +41,9 @@ pub enum Input {
     Click { on: Spot, twice: bool }
     /// A click of the other button, or one with Control held.
     RightClick(Spot)
+    /// The pointer went to another row than the picked one: the item at this place, or with `menu` the action at this place among
+    /// those that are left there.
+    Over { at: u64, menu: bool }
     /// The item at this place is dragged away. `Panel.drag_out` says what it gives.
     Dragged(u64)
     /// The person went to another window.
@@ -108,6 +111,9 @@ pub struct Panel {
     priv chord: Option<blast.mac.base.Ref>
     /// The item under the button, while it is down.
     priv grip: Option<Grip> = .None
+    priv pointing: Pointing = Pointing {}
+    /// The list was scrolled, and another row may be under the pointer once that is drawn.
+    priv wheeled: bool = false
     /// Seconds between two refreshes of the display.
     priv refresh: f64
     /// The notice that shows while the window does not.
@@ -145,6 +151,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     Mac.opaque(window, 0)
     blast.mac.base.Kit.background(window, Mac.ns_clear(blast.mac.base.Kit.c_color()))
     Mac.shadowed(window, 1)
+    Mac.hears_moves(window, 1)
     // `NSWindowAnimationBehaviorNone`: it opens and closes at once.
     Mac.moves(window, 2)
     let blur = new_blur(bounds)
@@ -326,7 +333,7 @@ pub fn Panel.draw(mut p: Panel, move view: View) needs { Native } {
     defer blast.mac.base.Cf.pop(pool)
     let hinted = view.hint != p.view.hint
     // Anything else, such as an icon that arrived, leaves the list where the person scrolled it.
-    if view.picked != p.view.picked || view.query != p.view.query { p.scroll = Scroll { follow: true, read: 0, ..p.scroll } }
+    if view.picked != p.view.picked || view.query != p.view.query { p.scroll = Scroll { follow: view.query != p.view.query || !p.is_pointed_at(view.picked), read: 0, ..p.scroll } }
     // The preview of the picked row can come a moment later than the row.
     if p.scroll.read > 0 && !same_beside(view, p.view) { p.scroll.read = 0 }
     p.view = move view
@@ -412,6 +419,7 @@ pub fn Panel.show(mut p: Panel) needs { Native } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     p.shown = true
+    p.pointing = Pointing {}
     p.voice.said = ""
     if p.stage == .Desktop { p.find_screen() }
     // macOS may have taken the picture while nobody saw it.
@@ -482,11 +490,9 @@ pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
     if std.mem.take(mut p.clicks) is .Some(heard) { let _ = Mac.unlisten(heard) }
     p.let_go()
-    if !p.scroll.follow || p.scroll.read > 0 {
-        // The next show starts at the top.
-        p.scroll = Scroll {}
-        p.stale = true
-    }
+    // The next show starts at the top. Where it is there already, nothing has to be drawn for that.
+    if !p.scroll.follow && p.scroll.top != 0.0 || p.scroll.read > 0 { p.stale = true }
+    if !p.scroll.follow || p.scroll.read > 0 { p.scroll = Scroll {} }
     blast.mac.base.Kit.away(p.window, .None)
     blast.mac.base.Kit.flush(blast.mac.base.Kit.c_commit())
     spare_surfaces(mut p.pool)
@@ -555,6 +561,7 @@ pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Nati
             }
         }
         if p.stale { p.flush() }
+        if p.wheeled && !p.stale { p.wheeled = false; p.pick_under(mut out) }
         if out.len() > 0 || event is .None && (left ?? 1.0) <= 0.0 { break }
     }
     out
@@ -580,6 +587,7 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
         KEY_DOWN => {
             // A key can still be on its way after the window has gone.
             if !p.shown { return }
+            p.pointing = Pointing {}
             let mods = blast.mac.base.Kit.mods(event)
             p.again = Mac.repeats(event) != 0
             if p.view.records {
@@ -607,6 +615,7 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             let at = p.from_top(event)
             let hit = p.hit_by(event)
             p.let_go()
+            p.pointing = Pointing { at: .Some(at), picks: true }
             if hit is .Some(on) && on is .Item(_) | .Tick(_) && blast.mac.base.Kit.mods(event) & CONTROL != 0 { out.push(.RightClick(on)); return }
             if hit is .Some(.Item(i)) { p.grip_item(i, at, event) }
             // The query is not what is written in now, and a click there is the way back to it.
@@ -627,6 +636,10 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             .Some(on) if on is .Item(_) | .Tick(_) => out.push(.RightClick(on))
             // The text box has a menu of its own.
             _ => blast.mac.base.Kit.send(p.app, event)
+        }
+        MOUSE_MOVED => {
+            if p.shown && blast.mac.base.Kit.window_number(event) == blast.mac.base.Kit.window_number(p.window) { p.points_to(p.from_top(event), mut out) }
+            blast.mac.base.Kit.send(p.app, event)
         }
         MOUSE_DRAGGED => if !p.drag_on(p.from_top(event), mut out) { blast.mac.base.Kit.send(p.app, event) }
         MOUSE_UP => { p.let_go(); blast.mac.base.Kit.send(p.app, event) }
@@ -651,6 +664,9 @@ priv fn Panel.take(mut p: Panel, event: blast.mac.base.Ref, mut out: Vec<Input>)
             }
             p.scroll = Scroll { top: p.scroll.top - by, follow: false, ..p.scroll }
             p.stale = true
+            // Whoever scrolls looks at what is under the pointer, and the picked row may be out of sight by now.
+            p.pointing = Pointing { at: .Some(p.from_top(event)), picks: true }
+            p.wheeled = true
         }
         APP_EVENT => if Mac.subtype(event) == WOKEN { out.push(.Woken) }
         _ => blast.mac.base.Kit.send(p.app, event)
@@ -783,8 +799,17 @@ pub fn Panel.caret(p: Panel) -> Option<Caret> needs { Native } {
 }
 
 /// The middle of the item at `at`, from the top left, if it shows.
-pub fn Panel.middle_of(p: Panel, at: u64) -> Option<(f64, f64)> {
-    for s in p.spots { if s.1 == .Item(at) { return .Some((s.0.x + s.0.w / 2.0, s.0.y + s.0.h / 2.0)) } }
+pub fn Panel.middle_of(p: Panel, at: u64) -> Option<(f64, f64)> { middle_in(p.spots, .Item(at)) }
+
+/// The same for the action at `at` of the open menu.
+pub fn Panel.middle_of_action(p: Panel, at: u64) -> Option<(f64, f64)> { if p.view.menu is .Some(m) && at < m.left.len() { middle_in(p.spots, .Action(m.left[at])) } else { .None } }
+
+/// What lies on top is found first, as a click finds it.
+priv fn middle_in(spots: [(blast.mac.base.Rect, Spot)], of: Spot) -> Option<(f64, f64)> {
+    for i in 0..spots.len() {
+        let (at, spot) = spots[spots.len() - 1 - i]
+        if spot == of { return .Some((at.x + at.w / 2.0, at.y + at.h / 2.0)) }
+    }
     .None
 }
 

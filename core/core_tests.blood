@@ -14,7 +14,7 @@ priv fn shown(screen: Screen, move rows: Vec<Row>) -> State {
     let _ = send(mut s, .Go { screen })
     let _ = send(mut s, .Typed { text: "s" })
     let turn = s.turn
-    let _ = send(mut s, .Landed { turn, rows: move rows })
+    let _ = send(mut s, .Landed { turn, rows: move rows, first: true })
     s
 }
 
@@ -58,7 +58,7 @@ test "an answer to an older query is dropped" {
     let s = shown(.Search, [row(.App, "one")])
     let old = s.turn
     let _ = send(mut s, .Typed { text: "sl" })
-    let _ = send(mut s, .Landed { turn: old, rows: [row(.App, "late"), row(.App, "later")] })
+    let _ = send(mut s, .Landed { turn: old, rows: [row(.App, "late"), row(.App, "later")], first: true })
     assert s.rows.len() == 1
     assert s.rows[0].title == "one"
 }
@@ -67,7 +67,7 @@ test "an answer after hiding brings nothing back" {
     let s = shown(.Search, [])
     let old = s.turn
     let _ = send(mut s, .Hotkey)
-    let _ = send(mut s, .Landed { turn: old, rows: [row(.App, "late")] })
+    let _ = send(mut s, .Landed { turn: old, rows: [row(.App, "late")], first: true })
     assert s.rows.is_empty()
     assert s.phase == Phase.Hidden
 }
@@ -78,15 +78,15 @@ test "rows that change under the pick leave it on its row, or on the next one wh
     let _ = send(mut s, .Move { by: 1 })
     let _ = send(mut s, .Menu)
     let _ = send(mut s, .Move { by: 1 })
-    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "two"), row(.App, "three")] })
+    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "two"), row(.App, "three")], first: false })
     // The menu is still that row's.
     assert place_of(s) == (2, .Some(1))
     // When the row goes, so does its menu: Return in it would be about another one.
-    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "three")] })
+    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new"), row(.App, "one"), row(.App, "three")], first: false })
     assert place_of(s) == (2, .None)
-    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new")] })
+    let _ = send(mut s, .Landed { turn, rows: [row(.App, "new")], first: false })
     assert picked(s) == 0
-    let _ = send(mut s, .Landed { turn, rows: [] })
+    let _ = send(mut s, .Landed { turn, rows: [], first: false })
     assert picked(s) == 0
 }
 
@@ -94,7 +94,7 @@ test "the first rows of a new question start at the top" {
     let s = shown(.Search, [row(.App, "one"), row(.App, "two")])
     let _ = send(mut s, .Typed { text: "t" })
     let turn = s.turn
-    let _ = send(mut s, .Landed { turn, rows: [row(.App, "two"), row(.App, "one")] })
+    let _ = send(mut s, .Landed { turn, rows: [row(.App, "two"), row(.App, "one")], first: true })
     assert picked(s) == 0
 }
 
@@ -129,10 +129,16 @@ test "Escape goes back one step at a time" {
     assert send(mut s, .Escape) == [Effect.Hide]
 }
 
-/// The rows for the question of now.
-priv fn answer(mut s: State, keys: [str]) {
+/// The rows for the question of now, `first` or later ones, with the way `back` to a row.
+priv fn answer(mut s: State, keys: [str], back: str = "", first: bool = true) {
     let turn = s.turn
-    let _ = send(mut s, .Landed { turn, rows: [row(.File, k) for k in keys] })
+    let _ = send(mut s, .Landed { turn, rows: [row(.File, k) for k in keys], first, back: back.clone() })
+}
+
+/// The row that the question which came of an event is to come back to.
+priv fn back_to(effects: [Effect]) -> str {
+    for e in effects { if e is .Load { back, .. } { return back.clone() } }
+    ""
 }
 
 priv fn where_of(s: State) -> (Option<Screen>, str, u64) {
@@ -154,8 +160,8 @@ test "back is where the person was: the same screen, words and row, however far 
         assert s.trail.len() == 2
         for (place, keys) in [((Option<Screen>.Some(.Files), "cl", 1u64), ["x", "y"].to_vec()), ((.Some(.Search), "cl", 2), ["a", "b", "c"].to_vec())] {
             // What came along was not typed here, so it is no step of its own.
-            let _ = send(mut s, if back { .Back } else { .Escape })
-            answer(mut s, keys)
+            let to = back_to(send(mut s, if back { .Back } else { .Escape }))
+            answer(mut s, keys, to)
             assert where_of(s) == place
         }
         // The first search is the end of the way. Only Escape goes on from there: first the words, and then the window.
@@ -179,17 +185,13 @@ test "what was typed on the way is one step for Escape, and none for the way bac
     assert where_of(s).0 == .Some(.Search) && where_of(s).1 == "s"
 }
 
-test "the row that the person left from is picked when it comes, unless they have moved on" {
-    for moves in [false, true] {
-        let s = shown(.Search, [row(.File, "a"), row(.File, "b")])
-        let _ = send(mut s, .Move { by: 1 })
-        let _ = send(mut s, .Go { screen: .Files })
-        let _ = send(mut s, .Back)
-        answer(mut s, ["a", "c", "d"])
-        if moves { let _ = send(mut s, .Move { by: 1 }) }
-        answer(mut s, ["a", "c", "d", "b"])
-        assert where_of(s).2 == (if moves { 1 } else { 3 })
-    }
+test "the row that the person left from is picked when it comes, and until then the pick goes along with its row" {
+    let s = shown(.Search, [row(.File, "a"), row(.File, "b")])
+    let _ = send(mut s, .Move { by: 1 })
+    let _ = send(mut s, .Go { screen: .Files })
+    let to = back_to(send(mut s, .Back))
+    assert to == "file:b"
+    for (keys, at) in [(["a", "c"].to_vec(), 0u64), (["new", "a", "c"].to_vec(), 1), (["new", "a", "c", "b"].to_vec(), 3)] { answer(mut s, keys, to, at == 0); assert where_of(s).2 == at }
 }
 
 test "the window can open again where it was, with the way there" {
@@ -202,8 +204,9 @@ test "the window can open again where it was, with the way there" {
     trail.push(s.spot() ?? Spot { screen: .Search })
     let _ = send(mut s, .Hotkey)
     assert s.trail.is_empty()
-    assert send(mut s, .Resume { trail })[0] == Effect.Show
-    answer(mut s, ["a", "b"])
+    let come = send(mut s, .Resume { trail })
+    assert come[0] == Effect.Show
+    answer(mut s, ["a", "b"], back_to(come))
     assert where_of(s) == (.Some(.Files), "notes", 1) && s.trail.len() == 1
     let _ = send(mut s, .Back)
     assert where_of(s).0 == .Some(.Search)
@@ -269,12 +272,23 @@ test "a question goes away with the row it is about, and follows that row while 
         assert s.phase is .Asking { key: "file:b", picked: 1, .. }
         let turn = s.turn
         let rows: Vec<Row> = if gone { [row(.File, "a"), row(.File, "c")] } else { [row(.File, "new"), row(.File, "a"), row(.File, "b"), row(.File, "c")] }
-        let _ = send(mut s, .Landed { turn, rows })
+        let _ = send(mut s, .Landed { turn, rows, first: false })
         if !gone { assert s.phase is .Asking { key: "file:b", picked: 2, .. }; continue }
         // Return now is about the row that shows as picked, and trashes nothing.
         assert picked(s) == 1
         assert !send(mut s, .Return).any({ e => e is .Do { verb: .Trash, .. } })
     }
+}
+
+test "what the person types goes into the open menu, and what Blast asks by itself goes past it" {
+    for asked in [false, true] {
+        let s = shown(.Files, [row(.File, "a"), row(.File, "b")])
+        let _ = send(mut s, .Menu)
+        let effects = send(mut s, if asked { .Ask { query: "in/", pick: "file:b" } } else { .Typed { text: "in/" } })
+        if asked { assert effects == [Effect.Load { screen: .Files, query: "in/", turn: s.turn, back: "file:b" }] && s.phase is .Shown { menu: .None, .. } } else { assert effects.is_empty() && s.phase is .Shown { query: "s", menu: .Some(m), .. } && m.typed == "in/" }
+    }
+    let hidden = State {}
+    assert send(mut hidden, .Ask { query: "in/" }).is_empty() && hidden.phase == Phase.Hidden
 }
 
 test "Return does what the person chose for a kind, and what it did before comes next" {
@@ -381,7 +395,7 @@ test "setting a hotkey, an alias or hiding is done at once, costs nothing for go
         let s = State {}
         let _ = update(mut s, .Hotkey)
         let turn = s.turn
-        let _ = update(mut s, .Landed { turn, rows: [Row { kind: .App, key: "app:one", title: "One" }] })
+        let _ = update(mut s, .Landed { turn, rows: [Row { kind: .App, key: "app:one", title: "One" }], first: true })
         assert update(mut s, .Do { verb }) == [Effect.Do { verb, key: "app:one" }]
     }
 }

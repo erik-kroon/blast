@@ -91,85 +91,34 @@ pub fn Blast.land_procs(mut b: Blast, move done: ProcDone) {
         .Checked(told) => { b.land_checkup(move told); return }
         .Bar(now) => { b.land_bar(now); return }
     }
-    if b.on(.ThisMac) {
-        b.procs.list = .Some(list)
-        b.procs.home = home
-        b.note_users()
-        b.renew_this_mac()
-        return
-    }
-    if !b.on(.Processes) && !b.on(.Ports) {
-        // For the main list, which may be back by the time it is needed.
-        if !b.procs.asked { return }
-        let known = b.procs.list is .Some(_)
-        b.procs.list = .Some(list)
-        b.procs.home = home
-        if !b.on(.Search) { return }
-        // Read again after something was ended, the rows are to go. The first time they come.
-        if b.awaits is .Some(_) { b.answered() } else if known { b.answer_again() } else { b.catch_up() }
-        return
-    }
-    let first = b.procs.list is .None
+    let (own, known, screen) = (b.on(.Processes) || b.on(.Ports) || b.on(.ThisMac), b.procs.list is .Some(_), b.visited)
+    // The main list may be back by the time it needs them.
+    if !own && !b.procs.asked { return }
     b.procs.list = .Some(list)
     b.procs.home = home
-    let query = b.query_now() ?? ""
-    let fresh = if b.on(.Ports) { b.ports_page(query) } else { b.procs_page(query) }
-    if first {
-        b.page = move fresh
-        // Nobody has picked anything yet, so the pick stays at the top.
-        b.state.answered = false
-    } else {
-        // Above them stands which are the person's own. What is new goes below all of that, and says that it is.
-        if b.on(.Ports) { for s in mut fresh.sections { s.title = "Just started" } }
-        b.renew_rows(move fresh)
+    // How the Mac is comes by itself, and This Mac waits for that.
+    if b.on(.ThisMac) { b.note_users(); b.catch_up() } else if own { b.answered(screen) } else if b.on(.Search) {
+        // Read again after something was ended, the rows are to go.
+        if known { b.answer_again() } else { b.answered(.Search) }
     }
-    let turn = b.state.turn
-    b.show_rows(turn)
 }
 
-/// Brings the rows up to date by `fresh`, the same question answered again, without moving any. A process that has ended says
-/// so where it stood, and what is new goes below.
-pub fn Blast.renew_rows(mut b: Blast, move fresh: Page) {
-    let (count, empty) = (fresh.count.clone(), fresh.empty.clone())
-    // Hundreds of rows once a second, perhaps between two keys: each is looked up, not searched for.
-    let (places, news): (Map<str, u64>, Vec<Option<Line>>) = (Map.new(), [])
-    let ends: Vec<(str, u64)> = []
-    for s in move fresh.sections {
-        for l in move s.lines { places.insert(l.row.key.clone(), news.len()); news.push(.Some(move l)) }
-        ends.push((s.title.clone(), news.len()))
+/// A row that the last list does not have, or not for what was typed. A process that has ended says so where it stood.
+pub fn Blast.left_running(b: Blast, move l: Line) -> Line {
+    if l.row.kind != .Process { return l }
+    if port_in(l.row.key) is .Some(_) { l.row.side = "Free now"; return l }
+    let place: Option<u32> = match b.procs.list { .Some(list) => match blast.procs.Target.parse(id_of(l.row.key)) { .Some(t) => list.place(t), .None => .None }, .None => .None }
+    match place {
+        .Some(at) => if b.procs.list is .Some(list) { let now = b.procs.line(list, at); l.row = now.row.clone(); l.figures = now.figures.clone() }
+        .None => { l.row.side = "Ended"; l.row.detail = ""; l.figures = [] }
     }
-    for s in mut b.page.sections {
-        for l in mut s.lines {
-            if l.row.kind != .Process { continue }
-            let known: Option<Line> = match places.lookup(l.row.key) { .Some(at) => std.mem.take(mut news[at]), .None => .None }
-            if move known is .Some(now) { l = move now; continue }
-            if port_in(l.row.key) is .Some(_) { l.row.side = "Free now"; continue }
-            let place: Option<u32> = match b.procs.list { .Some(list) => match blast.procs.Target.parse(id_of(l.row.key)) { .Some(t) => list.place(t), .None => .None }, .None => .None }
-            match place {
-                .Some(at) => if b.procs.list is .Some(list) { let now = b.procs.line(list, at); l.row = now.row.clone(); l.figures = now.figures.clone() }
-                .None => { l.row.side = "Ended"; l.row.detail = ""; l.figures = [] }
-            }
-        }
-    }
-    let (rest, at): (Page, u64) = (Page { hint: "" }, 0)
-    for (title, end) in ends {
-        let lines: Vec<Line> = []
-        while at < end {
-            let left = std.mem.take(mut news[at])
-            if move left is .Some(l) { lines.push(move l) }
-            at += 1
-        }
-        if !lines.is_empty() { rest.sections.push(Section { title: title.clone(), lines: move lines }) }
-    }
-    b.page.add(move rest)
-    b.page.count = count
-    b.page.empty = empty
+    l
 }
 
 pub fn Blast.do_process(mut b: Blast, verb: blast.core.Verb, line: Line) {
     if verb == .Sort {
         b.procs.order = order_after(b.procs.order).0
-        b.apply(.Typed { text: b.query_now() ?? "" })
+        b.apply(.Ask { query: b.query_now() ?? "" })
         return
     }
     if verb == .Pause { b.pause_line(line); return }
@@ -223,14 +172,12 @@ pub fn Blast.ask_who_has(mut b: Blast, path: str) {
 }
 
 /// Shows them among the processes, where each can be quit. When there is none, the file's row stays and blast says so.
-pub fn Blast.land_holders(mut b: Blast, path: str, turn: u64, pids: Vec<u32>) {
-    // Whoever has gone on typing is not taken elsewhere.
-    if turn != b.state.turn { return }
+pub fn Blast.land_holders(mut b: Blast, path: str, pids: Vec<u32>) {
     if !(b.state.phase is .Shown { .. }) { return }
     let file = std.path.file_name(path) ?? path.clone()
     if pids.is_empty() { b.said = "None of your apps has “$file” open"; return }
     b.said = ""
     b.apply(.Go { screen: .Processes })
     b.procs.only = .Some(Holding { file, pids: pids.clone() })
-    b.apply(.Typed { text: "" })
+    b.apply(.Ask { query: "" })
 }

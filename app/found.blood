@@ -27,88 +27,61 @@ pub fn Blast.rank_kinds(mut b: Blast) {
 
 // ---- what comes a moment later
 
-/// Files and notes for the question on the screen. Their workers are asked once for each question, and until one has
-/// answered there is nothing of it here.
-pub struct Beside {
-    /// The turn that was asked about last, and how much else was found for it.
-    pub asked: u64 = 0
-    pub others: u64 = 0
-    pub files: Option<Vec<Line>> = .None
-    /// Notes with the words in them, below everything that was found by its name.
-    pub notes: Option<Vec<Line>> = .None
-    /// The notes' worker has more to look through.
-    pub looking: bool = false
-}
-
-/// Whether the main search shows and its question is the one that was asked about.
-priv fn Blast.asks_beside(b: Blast) -> bool { b.on(.Search) && b.beside.asked == b.state.turn && b.state.turn > 0 }
-
-/// Whether somebody has yet to answer the question on the screen, so that finding nothing is not certain.
-pub fn Blast.awaits_beside(b: Blast) -> bool { b.asks_beside() && (b.beside.files is .None || b.beside.notes is .None || b.beside.looking) }
-
-/// Asks for what else answers `query`, beside `others` that were found, unless that was done.
+/// Asks for what else answers `query`, beside `others` that were found, once for each question.
 pub fn Blast.ask_beside(mut b: Blast, query: str, others: u64) {
     if !b.on(.Search) { return }
-    let turn = b.state.turn
-    if b.beside.asked == turn { b.beside.others = others; return }
-    b.beside = Beside { asked: turn, others }
+    if b.question.beside.asked { b.question.beside.others = others; return }
+    let turn = b.question.turn
+    b.question.beside = Beside { asked: true, others }
     if b.settings.files_among > 0 && b.files.can_answer() {
         let folder: Option<str> = match b.seen { .Some(s) => s.context.folder.clone(), .None => .None }
         // Copies of one name share a row that only file search can open, so some more are asked for.
         b.jobs.push(.Files(.Find(FileAsk { turn, query: query.clone(), folder, most: b.settings.files_among * 2 })))
-    } else { b.beside.files = .Some([]) }
+    } else { b.question.beside.files = .Some([]) }
     // One letter is in every note.
-    if b.settings.find_notes && !b.noted.titles.files.is_empty() && blast.files.query_of(query).text.len() > 1 { b.jobs.push(.Notes(.Find(NoteAsk { turn, query: query.clone() }))) } else { b.beside.notes = .Some([]) }
+    if b.settings.find_notes && !b.noted.titles.files.is_empty() && blast.files.query_of(query).text.len() > 1 { b.jobs.push(.Notes(.Find(NoteAsk { turn, query: query.clone() }))) } else { b.question.beside.notes = .Some([]) }
 }
 
-/// The files and the notes that are here. Notes wait for the files, because a row that shows never moves.
-pub fn Blast.beside_now(b: Blast) -> (Vec<Line>, Vec<Line>) {
-    if !b.asks_beside() { return ([], []) }
-    match b.beside.files { .Some(files) => (files.clone(), match b.beside.notes { .Some(notes) => notes.clone(), .None => [] }), .None => ([], []) }
-}
+/// Asks once more, when the list of files is another one now.
+pub fn Blast.ask_beside_again(mut b: Blast) { b.question.beside = Beside {}; b.catch_up() }
 
-/// Lets go of them when blast closes.
-pub fn Blast.drop_beside(mut b: Blast) { b.beside = Beside {} }
-
-/// Takes in what the finder found for the main search. False when the question was not the main search's.
-pub fn Blast.take_beside(mut b: Blast, turn: u64, lines: [Line]) -> bool {
-    if !b.asks_beside() || turn != b.state.turn { return false }
+/// Takes in the files that the finder found for the main search.
+pub fn Blast.take_beside(mut b: Blast, lines: [Line]) {
+    if !b.question.beside.asked { return }
     let all = [l.clone() for l in lines if l.row.kind == .File && !b.files.has_gone(l.row.key)]
     all.truncate(b.settings.files_among)
-    b.beside.files = .Some(all)
+    b.question.beside.files = .Some(all)
     b.show_beside()
-    true
 }
 
 /// How many notes show because of what is in them.
 pub const MOST_NOTED: u64 = 3
 
 /// Takes in what the notes' worker found, and has it go on while there is room for more.
-pub fn Blast.take_noted(mut b: Blast, turn: u64, lines: [Line], next: Option<u64>) {
-    if !b.asks_beside() || turn != b.state.turn { return }
-    let all: Vec<Line> = match b.beside.notes { .Some(before) => before.clone(), .None => [] }
+pub fn Blast.take_noted(mut b: Blast, lines: [Line], next: Option<u64>) {
+    if !b.question.beside.asked { return }
+    let all: Vec<Line> = b.question.beside.notes.clone() ?? []
     for l in lines { if all.len() < MOST_NOTED && b.page.place_of(l.row.key) is .None { all.push(l.clone()) } }
-    b.beside.looking = next is .Some(_) && all.len() < MOST_NOTED
-    b.beside.notes = .Some(all)
-    if b.beside.looking { b.jobs.push(.Notes(.Find(NoteAsk { turn, query: b.query_now() ?? "", from: next }))) }
+    b.question.looks_on = next is .Some(_) && all.len() < MOST_NOTED
+    b.question.beside.notes = .Some(all)
+    if b.question.looks_on { b.jobs.push(.Notes(.Find(NoteAsk { turn: b.question.turn, query: b.query_now() ?? "", from: next }))) }
     b.show_beside()
 }
 
 /// Adds what has come to the page. The letter shows already, with all that blast found itself, so nothing is searched twice.
 priv fn Blast.show_beside(mut b: Blast) {
-    let (files, notes) = b.beside_now()
-    let n = b.beside.others + files.len() + notes.len()
+    let (files, notes) = b.question.found_beside()
+    let n = b.question.beside.others + files.len() + notes.len()
     if n == 0 {
         // Now it is certain that nothing is called that.
-        if !b.awaits_beside() { b.answer_again() }
+        if b.question.is_certain() { b.answer_again() }
         return
     }
     let sections: Vec<Section> = []
     if !files.is_empty() { sections.push(Section { title: FILES_AMONG, lines: files }) }
     if !notes.is_empty() { sections.push(Section { title: IN_NOTES, lines: notes }) }
     if sections.is_empty() { return }
-    b.page.add(Page { hint: HINT, count: results_text(n), sections: move sections })
-    b.show_rows(b.state.turn)
+    b.put(Page { hint: HINT, count: results_text(n), sections: move sections }, .Below)
 }
 
 /// The heading over files in the main search, and over the row that leads to all of them.
@@ -119,8 +92,7 @@ pub fn results_text(n: u64) -> str { if n == 0 { "No results" } else if n == 1 {
 
 /// A file went to the Trash, or came back from there, while its row shows in the main list.
 pub fn Blast.renew_beside(mut b: Blast) {
-    if !b.on(.Search) { return }
-    if b.beside.files is .Some(files) { b.beside.files = .Some([l.clone() for l in files if !b.files.has_gone(l.row.key)]) }
+    if b.question.beside.files is .Some(files) { b.question.beside.files = .Some([l.clone() for l in files if !b.files.has_gone(l.row.key)]) }
     b.answer_again()
 }
 

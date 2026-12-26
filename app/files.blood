@@ -117,7 +117,6 @@ pub struct Files {
     priv why: str = ""
     /// A path that was typed in the main search led here.
     pub by_path: bool = false
-    priv most: u64 = FILES_ASKED
     priv closed: ListedFiles = ListedFiles {}
     /// What went to the Trash and may still be in the index.
     priv gone: Set<str>
@@ -155,13 +154,10 @@ priv fn Files.named(f: Files) -> Option<str> { if f.steps.get_view(0) is .Some(s
 
 priv fn Files.is_opening(f: Files) -> bool { f.last() is .Some(s) && s.step is .With { .. } }
 
-/// How many files one answer has. The list asks for more when the pick comes near its end.
-priv const FILES_ASKED: u64 = 60
+priv const FILE_PAGES: Paging = Paging { first: 60, most: MOST_FILES }
 priv const MOST_FILES: u64 = 2000
 /// How many of the files used last show.
 priv const USED_LAST: u64 = 20
-/// How near.
-priv const NEAR_END: u64 = 12
 
 pub const COPIES: str = "copies/"
 pub const OPEN_WITH: str = "with/"
@@ -181,30 +177,29 @@ pub fn choice(id: str, title: str, detail: str, tile: Tile, called: str) -> Line
     }
 }
 
-pub fn Blast.fill_files(mut b: Blast, query: str) -> Page {
-    if b.files.is_opening() { return b.files_page(query) }
+/// Whether there is no list yet that could answer `query`. A folder is read there and then.
+priv fn Files.is_shut(f: Files, query: str) -> bool { f.state is .Listing | .Failed(_) && !is_path(query) }
+
+/// A question begins.
+pub fn Blast.begin_files(mut b: Blast, query: str) {
+    if b.files.is_opening() { return }
     b.files.why = ""
-    if b.files.state is .Listing | .Failed(_) && !is_path(query) {
-        b.files.lines = []
-        b.files.more = false
-        return b.files_page(query)
-    }
-    b.files.most = FILES_ASKED
-    b.ask_files(query, b.files.named())
-    b.awaits = .Some(b.state.turn)
-    b.files_page(query)
+    if b.files.is_shut(query) { b.files.lines = []; b.files.more = false; return }
+    b.ask_files(query)
+    b.question.wait()
 }
 
-pub fn Blast.ask_files(mut b: Blast, query: str, named: Option<str>) {
+priv fn Blast.ask_files(mut b: Blast, query: str) {
+    let (turn, named) = (b.question.turn, b.files.named())
     if named is .None && query.trim_view().is_empty() {
         b.jobs.push(match b.files.opened {
-            .Some(all) => .Files(.Find(FileAsk { turn: b.state.turn, query: "", most: USED_LAST, opened: .Some(all.clone()) }))
+            .Some(all) => .Files(.Find(FileAsk { turn, query: "", most: USED_LAST, opened: .Some(all.clone()) }))
             .None => .LastOpened { opening: b.opening, folders: b.settings.file_rules(b.config.home).folders }
         })
         return
     }
     let folder: Option<str> = match b.seen { .Some(s) => s.context.folder.clone(), .None => .None }
-    b.jobs.push(.Files(.Find(FileAsk { turn: b.state.turn, query: query.clone(), named: named.clone(), folder, most: b.files.most })))
+    b.jobs.push(.Files(.Find(FileAsk { turn, query: query.clone(), named, folder, most: b.question.depth(FILE_PAGES) })))
 }
 
 /// The page for what is known now.
@@ -240,12 +235,12 @@ pub fn Blast.files_page(b: Blast, query: str) -> Page {
         if !b.files.lines.is_empty() { out.sections.push(Section { title: "Used last", lines: b.files.lines.clone() }) }
     } else if b.files.lines.is_empty() {
         // Said only once it is certain.
-        if b.awaits is .None { out.empty = if !b.files.why.is_empty() { b.files.why.clone() } else if named is .Some(_) { "No folder with one matches “$query”" } else { "Nothing is called “$query”" } }
+        if !b.question.waits() { out.empty = if !b.files.why.is_empty() { b.files.why.clone() } else if named is .Some(_) { "No folder with one matches “$query”" } else { "Nothing is called “$query”" } }
     } else {
         out.sections.push(Section { title, lines: b.files.lines.clone() })
         if b.files.more { out.sections.push(Section { title: "", lines: [choice(MORE, "Show more files", "", .More, "Show More")] }) }
     }
-    if b.files.closed.closed > 0 && b.awaits is .None { out.sections.push(Section { title: "Not searched", lines: [closed_line(b.files.closed)] }) }
+    if b.files.closed.closed > 0 && !b.question.waits() { out.sections.push(Section { title: "Not searched", lines: [closed_line(b.files.closed)] }) }
     out
 }
 
@@ -269,35 +264,24 @@ pub fn matching(lines: [Line], query: str) -> Vec<Line> {
     [l.clone() for l in lines if sought.is_in("${l.row.title} ${l.row.detail}")]
 }
 
-/// Asks for a longer list when the pick comes near the end of this one.
-pub fn Blast.want_more_files(mut b: Blast, picked: u64) {
-    if !b.files.more || b.files.most >= MOST_FILES || picked + NEAR_END < b.files.lines.len() { return }
-    b.files.more = false
-    b.files.most = std.num.min(b.files.most * 3, MOST_FILES)
-    b.ask_files_again()
-}
-
-/// The same question once more. The answer brings the list up to date and leaves the pick on its row.
-pub fn Blast.ask_files_again(mut b: Blast) {
-    // Under a question too: the person is deciding about a row that may be gone.
-    let (.Shown { screen: .Files, query, .. } | .Asking { screen: .Files, query, .. }) = b.state.phase.clone() else { return }
-    if !b.files.is_opening() { b.ask_files(query, b.files.named()) }
-}
+/// The same question once more. The answer brings the list up to date and leaves the pick on its row. Under a question too: the
+/// person is deciding about a row that may be gone.
+pub fn Blast.ask_files_again(mut b: Blast) { if b.on(.Files) && !b.files.is_opening() { b.ask_files(b.query_now() ?? "") } }
 
 pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
     match move done {
-        .Found { turn, lines, more, why } => {
-            if b.take_beside(turn, lines) { return }
-            if turn != b.state.turn || !b.on(.Files) || b.files.state is .Listing | .Failed(_) && !is_path(b.query_now() ?? "") { return }
+        .Found { lines, more, why, .. } => {
+            if b.on(.Search) { b.take_beside(lines); return }
+            if b.files.is_shut(b.query_now() ?? "") { return }
             b.files.why = why.clone()
             b.files.lines = [l.clone() for l in lines if !b.files.gone.contains(l.row.key)]
             b.files.more = more
-            b.answered()
+            b.answered(.Files)
         }
         .Listing => {
             b.files.state = .Listing
             b.show_settings()
-            b.answered()
+            b.answered(.Files)
         }
         .Making => { b.files.anew = true; b.show_settings() }
         .Ready { count, how } => {
@@ -306,31 +290,26 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
             // It is another size now, too.
             if b.room.open { b.jobs.push(.Settings(.Facts)) }
             if how is .Some(h) { b.files.closed = h.clone(); b.files.gone = [] }
-            if b.settings.files_among > 0 && b.on(.Search) && b.beside.files is .None { b.beside.asked = 0; b.catch_up() }
-            if !b.on(.Files) { return }
-            let turn = b.state.turn
-            if b.query_now() is .Some(query) && !b.files.is_opening() {
-                // The question that waited for the index.
-                b.awaits = .Some(turn)
-                b.ask_files_again()
-                b.page = b.files_page(query)
-            } else { b.answered() }
+            if b.settings.files_among > 0 && b.on(.Search) && b.question.beside.files is .None { b.ask_beside_again() }
+            // The question that waited for the index.
+            if b.on(.Files) { b.begin(.Files, b.query_now() ?? "") }
         }
         .Failed(why) => {
             b.files.state = .Failed(why)
             b.show_settings()
-            b.answered()
+            b.answered(.Files)
         }
         // Something changes all the time, and what was used last must not move under the person's finger.
-        .Changed => if b.on(.Files) && b.awaits is .None && !(b.files.named() is .None && (b.query_now() ?? "").trim_view().is_empty()) { b.ask_files_again() }
+        .Changed => if !b.question.waits() && !(b.files.named() is .None && (b.query_now() ?? "").trim_view().is_empty()) { b.ask_files_again() }
         .CaughtUp => {
             // Whatever went to the Trash is out of the index, and may be back on the disk.
             b.files.gone = []
             // What was saved a moment before blast opened can be a row now.
-            if b.on(.Files) { if b.awaits is .None { b.ask_files_again() } } else if b.on(.Search) && b.settings.files_among > 0 && b.beside.files is .Some(_) { b.beside.asked = 0; b.catch_up() }
+            if !b.question.waits() { b.ask_files_again() }
+            if b.on(.Search) && b.settings.files_among > 0 && b.question.beside.files is .Some(_) { b.ask_beside_again() }
         }
-        .Opened { opening, files } => {
-            if opening != b.opening || !b.on(.Files) { return }
+        .Opened { files, .. } => {
+            if !b.on(.Files) { return }
             b.files.opened = .Some(files)
             if (b.query_now() ?? "").trim_view().is_empty() { b.ask_files_again() }
         }
@@ -339,7 +318,7 @@ pub fn Blast.land_files(mut b: Blast, move done: FileDone) {
             if last == 0 { return }
             if b.files.steps[last - 1].step is .With { path: wanted, title, .. } && wanted == path {
                 b.files.steps[last - 1].step = .With { path: path.clone(), title: title.clone(), apps: .Some(lines) }
-                b.answered()
+                b.answered(.Files)
             }
         }
     }
@@ -368,13 +347,13 @@ pub fn Blast.do_file(mut b: Blast, verb: blast.core.Verb, line: Line) {
 
 pub fn Blast.step_into(mut b: Blast, move step: FileStep, key: str) {
     b.files.steps.push(Stepped { step: move step, query: b.query_now() ?? "", key: key.clone() })
-    b.apply(.Typed { text: "" })
+    b.apply(.Ask { query: "" })
 }
 
 /// Escape on an empty text box goes back to where the step was taken.
 pub fn Blast.step_back_files(mut b: Blast) -> bool {
     let from = b.files.steps.pop() ?? return false
-    b.apply(.Typed { text: from.query.clone(), pick: from.key.clone() })
+    b.apply(.Ask { query: from.query.clone(), pick: from.key.clone() })
     true
 }
 
