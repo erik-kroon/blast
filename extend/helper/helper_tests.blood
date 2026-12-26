@@ -3,8 +3,10 @@ namespace blast.plugins
 /// Shorter than the real limit, so that the loop test need not wait for it.
 priv const TEST_MS: u64 = 400
 
-priv fn loaded(files: [(str, str)]) -> (Host, str) needs { std.sys.Clock } {
-    let host = Host.new(TEST_MS)
+priv fn loaded(files: [(str, str)]) -> (Host, str) needs { std.sys.Clock } { loaded_with(files, TEST_MS) }
+
+priv fn loaded_with(files: [(str, str)], limit_ms: u64) -> (Host, str) needs { std.sys.Clock } {
+    let host = Host.new(limit_ms)
     let modules: Vec<Module> = []
     for f in files { modules.push(Module { path: f.0.clone(), text: f.1.clone() }) }
     let said = host.answer(.Load { plugin: "demo", modules: move modules })
@@ -150,10 +152,11 @@ test "text outside ASCII survives many calls" {
 
 test "a plugin that waits is not lost when the engine collects its garbage" {
     provide { std.sys.Clock.Live } {
-        let (host, _) = loaded([("main.js", "exports.wait = async (input, blast) => { const a = await blast.copy('x'); return { a }; };\nexports.junk = () => { const all = []; for (let i = 0; i < 200; i++) all.push('x'.repeat(20000) + i); return all.length; };")])
+        // A call that is stopped starts the sandbox anew, and on a busy Mac this much work can take seconds.
+        let (host, _) = loaded_with([("main.js", "exports.wait = async (input, blast) => { const a = await blast.copy('x'); return { a }; };\nexports.junk = () => { const all = []; for (let i = 0; i < 200; i++) all.push('x'.repeat(20000) + i); return all.length; };")], 60_000)
         let _ = run(mut host, 1, "wait", "{}")
         // 4 MB each time, which is several times what one plugin may hold.
-        for i in 2u64..20 { let _ = run(mut host, i, "junk", "{}") }
+        for i in 2u64..20 { assert run(mut host, i, "junk", "{}").contains("\"value\":200,") }
         assert host.answer(.Settle { plugin: "demo", call: 1, ok: true, value: .Str("done") }).contains("\"run\":1,\"value\":{\"a\":\"done\"}")
     }
 }
