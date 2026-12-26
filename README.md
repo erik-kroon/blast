@@ -188,4 +188,4 @@ The guide says [what Blast sees, and when](docs/guide.md#what-blast-sees).
 
 ## License
 
-No license is chosen yet. The JavaScript engine in [`extend/helper/engine`](extend/helper/engine) is Psychoscript, under the MIT license.
+[MIT](LICENSE). The JavaScript engine in [`extend/helper/engine`](extend/helper/engine) is Psychoscript, which is under the MIT license too.
