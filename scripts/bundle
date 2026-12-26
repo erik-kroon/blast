@@ -12,7 +12,7 @@
 # certificate, so the permissions last through every new build. Signed for this Mac only, it is this very
 # build, so after the next one macOS shows the old permissions as given and ignores them.
 #
-# This makes no certificate and trusts none.
+# A certificate that you made yourself in Keychain Access is enough. This script makes none and trusts none.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -87,10 +87,23 @@ PLIST
 if [ -n "$only_plist" ]; then plist; exit 0; fi
 
 [ "$(uname -s)" = Darwin ] || { echo "bundle: it makes a macOS app, so run it on a Mac" >&2; exit 1; }
-if [ "$sign" != - ] && ! security find-identity -v -p codesigning | grep -qF "$sign"; then
-  echo "bundle: your keychain has no valid certificate called “${sign}” for signing code." >&2
-  echo "        security find-identity -v -p codesigning   lists the ones there are" >&2
-  exit 1
+# A certificate that you made yourself is not one that macOS trusts, and it needs no trust to sign with. It is looked
+# up by its whole name, and used by its number, since two may have the same name.
+if [ "$sign" != - ]; then
+  key=$(security find-identity -p codesigning | awk -v name="$sign" '
+    { number = $2; said = $0; sub(/^[^"]*"/, "", said); sub(/"[^"]*$/, "", said) }
+    $1 ~ /^[0-9]+\)$/ && (said == name || number == name) && !(number in seen) { seen[number] = 1; print number }')
+  case $(printf '%s\n' "$key" | grep -c .) in
+    1) ;;
+    0) echo "bundle: your keychain has no certificate called “${sign}” for signing code." >&2
+       echo "        security find-identity -p codesigning   lists the ones there are" >&2
+       exit 1 ;;
+    *) echo "bundle: your keychain has more than one certificate called “${sign}”. Give the number of one instead:" >&2
+       echo "$key" >&2
+       exit 1 ;;
+  esac
+else
+  key=-
 fi
 
 cd "$root"
@@ -125,9 +138,9 @@ cat > "$made/may.plist" <<'MAY'
 <plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>
 MAY
 for helper in blast-index blast-plugins; do
-  codesign --force --sign "$sign" --options runtime --timestamp=none --identifier "$id.$helper" "$app/Contents/MacOS/$helper"
+  codesign --force --sign "$key" --options runtime --timestamp=none --identifier "$id.$helper" "$app/Contents/MacOS/$helper"
 done
-codesign --force --sign "$sign" --options runtime --timestamp=none --entitlements "$made/may.plist" --identifier "$id" "$app"
+codesign --force --sign "$key" --options runtime --timestamp=none --entitlements "$made/may.plist" --identifier "$id" "$app"
 codesign --verify --strict --deep "$app"
 
 mkdir -p "$out"
@@ -166,7 +179,7 @@ ln -s /Applications "$disk/Applications"
 file=$out/Blast-$version.dmg
 rm -f "$file"
 hdiutil create -quiet -volname blast -srcfolder "$disk" -fs HFS+ -format ULFO "$file"
-[ "$sign" = - ] || codesign --sign "$sign" --timestamp=none "$file"
+[ "$sign" = - ] || codesign --sign "$key" --timestamp=none "$file"
 hdiutil verify -quiet "$file"
 echo
 echo "Packed $file. Open it, and drag blast to Applications."
