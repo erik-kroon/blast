@@ -291,6 +291,7 @@ priv fn press_all(mut r: Running, lanes: Lanes) -> str needs { blast.mac.panel.N
     }
     if press_menu(mut r, lanes) is .Some(what) { return what }
     if press_places(mut r, lanes) is .Some(what) { return what }
+    if press_over(mut r, lanes) is .Some(what) { return what }
     if press_pointer(mut r, lanes) is .Some(what) { return what }
     r.blast.apply(.Typed { text: "c" })
     settle(mut r, lanes)
@@ -386,6 +387,43 @@ priv const LEFT_UP: u64 = 2
 priv const RIGHT_DOWN: u64 = 3
 priv const DRAGGED: u64 = 6
 
+priv const MOVED: u64 = 5
+
+/// The picked row, after the pointer went there.
+priv fn pointed(mut r: Running, lanes: Lanes, x: f64, y: f64) -> u64 needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let _ = r.panel.replay(.Mouse { kind: MOVED, x, y })
+    settle(mut r, lanes)
+    r.blast.view().picked
+}
+
+/// The pointer picks the row that it is on, once it has really moved, and a key takes the pick back.
+priv fn press_over(mut r: Running, lanes: Lanes) -> Option<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+    let _ = press_real(mut r, lanes, "up*")
+    let (.Some((x, y)), .Some((_, below))) = (r.panel.middle_of(1), r.panel.middle_of(2)) else { return .Some("finding two rows") }
+    if pointed(mut r, lanes, x, y) != 0 || pointed(mut r, lanes, x + 2.0, y) != 0 { return .Some("a pointer that has hardly moved") }
+    if pointed(mut r, lanes, x + 20.0, y) != 1 || pointed(mut r, lanes, x + 20.0, below) != 2 { return .Some("the row under the pointer") }
+    if !(press_real(mut r, lanes, "down") is .Shown { picked: 3, .. }) || pointed(mut r, lanes, x + 21.0, below) != 3 { return .Some("an arrow after the pointer") }
+    if pointed(mut r, lanes, x, below) != 2 { return .Some("the pointer after an arrow") }
+    let _ = press_real(mut r, lanes, "⌘K")
+    let (picked, at) = (r.blast.view().picked, at_in_menu(r.blast.view()))
+    if pointed(mut r, lanes, x, y) != picked || at != .Some(0) { return .Some("a row behind the open menu") }
+    let .Some((left, top)) = r.panel.middle_of_action(1) else { return .Some("finding the second action") }
+    if pointed(mut r, lanes, left, top) != picked || at_in_menu(r.blast.view()) != .Some(1) { return .Some("an action under the pointer") }
+    let _ = press_real(mut r, lanes, "escape")
+    .None
+}
+
+/// What the person does next, within `seconds`. A worker that is done says so at any time, and is nobody.
+priv fn by_person(mut r: Running, seconds: f64) -> Vec<blast.mac.panel.Input> needs { blast.mac.panel.Native } {
+    let end = std.perf.now_ns() + (seconds * 1e9).to_u64()
+    loop {
+        let now = std.perf.now_ns()
+        let got = r.panel.next(.Some(end.saturating_sub(now).to_f64() / 1e9))
+        got.retain { i => !(i is .Woken) }
+        if !got.is_empty() || now >= end { return got }
+    }
+}
+
 /// The other button, and a file that is dragged out of its row. Off every display macOS is not told to drag anything.
 priv fn press_pointer(mut r: Running, lanes: Lanes) -> Option<str> needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
     let .Some((x, y)) = r.panel.middle_of(2) else { return .Some("finding the third row") }
@@ -405,11 +443,11 @@ priv fn press_pointer(mut r: Running, lanes: Lanes) -> Option<str> needs { blast
     r.redraw()
     let .Some((left, top)) = r.panel.middle_of(0) else { return .Some("finding the file") }
     let _ = r.panel.replay(.Mouse { kind: LEFT_DOWN, x: left, y: top })
-    let heard = r.panel.next(.Some(1.0))
+    let heard = by_person(mut r, 1.0)
     let _ = r.panel.replay(.Mouse { kind: DRAGGED, x: left + 2.0, y: top })
-    let near = r.panel.next(.Some(0.05))
+    let near = by_person(mut r, 0.05)
     let _ = r.panel.replay(.Mouse { kind: DRAGGED, x: left + 30.0, y: top })
-    let far = r.panel.next(.Some(1.0))
+    let far = by_person(mut r, 1.0)
     if heard != [blast.mac.panel.Input.Click { on: .Item(0), twice: false }] || !near.is_empty() || far != [blast.mac.panel.Input.Dragged(0)] { return .Some("dragging a file") }
     if !r.panel.drag_out(["/nowhere/a b.txt"]) { return .Some("what macOS is given to drag") }
     if r.panel.drag_out(["/nowhere/a b.txt"]) { return .Some("a drag that is over") }
