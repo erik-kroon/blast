@@ -126,6 +126,8 @@ pub struct Blast {
     priv doing: Vec<Doing> = []
     /// Whether a Return may still be for a row that has gone.
     priv slip: Slip = Slip {}
+    /// The row that the button of the mouse went down on. Empty when it closed a menu, since a click beside a menu does no more.
+    priv pressed: str = ""
     /// Why there are no tabs, and whether Accessibility is missing, as last seen.
     priv no_tabs: Option<blast.mac.browser.Trouble> = .None
     priv no_windows: bool = false
@@ -191,6 +193,12 @@ priv fn Blast.land_hook(mut b: Blast, news: blast.extend.HookNews) {
     }
 }
 
+/// The button of the mouse went down on the row at `at` of those that show.
+priv fn Blast.press_row(mut b: Blast, at: u64) {
+    let free = b.state.phase is .Shown { menu: .None, .. }
+    b.pressed = if free && b.state.rows.get_view(at) is .Some(row) { row.key.clone() } else { "" }
+}
+
 /// Something the person did. False when it means nothing to blast, so that the text box can have it.
 pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     // Whoever does something with the last word of a plugin wants to keep it.
@@ -239,14 +247,23 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
         return true
     }
     if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf()) { return true }
+    if input is .Down(at) { b.press_row(at); if b.question.waits() { return true } }
     if b.question.waits() && b.needs_rows(input) { b.question.hold(input); return true }
+    if input is .Click(.Item(on)) {
+        // It is about the row that the button went down on, wherever that is by now.
+        if b.pressed.is_empty() { return true }
+        let at = b.state.rows.find_index({ r => r.key == b.pressed })
+        if at is .Some(moved) && moved != on { return b.hear(.Click(.Item(moved))) }
+        b.pressed = ""
+        if at is .None { b.said = "That row has just gone, so nothing was done"; return true }
+    }
     if input is .Key(.Return) && b.has_slipped() { b.said = "That row has just gone, so nothing was done"; return true }
     if b.hear_way(input) { return true }
     if b.take_key(input) { return true }
     let events: Vec<blast.core.Event> = if input is .Chord(name) {
         match b.whose(name, marked) { .Window(w) => return b.grant(w), .Row(verb) => [.Do { verb }], .Text => [] }
     } else {
-        let can: Vec<CanDo> = if input is .Click { on: .Action(_), .. } && b.picked() is .Some(line) { b.can_do(line.to_owned()) } else { [] }
+        let can: Vec<CanDo> = if input is .Click(.Action(_)) && b.picked() is .Some(line) { b.can_do(line.to_owned()) } else { [] }
         events_for(input, b.state, can, b.held_down)
     }
     if events.is_empty() { return false }

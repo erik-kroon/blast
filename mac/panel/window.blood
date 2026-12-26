@@ -37,8 +37,10 @@ pub enum Input {
     Held(str)
     /// The wheel moved over a long text, by so many lines. Up is less than 0.
     Scrolled(i64)
-    /// `twice` on the second click of two.
-    Click { on: Spot, twice: bool }
+    /// The button went down on the item at this place. A click on it comes when it goes up there too.
+    Down(u64)
+    /// A click. On an item it comes as the button goes up, unless the item was dragged away, and on anything else as it goes down.
+    Click(Spot)
     /// A click of the other button, or one with Control held.
     RightClick(Spot)
     /// The pointer went to another row than the picked one: the item at this place, or with `menu` the action at this place among
@@ -111,8 +113,13 @@ pub struct Panel {
     priv again: bool = false
     /// The event behind the last `Chord`.
     priv chord: Option<mackit.base.Ref>
-    /// The item under the button, while it is down.
+    /// The item under the button, while it is down, and the event to drag it away with.
+    priv press: Option<Press> = .None
     priv grip: Option<Grip> = .None
+    /// The last thing the person did was a click.
+    priv by_click: bool = false
+    /// Takes the second click of those who click twice: see `clicks.blood`.
+    priv shield: Option<mackit.base.Ref> = .None
     priv pointing: Pointing = Pointing {}
     /// The list was scrolled, and another row may be under the pointer once that is drawn.
     priv wheeled: bool = false
@@ -491,7 +498,9 @@ priv fn front_id() -> str needs { Native } {
 pub fn Panel.hide(mut p: Panel) needs { Native } {
     p.shown = false
     if std.mem.take(mut p.clicks) is .Some(heard) { let _ = Mac.unlisten(heard) }
+    p.press = .None
     p.let_go()
+    if std.mem.take(mut p.by_click) && p.stage == .Desktop { p.take_next_click() }
     // The next show starts at the top. Where it is there already, nothing has to be drawn for that.
     if !p.scroll.follow && p.scroll.top != 0.0 || p.scroll.read > 0 { p.stale = true }
     if !p.scroll.follow || p.scroll.read > 0 { p.scroll = Scroll {} }
@@ -615,18 +624,24 @@ priv fn Panel.take(mut p: Panel, event: mackit.base.Ref, mut out: Vec<Input>) ne
             p.let_go()
             p.pointing = Pointing { at: .Some(at), picks: true }
             if hit is .Some(on) && on is .Item(_) | .Tick(_) && mackit.kit.AppKit.mods(event) & CONTROL != 0 { out.push(.RightClick(on)); return }
-            if hit is .Some(.Item(i)) { p.grip_item(i, at, event) }
+            p.by_click = true
+            if hit is .Some(.Item(i)) {
+                p.press = .Some(Press { item: i, at })
+                p.grip_item(i, at, event)
+                out.push(.Down(i))
+                return
+            }
             // The query is not what is written in now, and a click there is the way back to it.
-            if hit is .None && p.seeks && p.open is .None && within(p.field_at, at.x, at.y) { out.push(.Click { on: .Menu, twice: false }); return }
+            if hit is .None && p.seeks && p.open is .None && within(p.field_at, at.x, at.y) { out.push(.Click(.Menu)); return }
             match hit {
                 // macOS puts the caret where the click was.
                 .Some(.Field(i)) if p.view.form is .Some(f) && f.fields[i].kind.is_text() => {
                     if p.open is .Some(o) && o.focus != .Some(i) { p.open = .Some(OpenForm { focus: .Some(i), ..o.clone() }) }
                     mackit.kit.AppKit.send(p.app, event)
                     if p.writer() is .Some(e) { dress_writer(e, p.theme) }
-                    out.push(.Click { on: .Field(i), twice: false })
+                    out.push(.Click(.Field(i)))
                 }
-                .Some(on) => out.push(.Click { on, twice: Mac.clicks(event) == 2 })
+                .Some(on) => out.push(.Click(on))
                 .None => mackit.kit.AppKit.send(p.app, event)
             }
         }
@@ -640,7 +655,11 @@ priv fn Panel.take(mut p: Panel, event: mackit.base.Ref, mut out: Vec<Input>) ne
             mackit.kit.AppKit.send(p.app, event)
         }
         MOUSE_DRAGGED => if !p.drag_on(p.from_top(event), mut out) { mackit.kit.AppKit.send(p.app, event) }
-        MOUSE_UP => { p.let_go(); mackit.kit.AppKit.send(p.app, event) }
+        MOUSE_UP => {
+            if std.mem.take(mut p.press) is .Some(down) && p.hit_by(event) == .Some(.Item(down.item)) && down.is_near(p.from_top(event)) { out.push(.Click(.Item(down.item))) }
+            p.let_go()
+            mackit.kit.AppKit.send(p.app, event)
+        }
         WHEEL => {
             let at = mackit.kit.AppKit.pointer(event)
             if p.over_area(at.x, p.pool.tall - at.y) { mackit.kit.AppKit.send(p.app, event); return }

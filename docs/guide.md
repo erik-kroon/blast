@@ -41,9 +41,9 @@ The first time, three rows help you to begin: the keys that open Blast, opening 
 | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>⌫</kbd> | forget that you picked this row before |
 | <kbd>⌘</kbd> <kbd>,</kbd> | open Settings, at the page about what is on the screen. There, <kbd>⌘</kbd> <kbd>F</kbd> finds a setting |
 
-While you type, the keys that edit text are the text’s, as in every app. Go to a row with an arrow or a click, and they are the row’s: <kbd>⌘</kbd> <kbd>⌫</kbd> then moves a file to the Trash, and no longer clears what you typed.
+While you type, the keys that edit text are the text’s, as in every app. Go to a row with an arrow, and they are the row’s: <kbd>⌘</kbd> <kbd>⌫</kbd> then moves a file to the Trash, and no longer clears what you typed.
 
-The other mouse button opens the actions of a row. Files and copied pictures can be dragged out of theirs.
+The row under the pointer is the picked one, and a click does what <kbd>↵</kbd> does there. The other mouse button opens the actions of a row. Files and copied pictures can be dragged out of theirs.
 
 Every hotkey and every action’s key can change: **Settings › Hotkeys**, or [the settings file](settings.md#every-setting).
 
