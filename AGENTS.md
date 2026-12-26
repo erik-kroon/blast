@@ -1,11 +1,11 @@
-# blast
+# Blast
 
 A launcher for macOS, written in Blood. [`docs/plan.md`](docs/plan.md) has the goal, the limits, the design, and the units of work. Read it before you change anything.
 
 ## Work here
 
 - Read the Blood skill first: `~/.claude/skills/blood/SKILL.md`, then `references/language.md` and `references/traps.md` beside it. `blood guide ffi` covers calls into macOS.
-- The compiler is 0.0.23, pinned in `workspace.blood`: `export PATH="$HOME/.blood/bin:$PATH"`. To move to another one, run `blood toolchain use VERSION` and `blood pkg update`, then read `share/migrations/UPGRADE.md` in that toolchain. A Mac that has never built blast needs `blood pkg fetch` once. In a sandbox that hides `/tmp`, set `BLOOD_CACHE_DIR`.
+- The compiler is 0.0.23, pinned in `workspace.blood`: `export PATH="$HOME/.blood/bin:$PATH"`. To move to another one, run `blood toolchain use VERSION` and `blood pkg update`, then read `share/migrations/UPGRADE.md` in that toolchain. A Mac that has never built Blast needs `blood pkg fetch` once. In a sandbox that hides `/tmp`, set `BLOOD_CACHE_DIR`.
 - While you work, run `blood test PACKAGE_FOLDER`. At the end, run `blood check`, `blood lint`, `blood test`, and `blood build blast.main -o build/blast`.
 - Several agents share one temporary folder. Before anything else, run `export TMPDIR="$(mktemp -d)"` and work only in there. Never write to or remove a folder you did not make: one agent has already deleted another's.
 - Try the app only with `build/blast start --test FOLDER`. `blast start` alone takes the person's hotkeys.
@@ -40,7 +40,7 @@ Ask before you change what a key does, hide something that was visible, or chang
 - Blood only. No C, Objective-C, or Swift in the repository.
 - You may adapt MIT code from Blood Type and Psychoscript. Name the project and its license in a comment beside the code. There is no `THIRD-PARTY.md`, and Erik does not want one: do not add it.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause). Do not open their source.
-- blast moves files to the Trash and never deletes a file that belongs to the user.
+- Blast moves files to the Trash and never deletes a file that belongs to the user.
 - `blast.core.update` performs nothing. Anything that waits happens on a worker, and its result comes back as an event.
 - A null that C returns into a plain `Ref` stops the program. Use `Option<Ref>` for anything that may be null.
 
