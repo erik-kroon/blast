@@ -10,33 +10,29 @@ pub struct Ear { priv read: i32, priv write: i32, priv box: blast.mac.base.Ref, 
 @derive(Eq, Show)
 pub struct Trouble { pub why: str }
 
-priv const NO_EAR: str = "macOS did not let blast begin to listen for keywords. Try again"
-
 /// Main thread. It reads no key and needs no permission.
-pub fn Ear.open() -> Ear needs { blast.mac.base.Cf, Mac, std.os.Libc } fails { Trouble } {
+pub fn Ear.open() -> Ear needs { blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Input, Mac, std.os.Libc } fails { Trouble } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    let .Some(class) = front_class() else { fail Trouble { why: NO_EAR } }
-    let .Some(observer) = Mac.create(class, 8) else { fail Trouble { why: NO_EAR } }
+    let observer = blast.mac.base.class(c"BlastTypingEar", blast.mac.base.Runtime.c_object()) { made => made.answer(c"appCame:", c"v@:@", Mac.front_work()) }.object(8)
     let (read, write) = try { std.os.unix_pair()? } catch { std.os.Errno { .. } => { blast.mac.base.Cf.release(observer); fail Trouble { why: "blast has too many files open to listen for keywords" } } }
     let box = blast.mac.base.Cf.calloc(CELLS, 8)
     let ear = Ear { read: std.os.into_raw(move read), write: std.os.into_raw(move write), box, observer }
     put(box, LINE_END, ear.write.to_u64())
-    put_ref(Mac.memory(observer), 0, .Some(box))
-    Mac.hear(Mac.center(Mac.workspace(Mac.workspace_class())), observer, Mac.selector(c"appCame:"), pooled("NSWorkspaceDidActivateApplicationNotification"), .None)
-    // `CFNotificationSuspensionBehaviorDeliverImmediately`.
-    Mac.hear_far(Mac.far_center(), box, Mac.layout_work(), pooled("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"), .None, 4)
+    put_ref(blast.mac.base.Runtime.memory(observer), 0, .Some(box))
+    blast.mac.base.Runtime.hear(blast.mac.base.Kit.news(blast.mac.base.workspace()), observer, blast.mac.base.Runtime.selector(c"appCame:"), blast.mac.base.pooled("NSWorkspaceDidActivateApplicationNotification"), .None)
+    blast.mac.base.hear_far(box, blast.mac.base.LAYOUT_CHANGED, Mac.layout_work())
     send_front(ear.write)
     send_layout(ear.write)
     ear
 }
 
 /// Main thread, once `listen` has returned.
-pub fn Ear.close(e: Ear) needs { blast.mac.base.Cf, Mac, std.os.Libc } {
+pub fn Ear.close(e: Ear) needs { blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, Mac, std.os.Libc } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    Mac.unhear(Mac.center(Mac.workspace(Mac.workspace_class())), e.observer)
-    Mac.unhear_far(Mac.far_center(), e.box)
+    Mac.unhear(blast.mac.base.Kit.news(blast.mac.base.workspace()), e.observer)
+    blast.mac.base.unhear_far(e.box)
     blast.mac.base.Cf.release(e.observer)
     // A layout that nobody took is memory that somebody has to free.
     let bytes = [0u8; 16]
@@ -44,14 +40,6 @@ pub fn Ear.close(e: Ear) needs { blast.mac.base.Cf, Mac, std.os.Libc } {
     std.os.close_quiet(std.os.from_raw(e.write))
     std.os.close_quiet(std.os.from_raw(e.read))
     blast.mac.base.Cf.free(e.box)
-}
-
-priv fn front_class() -> Option<blast.mac.base.Ref> needs { Mac } {
-    if Mac.find_class(c"BlastTypingEar") is .Some(made) { return .Some(made) }
-    let .Some(class) = Mac.new_class(Mac.object_class(), c"BlastTypingEar", 0) else { return .None }
-    let _ = Mac.add_method(class, Mac.selector(c"appCame:"), Mac.front_work(), c"v@:@")
-    Mac.register(class)
-    .Some(class)
 }
 
 /// Sends one message. False when the line is full or closed: it does not wait.
@@ -64,14 +52,14 @@ fn tell_line(end: i32, kind: u64, a: u64) -> bool needs { Mac } {
 
 fn Ear.tell(e: Ear, kind: u64, a: u64) -> bool needs { Mac } { tell_line(e.write, kind, a) }
 
-fn send_front(end: i32) needs { blast.mac.base.Cf, Mac } {
+fn send_front(end: i32) needs { blast.mac.base.Cf, blast.mac.base.Kit, Mac } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    if Mac.frontmost(Mac.workspace(Mac.workspace_class())) is .Some(app) { let _ = tell_line(end, FRONT, Mac.pid(app).to_u64()) }
+    if blast.mac.base.Kit.frontmost(blast.mac.base.workspace()) is .Some(app) { let _ = tell_line(end, FRONT, blast.mac.base.Kit.pid(app).to_u64()) }
 }
 
 /// The layout in use, in memory whose address goes down the line: its length, whether it composes, its table.
-fn send_layout(end: i32) needs { blast.mac.base.Cf, Mac } {
+fn send_layout(end: i32) needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let l = current_layout()
@@ -79,46 +67,25 @@ fn send_layout(end: i32) needs { blast.mac.base.Cf, Mac } {
     put(block, 0, l.table.len())
     put(block, 1, if l.composes { 1 } else { 0 })
     let _ = blast.mac.base.Cf.put(block.offset(16), l.table)
-    let address: u64 = 0
-    let holder = blast.mac.base.Cf.calloc(1, 8)
-    put_ref(holder, 0, .Some(block))
-    let _ = Mac.load(mut address, holder, 8)
-    blast.mac.base.Cf.free(holder)
-    if !tell_line(end, LAYOUT, address) { blast.mac.base.Cf.free(block) }
+    if !tell_line(end, LAYOUT, block.address()) { blast.mac.base.Cf.free(block) }
 }
 
 /// Takes the layout out of the memory that `send_layout` made, and frees it.
-fn opened(address: u64) -> Layout needs { blast.mac.base.Cf, Mac } {
-    let block: Option<blast.mac.base.Ref> = .None
-    let holder = blast.mac.base.Cf.calloc(1, 8)
-    put(holder, 0, address)
-    let _ = Mac.load_ref(mut block, holder, 8)
-    blast.mac.base.Cf.free(holder)
-    let .Some(b) = block else { return Layout {} }
-    let size = at(b, 0)
-    let table: Vec<u8> = Vec.filled(size, 0)
-    if size > 0 { let _ = blast.mac.base.Cf.get(mut table.items.slice_mut(0, size), b.offset(16), size) }
+fn opened(address: u64) -> Layout needs { blast.mac.base.Cf } {
+    let .Some(b) = blast.mac.base.ref_if(address) else { return Layout {} }
+    let table = b.offset(16).bytes(at(b, 0))
     let composes = at(b, 1) != 0
     blast.mac.base.Cf.free(b)
     Layout { composes, table }
 }
 
 /// Main thread.
-fn current_layout() -> Layout needs { blast.mac.base.Cf, Mac } {
-    let (.Some(input), .Some(layout)) = (Mac.input_source(), Mac.layout_source()) else { return Layout {} }
-    let (picked, table) = (Mac.autorelease(input), Mac.autorelease(layout))
-    let kind = blast.mac.base.text_of(Mac.property(picked, pooled("TISPropertyInputSourceType"))) ?? ""
-    let mode = blast.mac.base.text_of(Mac.property(picked, pooled("TSMInputSourcePropertyInputMode"))) ?? ""
-    Layout { composes: composes(kind, mode), table: table_of(table) }
-}
-
-fn table_of(source: blast.mac.base.Ref) -> Vec<u8> needs { blast.mac.base.Cf, Mac } {
-    let .Some(data) = Mac.property(source, pooled("TISPropertyUnicodeKeyLayoutData")) else { return [] }
-    let .Some(bytes) = Mac.data_bytes(data) else { return [] }
-    let size = Mac.data_length(data)
-    let out: Vec<u8> = Vec.filled(size, 0)
-    if size > 0 { let _ = blast.mac.base.Cf.get(mut out.items.slice_mut(0, size), bytes, size) }
-    out
+fn current_layout() -> Layout needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
+    let (.Some(input), .Some(layout)) = (Mac.input_source(), blast.mac.base.Input.layout()) else { return Layout {} }
+    let (picked, table) = (blast.mac.base.Cf.later(input), blast.mac.base.Cf.later(layout))
+    let kind = blast.mac.base.text_of(blast.mac.base.Input.about(picked, blast.mac.base.pooled("TISPropertyInputSourceType"))) ?? ""
+    let mode = blast.mac.base.text_of(blast.mac.base.Input.about(picked, blast.mac.base.pooled("TSMInputSourcePropertyInputMode"))) ?? ""
+    Layout { composes: composes(kind, mode), table: blast.mac.base.table_of(table) }
 }
 
 /// Whether what is typed can stand in the text unfinished. An input method's Latin mode types straight in.
