@@ -127,14 +127,14 @@ struct Looks {
 }
 
 /// A page's button in the sidebar.
-struct TabLook { button: blast.mac.base.Ref, row: Option<blast.mac.base.Ref>, dot: Option<blast.mac.base.Ref>, tab: Tab, last: bool, open: bool }
+struct TabLook { button: blast.mac.base.Ref, row: Option<blast.mac.base.Ref>, dot: Option<blast.mac.base.Ref>, tab: Tab, last: bool, open: bool, lit: f64 }
 
 struct CoverLook { layer: Option<blast.mac.base.Ref>, kind: Kind, value: f64, from: u64, motion: Motion }
 
-priv fn look_of(t: Tabbed) -> TabLook needs { Native } { TabLook { button: t.part.ref, row: Ui.layer(t.row), dot: Ui.layer(t.dot), tab: t.tab.clone(), last: t.last, open: t.open } }
+priv fn look_of(t: Tabbed, now: u64) -> TabLook needs { Native } { TabLook { button: t.part.ref, row: Ui.layer(t.row), dot: Ui.layer(t.dot), tab: t.tab.clone(), last: t.last, open: t.open, lit: t.burn.at(now) } }
 
 fn Window.looks(w: Window) -> Looks needs { Native } {
-    let l = Looks { window: w.window, ring: Ui.layer(w.ring), worn: w.worn.clone(), tabs: [look_of(t) for t in w.tabs], covers: [], chips: [], wells: [], notes: [], codes: [], typing: w.focused_id(), shown: [], native: w.native, needs: w.needs, scale: w.painter.scale }
+    let l = Looks { window: w.window, ring: Ui.layer(w.ring), worn: w.worn.clone(), tabs: [look_of(t, std.perf.now_ns()) for t in w.tabs], covers: [], chips: [], wells: [], notes: [], codes: [], typing: w.focused_id(), shown: [], native: w.native, needs: w.needs, scale: w.painter.scale }
     l.worn.append_cloned(w.heads)
     if w.finder is .Some(b) { l.worn.append_cloned(b.worn) }
     for b in w.built {
@@ -183,7 +183,7 @@ fn Window.put_on(mut w: Window, move colors: Colors) needs { Native } {
 
 fn TabLook.changes(t: TabLook, c: Colors, p: blast.mac.panel.Painter, native: bool, mut out: Vec<Change>) needs { Native } {
     if t.row is .Some(row) {
-        if t.open { change_to(mut out, row, c"setContents:", p.picked(calmed(c.page), SIDE - 16.0, TAB, TAB_ROUND)) } else { change(mut out, row, c"setContents:", .None) }
+        t.light(row, c, p, mut out)
         if c.page_line is .Some(line) { change(mut out, row, c"setBorderColor:", .Some(cg_color(line))) }
     }
     let tile = if native { blast.mac.panel.tile_picture(t.tab.shape, t.tab.color, 20.0, 5.0) } else { p.tile(t.tab.shape, t.tab.color, c.page, 20.0, 5.0) }
@@ -195,12 +195,32 @@ fn TabLook.changes(t: TabLook, c: Colors, p: blast.mac.panel.Painter, native: bo
 /// The line around the open page, for whoever needs clear ones.
 priv fn draw_line(t: Tabbed, c: Colors) needs { Native } { if Ui.layer(t.row) is .Some(l) { Ui.round(l, TAB_ROUND); Ui.border(l, if t.open && c.page_line is .Some(_) { 1.0 } else { 0.0 }) } }
 
+/// The row as far as it is lit.
+priv fn TabLook.light(t: TabLook, row: blast.mac.base.Ref, c: Colors, p: blast.mac.panel.Painter, mut out: Vec<Change>) needs { Native } {
+    if t.lit > 0.0 { change_to(mut out, row, c"setContents:", p.picked_to(calmed(c.page), SIDE - 16.0, TAB, TAB_ROUND, t.lit)) } else { change(mut out, row, c"setContents:", .None) }
+}
+
+/// Lights the row of the open page a little further, and has the one before go out. Whoever changes their mind meanwhile turns
+/// both around where they are.
+fn Window.burn(mut w: Window, now: u64) needs { Native } {
+    for t in mut w.tabs {
+        if t.good { continue }
+        let to: f64 = if t.open { 1.0 } else { 0.0 }
+        if t.burn.to != to { t.burn = t.burn.turned(to, now, if t.open { BURN_NS } else { OUT_NS }) }
+        t.good = t.burn.is_over(now)
+        let l = look_of(t, now)
+        let out: Vec<Change> = []
+        if l.row is .Some(row) { l.light(row, w.colors, w.painter, mut out) }
+        for x in out { x.make() }
+    }
+}
+
 fn Window.show_tab(mut w: Window, i: u64) needs { Native } {
     let t: view Tabbed = w.tabs[i]
     let b = t.part.ref
     blast.mac.base.Kit.ring(b, if w.native { 0 } else { 1 })
     let out: Vec<Change> = []
-    look_of(t).changes(w.colors, w.painter, w.native, mut out)
+    look_of(t, std.perf.now_ns()).changes(w.colors, w.painter, w.native, mut out)
     for x in out { x.make() }
     draw_line(t, w.colors)
     let heard = spoken(b)
