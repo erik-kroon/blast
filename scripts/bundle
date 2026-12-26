@@ -145,8 +145,12 @@ codesign --verify --strict --deep "$app"
 
 mkdir -p "$out"
 rm -rf "$out/Blast.app"
-mv "$app" "$out/Blast.app"
-echo "Built $out/Blast.app, version $version ($number)."
+# Installed, it is only in Applications. macOS can open any copy that it finds instead, at login for one.
+if [ -z "$install" ]; then
+  mv "$app" "$out/Blast.app"
+  app=$out/Blast.app
+  echo "Built $app, version $version ($number)."
+fi
 if [ "$sign" = - ]; then
   cat <<'SAY'
 It is signed for this Mac only. macOS will give permissions to exactly this build. After you install the next
@@ -159,22 +163,31 @@ fi
 
 if [ -n "$install" ]; then
   # Copied beside its place first, and then only renamed, so there is never half an app. The one before stays in
-  # $out/Blast.before.app, to go back to.
+  # $out/Blast.before.zip, to go back to. It may not stay as an app: the login item of macOS goes with a file that is
+  # moved, and would open the old one from then on.
   place=/Applications/Blast.app
-  next=$(mktemp -d /Applications/.blast.XXXXXX)
+  next=$(mktemp -d "$(dirname "$place")/.blast.XXXXXX")
   trap 'rm -rf "$made" "$next"' EXIT
-  ditto "$out/Blast.app" "$next/Blast.app"
+  ditto "$app" "$next/Blast.app"
   codesign --verify --strict --deep "$next/Blast.app"
-  rm -rf "$out/Blast.before.app"
-  if [ -e "$place" ]; then mv "$place" "$out/Blast.before.app"; fi
-  mv "$next/Blast.app" "$place"
-  echo "Installed $place. A blast that runs starts it once its window is closed and nothing is unsaved."
+  if [ -e "$place" ]; then
+    ditto -c -k --keepParent "$place" "$made/before.zip"
+    mv -f "$made/before.zip" "$out/Blast.before.zip"
+    mv "$place" "$next/before"
+  fi
+  if ! mv "$next/Blast.app" "$place"; then
+    [ ! -e "$next/before" ] || mv "$next/before" "$place"
+    echo "bundle: could not put the new one into Applications. The one before is still there" >&2
+    exit 1
+  fi
+  echo "Installed $place, version $version ($number)."
+  echo "A blast that runs starts it once its window is closed and nothing is unsaved."
 fi
 
 [ -n "$dmg" ] || exit 0
 disk=$made/disk
 mkdir "$disk"
-ditto "$out/Blast.app" "$disk/Blast.app"
+ditto "$app" "$disk/Blast.app"
 ln -s /Applications "$disk/Applications"
 file=$out/Blast-$version.dmg
 rm -f "$file"
