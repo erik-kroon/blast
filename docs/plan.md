@@ -1,6 +1,6 @@
-# blast plan
+# Blast plan
 
-blast is a launcher for macOS, written in Blood. One box finds anything on the Mac, and everything it finds offers the right actions. This plan describes the finished program first, then the units that build it.
+Blast is a launcher for macOS, written in Blood. One box finds anything on the Mac, and everything it finds offers the right actions. This plan describes the finished program first, then the units that build it.
 
 A unit is one change with its own evidence. An owner works through its boxes in order. A unit is done when its **unit**, **live**, and **perf** boxes are all checked.
 
@@ -17,16 +17,16 @@ A unit is one change with its own evidence. An owner works through its boxes in 
 Erik settled these on 2026-12-25:
 
 - The layout is Mixed. Search and processes use one column. Files, clipboard, and uninstall use a list with a preview beside it.
-- blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
-- blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
+- Blast may read the front window's folder and the selected text when it opens. It uses them once and never saves them.
+- Blast runs scripts and also JavaScript plugins on [Psychoscript](https://github.com/anomalyco/psychoscript).
 - The settings window follows the agreed mockup, and rows start as Roomy.
-- What a person may like differently is a setting, with a default that is good without it: the look first (the shape, strength and dots of the picked row, tiles, how much of the desktop shows), then what blast does (U26). Words stay readable whatever they choose.
-- blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Dots show only on the picked row: it is whole at its left and comes apart toward its right, at the same places in every row, whatever its width or words. One ink, dots of one size. The fade leans forward, as if the row moved. There is no picture behind the rows. Red stands for blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
+- What a person may like differently is a setting, with a default that is good without it: the look first (the shape, strength and dots of the picked row, tiles, how much of the desktop shows), then what Blast does (U26). Words stay readable whatever they choose.
+- Blast's own look is called Blast (`blast/default`), in dark and light: black with red in it, and the square pixels of the icon. Dots show only on the picked row: it is whole at its left and comes apart toward its right, at the same places in every row, whatever its width or words. One ink, dots of one size. The fade leans forward, as if the row moved. There is no picture behind the rows. Red stands for Blast and for what is picked, so taking something away is amber. A theme file starts from the plain gray look and gets none of this unless it asks.
 - Search includes the tabs open in Ardia.
 - T3 Code is built in as the first plugin: start agents, answer the ones that wait, and keep the Mac awake until they finish.
-- An agent can set up and extend blast through text files and the command line.
+- An agent can set up and extend Blast through text files and the command line.
 
-blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
+Blast will not have AI chat, accounts, cloud sync, an extension store, temperature sensors, Space switching, or Windows and Linux versions.
 
 ## Limits
 
@@ -37,7 +37,7 @@ Every unit keeps these limits with every feature switched on.
 | Work per keystroke, p99 | over 4 ms | 3.4 to 3.7 ms, three runs of 783 keys in a throwaway panel |
 | Hotkey to window listed by macOS, median | over 10 ms | 6 to 7 ms, 240 shows of an empty panel |
 | Memory while hidden | over 40 MB | 31 MB. Tinycast showed 67 MB on the same Mac |
-| CPU while hidden, helpers included, while four compilers work for a minute: `blast bench hidden` | over 0.1% of one core | 0.03 to 0.05%, five runs. It was 4.9% while blast listed every folder that changed |
+| CPU while hidden, helpers included, while four compilers work for a minute: `blast bench hidden` | over 0.1% of one core | 0.03 to 0.05%, five runs. It was 4.9% while Blast listed every folder that changed |
 | Search after that, opened a second after the last file was saved: `blast bench hidden` | not right within 1 second, or a file is offered that is gone | 0.2 to 0.5 s, five runs |
 
 ## What the measurements decided
@@ -46,7 +46,7 @@ All figures come from throwaway programs on an Apple M6 with a 120 Hz display, o
 
 | Finding | Decision |
 | --- | --- |
-| Blood calls AppKit, CoreText, and Carbon with no C file. 810 of 810 test keys reached a real text box and came back as the right text | All of blast is Blood. It uses AppKit directly and does not use the `ui` package |
+| Blood calls AppKit, CoreText, and Carbon with no C file. 810 of 810 test keys reached a real text box and came back as the right text | All of Blast is Blood. It uses AppKit directly and does not use the `ui` package |
 | Sending each frame as an image costs 3.4 ms. Sending it as an `IOSurface` costs 0.26 ms | Frames are drawn into shared surfaces |
 | With test keys about 2 ms apart, the next of three surfaces was still in use almost every time | Draw only into a free surface. If none is free, keep the newest state and draw it at the next refresh |
 | Showing a finished panel takes about one refresh | The panel is built once at startup, and the empty screen is drawn before the hotkey is pressed |
@@ -60,7 +60,7 @@ All figures come from throwaway programs on an Apple M6 with a 120 Hz display, o
 
 The draft in this section compiles and passes its tests on Blood 0.0.19.
 
-- `Kind` is a closed list of what blast can find.
+- `Kind` is a closed list of what Blast can find.
 - `Hit` is one match: a kind, a position in that kind's own store, and a score. It takes 12 bytes, so a search can sort many thousands.
 - `Row` is a match ready to draw. Only visible matches become rows.
 - `Row.key` names the same thing in history, hotkeys, and the command line, such as `app:com.apple.Safari`.
@@ -104,7 +104,7 @@ Each folder is one Blood package with one owner per wave.
 - Blood 0.0.23 only, as `workspace.blood` pins it. No C, Objective-C, or Swift files.
 - Code may be adapted from Blood Type and Psychoscript, which are MIT. Name them in a comment beside the code.
 - Take no code from Tinycast (AGPL) or Pearcleaner (Commons Clause).
-- Files that blast removes go to the Trash. blast never deletes a user's file.
+- Files that Blast removes go to the Trash. Blast never deletes a user's file.
 - A shell command runs only when the query starts with `>`, or from a command the user saved.
 - Clipboard items that an app marks as concealed or temporary are never stored.
 - Text files and other programs never grant access. Text expansion, plugin permissions, and reading clipboard history from the command line are turned on only in the settings window.
@@ -122,7 +122,7 @@ Wave 3   U22 -> U19
 
 Units in one wave edit different folders, so they can run at the same time. The screens of wave 2 share `app/`: each has files of its own, and adds one arm at a time to `Blast.fill`, `Blast.carry_out`, `Job`, `Done` and `Blast.land`. U1 creates every package that wave 1 fills, so wave 1 units never edit a shared file. After each wave, the integrator merges the units one at a time and runs the full check after each merge.
 
-Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on screen before they count as finished, because each changes how blast feels.
+Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on screen before they count as finished, because each changes how Blast feels.
 
 ## Wave 0: the base
 
@@ -141,7 +141,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Needs: U1
 - [x] Edits: `mac/panel/`, `app/`
 - [x] Builds: the panel, text box, event loop, hotkey, surfaces, light and dark themes, and Mixed layout, filled with the sample rows
-- [ ] Result: Option-Space opens blast, and typing changes the text
+- [ ] Result: Option-Space opens Blast, and typing changes the text
 - [x] Unit: the surface pool never returns a surface that is in use, and layout numbers match at 1x and 2x
 - [ ] Live: `blast snap SCREEN out.png` matches the agreed mockup for all five screens, light and dark. Type `schema` straight after the hotkey, 50 times. All 300 letters arrive
 - [ ] Perf: `blast bench keys` and `blast bench show`. Baseline 3.7 ms p99 and 7 ms median. Fails over 4 ms or 10 ms
@@ -162,7 +162,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [x] Needs: U1
 - [x] Edits: `calc/`
-- [x] Builds: Blood Type's calculator adapted to blast, plus daily currency rates given to it as data
+- [x] Builds: Blood Type's calculator adapted to Blast, plus daily currency rates given to it as data
 - [x] Result: `15% of 340`, `120 usd to eur`, and `3 days from now` give answers
 - [x] Unit: exact decimals, unit conversions, leap days, time zones, and rates older than one day shown with their date
 - [ ] Live: `blast calc "120 usd to eur"` matches the downloaded rate. With no network, it uses the saved rate and shows its date
@@ -216,7 +216,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Result: halves, maximize, and center have hotkeys. The rest are in search
 - [x] Unit: every position on one and two displays, with gaps, and with a window that refuses its size
 - [ ] Live: move a test window through every position. Its frame is within 2 points of the target
-- [x] Perf: time each move. Fails if blast's own work is over 5 ms
+- [x] Perf: time each move. Fails if Blast's own work is over 5 ms
 
 ### U10 Uninstall
 
@@ -235,7 +235,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Builds: quicklinks, shell commands, scripts in Raycast's open script command format, and `blast-plugins`
 - [x] Result: a script in the scripts folder appears as a command with no restart
 - [x] Unit: arguments are passed without a shell, a plugin without a permission is refused, and an endless loop is stopped
-- [x] Live: run 10 of Raycast's public scripts and one plugin that shows a list. Kill `blast-plugins` during a call, and blast stays usable
+- [x] Live: run 10 of Raycast's public scripts and one plugin that shows a list. Kill `blast-plugins` during a call, and Blast stays usable
 - [x] Perf: open a plugin's list. Fails over 50 ms cold or 5 ms warm, or if `blast-plugins` is alive after 90 idle seconds
 
 ### U12 Snippets, emoji, and notes
@@ -245,7 +245,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Builds: snippets with placeholders, emoji and symbols with recents, and notes as Markdown files in a folder the user owns
 - [x] Result: `note buy milk` adds a line to a file that any editor can open
 - [x] Unit: placeholders, emoji skin tones, and a note changed by another program is never overwritten
-- [ ] Live: edit one note from blast and from a second program. Both changes survive
+- [ ] Live: edit one note from Blast and from a second program. Both changes survive
 - [x] Perf: search every emoji. Fails over 0.5 ms p99
 
 ### U20 Ardia tabs
@@ -256,7 +256,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Result: typing part of a page's title or address finds the open tab, and Return brings it forward
 - [x] Unit: private windows are never listed. Titles and addresses never reach the disk, a log, or learned history. A tab that has closed since it was listed is reported, and nothing else is closed
 - [ ] Live: with a stand-in for Ardia, list, switch, and close. The real one needs Erik to allow it once in macOS
-- [ ] Perf: list 200 tabs. Fails over 50 ms, if the wait ever holds up the window or a key press, or if blast starts Ardia
+- [ ] Perf: list 200 tabs. Fails over 50 ms, if the wait ever holds up the window or a key press, or if Blast starts Ardia
 
 ### U21 Name mark and icon
 
@@ -276,8 +276,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Edits: `app/`. Remove `app/samples/` and `app/samples.blood`, which hold other companies' icons, once no screen needs them
 - [x] Give `find` each settings place with the page it is `within`, and put tabs in as `.Private`
 - [x] Builds: the main screen over every source, the actions menu, aliases, and results that use the front window's folder and selected text
-- [ ] Result: with `~/blast` in front, `readme` finds blast's own file first
-- [x] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes blast forget a learned result. While a modifier is held, the picked row names the action that Return would do
+- [ ] Result: with `~/blast` in front, `readme` finds Blast's own file first
+- [x] Unit: no context reaches the disk or a log, and the app works fully when macOS refuses Accessibility. Results that arrive late are added below and never move the first row or the row under the pointer. A key makes Blast forget a learned result. While a modifier is held, the picked row names the action that Return would do
 - [x] Live: run the U3 cases by typing them in the real window
 - [x] Perf: `blast bench keys` with every source on. Fails over 4 ms p99
 
@@ -298,7 +298,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Edits: `app/emoji.blood`, `app/snippets.blood`, `app/notes.blood`, `app/menus.blood`. `mac/menus/` is done
 - [x] Menu items go into `find` as `.Private`, because their titles can hold the names of pages and documents
 - [x] Builds: emoji, snippet, and note screens, search over the front app's menus, and search over the icons at the right of the menu bar, from every app
-- [x] Kept: what someone wrote in a note or snippet outlasts blast's window, and its row says `Not saved yet`. It is lost if blast itself ends
+- [x] Kept: what someone wrote in a note or snippet outlasts Blast's window, and its row says `Not saved yet`. It is lost if Blast itself ends
 - [ ] Result: `export` finds and presses the front app's export item. An app's menu bar icon opens from search
 - [x] Unit: a menu item that has gone is reported and nothing else is pressed. An icon that macOS keeps off screen, for example behind the notch, either opens or says why it cannot
 - [ ] Live: press an item in a test app from its menu search. So far only with a stand-in app
@@ -309,8 +309,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Needs: U13
 - [ ] Edits: `app/settings.blood`, `app/config.blood`, `mac/login/`
 - [ ] Builds: the settings window, a plain text settings file, hotkey recording, permissions (Accessibility, Full Disk Access, clipboard, and Automation), themes, and opening at login
-- [ ] The file: holds only what the user changed. An entry with a built-in command's name changes only the fields it gives, such as its title, words, or hotkey. blast writes a schema beside the file, and its own edits keep the user's comments and order
-- [ ] Themes: one small color file each. blast also reads Omarchy's `colors.toml`
+- [ ] The file: holds only what the user changed. An entry with a built-in command's name changes only the fields it gives, such as its title, words, or hotkey. Blast writes a schema beside the file, and its own edits keep the user's comments and order
+- [ ] Themes: one small color file each. Blast also reads Omarchy's `colors.toml`
 - [ ] Result: an edit in the window appears in the file, and the reverse
 - [ ] Unit: one bad entry is reported with its line and skipped, and the rest apply. A file that cannot be read keeps the last good settings. A setting that grants access is refused in the file. Plugin permissions are sealed with a key in the keychain, and only this window calls `Grants.allow`
 - [ ] Live: change every setting in the window, restart, and compare
@@ -322,10 +322,10 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Edits: `app/cli.blood`, `app/socket.blood`
 - [ ] Builds: `scripts/bundle`, which makes a `Blast.app` with its helpers inside, signed with the certificate it is given or for this Mac only
 - [ ] Builds: every command from the table over a socket that only the user can open, with `--json`. Both ends check that the other runs as the same user
-- [ ] Hooks: a script in `hooks/EVENT/` runs after that event, such as a theme change, a saved layout, or keep awake. It gets names, never contents. A hook that fails or hangs is reported and does not hold up blast
+- [ ] Hooks: a script in `hooks/EVENT/` runs after that event, such as a theme change, a saved layout, or keep awake. It gets names, never contents. A hook that fails or hangs is reported and does not hold up Blast
 - [ ] For agents: `blast look SCREEN|PLUGIN|THEME out.png` draws what the user would see without showing it. `blast config check` reports mistakes. `blast skill` prints a guide that says what to edit, what not to touch, and how to check the result
 - [ ] Errors: each has a fixed code, names the closest match for a typing mistake, and gives the command that fixes it when there is one
-- [ ] Result: scripts and agents can drive blast
+- [ ] Result: scripts and agents can drive Blast
 - [ ] Unit: every command in the table has a command line form. Clipboard contents are refused until the user allows them in settings
 - [ ] Live: search, run, and read back state from a shell. A fresh agent that has only `blast skill` adds a quicklink, a theme, and a plugin, and checks each with `blast look`
 - [ ] Perf: `blast search slack`. Fails over 15 ms, start to finish
@@ -342,27 +342,27 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ### U23 T3 Code
 
-- [x] Needs: U11. Showing it in blast needs U13
+- [x] Needs: U11. Showing it in Blast needs U13
 - [x] Edits: `plugins/t3/`
-- [x] Builds: a JavaScript plugin that ships with blast and talks to T3 Code through its `t3` command, for T3 Code and for apps built from it
+- [x] Builds: a JavaScript plugin that ships with Blast and talks to T3 Code through its `t3` command, for T3 Code and for apps built from it
 - [x] Start: type a task and press Return. The project is the one that holds the front window's folder, and the person can pick another. Selected text or a copied error can be added, and the form shows exactly what will be sent
-- [ ] Answer: threads that wait for the person come first on the empty screen. `t3` does not print the question, so the row shows the agent's last message and says that it is that. The answer is typed in blast
+- [ ] Answer: threads that wait for the person come first on the empty screen. `t3` does not print the question, so the row shows the agent's last message and says that it is that. The answer is typed in Blast
 - [x] Find: threads by title. If T3 Code offers no way to open one thread, its project opens instead, and the row says so
 - [x] Ask an agent: an action on processes, files, clipboard items, and selected text
 - [ ] Also: usage limits with the time they reset, saved prompts from snippets, keep awake until every running agent has finished, and an agent layout with T3 Code on the left and Ardia on the right
-- [x] Unit: with a stand-in for `t3`, every command, a slow answer, a failure, and T3 Code not running. Nothing is sent before the person presses Return, and thread text is never saved by blast
+- [x] Unit: with a stand-in for `t3`, every command, a slow answer, a failure, and T3 Code not running. Nothing is sent before the person presses Return, and thread text is never saved by Blast
 - [ ] Live: start a thread in a test project, answer its question, and settle it. Keep awake ends within one minute after the last agent
-- [ ] Perf: no key press waits for `t3`. Fails if the thread list is over 30 seconds old when blast opens without saying so
+- [ ] Perf: no key press waits for `t3`. Fails if the thread list is over 30 seconds old when Blast opens without saying so
 
 ### U24 Extensions on screen
 
 - [x] Needs: U13, U11, U12
 - [x] Edits: `app/`
-- [x] Builds: quicklinks, saved commands, `>` commands, scripts, snippets, and plugins in the main list. The output of a command as it arrives, with a way to stop it. The lists, details, and forms of plugins. The plugins that ship with blast
+- [x] Builds: quicklinks, saved commands, `>` commands, scripts, snippets, and plugins in the main list. The output of a command as it arrives, with a way to stop it. The lists, details, and forms of plugins. The plugins that ship with Blast
 - [x] Result: `g blood language` searches the web, `> ls` shows its output, and "Start an Agent" shows its form
-- [x] A plugin asks in blast's own window when it first needs something, with nothing ticked, and what was ticked goes to the same sealed store as in Settings
+- [x] A plugin asks in Blast's own window when it first needs something, with nothing ticked, and what was ticked goes to the same sealed store as in Settings
 - [x] The settings window lists `Plugin.asks` with `permission_text` and passes exactly what it showed to `Grants.allow`. Actions appear only when `PluginOffer.fits` says so, and a form's text scrolls above its fields
-- [x] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until blast closes
+- [x] Unit: a plugin's text is drawn as plain text. Rows older than 30 seconds say how old they are. Leaving a form keeps what was typed until Blast closes
 - [x] Live: one of each, with the keyboard alone, with stand-ins
 - [ ] Live, by Erik: a real link in the browser, the real keychain, and real threads of T3 Code
 - [x] Perf: no key press waits for a script or a plugin
@@ -370,9 +370,9 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U25 Icons and Appearance
 
 - [x] Needs: U16, U21
-- [x] Builds: the seven icons that Erik kept, drawn by blast itself from one set of dots, with Glow as the one it comes with. The app, the menu bar and blast's own rows use them. A page for the look in Settings, with real pictures of every theme, icon and row
+- [x] Builds: the seven icons that Erik kept, drawn by Blast itself from one set of dots, with Glow as the one it comes with. The app, the menu bar and Blast's own rows use them. A page for the look in Settings, with real pictures of every theme, icon and row
 - [x] Unit: every icon at every size has the same dots as the agreed drawing. An open page that changes in place is the same picture as one drawn anew
-- [x] Live: choosing by mouse and keyboard, saved in the settings file. A chosen icon shows inside blast alone, because changing it in Finder breaks the app's signature
+- [x] Live: choosing by mouse and keyboard, saved in the settings file. A chosen icon shows inside Blast alone, because changing it in Finder breaks the app's signature
 
 ### U27 Settings in dots
 
@@ -392,10 +392,10 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Needs: U27
 - [x] Edits: `app/`, `mac/settings/`
 - [x] Builds: "Make your own" beside the themes. It starts from the one in use, asks for three colors, works out the others so that everything can be read, and shows each change at once. The result is an ordinary file in `themes/`, to edit further or to share
-- [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of blast's own look it makes that look
-- [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and blast's own reader finds nothing to correct in it
+- [x] The maker itself, in `app/theme_maker.blood`, and `blast theme NAME BACKGROUND TEXT COLOR` for people who like a command and for agents. From the three colors of Blast's own look it makes that look
+- [x] Unit: any three colors give a theme in which every word can be read and the picked row can be seen, and Blast's own reader finds nothing to correct in it
 - [x] Live: a theme made, renamed, changed and removed with the keyboard alone. Removing one moves its file to the Trash
-- [x] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until blast ends
+- [x] Settings itself wears the theme while it is made, so the window is the preview. Nothing is saved before the person says so, and leaving keeps what they chose until Blast ends
 - [x] The three colors stay in the file, so that a theme made here can be changed here. One that a person has edited by hand is opened as text, and never written over
 - [x] Its light or dark side is made with it, and each is put to use where it belongs
 - [x] A theme without a color for chosen options gets a quiet one, and not its full accent
@@ -408,14 +408,14 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [x] Needs: U24, U25
 - [x] Edits: `app/`, `core/` for the order of actions
 - [x] What Return does, for each kind: paste or only copy a clip, open a file or show it in Finder. The keys of the actions, like every other hotkey
-- [x] What shows when blast opens: rows that are pinned to the top, how many suggestions, the selected text, waiting agents, each on or off and in the person's order
+- [x] What shows when Blast opens: rows that are pinned to the top, how many suggestions, the selected text, waiting agents, each on or off and in the person's order
 - [x] What search shows: which kinds, in which order, how many of each, and files among the results or only behind Tab
 - [x] What comes when nothing is found: search the web with the engine they name, search files, or start an agent with the text
 - [x] The window: how tall, where on the display, and the preview beside a list on or off for each screen
 - [x] What asks first. What can be undone need not. What cannot always does
 - [x] The commands of window positions and text formats that show: those with a hotkey or a past use, and the rest behind one row each, or all of them
 - [x] Processes by CPU or by memory first. The person's own currency and units first in the calculator
-- [x] Apps in which blast's hotkeys do nothing
+- [x] Apps in which Blast's hotkeys do nothing
 - [x] Result: each has a default that nobody has to change, a row in Settings with a picture where one helps, a line in the settings file, and a place in `blast skill`. The pages stay short: what few people change is behind "More"
 - [x] Unit: every setting changes what it says and nothing else, and a value that makes no sense is refused with its line
 - [ ] Live, by Erik: hotkeys that rest in an app, ⌘Z after a real file went to the Trash, and where the window opens on a display
@@ -453,7 +453,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [x] Needs: every unit in waves 1 and 2
 - [x] Edits: drawing and layout in `mac/panel/` and `app/`
-- [x] Builds: a review of every screen with the `apple-design`, `emil-design-eng`, and `better-ui` skills, each read in full, and the fixes. Their web advice is carried over to blast's own drawing
+- [x] Builds: a review of every screen with the `apple-design`, `emil-design-eng`, and `better-ui` skills, each read in full, and the fixes. Their web advice is carried over to Blast's own drawing
 - [x] Method: draw every screen in every state (empty, one row, full, long names, error, no permission), light and dark, Roomy and Compact, at 1x and 2x. List the findings by how much a user would notice them, fix them, and draw each one again
 - [x] Result: before and after pictures of each fix
 - [x] Unit: spacing, corner sizes, type sizes, and colors come from one table, with no loose numbers in the drawing code
@@ -466,7 +466,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 - [ ] Needs: everything, with U22 last
 - [ ] Edits: `scripts/`, `README.md`
-- [ ] Builds: a signed `Blast.app` and the final measurements. Its `Info.plist` says why blast controls other apps, and the signature allows it, or macOS refuses without asking
+- [ ] Builds: a signed `Blast.app` and the final measurements. Its `Info.plist` says why Blast controls other apps, and the signature allows it, or macOS refuses without asking
 - [ ] Result: Erik can quit Tinycast
 - [ ] Unit: the full test suite passes from a clean checkout
 - [ ] Live: the ranking cases, one task per screen, and a restart of the Mac
@@ -474,15 +474,15 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 
 ## Needs Erik
 
-1. Approve a signing certificate in the keychain. Without one, macOS can forget blast's permissions after each build.
+1. Approve a signing certificate in the keychain. Without one, macOS can forget Blast's permissions after each build.
 2. Grant Accessibility for window moves, pasting, menus, and reading the selected text. Grant Full Disk Access for all files and leftovers.
-3. Allow blast to read the clipboard. macOS asks before an app reads it in the background, and history stays empty until the answer is to always allow.
+3. Allow Blast to read the clipboard. macOS asks before an app reads it in the background, and history stays empty until the answer is to always allow.
 4. Pick the hotkey. The plan uses Option-Space.
 
 ## Not proven yet
 
-- The time from pressing the hotkey to macOS telling blast. No test has measured it.
+- The time from pressing the hotkey to macOS telling Blast. No test has measured it.
 - The cost of background blur. The test panel sat off the desktop, so macOS did not draw it.
-- Finding the current folder in every terminal and editor. If an app does not report one, blast ranks as if it had no folder.
-- VoiceOver. blast draws its own rows, so U2 must also describe them to macOS.
+- Finding the current folder in every terminal and editor. If an app does not report one, Blast ranks as if it had no folder.
+- VoiceOver. Blast draws its own rows, so U2 must also describe them to macOS.
 - Memory with everything on. The 40 MB limit is a goal.

@@ -1,10 +1,10 @@
-# Writing a blast plugin
+# Writing a Blast plugin
 
-A plugin is a folder with `plugin.json` and `main.js`. It can add commands, rows in the main search, and actions on files, processes, clipboard items and selected text. It returns lists, details and forms as data, and blast draws them.
+A plugin is a folder with `plugin.json` and `main.js`. It can add commands, rows in the main search, and actions on files, processes, clipboard items and selected text. It returns lists, details and forms as data, and Blast draws them.
 
-A plugin has no access of its own. It asks `blast` for each thing by name, and blast checks that `plugin.json` lists the permission and that the person allowed it. The first time a command needs something that they have not allowed, blast shows them everything in `permissions`, in its own words, and they tick what they allow. The call waits for their answer. Nothing in the plugin's folder can grant a permission.
+A plugin has no access of its own. It asks `blast` for each thing by name, and Blast checks that `plugin.json` lists the permission and that the person allowed it. The first time a command needs something that they have not allowed, Blast shows them everything in `permissions`, in its own words, and they tick what they allow. The call waits for their answer. Nothing in the plugin's folder can grant a permission.
 
-Saving any file in the folder reloads the plugin. If the new version has a mistake, blast reports it and the last version that worked goes on.
+Saving any file in the folder reloads the plugin. If the new version has a mistake, Blast reports it and the last version that worked goes on.
 
 ## plugin.json
 
@@ -14,7 +14,7 @@ Saving any file in the folder reloads the plugin. If the new version has a mista
 | `name` | Required |
 | `description` | |
 | `commands` | Required, at least one. Each has `run` (the function in `main.js`) and `title`, and may have `words` (other words that find it) and `text` (what to type after it, for a command that takes typed text) |
-| `actions` | Actions on other things. Each has `run`, `title` and `on`: `file`, `process`, `clip` or `selection`. The permission of the same name is needed. On `clip` and `selection`, `when` is optional: with `"error"` blast offers the action only for text that looks like an error message, and with `"link"` only for one address of a web page. It looks at the first 20,000 bytes |
+| `actions` | Actions on other things. Each has `run`, `title` and `on`: `file`, `process`, `clip` or `selection`. The permission of the same name is needed. On `clip` and `selection`, `when` is optional: with `"error"` Blast offers the action only for text that looks like an error message, and with `"link"` only for one address of a web page. It looks at the first 20,000 bytes |
 | `rows` | `{ "run": "threads", "every": 60 }`: the function that gives rows for the main search, and after how many seconds they are old |
 | `permissions` | See below |
 | `preferences` | Each has `id`, `title` and `type`: `text`, `secret`, `check`, `choice` (with `options`), `program` or `scheme` (both with `for`, see below). `default` and `needed` are optional. Secrets are kept in a file that only the person can read |
@@ -36,7 +36,7 @@ A person may have several programs of one name, or an app that was built from an
 - `program`: `blast.run("t3", ...)` starts the file that the person chose, and the first `t3` on the path until then. A shell, `env`, `xargs` and `osascript` cannot be chosen.
 - `scheme`: `blast.preferences.scheme` is what the person chose, and `t3code` until then. Start every link with it: `blast.preferences.scheme + "://threads/1"`.
 
-The choice is part of the permission. When it changes, in the settings window or in the file behind it, blast refuses the calls that need the permission until the person allows it again. Neither type can have a `default`, and a permission has one preference at most.
+The choice is part of the permission. When it changes, in the settings window or in the file behind it, Blast refuses the calls that need the permission until the person allows it again. Neither type can have a `default`, and a permission has one preference at most.
 
 Some links act by themselves when they open. No plugin can list them, and no person can choose them:
 
@@ -58,24 +58,24 @@ Export one function for each `run`. It gets `input` and `blast`, and may be `asy
 | `values` | A form's values by field `id`. A check is `true` or `false` |
 | `with` | What the row's action or the form carried in `with` |
 | `item` | For an action: `{ kind: "file", path }`, `{ kind: "process", pid, name }`, `{ kind: "clip", text }` or `{ kind: "selection", text }` |
-| `trial` | `true` when blast only wants to see what the function shows |
+| `trial` | `true` when Blast only wants to see what the function shows |
 
 A function returns nothing, or exactly one of these. All of them may have `title`, and `replace: true` to take the place of the screen before instead of going on top of it.
 
 | Return | Shows |
 | --- | --- |
-| `{ list: [row], search, empty }` | Rows. blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
-| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. blast draws its headings, strong words, code, lists, quotes and lines. Of a link it shows the words, of a picture nothing, and it fetches neither. Six facts at most |
-| `{ form: [field], text, submit: "save", button: "Save Note", summary, with }` | A form. `submit` names the function that gets `input.values`. `button` says what that does, and without it the button says `Continue`. With `summary`, fields that have `more: true` stay behind that one line until the person presses Change (⌘E or Tab): show what everyone needs, and say in the line what the rest is set to. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and blast shows 512 KB of it and says so when there is more |
-| `{ done: "Saved" }` | One line, for a second and a half, and then blast closes. A key before that keeps it. If blast is closed already, it says the line when it next opens. Throw an error for what went wrong: that stays until the person leaves |
+| `{ list: [row], search, empty }` | Rows. Blast filters them as the person types, unless `search` names a function to call with `input.query`. `empty` is the text for no rows |
+| `{ detail: "markdown", facts: [{ title, value }], actions }` | A page. Blast draws its headings, strong words, code, lists, quotes and lines. Of a link it shows the words, of a picture nothing, and it fetches neither. Six facts at most |
+| `{ form: [field], text, submit: "save", button: "Save Note", summary, with }` | A form. `submit` names the function that gets `input.values`. `button` says what that does, and without it the button says `Continue`. With `summary`, fields that have `more: true` stay behind that one line until the person presses Change (⌘E or Tab): show what everyone needs, and say in the line what the rest is set to. `text` is optional: plain text above the fields, such as a message to answer. It scrolls, and Blast shows 512 KB of it and says so when there is more |
+| `{ done: "Saved" }` | One line, for a second and a half, and then Blast closes. A key before that keeps it. If Blast is closed already, it says the line when it next opens. Throw an error for what went wrong: that stays until the person leaves |
 
 - A row has `title`, and may have `detail`, `side` (at the right edge), `words` and `actions`.
 - An action has `title` and one of `open: "https://..."`, `copy: "text"`, `paste: "text"`, or `run: "function"` with an optional `with: anything`. Return does the first, and ⌘↵ the second. The rest are in the menu.
-- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice`, whose `options` are texts or `{ value, title, detail }`: `value` is what the function gets, and `detail` is shown beside the title in a quieter color. A choice with one option is shown as plain text. `value`, `hint`, `needed` and `more` are optional. What the person typed is kept when they leave the form, until it is sent and the plugin says `done`, or they clear it. A `secret` is dropped when blast closes. Put the fields that everyone needs first: the window has room for about seven, and scrolls to the rest.
+- A field has `id`, `title` and `type`: `text`, `area` (longer text), `secret`, `check` or `choice`, whose `options` are texts or `{ value, title, detail }`: `value` is what the function gets, and `detail` is shown beside the title in a quieter color. A choice with one option is shown as plain text. `value`, `hint`, `needed` and `more` are optional. What the person typed is kept when they leave the form, until it is sent and the plugin says `done`, or they clear it. A `secret` is dropped when Blast closes. Put the fields that everyone needs first: the window has room for about seven, and scrolls to the rest.
 
-The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and blast shows it first while nothing is typed. blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press. It also keeps the moment when it asked, and says how old the rows are when that matters, so leave words such as "2 minutes ago" out of them.
+The `rows` function returns `{ rows: [row] }`. These rows also need an `id` that stays the same for the same thing, and at least one action. `waiting: true` marks one that waits for the person, and Blast shows it first while nothing is typed. Blast keeps the rows and asks for new ones when it opens and they are old, so a slow answer never holds up a key press. It also keeps the moment when it asked, and says how old the rows are when that matters, so leave words such as "2 minutes ago" out of them.
 
-## What blast does for a plugin
+## What Blast does for a plugin
 
 Every call returns a promise. A refused call throws an error that says why. A command that can go on without what was refused should catch it: the person may allow some things and not others, and is asked once for each run.
 
@@ -97,13 +97,13 @@ Every call returns a promise. A refused call throws an error that says why. A co
 ## Limits
 
 - `main.js` can load files beside it with `require("./name.js")`. There is no npm, Node, `import`, `fetch` or `setTimeout`.
-- A function may compute for 2 seconds at a time. Waiting for blast does not count.
+- A function may compute for 2 seconds at a time. Waiting for Blast does not count.
 - A variable outside the functions can go back to its first value between two calls. Keep what has to last in `blast.storage`.
-- A list shows 1000 rows, and blast keeps 200 rows for the main search.
+- A list shows 1000 rows, and Blast keeps 200 rows for the main search.
 
 ## Check your work
 
-blast can check a plugin and show what a function returns without a window. In such a trial nothing is saved, and opening, copying, pasting, sending, running programs and turning things on are refused. Return made-up data when `input.trial` is true, so that there is something to see.
+Blast can check a plugin and show what a function returns without a window. In such a trial nothing is saved, and opening, copying, pasting, sending, running programs and turning things on are refused. Return made-up data when `input.trial` is true, so that there is something to see.
 
 Each mistake has a fixed `code`, the `file` and `line`, `what` is wrong, the `closest` right name for a typing slip, and the `fix`:
 
