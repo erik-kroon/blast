@@ -29,7 +29,7 @@ pub enum Input {
     Chord(str)
     ChordAgain(str)
     /// A key that was pressed while `View.records`, whatever it does otherwise.
-    Recorded(Chord)
+    Recorded(mackit.hotkeys.Keys)
     /// A part of the text is selected. It comes before a chord that is about that part then.
     Marked(bool)
     /// The keys now held that go before another, spelled as a chord with nothing after them: `⌘`, `⌘⇧`, or
@@ -98,7 +98,7 @@ pub struct Panel {
     priv setter: Setter
     priv kept: Pictures
     priv voice: Voice
-    priv hotkeys: Vec<mackit.base.Ref>
+    priv hotkeys: mackit.hotkeys.Hotkeys
     /// Hears clicks elsewhere, while the window shows.
     priv clicks: Option<mackit.base.Ref> = .None
     /// Which app is in front is being watched.
@@ -169,7 +169,6 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     mackit.kit.AppKit.add_view(blur, seek)
     mackit.kit.AppKit.delegate(window, ear)
     let box = mackit.base.Runtime.memory(ear)
-    let _ = hear_hotkeys(box)
     Mac.watch(app, ear, ns("effectiveAppearance"), 0, .None)
     let screen = Mac.screen(mackit.kit.AppKit.c_screen())
     let scale: f64 = match screen { .Some(s) => mackit.kit.AppKit.pixels(s), .None => 2.0 }
@@ -177,7 +176,7 @@ pub fn Panel.open(stage: Stage, theme: Theme, move view: View) -> Panel needs { 
     let p = Panel {
         app, window, sheet, layer, field, seek, seek_at: rect(0.0, 0.0, 0.0, 0.0), caret_was: mackit.base.Span { at: 0, len: 0 }, holder, open: .None, ear, box, stage, theme: theme.clone(), view: move view
         drawn: Drawn {}, shown: false, stale: true, scroll: Scroll {}, spots: [], field_at: rect(0.0, 0.0, 0.0, 0.0), paper_at: rect(0.0, 0.0, 0.0, 0.0), pane_at: rect(0.0, 0.0, 0.0, 0.0), turned: 0.0
-        pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: [], typed: false, chord: .None
+        pool: new_pool(scale), setter: new_setter(), kept: Pictures {}, voice: new_voice(sheet), hotkeys: mackit.hotkeys.Hotkeys.open(), typed: false, chord: .None
         refresh: 1.0 / std.num.max(rate, 30).to_f64()
     }
     let _ = mackit.kit.AppKit.focus(window, .Some(field))
@@ -498,18 +497,11 @@ pub fn Panel.hide(mut p: Panel) needs { Native } {
     spare_surfaces(mut p.pool)
 }
 
-/// Makes `chord` answer as `Input.Hotkey(id)` in every app. False if another app or macOS has it.
-pub fn Panel.bind(mut p: Panel, chord: Chord, id: u32) -> bool needs { Native } {
-    let .Some(key) = bind_chord(chord, id) else { return false }
-    p.hotkeys.push(key)
-    true
-}
+/// Makes `keys` answer as `Input.Hotkey(id)` in every app. False if another app has them.
+pub fn Panel.bind(mut p: Panel, keys: mackit.hotkeys.Keys, id: u32) -> bool needs { Native } { (try p.hotkeys.add(id, keys)).is_ok() }
 
 /// Gives every hotkey back.
-pub fn Panel.unbind(mut p: Panel) needs { Native } {
-    for key in p.hotkeys { let _ = Mac.hot_drop(key) }
-    p.hotkeys.clear()
-}
+pub fn Panel.unbind(mut p: Panel) needs { Native } { p.hotkeys.clear() }
 
 /// Makes `next` answer `Woken`. Any thread may call it: put a result where the main thread looks, then
 /// wake it.
@@ -551,7 +543,7 @@ pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Nati
             match left { .Some(s) => mackit.kit.soon(s), .None => mackit.kit.never() }
         }
         let event = mackit.kit.AppKit.next(p.app, 0xffff_ffff_ffff_ffff, until, ns("kCFRunLoopDefaultMode"), 1)
-        // The hotkey is noted while macOS looks for the next event, and that event can already be the
+        // A hotkey is heard while macOS looks for the next event, and that event can already be the
         // first letter typed after it. The letter goes back in line until the window is up.
         p.hear(mut out)
         if event is .Some(e) {
@@ -567,9 +559,12 @@ pub fn Panel.next(mut p: Panel, seconds: Option<f64>) -> Vec<Input> needs { Nati
     out
 }
 
-/// Turns what the callbacks noted into inputs.
+/// Turns what the callbacks noted into inputs, and the hotkeys among it, in the order in which they came: whoever clicks elsewhere
+/// and then presses the hotkey wants the window, and the other way round they do not.
 priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
-    for note in collect(p.box) {
+    let pressed = p.hotkeys.pressed()
+    for (note, at) in collect(p.box) {
+        while pressed is .Some(press) && press.at < at { out.push(.Hotkey(press.id)); pressed = p.hotkeys.pressed() }
         if note is .Typed && p.open is .Some(_) && !p.seeks { p.hear_boxes(mut out); continue }
         out.push(match note {
             .Typed => .Typed(mackit.base.text_of(mackit.kit.AppKit.text(if p.seeks { p.seek } else { p.field })) ?? "")
@@ -577,9 +572,9 @@ priv fn Panel.hear(mut p: Panel, mut out: Vec<Input>) needs { Native } {
             .Left => .Left
             .Theme => .Mode(system_mode())
             .Front => .Front(front_id())
-            .Hotkey(id) => .Hotkey(id)
         })
     }
+    while pressed is .Some(press) { out.push(.Hotkey(press.id)); pressed = p.hotkeys.pressed() }
 }
 
 priv fn Panel.take(mut p: Panel, event: mackit.base.Ref, mut out: Vec<Input>) needs { Native } {
@@ -591,7 +586,7 @@ priv fn Panel.take(mut p: Panel, event: mackit.base.Ref, mut out: Vec<Input>) ne
             let mods = mackit.kit.AppKit.mods(event)
             p.again = Mac.repeats(event) != 0
             if p.view.records {
-                if !p.again { out.push(.Recorded(Chord { code: mackit.kit.AppKit.key_code(event).to_u32(), command: mods & COMMAND != 0, shift: mods & SHIFT != 0, option: mods & OPTION != 0, control: mods & CONTROL != 0 })) }
+                if !p.again { out.push(.Recorded(mackit.hotkeys.Keys { code: mackit.kit.AppKit.key_code(event).to_u32(), command: mods & COMMAND != 0, shift: mods & SHIFT != 0, option: mods & OPTION != 0, control: mods & CONTROL != 0 })) }
                 return
             }
             let name = chord_of_event(event)
@@ -819,7 +814,7 @@ pub fn Panel.replay(p: Panel, what: Replay) -> bool needs { Native } {
     let pool = mackit.base.Cf.push()
     defer mackit.base.Cf.pop(pool)
     match what {
-        .Hotkey(id) => replay_hotkey(id)
+        .Hotkey(id) => { p.hotkeys.pretend(id); true }
         .Key { text, code, with, plain, again } => p.replay_key(KEY_DOWN, text, if plain.is_empty() { text } else { plain }, code, with, again)
         // Where the left Command key sits.
         .Held(with) => p.replay_key(KEYS_HELD, "", "", 55, with, false)

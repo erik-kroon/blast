@@ -11,8 +11,6 @@ priv enum Note {
     Theme
     /// Another app came to the front.
     Front
-    /// The number the hotkey was bound with.
-    Hotkey(u32)
 }
 
 /// A key the text box does not use itself.
@@ -27,10 +25,10 @@ pub enum Key {
     Delete
 }
 
-/// How many notes a box holds. The loop empties it after every event, and an event leaves one or two.
+/// How many notes a box holds, each with its time. The loop empties it after every event, and an event leaves one or two.
 priv const NOTES: u64 = 63
 /// After the notes comes the `Keyboard` that shows, for a callback to know which keys blast wants.
-priv const KEYBOARD_AT: u64 = 8 + NOTES * 8
+priv const KEYBOARD_AT: u64 = 8 + NOTES * 16
 /// 1 while the words that blast selected on the way back still stand so, with another step back to take.
 priv const CAME_BACK_AT: u64 = KEYBOARD_AT + 8
 priv const BOX: u64 = CAME_BACK_AT + 8
@@ -42,12 +40,10 @@ priv fn Note.code(n: Note) -> u64 {
         .Theme => 2
         .Front => 3
         .Key(key) => 16 + match key { .Up => 0, .Down => 1, .PageUp => 2, .PageDown => 3, .Return => 4, .Escape => 5, .Tab => 6, .Left => 7, .Right => 8, .BackTab => 9, .Space => 10, .Delete => 11 }
-        .Hotkey(id) => 1u64 << 32 | id.to_u64()
     }
 }
 
 priv fn note_of(code: u64) -> Note {
-    if code >> 32 != 0 { return .Hotkey((code & 0xffff_ffff).to_u32()) }
     match code {
         0 => .Typed
         1 => .Left
@@ -71,7 +67,8 @@ priv fn note_of(code: u64) -> Note {
 priv fn leave(box: mackit.base.Ref, n: Note) needs { Native } {
     let count = box.number()
     if count == NOTES { return }
-    box.offset(8 + count * 8).set_number(n.code())
+    box.offset(8 + count * 16).set_number(n.code())
+    box.offset(16 + count * 16).set_number(std.perf.now_ns())
     box.set_number(count + 1)
 }
 
@@ -81,9 +78,9 @@ priv fn leave_and_wake(box: mackit.base.Ref, n: Note) needs { Native } {
     post_own(NOTED)
 }
 
-/// Empties the box, oldest first.
-priv fn collect(box: mackit.base.Ref) -> Vec<Note> needs { Native } {
-    let out = [note_of(box.offset(8 + i * 8).number()) for i in 0..box.number()]
+/// Empties the box, oldest first, each note with its time.
+priv fn collect(box: mackit.base.Ref) -> Vec<(Note, u64)> needs { Native } {
+    let out = [(note_of(box.offset(8 + i * 16).number()), box.offset(16 + i * 16).number()) for i in 0..box.number()]
     if out.len() > 0 { box.set_number(0) }
     out
 }
@@ -196,16 +193,4 @@ priv fn key_of(sel: mackit.base.Ref, keyboard: u64) -> Option<Key> needs { Nativ
 pub fn on_click(_next: Option<mackit.base.Ref>, _event: Option<mackit.base.Ref>, box: Option<mackit.base.Ref>) -> i32 {
     if box is .Some(notes) { provide { Native } { leave_and_wake(notes, .Left) } }
     NOT_OURS
-}
-
-/// Carbon calls this on the main thread, while the loop waits for an event.
-@c_fn("blast_panel_hotkey")
-pub fn on_hotkey(_next: Option<mackit.base.Ref>, event: Option<mackit.base.Ref>, box: Option<mackit.base.Ref>) -> i32 {
-    let (.Some(press), .Some(notes)) = (event, box) else { return NOT_OURS }
-    provide { Native } {
-        let id: [u32; 2] = [0u32; 2]
-        if Mac.hot_get(press, DIRECT_OBJECT, HOTKEY_ID, .None, 8, .None, mut id[0..2]) != 0 || id[0] != SIGNATURE { return NOT_OURS }
-        leave_and_wake(notes, .Hotkey(id[1]))
-        0
-    }
 }
