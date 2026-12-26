@@ -184,6 +184,7 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
         .First => {}
     }
     let .Some(t) = s.told else { out.empty = "Looking at what takes the space…"; return out }
+    if !s.ticked.is_empty() { out.count = s.ticked_text(t) }
     if t.path != s.path() { return out }
     let (sought, lines): (blast.find.Sought, Vec<Line>) = (blast.find.Sought.new(query), [])
     match s.at {
@@ -192,7 +193,7 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
             let used = t.clearing.used.get_cloned(sort_place(k)) ?? 0
             let title = "${size_text(t.clearing.free.get_cloned(sort_place(k)) ?? 0)} in all"
             if used > 0 { title = "$title, ${times(used, "more is", "more are")} open now" }
-            if !lines.is_empty() { out.sections.push(Section { title, lines: move lines }) }
+            if !lines.is_empty() { out.sections.push(Section { title, lines: move lines, about: sort_words(k).0 }) }
         }
         .First | .Folder(_) => {
             if s.at == .First {
@@ -200,19 +201,18 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
                 let all = t.trash
                 for f in t.clearing.free { all += f }
                 safe.retain { l => sought.is_in("${l.row.title} ${l.row.detail}") }
-                if !safe.is_empty() { out.sections.push(Section { title: "$SAFE${if t.inside.busy { " so far" } else { "" }}, ${size_text(all)}", lines: move safe }) }
+                if !safe.is_empty() { out.sections.push(Section { title: "$SAFE${if t.inside.busy { " so far" } else { "" }}, ${size_text(all)}", lines: move safe, about: SAFE }) }
             }
             for i in 0..t.inside.items.len() { if sought.is_in(t.inside.items[i].name) { lines.push(s.item_line(t.inside.items[i], t.days.get_cloned(i) ?? "", t)) } }
             // Small folders that have no size yet come by themselves a moment later.
             if t.inside.left_bytes > 0 && query.trim_view().is_empty() { lines.push(choice(MORE_SPACE, times(t.inside.left, "smaller one", "smaller ones"), "${size_text(t.inside.left_bytes)} together", .More, "Show More")) }
-            if !lines.is_empty() { out.sections.push(Section { title: "$BIGGEST${if t.inside.busy { " so far" } else { "" }}", lines: move lines }) }
+            if !lines.is_empty() { out.sections.push(Section { title: "$BIGGEST${if t.inside.busy { " so far" } else { "" }}", lines: move lines, about: BIGGEST }) }
             if s.at == .First && t.closed > 0 && sought.is_empty() { out.sections.push(Section { title: "Not looked in", lines: [shut_line(t)] }) }
         }
     }
     // Whoever made room wants to have it, wherever they are.
     if t.binned && s.at != .First && sought.is_empty() { out.sections.push(Section { title: "In the Trash", lines: [b.trash_line(t)] }) }
     out.empty = if !query.trim_view().is_empty() { "Nothing here is called “$query”" } else if t.inside.busy { "Looking at what takes the space…" } else if t.inside.shut is .Some(.Private) { "macOS doesn’t let blast look in this folder" } else if t.inside.shut is .Some(_) { "This folder isn’t there any more" } else { "Nothing in here" }
-    if !s.ticked.is_empty() { out.count = s.ticked_text(t) }
     out
 }
 
@@ -486,26 +486,21 @@ priv fn Space.row_back(s: Space, paths: [str], row: str) -> str {
 priv fn Blast.renew_space(mut b: Blast) {
     let fresh = b.space_page(b.query_now() ?? "")
     if b.space.touched && b.page.len() > 0 {
-        // The headings say how much there is by now. New rows go by them, so that comes first.
-        for s in mut b.page.sections { for f in fresh.sections { if heading_of(f.title) == heading_of(s.title) { s.title = f.title.clone() } } }
-        if b.space.at is .Sort(_) && !fresh.sections.is_empty() && !b.page.sections.is_empty() { b.page.sections[0].title = fresh.sections[0].title.clone() }
-        // A row that only says how much there is of the rest goes with the last of it.
-        for s in mut b.page.sections { s.lines.retain { l => l.row.kind == .Disk || fresh.place_of(l.row.key) is .Some(_) } }
-        b.page.sections.retain { s => !s.lines.is_empty() }
-        b.page.add(move fresh)
+        let page = std.mem.replace(mut b.page, Page { hint: "" })
+        page.renew(move fresh) { move l => left_on_disk(move l) }
+        b.page = move page
     } else {
         b.page = move fresh
         // Whoever has picked nothing yet stays at the top, and whoever came back on their own row.
         if b.state.phase is .Shown { picked: 0, .. } { b.state.answered = false }
     }
-    let count: str = match b.space.told { .Some(t) if !b.space.ticked.is_empty() => b.space.ticked_text(t), _ => "" }
-    b.page.count = count
     let turn = b.state.turn
     b.show_rows(turn)
 }
 
-/// What a heading is about, without the numbers in it.
-priv fn heading_of(title: str) -> str { if title.starts_with(SAFE) { SAFE } else if title.starts_with(BIGGEST) { BIGGEST } else { title.clone() } }
+/// A row that the last news do not have, once somebody has touched the list. One that only says how much there is of the rest
+/// goes with the last of it.
+pub fn left_on_disk(move l: Line) -> Option<Line> { if l.row.kind == .Disk { .Some(l) } else { .None } }
 
 /// The Trash was emptied, from here or from anywhere else in blast.
 pub fn Blast.space_emptied(mut b: Blast) {
