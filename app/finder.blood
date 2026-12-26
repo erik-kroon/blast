@@ -1,0 +1,54 @@
+/// How blast uses hunch, which finds and ranks what the main search shows and learns from what is picked: what holds for
+/// each kind, and what was learned before blast used it.
+namespace blast
+
+/// What holds for a kind in the main search. `order` is the person's own, for where two results fit equally well. Kinds
+/// that it leaves out come where they usually do.
+pub fn rules_of(kind: blast.core.Kind, order: [blast.core.Kind]) -> hunch.Group {
+    let usual: u8 = match kind { .App => 7, .Pane => 8, .Command => 9, .Script => 10, .Link => 11, .Snippet => 12, .Note => 13, .File => 15, _ => 14 }
+    hunch.Group {
+        place: match order.find_index({ k => k == kind }) { .Some(i) => std.num.min(i, 12).to_u8(), .None => usual }
+        // There are many commands, and each is wanted less often than an app.
+        wanted: if kind == .Command { .Less } else { .Often }
+        private: is_private(kind)
+    }
+}
+
+/// Whether nothing of a kind may ever be learned, nor what was typed for it. Titles of pages, notes and menus and what was
+/// calculated are the person's own words, and none of them belongs in a file. A new kind does not compile until somebody
+/// has thought about it.
+priv fn is_private(kind: blast.core.Kind) -> bool {
+    match kind {
+        .Tab | .Answer | .Note | .MenuItem | .Window | .Clip | .Item | .Emoji => true
+        .App | .Pane | .Command | .File | .Process | .Snippet | .Link | .Script | .Plugin | .Leftover | .Choice | .Disk => false
+    }
+}
+
+pub fn new_finder(order: [blast.core.Kind]) -> hunch.Finder<blast.core.Kind> {
+    let f = hunch.Finder.new<blast.core.Kind>()
+    for kind in blast.core.KINDS { f.set_group(kind, rules_of(kind, order)) }
+    f
+}
+
+pub fn hits_of(found: [hunch.Hit<blast.core.Kind>]) -> Vec<blast.core.Hit> { [blast.core.Hit { kind: h.group, at: h.at, score: h.score } for h in found] }
+
+/// A finder for one list of its own, from which nothing is ever learned, and the places in it that answer `query`.
+pub fn list_finder(items: [hunch.Item]) -> hunch.Finder<()> {
+    let f = hunch.Finder.new<()>()
+    f.put((), items)
+    f
+}
+pub fn places_in(f: hunch.Finder<()>, query: hunch.Query, most: u64) -> Vec<u64> { [h.at.to_u64() for h in f.search(query, std.time.Timestamp { ns: 0 }, most)] }
+
+/// What a blast from before hunch saved, as hunch has it: then a line had no kind, for a key says it too. Any other text
+/// stays as it is.
+pub fn learned_text(saved: str) -> str {
+    if saved.trim_view().is_empty() || saved.starts_with("hunch ") { return saved.clone() }
+    let out = "hunch 1\n"
+    for line in saved.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 4 { continue }
+        if blast.core.kind_of(parts[2]) is .Some(kind) { out.push("${parts[0]}\t${parts[1]}\t$kind\t${parts[2]}\t${parts[3]}\n") }
+    }
+    out
+}

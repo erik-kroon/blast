@@ -9,10 +9,6 @@ pub shareable extern service PowerSys {
     fn hold(kind: blast.mac.base.Ref, level: u32, name: blast.mac.base.Ref, mut id: u32) -> i32 = "IOPMAssertionCreateWithName"
     fn release(id: u32) -> i32 = "IOPMAssertionRelease"
     fn held(mut by: Option<blast.mac.base.Ref>) -> i32 = "IOPMCopyAssertionsByProcess"
-    @objc_class("NSNumber") fn number_class() -> blast.mac.base.Ref
-    @objc("numberWithInt:") fn number(class: blast.mac.base.Ref, n: i32) -> blast.mac.base.Ref
-    @objc("unsignedIntValue") fn whole(number: blast.mac.base.Ref) -> u32
-    fn number_type() -> u64 = "CFNumberGetTypeID"
 }
 
 /// Finding what macOS has no header for, and what is too seldom used to load with blast.
@@ -20,7 +16,6 @@ pub shareable extern service PowerSys {
 pub shareable extern service LookupSys {
     fn load(path: std.ffi.CStr, how: i32) -> Option<blast.mac.base.Ref> = "dlopen"
     fn find(library: blast.mac.base.Ref, name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "dlsym"
-    fn class(name: std.ffi.CStr) -> Option<blast.mac.base.Ref> = "objc_lookUpClass"
     fn thread(mut id: u64, how: Option<blast.mac.base.Ref>, work: u64, value: u64) -> i32 = "pthread_create"
     fn join(id: u64, mut answer: u64) -> i32 = "pthread_join"
 }
@@ -70,17 +65,17 @@ priv fn stay_awake() needs { blast.mac.base.Cf, PowerSys } fails { Refused } {
 
 priv fn let_sleep(id: u32) needs { PowerSys } fails { Refused } { if PowerSys.release(id) != 0 { fail Refused { why: "macOS still keeps this Mac awake" } } }
 
-priv fn find_awake() -> Option<u32> needs { blast.mac.base.Cf, PlistSys, AppSys, PowerSys } {
+priv fn find_awake() -> Option<u32> needs { blast.mac.base.Cf, PowerSys, PlistSys } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let by: Option<blast.mac.base.Ref> = .None
     if PowerSys.held(mut by) != 0 { return .None }
     let .Some(all) = by else { return .None }
     defer blast.mac.base.Cf.release(all)
-    for one in as_list(PlistSys.value(all, PowerSys.number(PowerSys.number_class(), AppSys.own_pid()))) {
+    for one in as_list(all.value(blast.mac.base.whole(blast.mac.base.Cf.own_pid().to_i64()))) {
         let .Some(d) = as_dict(.Some(one)) else { continue }
         if dict_text(d, "AssertName") != .Some(AWAKE.clone()) { continue }
-        if dict_value(d, "AssertionId") is .Some(id) { if PlistSys.type_of(id) == PowerSys.number_type() { return .Some(PowerSys.whole(id)) } }
+        if dict_value(d, "AssertionId") is .Some(id) && id.whole() is .Some(n) { return .Some(n.to_u32()) }
     }
     .None
 }

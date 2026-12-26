@@ -15,16 +15,13 @@ namespace blast.mac.clipboard
 
 @target(os: "macos")
 pub shareable extern service Bench {
-    fn cpu(clock: u32) -> u64 = "clock_gettime_nsec_np"
-    fn own_id() -> i32 = "getpid"
     fn give_back(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief"
     fn usage(id: i32, version: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage"
-    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: blast.mac.base.Ref, r: f64, g: f64, b: f64, a: f64) -> blast.mac.base.Ref
     @objc("fileReferenceURL") fn by_number(u: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
 }
 
 /// The program. Its `main` is in `app/probes.blood`, since a package that another one uses cannot have one.
-pub fn run_live(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, blast.mac.base.Cf, Pb, Pics, Naps, KeySys, Bench } fails { std.sys.IoError } {
+pub fn run_live(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Cg, blast.mac.base.Ax, blast.mac.base.Input, Bench, Pb, Pics, Naps } fails { std.sys.IoError } {
     let name: str = if args.is_empty() { "" } else { args[0].clone() }
     let rest: str = if args.len() > 1 { args[1].clone() } else { "" }
     // These need only the disk, so they run in a sandbox as well.
@@ -97,7 +94,7 @@ priv fn history(folder: str, items: u64, longest: bool) -> blast.clips.Store nee
 }
 
 /// Opens a filled history, and times searches in it as a person types them, letter by letter.
-priv fn search(folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Bench } fails { std.sys.IoError } {
+priv fn search(folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Bench, blast.mac.base.Cf } fails { std.sys.IoError } {
     let (started, bare) = (std.sys.Clock.now(), memory())
     let s = blast.clips.open(folder, blast.clips.Limits {}, 10_000)?
     let opening = std.sys.Clock.now() - started
@@ -121,10 +118,10 @@ priv fn search(folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         let (slowest, which): (u64, str) = (0, "")
         for _ in 0..200u64 {
             for q in queries {
-                let (worked, from) = (Bench.cpu(16), std.sys.Clock.now())
+                let (worked, from) = (blast.mac.base.Cf.clock(16), std.sys.Clock.now())
                 let hits = s.search(blast.clips.Ask { text: q.clone() })
                 let took = std.sys.Clock.now() - from
-                work.push(Bench.cpu(16) - worked)
+                work.push(blast.mac.base.Cf.clock(16) - worked)
                 if hits.len().black_box() > 500 { return 1 }
                 runs.push(took)
                 if took > slowest { slowest = took; which = q.clone() }
@@ -144,10 +141,10 @@ priv fn search(folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
 }
 
 /// This process's memory in kB, as Activity Monitor counts it. `proc_pid_rusage` puts it tenth.
-priv fn memory() -> u64 needs { Bench } {
+priv fn memory() -> u64 needs { Bench, blast.mac.base.Cf } {
     let out: Vec<u64> = []
     for _ in 0..12u64 { out.push(0) }
-    let _ = Bench.usage(Bench.own_id(), 0, mut out.items.slice_mut(0, 12))
+    let _ = Bench.usage(blast.mac.base.Cf.own_pid(), 0, mut out.items.slice_mut(0, 12))
     out[9] / 1000
 }
 
@@ -157,11 +154,11 @@ priv fn pieces_on(b: Board) -> Vec<Vec<blast.clips.Part>> needs { blast.mac.base
     defer blast.mac.base.Cf.pop(pool)
     let out: Vec<Vec<blast.clips.Part>> = []
     let .Some(items) = Pb.items(b.ref) else { return out }
-    for i in 0..Pb.count(items) {
+    for i in 0..items.count() {
         let parts: Vec<blast.clips.Part> = []
-        for t in types_of(Pb.at(items, i)) {
+        for t in types_of(items.at(i)) {
             let .Some(f) = blast.clips.form_of(t) else { continue }
-            if data_of(Pb.at(items, i), f) is .Some(d) { parts.push(blast.clips.Part { form: f, bytes: bytes_of(d) }) }
+            if data_of(items.at(i), f) is .Some(d) { parts.push(blast.clips.Part { form: f, bytes: bytes_of(d) }) }
         }
         out.push(move parts)
     }
@@ -226,11 +223,11 @@ priv fn tiff(seed: u64, w: u32, h: u32) -> Vec<u8> {
 }
 
 /// A color as another app puts it on a clipboard.
-priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast.clips.Part>> needs { blast.mac.base.Cf, Pb, Bench } {
+priv fn color_pieces(b: Board, red: f64, green: f64, blue: f64) -> Vec<Vec<blast.clips.Part>> needs { blast.mac.base.Cf, blast.mac.base.Kit, Pb } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    let list = Pb.array(Pb.array_class())
-    Pb.add(list, Bench.color(Pb.color_class(), red, green, blue, 1.0))
+    let list = blast.mac.base.list()
+    list.add(blast.mac.base.color(red, green, blue, 1.0))
     let _ = Pb.clear(b.ref)
     let _ = Pb.write(b.ref, list)
     pieces_on(b)
@@ -245,12 +242,12 @@ priv layer Keys.Copying(b: Board, selected: str, mark: str, beside: Vec<u8>): Ke
         put_on(b, blast.clips.Copied.of(selected).pieces, if mark.is_empty() { [] } else { [mark.clone()] })?
         if beside.is_empty() { return }
         // As a browser does it: another kind on the item that has the text.
-        let item = Pb.new(Pb.item_class())
+        let item = blast.mac.base.Cf.new(Pb.item_class())
         defer blast.mac.base.Cf.release(item)
         set(item, blast.clips.Form.Text.uti(), std.bytes.of_str(selected))?
         set(item, EDITOR_KINDS[0], beside)?
-        let list = Pb.array(Pb.array_class())
-        Pb.add(list, item)
+        let list = blast.mac.base.list()
+        list.add(item)
         let _ = Pb.clear(b.ref)
         let _ = Pb.write(b.ref, list)
     }
@@ -279,7 +276,7 @@ priv fn web_data(all: [(str, str)]) -> Vec<u8> {
 priv const LINE: str = "line"
 
 /// Borrows the clipboard as the inbox does, with the watcher looking before and after.
-priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics } fails { std.sys.IoError } {
+priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Cg, Pb, Pics } fails { std.sys.IoError } {
     let failed: u64 = 0
     let app = blast.clips.App { id: "com.example.source", name: "Source" }
     let own: Vec<Vec<blast.clips.Part>> = [[part(.Text, "mine"), part(.Rtf, "{\\rtf1 mine}")], [part(.Text, "and more")]]
@@ -321,7 +318,7 @@ priv fn borrow(b: Board) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.
 }
 
 /// The `n`th of a hundred copies, eight kinds in turn, each with text of its own.
-priv fn sample(b: Board, n: u64) -> (blast.clips.Kind, Vec<Vec<blast.clips.Part>>) needs { blast.mac.base.Cf, Pb, Bench } {
+priv fn sample(b: Board, n: u64) -> (blast.clips.Kind, Vec<Vec<blast.clips.Part>>) needs { blast.mac.base.Cf, blast.mac.base.Kit, Pb } {
     match n % 8 {
         0 => (.Text, [[part(.Text, "plain $n\r\n\tKälla ✓ 日本\u{0}after a null")]])
         1 => (.Rich, [[part(.Text, "rich $n"), part(.Rtf, "{\\rtf1\\ansi {\\b rich $n}}"), part(.Html, "<b>rich $n</b>")]])
@@ -336,7 +333,7 @@ priv fn sample(b: Board, n: u64) -> (blast.clips.Kind, Vec<Vec<blast.clips.Part>
 priv const COPIES: u64 = 100
 
 /// Copies a hundred things as other apps would, and keeps each one the way blast does.
-priv fn make(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+priv fn make(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Cg, Pb, Pics } fails { std.sys.IoError } {
     let s = blast.clips.open(folder, blast.clips.Limits {}, 0)?
     let app = blast.clips.App { id: "com.example.source", name: "Source" }
     let failed: u64 = 0
@@ -356,7 +353,7 @@ priv fn make(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, st
 }
 
 /// In a new process: finds all hundred, compares every byte, and writes each back to a clipboard.
-priv fn check(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+priv fn check(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, blast.mac.base.Cf, blast.mac.base.Kit, blast.mac.base.Cg, Pics, Pb } fails { std.sys.IoError } {
     let s = blast.clips.open(folder, blast.clips.Limits {}, 0)?
     let (whole, back, failed): (u64, u64, u64) = (0, 0, 0)
     for n in 0..COPIES {
@@ -384,7 +381,7 @@ priv fn check(b: Board, folder: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, b
 }
 
 /// Each rule about what is read and what is left alone, on the real clipboard service.
-priv fn kinds(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, KeySys, Bench } fails { std.sys.IoError } {
+priv fn kinds(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Cg, blast.mac.base.Ax, blast.mac.base.Input, Pb, Pics, Bench } fails { std.sys.IoError } {
     let failed: u64 = 0
     let app = blast.clips.App { id: "com.example.source", name: "Source" }
     let w = Watch.new(b, ["com.example.vault"])
@@ -429,19 +426,19 @@ priv fn kinds(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, b
     let v = code_typing('v') ?? USUAL_V
     say("a paste would press: ${presses_of(v)}")?
     // With the permission this would press real keys, so it is only tried without.
-    if KeySys.trusted() != 0 { say("This program may press keys, so the refusal wasn't tried.")?; return failed }
+    if blast.mac.base.is_trusted() { say("This program may press keys, so the refusal wasn't tried.")?; return failed }
     let refusal = refused_paste()
     say("a paste without the permission: $refusal")?
     if !refusal.contains("Accessibility") { failed += 1 }
     failed
 }
 
-priv fn refused_paste() -> str needs { blast.mac.base.Cf, KeySys } {
+priv fn refused_paste() -> str needs { blast.mac.base.Cf, blast.mac.base.Ax, blast.mac.base.Input } {
     provide { Keys.Mac } { try { paste()?; "" } catch { t => t.why() } }
 }
 
 /// Finder names a copied file by a number. What blast keeps has to be its path.
-priv fn file_by_number(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, Pb, Pics, Bench } fails { std.sys.IoError } {
+priv fn file_by_number(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blast.mac.base.Cf, blast.mac.base.Kit, blast.mac.base.Cg, Pb, Bench, Pics } fails { std.sys.IoError } {
     let path = "${std.sys.Fs.resolve(std.sys.Env.var("TMPDIR") ?? "/tmp")?}/blast copy & test.txt"
     std.sys.Fs.write(path, b"x")?
     defer std.sys.Fs.remove_tree(path) ?? ()
@@ -449,7 +446,7 @@ priv fn file_by_number(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     if blast.mac.base.string(std.text.from_utf8_lossy(blast.clips.address_of(path))) is .Some(text) {
-        if Pb.url(Pb.url_class(), text) is .Some(url) { if Bench.by_number(url) is .Some(r) { numbered = own(blast.mac.base.text_of(Pb.address(r))) } }
+        if blast.mac.base.url(text) is .Some(url) { if Bench.by_number(url) is .Some(r) { numbered = own(blast.mac.base.text_of(Pb.address(r))) } }
         blast.mac.base.Cf.release(text)
     }
     try { put_on(b, [[part(.File, numbered)]], [])? } catch { t => say(t.why())? }
@@ -461,21 +458,21 @@ priv fn file_by_number(b: Board) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys
 
 /// Watches for `seconds` the way blast does, and gives the CPU time that this process used. On the
 /// person's `own` clipboard it reads only the counter and the front app, never a copy.
-priv fn idle(b: Board, person: Option<Board>, seconds: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, Pb, Pics, Naps, Bench } fails { std.sys.IoError } {
+priv fn idle(b: Board, person: Option<Board>, seconds: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, blast.mac.base.Cf, blast.mac.base.Runtime, blast.mac.base.Kit, blast.mac.base.Cg, Pb, Naps, Pics } fails { std.sys.IoError } {
     if person is .Some(p) && p.count() == 0 { say("The person's clipboard can't be reached, so this would measure nothing.")?; return 1 }
     let w = Watch.new(b, [])
     let (looks, moved): (u64, u64) = (0, 0)
     let costs: Vec<u64> = []
-    let before = Bench.cpu(12)
+    let before = blast.mac.base.Cf.clock(12)
     let from = std.sys.Clock.now()
     while std.sys.Clock.now() - from < seconds * 1_000_000_000 {
         nap(EVERY_MS, SLACK_MS)
-        let c = Bench.cpu(12)
+        let c = blast.mac.base.Cf.clock(12)
         if person is .Some(p) { let _ = front_app(); let _ = p.count() } else if !(look(mut w) is .Same) { moved += 1 }
-        costs.push(Bench.cpu(12) - c)
+        costs.push(blast.mac.base.Cf.clock(12) - c)
         looks += 1
     }
-    let (cpu, wall) = (Bench.cpu(12) - before, std.sys.Clock.now() - from)
+    let (cpu, wall) = (blast.mac.base.Cf.clock(12) - before, std.sys.Clock.now() - from)
     let share = cpu.to_f64() * 100.0 / wall.to_f64()
     let shown = ""
     std.text.push_f64(mut shown, share, 5)

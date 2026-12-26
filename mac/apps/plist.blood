@@ -8,19 +8,8 @@ namespace blast.mac.apps
 pub shareable extern service PlistSys {
     @objc_class("NSDictionary") fn dictionary_class() -> blast.mac.base.Ref
     @objc("dictionaryWithContentsOfFile:") fn read(class: blast.mac.base.Ref, path: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
-    @objc("objectForKey:") fn value(dictionary: blast.mac.base.Ref, key: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc("allKeys") fn keys(dictionary: blast.mac.base.Ref) -> blast.mac.base.Ref
-    @objc_class("NSMutableArray") fn array_class() -> blast.mac.base.Ref
-    @objc("array") fn array(class: blast.mac.base.Ref) -> blast.mac.base.Ref
-    @objc("addObject:") fn add(array: blast.mac.base.Ref, object: blast.mac.base.Ref)
-    @objc("count") fn count(array: blast.mac.base.Ref) -> u64
-    @objc("objectAtIndex:") fn at(array: blast.mac.base.Ref, i: u64) -> blast.mac.base.Ref
-    @objc("boolValue") fn yes(number: blast.mac.base.Ref) -> u8
-    fn type_of(o: blast.mac.base.Ref) -> u64 = "CFGetTypeID"
-    fn text_type() -> u64 = "CFStringGetTypeID"
     fn dictionary_type() -> u64 = "CFDictionaryGetTypeID"
-    fn array_type() -> u64 = "CFArrayGetTypeID"
-    fn yes_type() -> u64 = "CFBooleanGetTypeID"
     fn preferred() -> Option<blast.mac.base.Ref> = "CFLocaleCopyPreferredLanguages"
     fn best(available: blast.mac.base.Ref, wanted: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CFBundleCopyLocalizationsForPreferences"
 }
@@ -36,44 +25,39 @@ priv fn read_dict(path: str) -> Option<Dict> needs { blast.mac.base.Cf, PlistSys
     match PlistSys.read(PlistSys.dictionary_class(), name) { .Some(ref) => .Some(Dict { ref }), .None => .None }
 }
 
-priv fn dict_value(d: Dict, key: str) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, PlistSys } {
+priv fn dict_value(d: Dict, key: str) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf } {
     let .Some(name) = blast.mac.base.string(key) else { return .None }
     defer blast.mac.base.Cf.release(name)
-    PlistSys.value(d.ref, name)
+    d.ref.value(name)
 }
 
-priv fn as_text(o: Option<blast.mac.base.Ref>) -> Option<str> needs { blast.mac.base.Cf, PlistSys } {
+priv fn as_text(o: Option<blast.mac.base.Ref>) -> Option<str> needs { blast.mac.base.Cf } {
     let .Some(ref) = o else { return .None }
-    if PlistSys.type_of(ref) != PlistSys.text_type() { return .None }
-    let .Some(s) = blast.mac.base.text_of(.Some(ref)) else { return .None }
+    let .Some(s) = ref.text() else { return .None }
     // Some of Apple's own titles run over two lines.
     let one: str = if s.contains("\n") { std.text.join(s.split_whitespace(), " ") } else { s.trim().clone() }
     if one.is_empty() { .None } else { .Some(one) }
 }
 
-priv fn as_dict(o: Option<blast.mac.base.Ref>) -> Option<Dict> needs { PlistSys } {
+priv fn as_dict(o: Option<blast.mac.base.Ref>) -> Option<Dict> needs { PlistSys, blast.mac.base.Cf } {
     let .Some(ref) = o else { return .None }
-    if PlistSys.type_of(ref) == PlistSys.dictionary_type() { .Some(Dict { ref }) } else { .None }
+    if blast.mac.base.Cf.kind_of(ref) == PlistSys.dictionary_type() { .Some(Dict { ref }) } else { .None }
 }
 
 /// What is in an array, or nothing for anything else.
-priv fn as_list(o: Option<blast.mac.base.Ref>) -> Vec<blast.mac.base.Ref> needs { PlistSys } {
+priv fn as_list(o: Option<blast.mac.base.Ref>) -> Vec<blast.mac.base.Ref> needs { blast.mac.base.Cf } {
     let .Some(ref) = o else { return [] }
-    if PlistSys.type_of(ref) != PlistSys.array_type() { return [] }
-    [PlistSys.at(ref, i) for i in 0..PlistSys.count(ref)]
+    if ref.is_list() { [ref.at(i) for i in 0..ref.count()] } else { [] }
 }
 
-priv fn as_yes(o: Option<blast.mac.base.Ref>) -> bool needs { PlistSys } {
-    let .Some(ref) = o else { return false }
-    PlistSys.type_of(ref) == PlistSys.yes_type() && PlistSys.yes(ref) != 0
-}
+priv fn as_yes(o: Option<blast.mac.base.Ref>) -> bool needs { blast.mac.base.Cf } { if o is .Some(ref) { ref.flag() ?? false } else { false } }
 
-priv fn dict_text(d: Dict, key: str) -> Option<str> needs { blast.mac.base.Cf, PlistSys } { as_text(dict_value(d, key)) }
+priv fn dict_text(d: Dict, key: str) -> Option<str> needs { blast.mac.base.Cf } { as_text(dict_value(d, key)) }
 
 priv fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(s) { .Some(s.clone()) } else { b.clone() } }
 
 /// `key` as this Mac reads it: a Mac-only spelling comes before the one every device shares.
-priv fn mac_text(d: Dict, key: str) -> Option<str> needs { blast.mac.base.Cf, PlistSys } { either(dict_text(d, "$key-macos"), dict_text(d, key)) }
+priv fn mac_text(d: Dict, key: str) -> Option<str> needs { blast.mac.base.Cf } { either(dict_text(d, "$key-macos"), dict_text(d, key)) }
 
 /// The languages the person prefers, best first, as macOS writes them: `en-US`, `sv-SE`.
 pub fn languages() -> Vec<str> needs { blast.mac.base.Cf, PlistSys } {
@@ -84,17 +68,17 @@ pub fn languages() -> Vec<str> needs { blast.mac.base.Cf, PlistSys } {
     texts(list)
 }
 
-priv fn texts(list: blast.mac.base.Ref) -> Vec<str> needs { blast.mac.base.Cf, PlistSys } {
+priv fn texts(list: blast.mac.base.Ref) -> Vec<str> needs { blast.mac.base.Cf } {
     let out: Vec<str> = []
     for one in as_list(.Some(list)) { if as_text(.Some(one)) is .Some(s) { out.push(s.clone()) } }
     out
 }
 
-priv fn text_array(from: [str]) -> blast.mac.base.Ref needs { blast.mac.base.Cf, PlistSys } {
-    let array = PlistSys.array(PlistSys.array_class())
+priv fn text_array(from: [str]) -> blast.mac.base.Ref needs { blast.mac.base.Cf } {
+    let array = blast.mac.base.list()
     for s in from {
         if blast.mac.base.string(s) is .Some(made) {
-            PlistSys.add(array, made)
+            array.add(made)
             blast.mac.base.Cf.release(made)
         }
     }
@@ -106,7 +90,7 @@ priv fn text_array(from: [str]) -> blast.mac.base.Ref needs { blast.mac.base.Cf,
 priv struct Words { tables: Vec<Dict>, languages: Vec<str> }
 
 /// Reads `resources` for the best of `wanted`. `home` is the language the bundle was written in.
-priv fn read_words(resources: str, home: Option<str>, wanted: [str]) -> Words needs { blast.mac.base.Cf, PlistSys, std.sys.Fs } {
+priv fn read_words(resources: str, home: Option<str>, wanted: [str]) -> Words needs { PlistSys, std.sys.Fs, blast.mac.base.Cf } {
     // Apple's bundles have one table for all languages, which saves listing a folder of hundreds.
     let all = read_dict("$resources/InfoPlist.loctable")
     let there = if all is .Some(table) { texts(PlistSys.keys(table.ref)).filter { name => name != "LocProvenance" } } else { language_folders(resources) }
@@ -140,7 +124,7 @@ priv fn language_folders(resources: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `key` in the first table that has it.
-priv fn word(w: Words, key: str) -> Option<str> needs { blast.mac.base.Cf, PlistSys } {
+priv fn word(w: Words, key: str) -> Option<str> needs { blast.mac.base.Cf } {
     for t in w.tables { if mac_text(t, key) is .Some(s) { return .Some(s.clone()) } }
     .None
 }

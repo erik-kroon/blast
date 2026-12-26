@@ -24,29 +24,21 @@ pub const ICON_BYTES: u64 = 4_194_304
 
 @target(os: "macos")
 pub shareable extern service IconSys {
-    @objc_class("NSWorkspace") fn workspace_class() -> blast.mac.base.Ref
-    @objc("sharedWorkspace") fn workspace(class: blast.mac.base.Ref) -> blast.mac.base.Ref
     @objc("iconForFile:") fn of_file(workspace: blast.mac.base.Ref, path: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc("iconForContentType:") fn of_type(workspace: blast.mac.base.Ref, kind: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc_class("UTType") fn type_class() -> blast.mac.base.Ref
     @objc("typeWithFilenameExtension:") fn ending(class: blast.mac.base.Ref, ending: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc("typeWithIdentifier:") fn named(class: blast.mac.base.Ref, id: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc("CGImageForProposedRect:context:hints:") fn image(icon: blast.mac.base.Ref, mut rect: blast.mac.base.Rect, context: Option<blast.mac.base.Ref>, hints: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref>
-    fn space(name: blast.mac.base.Ref) -> Option<blast.mac.base.Ref> = "CGColorSpaceCreateWithName"
-    fn context(data: blast.mac.base.Ref, w: u64, h: u64, bits: u64, row: u64, space: blast.mac.base.Ref, info: u32) -> Option<blast.mac.base.Ref> = "CGBitmapContextCreate"
-    fn quality(context: blast.mac.base.Ref, quality: i32) = "CGContextSetInterpolationQuality"
-    fn draw(context: blast.mac.base.Ref, move rect: blast.mac.base.Rect, image: blast.mac.base.Ref) = "CGContextDrawImage"
 }
 
-/// `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`.
-priv const BGRA: u32 = 0x2002
 /// `kCGInterpolationHigh`.
 priv const HIGH: i32 = 3
 
 /// The icon of `of`, `px` pixels square, or nothing when macOS has none or `px` is 0 or over 1024. A
 /// path with nothing at it gets the blank page that Finder shows. Can take tens of milliseconds the
 /// first time: call it on a worker.
-pub fn draw_icon(of: IconOf, px: u32) -> Option<Icon> needs { blast.mac.base.Cf, IconSys } {
+pub fn draw_icon(of: IconOf, px: u32) -> Option<Icon> needs { blast.mac.base.Cf, blast.mac.base.Kit, blast.mac.base.Cg, IconSys } {
     if px == 0 || px > 1024 { return .None }
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
@@ -56,24 +48,12 @@ pub fn draw_icon(of: IconOf, px: u32) -> Option<Icon> needs { blast.mac.base.Cf,
     let asked = whole
     // Picks the drawing made for this size, which is sharper than a big one scaled down.
     let .Some(image) = IconSys.image(icon, mut asked, .None, .None) else { return .None }
-    // Each of these constants is a string that reads as its own name.
-    let .Some(name) = blast.mac.base.string("kCGColorSpaceSRGB") else { return .None }
-    defer blast.mac.base.Cf.release(name)
-    let .Some(space) = IconSys.space(name) else { return .None }
-    defer blast.mac.base.Cf.release(space)
-    let memory = blast.mac.base.Cf.calloc(side * side, 4)
-    defer blast.mac.base.Cf.free(memory)
-    let .Some(context) = IconSys.context(memory, side, side, 8, side * 4, space, BGRA) else { return .None }
-    defer blast.mac.base.Cf.release(context)
-    IconSys.quality(context, HIGH)
-    IconSys.draw(context, whole, image)
-    let pixels: Vec<u8> = Vec.filled(side * side * 4, 0)
-    let _ = blast.mac.base.Cf.get(mut pixels[0..side * side * 4], memory, side * side * 4)
+    let .Some(pixels) = blast.mac.base.drawn(side, side) { canvas => blast.mac.base.Cg.quality(canvas, HIGH); blast.mac.base.Cg.draw(canvas, whole, image) } else { return .None }
     .Some(Icon { px, pixels })
 }
 
-priv fn find_icon(of: IconOf) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, IconSys } {
-    let workspace = IconSys.workspace(IconSys.workspace_class())
+priv fn find_icon(of: IconOf) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, blast.mac.base.Kit, IconSys } {
+    let workspace = blast.mac.base.workspace()
     let text: str = match of { .File(path) => path.clone(), .Ending(ending) => ending.clone(), .Folder => "public.folder" }
     let .Some(name) = blast.mac.base.string(text) else { return .None }
     defer blast.mac.base.Cf.release(name)

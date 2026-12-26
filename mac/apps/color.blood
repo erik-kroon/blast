@@ -11,14 +11,7 @@ pub shareable extern service ColorSys {
     @c_symbol("blast_apps_show_sampler") fn show_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>) -> ()>
     @c_symbol("blast_apps_picked") fn picked_work() -> std.ffi.CFn<fn(Option<blast.mac.base.Ref>, Option<blast.mac.base.Ref>) -> ()>
     @objc_class("NSColorSampler") fn sampler_class() -> blast.mac.base.Ref
-    @objc("new") fn make(class: blast.mac.base.Ref) -> blast.mac.base.Ref
     @objc("showSamplerWithSelectionHandler:") fn show(sampler: blast.mac.base.Ref, block: blast.mac.base.Ref)
-    @objc_class("NSColorSpace") fn space_class() -> blast.mac.base.Ref
-    @objc("sRGBColorSpace") fn srgb(class: blast.mac.base.Ref) -> blast.mac.base.Ref
-    @objc("colorUsingColorSpace:") fn converted(color: blast.mac.base.Ref, space: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
-    @objc("redComponent") fn red(color: blast.mac.base.Ref) -> f64
-    @objc("greenComponent") fn green(color: blast.mac.base.Ref) -> f64
-    @objc("blueComponent") fn blue(color: blast.mac.base.Ref) -> f64
 }
 
 priv const CANCELLED: u32 = 0
@@ -46,7 +39,7 @@ priv fn answer_block(write: i32) -> blast.mac.base.Ref needs { blast.mac.base.Cf
     block
 }
 
-priv fn pick_color() -> str needs { blast.mac.base.Cf, ColorSys, std.os.Libc } fails { Refused } {
+priv fn pick_color() -> str needs { ColorSys, std.os.Libc, blast.mac.base.Cf } fails { Refused } {
     // Waiting there would stop the picker that it waits for.
     if ColorSys.is_main() != 0 { fail Refused { why: "The color picker was started on Blast's main thread" } }
     let pipe = open_pipe()?
@@ -62,8 +55,8 @@ priv fn hex_of(rgb: u32) -> str { "#${std.enc.hex_str_in([(rgb >> 16).to_u8(), (
 @c_fn("blast_apps_show_sampler")
 pub fn on_show_sampler(block: Option<blast.mac.base.Ref>) {
     let .Some(answer) = block else { return }
-    provide { blast.mac.base.Cf, ColorSys } {
-        let sampler = ColorSys.make(ColorSys.sampler_class())
+    provide { blast.mac.base.Native, ColorSys } {
+        let sampler = blast.mac.base.Cf.new(ColorSys.sampler_class())
         ColorSys.show(sampler, answer)
         // macOS keeps it until the person is done.
         blast.mac.base.Cf.release(sampler)
@@ -74,7 +67,7 @@ pub fn on_show_sampler(block: Option<blast.mac.base.Ref>) {
 @c_fn("blast_apps_picked")
 pub fn on_picked(block: Option<blast.mac.base.Ref>, color: Option<blast.mac.base.Ref>) {
     let .Some(me) = block else { return }
-    provide { blast.mac.base.Cf, ColorSys, std.os.Libc } {
+    provide { blast.mac.base.Native, ColorSys, std.os.Libc } {
         let raw = [0u8; 4]
         let _ = blast.mac.base.Cf.get(mut raw[0..4], me.offset(BLOCK_OWN), 4)
         let _ = match packed(color) { .Some(rgb) => send(word_at(raw, 0).to_i32(), PICKED, rgb), .None => send(word_at(raw, 0).to_i32(), CANCELLED, 0) }
@@ -82,12 +75,12 @@ pub fn on_picked(block: Option<blast.mac.base.Ref>, color: Option<blast.mac.base
 }
 
 /// A color as `0xRRGGBB` in sRGB.
-priv fn packed(color: Option<blast.mac.base.Ref>) -> Option<u32> needs { blast.mac.base.Cf, ColorSys } {
+priv fn packed(color: Option<blast.mac.base.Ref>) -> Option<u32> needs { blast.mac.base.Cf, blast.mac.base.Kit } {
     let .Some(any) = color else { return .None }
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
-    let .Some(c) = ColorSys.converted(any, ColorSys.srgb(ColorSys.space_class())) else { return .None }
-    .Some(byte_of(ColorSys.red(c)) << 16 | byte_of(ColorSys.green(c)) << 8 | byte_of(ColorSys.blue(c)))
+    let .Some(c) = any.rgba() else { return .None }
+    .Some(byte_of(c[0]) << 16 | byte_of(c[1]) << 8 | byte_of(c[2]))
 }
 
 priv fn byte_of(part: f64) -> u32 { std.f64.round(std.num.clamp(part, 0.0, 1.0) * 255.0).to_u32() }

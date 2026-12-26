@@ -58,7 +58,7 @@ const run = async (blast, args, input) => {
   try {
     answer = await blast.run("t3", whole(blast, args), input === undefined ? {} : { input });
   } catch (e) {
-    if (/no program called t3/.test(e.message)) throw trouble("other", "There is no t3 command on this Mac's path. T3 Code's installation guide says how to add it, or choose it for T3 Code in blast's settings.");
+    if (/no program called t3/.test(e.message)) throw trouble("other", "There is no t3 command on this Mac's path. T3 Code's installation guide says how to add it, or choose it for T3 Code in Blast's settings.");
     throw trouble(kindOf(e.message), e.message);
   }
   if (answer.code === 0) return answer.text;
@@ -67,7 +67,7 @@ const run = async (blast, args, input) => {
   throw trouble(kind, kind === "old" ? "This version of t3 cannot do that. Update T3 Code." : why);
 };
 
-const UNKNOWN = "t3 answered with something this plugin does not know. T3 Code and blast may be too far apart in age.";
+const UNKNOWN = "t3 answered with something this plugin does not know. T3 Code and Blast may be too far apart in age.";
 const json = (text) => {
   const found = text.split("\n").reverse().find((l) => l[0] === "{" || l[0] === "[");
   try { return JSON.parse(found); } catch (e) { throw trouble("other", UNKNOWN); }

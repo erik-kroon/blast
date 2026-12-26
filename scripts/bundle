@@ -3,27 +3,34 @@
 #
 #   scripts/bundle                      build/Blast.app, signed for this Mac only
 #   scripts/bundle --sign "NAME"        signed with that certificate from your keychain
-#   scripts/bundle --dmg                build/Blast-VERSION.dmg too: open it, and drag blast to Applications
+#   scripts/bundle --dmg                build/Blast-VERSION.dmg too: open it, and drag Blast to Applications
 #   scripts/bundle --install            and puts it into Applications. A blast that runs starts the new one by itself
 #   scripts/bundle --out FOLDER         somewhere else than build/
 #   scripts/bundle --plist              print the Info.plist and stop
+#   scripts/bundle --notarize PROFILE   for other people's Macs: has Apple check it. Goes with --sign "Developer ID Application"
+#
+# PROFILE is where your keychain has the login for that check. You make it once, and it asks for all that it needs:
+#   xcrun notarytool store-credentials PROFILE
 #
 # macOS ties the permissions that you give an app to its signature. Signed with a certificate, that is the
 # certificate, so the permissions last through every new build. Signed for this Mac only, it is this very
 # build, so after the next one macOS shows the old permissions as given and ignores them.
 #
-# A certificate that you made yourself in Keychain Access is enough. This script makes none and trusts none.
+# A certificate that you made yourself in Keychain Access is enough for your own Mac. With a Developer ID from Apple, and once
+# Apple has checked it, Blast opens on every Mac without a warning. This script makes no certificate and trusts none.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/build
 sign=-
+profile=
 only_plist=
 dmg=
 install=
 while [ $# -gt 0 ]; do
   case $1 in
     --sign) sign=${2:?--sign needs the name of a certificate}; shift 2 ;;
+    --notarize) profile=${2:?--notarize needs the name of a profile in your keychain}; dmg=1; shift 2 ;;
     --dmg) dmg=1; shift ;;
     --install) install=1; shift ;;
     --out) out=${2:?--out needs a folder}; shift 2 ;;
@@ -58,8 +65,8 @@ plist() {
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>blast</string>
-  <key>CFBundleDisplayName</key><string>blast</string>
+  <key>CFBundleName</key><string>Blast</string>
+  <key>CFBundleDisplayName</key><string>Blast</string>
   <key>CFBundleIdentifier</key><string>$id</string>
   <key>CFBundleExecutable</key><string>blast</string>
   <key>CFBundleIconFile</key><string>blast</string>
@@ -74,13 +81,13 @@ plist() {
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticTermination</key><false/>
   <key>NSSupportsSuddenTermination</key><false/>
-  <key>NSAppleEventsUsageDescription</key><string>blast finds, shows and closes your open Ardia tabs. It also asks Finder and System Events to do what you pick, such as emptying the Trash or switching to dark mode.</string>
-  <key>NSBluetoothAlwaysUsageDescription</key><string>blast turns Bluetooth on and off when you ask it to.</string>
-  <key>NSDesktopFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>blast lists the names of your files, so that you can find them.</string>
-  <key>NSRemovableVolumesUsageDescription</key><string>blast lists the names of the files on disks that you add to file search.</string>
-  <key>NSNetworkVolumesUsageDescription</key><string>blast lists the names of the files on disks that you add to file search.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Blast finds, shows and closes your open Ardia tabs. It also asks Finder and System Events to do what you pick, such as emptying the Trash or switching to dark mode.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Blast turns Bluetooth on and off when you ask it to.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Blast lists the names of your files, so that you can find them.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Blast lists the names of your files, so that you can find them.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Blast lists the names of your files, so that you can find them.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Blast lists the names of the files on disks that you add to file search.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>Blast lists the names of the files on disks that you add to file search.</string>
 </dict></plist>
 PLIST
 }
@@ -88,11 +95,12 @@ if [ -n "$only_plist" ]; then plist; exit 0; fi
 
 [ "$(uname -s)" = Darwin ] || { echo "bundle: it makes a macOS app, so run it on a Mac" >&2; exit 1; }
 # A certificate that you made yourself is not one that macOS trusts, and it needs no trust to sign with. It is looked
-# up by its whole name, and used by its number, since two may have the same name.
+# up by its whole name, or by what is before the colon in one of Apple's, and used by its number, since two may have the
+# same name.
 if [ "$sign" != - ]; then
   key=$(security find-identity -p codesigning | awk -v name="$sign" '
     { number = $2; said = $0; sub(/^[^"]*"/, "", said); sub(/"[^"]*$/, "", said) }
-    $1 ~ /^[0-9]+\)$/ && (said == name || number == name) && !(number in seen) { seen[number] = 1; print number }')
+    $1 ~ /^[0-9]+\)$/ && (said == name || index(said, name ": ") == 1 || number == name) && !(number in seen) { seen[number] = 1; print number }')
   case $(printf '%s\n' "$key" | grep -c .) in
     1) ;;
     0) echo "bundle: your keychain has no certificate called “${sign}” for signing code." >&2
@@ -105,6 +113,27 @@ if [ "$sign" != - ]; then
 else
   key=-
 fi
+# Apple takes only what has the time of signing in it, from its own clock. That needs the network, and nobody else needs it.
+stamp=--timestamp=none
+if [ -n "$profile" ]; then
+  if [ "$sign" = - ] || ! security find-identity -p codesigning | grep -F "$key" | grep -qF '"Developer ID Application: '; then
+    echo "bundle: Apple checks only what is signed with a Developer ID. Add --sign \"Developer ID Application\"" >&2
+    exit 1
+  fi
+  stamp=--timestamp
+fi
+
+# Has Apple check a file, which takes some minutes, and stops with its reasons when the answer is no.
+notarize() {
+  echo "Apple is checking $(basename "$1") ..."
+  xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --output-format json > "$made/answer.json" || true
+  answer=$(plutil -extract status raw -o - "$made/answer.json" 2>/dev/null || echo "no answer")
+  if [ "$answer" != Accepted ]; then
+    echo "bundle: Apple said “${answer}” about $(basename "$1")." >&2
+    asked=$(plutil -extract id raw -o - "$made/answer.json" 2>/dev/null) && xcrun notarytool log "$asked" --keychain-profile "$profile" >&2
+    exit 1
+  fi
+}
 
 cd "$root"
 made=$(mktemp -d "${TMPDIR:-/tmp}/blast-bundle.XXXXXX")
@@ -138,10 +167,16 @@ cat > "$made/may.plist" <<'MAY'
 <plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>
 MAY
 for helper in blast-index blast-plugins; do
-  codesign --force --sign "$key" --options runtime --timestamp=none --identifier "$id.$helper" "$app/Contents/MacOS/$helper"
+  codesign --force --sign "$key" --options runtime $stamp --identifier "$id.$helper" "$app/Contents/MacOS/$helper"
 done
-codesign --force --sign "$key" --options runtime --timestamp=none --entitlements "$made/may.plist" --identifier "$id" "$app"
+codesign --force --sign "$key" --options runtime $stamp --entitlements "$made/may.plist" --identifier "$id" "$app"
 codesign --verify --strict --deep "$app"
+if [ -n "$profile" ]; then
+  # The app itself, so that it opens without a warning where there is no network either. The disk image has its own turn below.
+  ditto -c -k --keepParent "$app" "$made/Blast.zip"
+  notarize "$made/Blast.zip"
+  xcrun stapler staple -q "$app"
+fi
 
 mkdir -p "$out"
 rm -rf "$out/Blast.app"
@@ -154,7 +189,7 @@ fi
 if [ "$sign" = - ]; then
   cat <<'SAY'
 It is signed for this Mac only. macOS will give permissions to exactly this build. After you install the next
-one, open System Settings, Privacy & Security, and in each list remove blast with the minus button and allow
+one, open System Settings, Privacy & Security, and in each list remove Blast with the minus button and allow
 it again. With a certificate that is not needed: scripts/bundle --sign "NAME"
 SAY
 else
@@ -181,7 +216,7 @@ if [ -n "$install" ]; then
     exit 1
   fi
   echo "Installed $place, version $version ($number)."
-  echo "A blast that runs starts it once its window is closed and nothing is unsaved."
+  echo "A Blast that runs starts it once its window is closed and nothing is unsaved."
 fi
 
 [ -n "$dmg" ] || exit 0
@@ -191,11 +226,19 @@ ditto "$app" "$disk/Blast.app"
 ln -s /Applications "$disk/Applications"
 file=$out/Blast-$version.dmg
 rm -f "$file"
-hdiutil create -quiet -volname blast -srcfolder "$disk" -fs HFS+ -format ULFO "$file"
-[ "$sign" = - ] || codesign --sign "$key" --timestamp=none "$file"
+hdiutil create -quiet -volname Blast -srcfolder "$disk" -fs HFS+ -format ULFO "$file"
+[ "$sign" = - ] || codesign --sign "$key" $stamp "$file"
 hdiutil verify -quiet "$file"
+if [ -n "$profile" ]; then
+  notarize "$file"
+  xcrun stapler staple -q "$file"
+  # What another Mac will say of it.
+  spctl --assess --type open --context context:primary-signature "$file"
+  spctl --assess --type execute "$app"
+fi
 echo
-echo "Packed $file. Open it, and drag blast to Applications."
+echo "Packed $file. Open it, and drag Blast to Applications."
+[ -z "$profile" ] || echo "Apple has checked it, so it opens on every Mac without a warning."
 if [ "$sign" = - ]; then
   cat <<'SAY'
 On another Mac, macOS stops an app that Apple does not know the maker of. Whoever downloads it has to open System

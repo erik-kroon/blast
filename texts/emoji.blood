@@ -86,7 +86,7 @@ priv fn Emojis.read_table(mut e: Emojis) {
             let low_words = e.fold_in(words, stop)
             e.all.push(Symbol {
                 glyph: Part { from: at.to_u32(), to: name.to_u32() - 1 }, name: Part { from: name.to_u32(), to: words.to_u32() - 1 }, group, low_name, low_words
-                mask: blast.find.letters_of(e.words.view_of()[low_name.from..low_words.to]), toned: stop < end
+                mask: hunch.letters_of(e.words.view_of()[low_name.from..low_words.to]), toned: stop < end
             })
         }
         at = end + 1
@@ -105,13 +105,13 @@ priv fn fold_into(mut out: Vec<u8>, text: str) {
     for c in text.chars() {
         let scalar: u32 = c
         if scalar < 128 {
-            if scalar != '\'' && scalar != '"' { out.push(if scalar == '_' { ' ' } else { blast.find.fold(scalar.to_u8()) }) }
+            if scalar != '\'' && scalar != '"' { out.push(if scalar == '_' { ' ' } else { std.text.ascii_lower(scalar.to_u8()) }) }
             continue
         }
         if scalar == 0x2018 || scalar == 0x2019 || scalar == 0x201C || scalar == 0x201D { continue }
         let one = ""
         one.push_scalar(scalar)
-        out.append_copy(blast.find.folded(one))
+        out.append_copy(hunch.folded(one))
     }
 }
 
@@ -127,15 +127,13 @@ pub fn Emojis.search(e: Emojis, query: str) -> Vec<blast.core.Hit> {
     fold_into(mut typed, query.trim_matches(":"))
     let text = std.text.from_utf8_lossy(typed).trim()
     if text.is_empty() { return e.everything() }
-    let q = blast.find.Query.new(text)
+    let q = hunch.Query.new(text)
     let words = std.text.split_whitespace(text)
-    let mask: u64 = 0
-    for w in words { mask |= blast.find.letters_of(w) }
     // The place in the order packed in a number: how good, how recent, how short a name, how early.
     let found: Vec<u64> = []
     for i in 0..e.all.len() {
         let s = e.all[i]
-        if s.mask & mask != mask { continue }
+        if !q.may_be_in(s.mask) { continue }
         let rank = e.rank(s, text, words)
         if rank > 0 { found.push(e.order(i, rank)) }
     }
@@ -145,7 +143,7 @@ pub fn Emojis.search(e: Emojis, query: str) -> Vec<blast.core.Hit> {
     if found.is_empty() { return e.loosely(q) }
     found.sort_by { a, b => b.cmp(a) }
     // On `find`'s own scale, where the query itself would be a perfect match.
-    let perfect = blast.find.score(text, q)
+    let perfect = q.score(text)
     [blast.core.Hit { kind: .Emoji, at: 0xFFFF - (f & 0xFFFF).to_u32(), score: std.num.max((perfect.to_u64() * (f >> 48) / 16).to_u32(), 1) } for f in found]
 }
 
@@ -199,13 +197,13 @@ priv fn Emojis.everything(e: Emojis) -> Vec<blast.core.Hit> {
 }
 
 /// Names with the query's letters in order, for when no word matches: `hrt` finds hearts.
-priv fn Emojis.loosely(e: Emojis, q: blast.find.Query) -> Vec<blast.core.Hit> {
+priv fn Emojis.loosely(e: Emojis, q: hunch.Query) -> Vec<blast.core.Hit> {
     let out: Vec<blast.core.Hit> = []
     let all = e.words.view_of()
     for i in 0..e.all.len() {
         let s = e.all[i]
-        if s.mask & q.mask != q.mask { continue }
-        let score = blast.find.score(all[s.low_name.from..s.low_name.to], q)
+        if !q.may_match(s.mask) { continue }
+        let score = q.score(all[s.low_name.from..s.low_name.to])
         if score > 0 { out.push(blast.core.Hit { kind: .Emoji, at: i.to_u32(), score }) }
     }
     out.sort_by { a, b => b.score.cmp(a.score) }

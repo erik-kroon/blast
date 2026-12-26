@@ -23,12 +23,44 @@ test "every kind of value is read, with its line" {
     assert d.find(["items", "window.left-half", "hidden"]) is .Some(e) && e.line == 11
 }
 
-test "a mistake is named with its line" {
-    let bad: Vec<(str, u64)> = [
-        ("a = 1\nb = two\n", 2), ("a = \n", 1), ("\na = \"open\nb = 1", 2), ("[one\na = 1", 1), ("a = [1, 2\nb = 3", 2), ("a = 1 2", 1), ("= 3", 1), ("a 3", 1)
-        ("[a]\nb = 1\n[a]\n", 3), ("a = 1\nb = 2\na = 3", 3), ("[[a]]\nb = 1", 1), ("a = 2026-12-25", 1), ("a = \"\\q\"", 1), ("a = { b = 1", 1), ("a = \"\\ud800\"", 1)
+priv const QUOTE: str = "the quote at the end of this text is missing"
+priv const AFTER: str = "something stands after the value. Put each setting on a line of its own, and text in quotes"
+priv const NAME: str = "a name is missing here. Put one with other characters than letters, digits, - and _ in quotes"
+priv const UNSEEN: str = "a character that cannot be seen is here. Take it out, or write it as \\u and its number"
+priv const SLASH: str = "\\ stands before n, t, r, u, \" or another \\. For a plain \\ use single quotes"
+priv const DEEP: str = "this lies too deep inside other tables or lists"
+
+/// Blood's `toml` has words of its own for each of these. A version of it with other ones would show here.
+test "a mistake is named with its line, in plain words" {
+    let bad: Vec<(str, u64, str)> = [
+        ("a = 1\nb = two\n", 2, "two is no value. Text goes in quotes"), ("[look]\nrows = compact # x", 2, "compact is no value. Text goes in quotes"), ("a = 1.2.3", 1, "1.2.3 is no value. Text goes in quotes"), ("a = [1, 2x]", 1, "2x is no value. Text goes in quotes"), ("a = 1__0", 1, "1__0 is no value. Text goes in quotes")
+        ("a = 2026-13-40", 1, "2026-13-40 is no value. Text goes in quotes"), ("a = 25:00:00", 1, "25:00:00 is no value. Text goes in quotes"), ("a = \n", 1, "a value is missing after ="), ("a = #fff", 1, "a value is missing after =")
+        ("a = .5", 1, ".5 needs a digit on both sides of its point"), ("a = 5.", 1, "5. needs a digit on both sides of its point"), ("a = 08", 1, "a number cannot begin with 0"), ("a = 99999999999999999999", 1, "99999999999999999999 is too large")
+        ("\na = \"open\nb = 1", 2, QUOTE), ("\na = \"open\r\nb = 1", 2, QUOTE), ("a = '", 1, QUOTE), ("a = \"\"\"x\n\n", 3, QUOTE), ("a = \"x\u{1}\"", 1, UNSEEN), ("# x\u{1}", 1, UNSEEN)
+        ("a = \"\\q\"", 1, SLASH), ("a = \"\\", 1, SLASH), ("a = \"\"\"\\ x\"\"\"", 1, SLASH), ("a = \"\\ud800\"", 1, "there is no such character")
+        ("a = \"\\xq\"", 1, "\\x needs 2 hexadecimal digits after it"), ("a = \"\\u12\"", 1, "\\u needs 4 hexadecimal digits after it"), ("a = \"\\U0001\"", 1, "\\U needs 8 hexadecimal digits after it")
+        ("a = 1 2", 1, AFTER), ("[a] b", 1, AFTER), ("a = 1\rb = 2", 1, AFTER), ("= 3", 1, NAME), ("[]", 1, NAME), ("a. = 1", 1, NAME), ("é = 1", 1, NAME), ("a 3", 1, "a setting is written name = value"), ("a", 1, "a setting is written name = value")
+        ("[one\na = 1", 1, "a table’s name ends with ]"), ("[[one]\na = 1", 1, "the name of a list of tables ends with ]]"), ("a = [1, 2\nb = 3", 2, "a comma or a ] is missing in this list"), ("a = [", 1, "a comma or a ] is missing in this list")
+        ("a = { b = 1", 1, "a comma or a } is missing in this table"), ("a = { b = 1 c = 2 }", 1, "a comma or a } is missing in this table")
+        ("a = ${"[".repeat(70)}", 1, DEEP), ("${"a.".repeat(70)}a = 1", 1, DEEP), ("[${"a.".repeat(70)}a]", 1, DEEP)
+        // What is there twice.
+        ("[a]\nb = 1\n[a]\n", 3, "[a] is here twice, and line 1 has it first"), ("[a.\"b c\"]\r\n\r\n[a.\"b c\"] # x\r\n", 3, "[a.b c] is here twice, and line 1 has it first"), ("[[a]]\n[a]", 2, "[a] is here twice, and line 1 has it first")
+        ("a = 1\nb = 2\na = 3", 3, "`a` is here twice, and line 1 has it first"), ("[t]\na.b = \"\"\"\n\"\"\"\n\n  a.b = [\n1]", 5, "`t.a.b` is here twice, and line 2 has it first"), ("[a.b]\nc = 1\n[a]\nb.d = 2", 4, "`a.b` is here twice, and line 1 has it first")
+        ("a = { x = 1, x = 2 }", 1, "`x` is here twice in this table"), ("a = { 'x y' = 1, 'x y' = 2 }", 1, "a name is here twice in this table")
+        ("a = 1\n[a.b]\n", 2, "`a` has a value on line 1 already, so nothing can go inside it"), ("a = { x = 1 }\na.y = 2\n", 2, "`a` has a value on line 1 already, so nothing can go inside it")
     ]
-    for (text, line) in bad { assert why(text).0 == line; assert why(text).1.len() > 10 }
+    for (text, line, words) in bad { assert why(text) == (line, words.clone()) }
+}
+
+test "all of TOML is read" {
+    let text = "\u{feff}day = 2026-12-25\r\n[[more]]\r\nx = 1\r\n[more.sub]\r\ny = 2\r\n[[more]]\r\n[after]\r\nlist = [{ a = 1 }, 0x1F]\r\nbig = inf\r\n"
+    let d = read(text)?
+    assert d.entries.len() == 4
+    assert d.find(["day"]) is .Some(e) && e.value == .Date("2026-12-25") && e.line == 1
+    // Told once, where the first of them is.
+    assert d.find(["more"]) is .Some(e) && e.value == .List([.Table]) && e.line == 2
+    assert d.find(["after", "list"]) is .Some(e) && e.value == .List([.Table, .Whole(31)]) && e.line == 8
+    assert set(text, ["after", "big"], .Whole(1))? == text.replace("inf", "1")
 }
 
 test "a change keeps every comment, the order and the spacing" {
@@ -39,7 +71,8 @@ test "a change keeps every comment, the order and the spacing" {
     assert set(text, ["items", "window.left-half", "hotkey"], .Text("a"))? == "$text\n[items.\"window.left-half\"]\nhotkey = \"a\"\n"
     assert set("", ["a", "b"], .Whole(1))? == "[a]\nb = 1\n"
     assert set("[a]", ["a", "b"], .Whole(1))? == "[a]\nb = 1\n"
-    assert set("# x\n[a]\nb = 1", ["top"], .Whole(1))? == "# x\ntop = 1\n\n[a]\nb = 1"
+    // A comment right above a table stays with it.
+    assert set("# x\n[a]\nb = 1", ["top"], .Whole(1))? == "top = 1\n\n# x\n[a]\nb = 1"
 }
 
 test "an inline table is changed where it stands" {
@@ -69,6 +102,20 @@ test "whatever is written is read back the same" {
             assert unset(text, under("t", name))? == "# x\n"
         }
     }
+}
+
+test "a change takes nothing else with it" {
+    // Without the last setting in [items] the tables below it stay, and a comment above a table keeps it.
+    let text = "[items]\nx = 1\n\n[items.a]\nhidden = true\n\n# why\n[look]\nrows = \"compact\"\n"
+    assert unset(text, ["items", "x"])? == text.replace("x = 1\n", "")
+    assert unset(text, ["items", "a", "hidden"])? == text.replace("[items.a]\nhidden = true\n\n", "")
+    assert unset(text, ["look", "rows"])? == text.replace("rows = \"compact\"\n", "")
+    // Line ends stay as they are.
+    assert set("[look]\r\nrows = 1\r\n", ["look", "dark"], .Text("x"))? == "[look]\r\nrows = 1\r\ndark = \"x\"\r\n"
+    // Where a value cannot go, nothing changes, and the line says why.
+    assert (try set("\n[look]\n[look.rows]\nx = 1\n", ["look", "rows"], .Whole(1))) == .Err(Bad { line: 4, why: "`look.rows` is a table here, and it takes one value" })
+    assert (try set("\nlook = 1\n", ["look", "rows"], .Whole(1))) == .Err(Bad { line: 2, why: "`look` is a value here, so nothing can go inside it" })
+    assert (try set("[[look]]\n", ["look", "rows"], .Whole(1))) == .Err(Bad { line: 1, why: "`look` is a value here, so nothing can go inside it" })
 }
 
 /// Any run of changes leaves exactly the settings that a plain map would hold, and every comment.
