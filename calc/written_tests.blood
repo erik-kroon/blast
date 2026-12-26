@@ -1,0 +1,63 @@
+/// Sums as they are written by hand: a number at a bracket or at a name, other bases, percents in a row, and brackets,
+/// signs and powers without end. The cases follow those of Bloodcast by chloevpin (github.com/ChloeVPin/Bloodcast), MIT,
+/// Copyright (c) 2026 chloevpin.
+namespace blast.calc
+
+test "a number at a bracket is a product, and binds as tightly as one at its unit" {
+    check_all(ENGLISH, [
+        ("2(3)", "6"), ("2 (3)", "6"), ("2(3+4)", "14"), ("(1+2)(3+4)", "21"), ("2(3)(4)", "24"), ("(1+1)(2+2)(3)", "24"), ("1 + 2(3)", "7"), ("-2(3)", "-6")
+        // The power is of the bracket alone, as it is written.
+        ("3(4+1)^2", "75"), ("(1+2)(3)^2", "27"), ("2^2(3)", "12"), ("6/2(3)", "1"), ("2(3 m)", "6 m"), ("2sqrt(9)", "6"), ("sqrt(9)(2)", "6"), ("2(1,5)", "3")
+    ])
+    // A function is still called.
+    check_all(ENGLISH, [("sqrt(9)", "3"), ("(x => x * 2)(4)", "8"), ("let f = x => x + 1; f(2)(3)", "9"), ("sqrt(9) + 16", "19"), ("sqrt(9)*4", "12"), ("sqrt 9", "3"), ("sqrt (9) + 1", "4")])
+}
+
+test "a number at a constant is a product, and one at a unit is an amount" {
+    check_all(ENGLISH, [("2pi", "6.283185"), ("2 pi", "6.283185"), ("2 PI", "6.283185"), ("2e", "5.436564"), ("2pi + 1", "7.283185"), ("pi", ""), ("5 m", ""), ("5 kg m", ""), ("5%", ""), ("(5) m", "")])
+}
+
+test "a number in another base is told in ours" {
+    check_all(ENGLISH, [("0xff", "255"), ("0xFF + 1", "256"), ("0b1010", "10"), ("0o17", "15"), ("-0xff", "-255"), ("255", ""), ("0", ""), ("0x", ""), ("0xzz", "")])
+}
+
+test "a percent is of all that comes before it" {
+    check_all(ENGLISH, [("100+10%", "110"), ("100-10%", "90"), ("200*10%", "20"), ("50+50+10%", "110"), ("1+100+10%", "111.1"), ("5-3-10%", "1.8"), ("100+10%+10%", "121"), ("100-10%-10%", "81"), ("100+2*10%", "120"), ("100+(5+5)%", "110")])
+}
+
+test "a number that could be read in two ways says how it was read" {
+    for (marks, query, said) in [
+        (GERMAN, "1,000+2", "1+2"), (GERMAN, "1,250 + 1,000", "1,25 + 1"), (SPACED, "1.500 * 2", "1,5 * 2"), (SPACED, "11,000 + 1,000", "11 + 1"), (GERMAN, "$$1,000 * 2", "")
+        // Nothing to tell: it reads as it is written on that Mac, or in one way only.
+        (ENGLISH, "1,000+2", "1,000+2"), (GERMAN, "1.000+2", "1.000+2"), (GERMAN, "2.5 + 1", "2.5 + 1"), (GERMAN, "1,234.5 + 1", "1,234.5 + 1"), (ENGLISH, "1.250 + 1", "1.25 + 1"), (GERMAN, "0,125 * 8", "0,125 * 8")
+    ] {
+        let detail = if on(marks).answer(NOW, query) is .Some(a) { a.row(query).detail.clone() } else { "" }
+        assert "$query shows $detail" == "$query shows $said"
+    }
+}
+
+priv fn over_and_over(piece: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+test "nothing that nests can use up the stack" {
+    let c = on(ENGLISH)
+    for piece in ["-", "+", "(", "2^", "sqrt(", "-(", "2^-", "2*(", "max_of(1,", "[", "not ", "if true then 1 else ", "x => ", "2(", "half of ", "let a = 1; ", "1 to "] {
+        for times in [40u64, 79, 150, 100_000] {
+            for close in ["", ")", "]"] {
+                let query = "${over_and_over(piece, times)}1${over_and_over(close, times)}"
+                let _ = c.answer(NOW, query)
+                let _ = c.unit_alone(query)
+            }
+        }
+    }
+    // Functions that call themselves, with as much around each call as a query can hold.
+    for piece in ["-", "1+", "2^", "1*", "not "] {
+        let deep = over_and_over(piece, if piece == "-" || piece == "not " { 130 } else { 65 })
+        assert c.answer(NOW, "let f = (g, x) => ${deep}g(g, x); f(f, 1)") is .None
+    }
+    assert row(c, "--------5 + 1") == "6"
+    assert row(c, "((((((((((2))))))))))^2") == "4"
+}

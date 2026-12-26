@@ -6,6 +6,9 @@ namespace blast.calc
 const STEPS: u64 = 20_000
 /// How deep names, phrases and function calls may nest.
 const DEPTH: u32 = 48
+/// How deep everything may nest together, brackets and signs included. Each step takes about 8 KB of the 8 MB of stack:
+/// 48 calls with a hundred signs around each would end the program.
+const NESTED: u32 = 300
 
 /// What a query is evaluated against.
 @derive(Copy)
@@ -40,6 +43,7 @@ struct Run {
     /// Whether an exchange rate was used.
     priced: bool = false
     steps: u64 = 0
+    nested: u32 = 0
     /// Whether the clock or the home zone was read.
     clocked: bool = false
 }
@@ -92,8 +96,10 @@ fn World.said(g: Grammar, query: Tree, wrong: Wrong) -> str {
     }
 }
 
+const TOO_DEEP: str = "nested too deep (a function that never stops calling itself?)"
+
 priv fn deeper(depth: u32) -> u32 fails { Wrong } {
-    if depth >= DEPTH { fail Wrong.Said("nested too deep (a function that never stops calling itself?)") }
+    if depth >= DEPTH { fail Wrong.Said(TOO_DEEP) }
     depth + 1
 }
 
@@ -180,7 +186,10 @@ fn World.nearest(w: World, month: u8, day: u8) -> Moment fails { Wrong } {
 
 fn World.eval(w: World, mut run: Run, e: u32, scope: u32, depth: u32) -> Value fails { Wrong } {
     if run.steps >= STEPS { fail Wrong.Said("step budget used up") }
+    if run.nested >= NESTED { fail Wrong.Said(TOO_DEEP) }
     run.steps += 1
+    run.nested += 1
+    defer run.nested -= 1
     let t = w.tree(e)
     match t.nodes[e & (QUERY - 1)] {
         .Num(n) => Value.num(t.nums[n].clone())
@@ -332,6 +341,21 @@ fn World.no_unit(w: World, run: Run, e: u32, scope: u32) -> Option<u32> {
         if n != NOTHING { if w.g.names[n].entry is .Value(_) | .Clock(_) | .Zone(_) { return .Some(sym) } }
     }
     .None
+}
+
+/// `Tree.does_something`, or a product written without its sign: `2(3)` and `2pi`, where `5 m` is only an amount.
+fn World.does_something(w: World, e: u32) -> bool {
+    if w.query.does_something(e) { return true }
+    match w.query.nodes[e & (QUERY - 1)] {
+        .Neg(x) => w.does_something(x)
+        .Beside { a, b } => w.does_something(a) || match w.query.nodes[b & (QUERY - 1)] {
+            // Only a bracket puts these behind another number.
+            .Num(_) | .Neg(_) | .Beside { .. } => true
+            .Name { sym, .. } => { let n = w.meaning(sym); n != NOTHING && w.g.names[n].entry is .Value(_) }
+            _ => false
+        }
+        _ => false
+    }
 }
 
 /// Calls `f`.

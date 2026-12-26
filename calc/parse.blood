@@ -177,7 +177,9 @@ fn Parser.work_out(mut p: Parser, patterns: view [Phrase], rule: Rule, i: u64, j
             for k in i + 1..j {
                 // A number after a unit begins the next amount (`5 ft 11 in`).
                 let joins = k > i + 1 && p.is_number(k) && p.is_name(k - 1) && p.is_number(k - 2) && p.is_name(j - 1)
-                if !p.is_name(k) && !joins { continue }
+                // Or a bracket after a number or another bracket: `2(3)`, `(1+2)(3+4)`.
+                let brackets = p.is(k, .Open) && (p.is_number(k - 1) || p.is(k - 1, .Close))
+                if !p.is_name(k) && !joins && !brackets { continue }
                 let left = p.read(patterns, .Beside, i, k)
                 if left.len == 0 { continue }
                 let right = p.read(patterns, if joins { .Beside } else { .Power }, k, j)
@@ -274,7 +276,8 @@ fn Parser.calls(mut p: Parser, patterns: view [Phrase], i: u64, j: u64, start: u
     if !p.is(j - 1, .Close) { return }
     for k in i + 1..j - 1 {
         // The bracket at `k` must close at the end.
-        if !p.is(k, .Open) || !p.balanced(k + 1, j - 1) { continue }
+        // A number is not called: `3(4+1)^2` is 75.
+        if !p.is(k, .Open) || p.is_number(k - 1) || !p.balanced(k + 1, j - 1) { continue }
         let callee = p.read(patterns, .Postfix, i, k)
         if callee.len == 0 { continue }
         for args in p.lists(patterns, k + 1, j - 1) {
@@ -500,6 +503,8 @@ priv fn month_named(low: str) -> u8 {
 /// Whether tokens `i..j` can be this phrase: enough of them, and its outer words where they belong.
 priv fn may_match(p: Parser, ph: Phrase, i: u64, j: u64) -> bool {
     if ph.parts.len() > j - i { return false }
+    // `sqrt(9) + 16` calls it: the bracket ends what it takes.
+    if ph.called && p.is(i + 1, .Open) { return false }
     if ph.parts[0] is .Word(w) { if p.tree.tokens[p.base + i].word != w { return false } }
     if ph.parts[ph.parts.len() - 1] is .Word(w) { if p.tree.tokens[p.base + j - 1].word != w { return false } }
     true
@@ -524,6 +529,8 @@ fn Parser.fit(mut p: Parser, patterns: view [Phrase], id: u32, part: u64, at: u6
         if at < j && p.tree.tokens[p.base + at].word == w { p.fit(patterns, id, part + 1, at + 1, j, holes, start) }
         return
     }
+    // A percent added or taken is one amount: `50 + 50 + 10%` is 110, and not 50 and 60%.
+    let share = part > 0 && part + 1 < parts.len() && (p.mark(at - 1) == .Plus || p.mark(at - 1) == .Minus) && parts[part - 1] is .Word(_)
     // Every part left needs a token of its own, and a word right after the hole ends it.
     let left = parts.len() - part - 1
     let to = at + 1
@@ -531,7 +538,7 @@ fn Parser.fit(mut p: Parser, patterns: view [Phrase], id: u32, part: u64, at: u6
         let ends = if left == 0 { to == j } else if parts[part + 1] is .Word(w) { p.tree.tokens[p.base + to].word == w } else { true }
         if ends {
             let span = p.span(at, to)
-            let f = p.read(patterns, .Expr, at, to)
+            let f = p.read(patterns, if share && p.tree.tokens[p.base + to].text == "%" { .Product } else { .Expr }, at, to)
             for k in 0..f.len {
                 let filled = holes.to_vec()
                 filled.push(p.nth(f, k))
