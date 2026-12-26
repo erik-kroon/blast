@@ -188,4 +188,4 @@ The guide says [what Blast sees, and when](docs/guide.md#what-blast-sees).
 
 ## License
 
-[MIT](LICENSE). The JavaScript engine in [`extend/helper/engine`](extend/helper/engine) is Psychoscript, which is under the MIT license too.
+[MIT](LICENSE). The JavaScript engine in [`extend/helper/engine`](extend/helper/engine) is Psychoscript, which is under the MIT license too. Code gets its colors from [Geist Mono Highlight](https://geist-mono-highlight.vercel.app/), a font by Shu Ding, and [`fonts`](fonts) has its licenses.

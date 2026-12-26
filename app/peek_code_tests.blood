@@ -1,0 +1,68 @@
+/// A code beside its list: a worker colors as much of it as shows, and more as somebody reads on.
+namespace blast
+
+/// What was asked of the workers about a code: from which byte on.
+priv fn inks_asked(b: Blast) -> Vec<u64> { let out: Vec<u64> = []; for j in b.jobs { if j is .Peek(.Ink { from, .. }) { out.push(from) } }; out }
+
+priv fn kinds_known(b: Blast) -> u64 { if b.view().layout is .Split { preview } && preview.body is .Code(c) { c.kinds.len() } else { 0 } }
+
+test "a name says whether a file holds code" {
+    for name in ["main.blood", "App.TSX", "Makefile", ".zshrc", "a.b.json", "style.css"] { assert "$name ${names_code(name)}" == "$name true" }
+    for name in ["notes.md", "letter.txt", "photo.png", "README", "css", "data.csv", ""] { assert "$name ${names_code(name)}" == "$name false" }
+}
+
+test "a code gets its colors as far as it shows, and the rest as somebody reads on" {
+    let b = in_files("on", ["/h/one.ts", "/h/two.ts"])
+    let text = std.text.repeat("const a = 1;\n", 1000)
+    let opened: Option<blast.mac.panel.Coder> = .None
+    provide { blast.mac.panel.Native } { opened = blast.mac.panel.open_coder(FONT) }
+    let .Some(coder) = opened else { assert FONT == "is there"; return }
+    b.jobs = []
+    b.land(.Peeked(Peeked { key: "file:/h/one.ts", preview: blast.mac.panel.Preview { body: .Code(blast.mac.panel.Code { text: text.clone(), kinds: Vec.filled<u8>(300, 1), coder }) } }))
+    assert inks_asked(b) == [300] && kinds_known(b) == 300 && b.preview_text("file:/h/one.ts") is .Some(t) && t.starts_with("const a")
+    // One at a time, however often the window says how far it goes.
+    b.reads_to(600)
+    assert inks_asked(b) == [300]
+    b.jobs = []
+    b.land(.Inked { key: "file:/h/one.ts", from: 300, kinds: Vec.filled<u8>(1900, 2) })
+    assert kinds_known(b) == 2200 && inks_asked(b) == []
+    b.reads_to(3000)
+    assert inks_asked(b) == [2200]
+    // What comes for another code, or for a part that is there, is nothing to this one.
+    b.jobs = []
+    b.land(.Inked { key: "file:/h/one.ts", from: 0, kinds: [1, 1] })
+    assert kinds_known(b) == 2200 && inks_asked(b) == [2200]
+    b.jobs = []
+    b.land(.Inked { key: "file:/h/two.ts", from: 2200, kinds: [1, 1] })
+    assert kinds_known(b) == 2200
+    // Another preview is no code, and nothing is colored for it.
+    b.jobs = []
+    b.land(.Inked { key: "file:/h/one.ts", from: 2200, kinds: Vec.filled<u8>(3000, 2) })
+    b.jobs = []
+    b.land(.Peeked(Peeked { key: "file:/h/one.ts", preview: blast.mac.panel.Preview { body: .Text("words") } }))
+    b.reads_to(9000)
+    assert inks_asked(b) == [] && kinds_known(b) == 0
+}
+
+test "a worker hands over a file of code with its first colors, and without the font as it is" {
+    provide { std.sys.Host, blast.mac.panel.Native, blast.mac.apps.IconSys, Pixels, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        for name in ["a.ts", "a.txt"] { std.sys.write_text("$home/$name", std.text.repeat("const a = 1; // one\n", 100))? }
+        let desk = Desk.new(home, home, 0.0)
+        let cases: Vec<(str, str, u64)> = [("/nowhere.ttf", "a.ts", 0), (FONT.clone(), "a.txt", 0), (FONT.clone(), "a.ts", 300)]
+        for (font, name, wants) in cases {
+            let own = desk.anew()
+            own.font = font.clone()
+            let .Peeked(p) = work_peek(.File { key: "k", path: "$home/$name" }, mut own) else { assert false; return }
+            let known: u64 = if p.preview.body is .Code(c) { c.kinds.len() } else { 0 }
+            assert "$name ${known >= wants && (known > 0) == (wants > 0)}" == "$name true"
+            if p.preview.body is .Code(c) {
+                assert c.kinds[0] == blast.mac.panel.KEYWORD
+                let .Inked { from, kinds, .. } = work_peek(.Ink { key: "k", text: c.text.clone(), from: known }, mut own) else { assert false; return }
+                assert from == known && kinds.len() >= 300 && kinds[0] == blast.mac.panel.KEYWORD
+            }
+        }
+    }
+}

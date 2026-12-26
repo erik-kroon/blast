@@ -8,6 +8,7 @@ The first version.
 
 - Finds apps, menus, settings, files, notes, tabs and commands, and learns what you pick
 - Answers sums, units, currencies, dates and time zones as you type
+- Shows code in color, in the colors of your theme, beside your files and in what you copied
 - Keeps a clipboard history, with a pause for an hour, and never keeps what an app marks as a password
 - Moves windows, shows what slows your Mac down, and removes apps with all they leave behind
 - Runs your scripts, snippets and plugins, without giving them its own permissions

@@ -80,7 +80,7 @@ What you pick often moves up. If the front window shows a folder, files near it 
 | Tool | What it does |
 | --- | --- |
 | **Apps and settings** | Opens any app and any page of System Settings. |
-| **Files** | Finds a file by name among hundreds of thousands, with a preview beside it. Words can come in any order and name its folders too. With nothing typed you see the files you used last. <kbd>⌘</kbd> <kbd>K</kbd> also says which app has a file open. |
+| **Files** | Finds a file by name among hundreds of thousands, with a preview beside it, and code in color. Words can come in any order and name its folders too. With nothing typed you see the files you used last. <kbd>⌘</kbd> <kbd>K</kbd> also says which app has a file open. |
 | **Clipboard history** | Text, links, colors, images and files from the last 30 days. <kbd>Tab</kbd> shows one kind at a time, and so does a word such as `image`. Pin what you need. Copies that an app marks as a password are never kept, and you can name apps to ignore. |
 | **Windows** | 33 commands: halves, thirds, quarters, fourths, center, maximize, next display and more. **Settings › Windows** saves how your windows stand now as a layout, which then has a row and can have a hotkey. |
 | **Uninstall App** | Removes an app together with what it leaves behind. You see every file first. What is certain is ticked and what is not is left to you. It all goes to the Trash, and <kbd>⌘</kbd> <kbd>Z</kbd> puts it back. |

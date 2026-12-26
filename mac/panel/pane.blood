@@ -64,9 +64,11 @@ priv fn measured(part: str, s: Setter, wide: f64) -> u64 needs { Native } {
 
 /// Draws `text` in `at` from its line `from` on, or from as far down as there is a whole page of it left. The last line may
 /// use the margin under it.
-fn Page.put_text(mut p: Page, mut s: Setter, text: str, at: mackit.kit.Rect, from: u64) needs { Native } {
+fn Page.put_text(mut p: Page, mut s: Setter, text: str, at: mackit.kit.Rect, from: u64, code: Option<view Code>) needs { Native } {
     let most = std.f64.max((at.h + PANE_ROOM) / CODE_LEADING, 0.0).to_u64()
-    let across = std.num.max((at.w / one_line(mut s, "0", .Code).width).to_u64(), 1)
+    let letter = if code is .Some(_) { letter_width() } else { one_line(mut s, "0", .Code).width }
+    let across = std.num.max((at.w / letter).to_u64(), 1)
+    let inked = no_ink()
     let kept = std.mem.take(mut s.folded)
     let f = match kept { .Some(k) if k.wide == at.w && k.text == text => k, _ => Folded { text: text.clone(), wide: at.w } }
     while f.lines.len() <= from + most && !f.is_whole() { f.step(s, across) }
@@ -76,9 +78,17 @@ fn Page.put_text(mut p: Page, mut s: Setter, text: str, at: mackit.kit.Rect, fro
         let (a, b) = f.lines[i]
         if a == b { continue }
         let line: str = f.text[a.to_u64()..b.to_u64()].clone()
+        let middle = at.y + ((i - first).to_f64() + 0.5) * CODE_LEADING
+        if code is .Some(c) {
+            let known = std.num.min(b.to_u64(), c.kinds.len())
+            p.put_code(mut s, line, c.kinds[std.num.min(a.to_u64(), known)..known], at.x, middle, mut inked)
+            continue
+        }
         let words = one_line(mut s, line, .Code)
-        p.say(words, s, .Code, .Text, at.x, at.y + ((i - first).to_f64() + 0.5) * CODE_LEADING)
+        p.say(words, s, .Code, .Text, at.x, middle)
     }
+    if code is .Some(c) { for k in 0..inked.len() { if !inked[k].glyphs.is_empty() { p.marks.push(.Glyphs { font: c.coder.font, glyphs: inked[k].glyphs.clone(), places: inked[k].places.clone(), tint: .Code(k.to_u8()) }) } } }
+    if n > 0 { p.read_to = f.lines[std.num.min(n, first + most) - 1].1.to_u64() }
     if n > most {
         p.pane = rect(at.x - PANE_ROOM, at.y - PANE_ROOM, at.w + PANE_ROOM * 2.0, at.h + PANE_ROOM * 2.0)
         p.read_from = first
@@ -95,7 +105,7 @@ fn Page.put_text(mut p: Page, mut s: Setter, text: str, at: mackit.kit.Rect, fro
 /// Whether both show the same text beside their list.
 fn same_beside(a: View, b: View) -> bool {
     match (a.layout, b.layout) {
-        (.Split { preview: x }, .Split { preview: y }) => match (x.body, y.body) { (.Text(s), .Text(t)) => s == t, _ => false }
+        (.Split { preview: x }, .Split { preview: y }) => match (x.body, y.body) { (.Text(s), .Text(t)) => s == t, (.Code(s), .Code(t)) => s.text == t.text, _ => false }
         _ => false
     }
 }

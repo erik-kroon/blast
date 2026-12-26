@@ -1,0 +1,149 @@
+/// Code in color. The font Geist Mono Highlight by Shu Ding (`fonts/`, OFL 1.1, with the model of gpu-lexer, MIT) knows what
+/// each letter of a line of code belongs to, in any language: macOS runs its rules as it sets the line, and then the letter
+/// has another glyph. That takes about 80 µs a letter, which no key can wait for. So a worker has the font look at a line
+/// once and keeps what it said, and the window draws the glyphs themselves, which takes no longer than any other text.
+namespace blast.mac.panel
+
+/// What a letter belongs to. After the first they are the font's own, in its order.
+pub const PLAIN: u8 = 0
+pub const COMMENT: u8 = 1
+pub const STRING: u8 = 2
+pub const NUMBER: u8 = 3
+pub const KEYWORD: u8 = 4
+pub const TYPE: u8 = 5
+pub const CALL: u8 = 6
+pub const CONSTANT: u8 = 7
+pub const SIGN: u8 = 8
+
+/// The font has a block of glyphs for each of them, with the same letters at the same places: first the plain ones, then for
+/// each of the others one that is drawn in the font's colors, and `OUTLINES` after that the same without a color.
+priv const FIRST: u64 = 1160
+priv const BLOCK: u64 = 111
+priv const OUTLINES: u64 = 6216
+
+/// The place of each letter from the space to `~` in a block. The space has none.
+priv const IN_BLOCK: [u8; 95] = [
+    255, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 78, 79, 80, 81, 82, 83
+    84, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 85, 86, 87, 88, 62
+    89, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 90, 91, 92, 93
+]
+
+/// The glyph of `letter` as part of something of the kind `kind`, or nothing for a space.
+fn glyph_of(letter: u8, kind: u8) -> Option<u16> {
+    if letter <= ' ' || letter >= 0x7f { return .None }
+    let at = FIRST + kind.to_u64() * BLOCK + IN_BLOCK[(letter - ' ').to_u64()].to_u64()
+    .Some((if kind == PLAIN { at } else { at + OUTLINES }).to_u16())
+}
+
+/// What the glyph that the font chose says about its letter.
+fn ink_of(glyph: u16) -> u8 {
+    let g = glyph.to_u64()
+    if g < FIRST || g >= FIRST + (SIGN.to_u64() + 1) * BLOCK { PLAIN } else { ((g - FIRST) / BLOCK).to_u8() }
+}
+
+/// The font, ready to look at code and to draw it. It is there until Blast ends, so any thread may use it at any time.
+@derive(Copy, Eq)
+pub struct Coder { font: mackit.base.Ref }
+
+/// A text that is code, and what its letters belong to as far as that is known.
+@derive(Eq)
+pub struct Code { pub text: str, pub kinds: Vec<u8> = [], pub coder: Coder }
+
+/// Longer lines are left plain: they are data more often than code, and each letter takes its time.
+priv const LONGEST: u64 = 400
+
+/// `DPTH`, the axis for how much heavier a keyword is than a comment.
+priv const DEPTH: i64 = 0x4450_5448
+
+/// Reads the font at `file`. Any worker. It takes some milliseconds.
+pub fn open_coder(file: str) -> Option<Coder> needs { Native } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let .Some(all) = Mac.fonts_in(mackit.base.file_url(ns(file))) else { return .None }
+    let _ = pooled(all)
+    if all.count() == 0 { return .None }
+    let deep = pooled(Mac.font_varied(all.at(0), mackit.base.whole(DEPTH), 100.0))
+    .Some(Coder { font: Mac.font_made(deep, style_of(.Code).size, .None) })
+}
+
+/// What each byte of `line` belongs to. Any worker.
+fn Coder.look(c: Coder, line: str) -> Vec<u8> needs { Native } {
+    if line.trim_view().is_empty() || line.len() > LONGEST || !is_drawn(line) { return Vec.filled<u8>(line.len(), PLAIN) }
+    match c.glyphs_of(line) { .Some(glyphs) => [ink_of(g) for g in glyphs], .None => Vec.filled<u8>(line.len(), PLAIN) }
+}
+
+/// The glyph that the font has for each letter of `line`, by its own rules. Whatever is not one glyph for each letter, in their
+/// order, is not understood here.
+fn Coder.glyphs_of(c: Coder, line: str) -> Option<Vec<u16>> needs { Native } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let style = mackit.base.dictionary()
+    style.set(c.font, ns("NSFont"))
+    let runs = Mac.line_runs(pooled(Mac.line(pooled(mackit.base.Cf.styled(.None, ns(line), style)))))
+    if runs.count() != 1 || Mac.run_len(runs.at(0)) != line.len().to_i64() { return .None }
+    let out = Vec.filled<u16>(line.len(), 0)
+    Mac.run_glyphs(runs.at(0), mackit.base.Span { at: 0, len: 0 }, mut out)
+    .Some(out)
+}
+
+/// Goes on from the byte `from` of `text`, which begins a line, for about `most` letters. Answers what they belong to, up to
+/// the end of a line.
+pub fn Coder.go_on(c: Coder, text: str, from: u64, most: u64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = []
+    let (at, looked): (u64, u64) = (from, 0)
+    let bytes: [u8] = text
+    while at < text.len() && looked < most {
+        let end = std.num.min(std.bytes.find_byte2(bytes, at, bytes.len(), '\n', '\n'), bytes.len())
+        let line: str = text[at..end].clone()
+        out.append_move(c.look(line))
+        looked += if line.len() > LONGEST { 0 } else { line.len() }
+        if end < bytes.len() { out.push(PLAIN) }
+        at = end + 1
+    }
+    out
+}
+
+/// How wide a letter is, in points. They are all as wide as each other.
+fn letter_width() -> f64 { style_of(.Code).size * 0.6 }
+
+/// Whether the font has every letter of `line`.
+priv fn is_drawn(line: [u8]) -> bool { line.all({ b => b >= ' ' && b < 0x7f }) }
+
+/// Puts the letters of a line down, each with the others of its kind: `kinds` belongs to `line`, or is shorter.
+fn Page.put_code(mut p: Page, mut s: Setter, line: str, kinds: [u8], x: f64, middle: f64, mut to: Vec<Inked>) needs { Native } {
+    let bytes: [u8] = line
+    if !is_drawn(bytes) { let words = one_line(mut s, line, .Code); p.say(words, s, .Code, .Text, x, middle); return }
+    let base = middle + s.drops[slot_of(.Code)]
+    for i in 0..bytes.len() {
+        let kind = if i < kinds.len() { kinds[i] } else { PLAIN }
+        let .Some(glyph) = glyph_of(bytes[i], kind) else { continue }
+        to[kind.to_u64()].glyphs.push(glyph)
+        to[kind.to_u64()].places.push(mackit.kit.Point { x: x + i.to_f64() * letter_width(), y: base })
+    }
+}
+
+/// The letters of one kind, wherever they are in the text.
+struct Inked { glyphs: Vec<u16> = [], places: Vec<mackit.kit.Point> = [] }
+
+fn no_ink() -> Vec<Inked> { [Inked {} for _ in 0..=SIGN] }
+
+// ---- its colors
+
+/// The color of `kind`: what is written stays in the theme's own ink, and the rest are the theme's accent, turned a little to
+/// one side and lighter or deeper, so that code is as calm as everything around it. Each can be read where it stands.
+fn code_color(kind: u8, theme: Theme) -> Color {
+    let ground = laid(theme.lighter_background, Color { a: 1.0, ..theme.background })
+    // How bright on a dark ground, how much of the accent's color, and how many degrees from it.
+    let (bright, much, turn): (f64, f64, f64) = match kind {
+        COMMENT => { return readable(laid(theme.muted, ground), [ground], READ) }
+        SIGN => { return readable(laid(mixed(theme.foreground, theme.muted, 0.55), ground), [ground], READ) }
+        STRING => (0.71, 0.92, 0.0)
+        NUMBER | CONSTANT => (0.78, 0.66, 22.0)
+        KEYWORD => (0.84, 0.42, 48.0)
+        TYPE => (0.80, 0.42, -24.0)
+        CALL => (0.86, 0.38, 2.0)
+        _ => { return theme.foreground }
+    }
+    let own = lab_of(theme.caret ?? theme.accent).turned(turn).as_strong(much)
+    readable(color_of_lab(own.as_bright(if theme.mode == .Dark { bright } else { 1.06 - bright * 0.78 })), [ground], READ)
+}

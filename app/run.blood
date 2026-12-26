@@ -43,6 +43,8 @@ pub struct Place {
     pub root: str
     /// Where the plugins that come with blast are.
     pub plugins: str = ""
+    /// The file of the font for code.
+    pub font: str = ""
     /// This is a test: see `Desk.apart`.
     pub apart: bool = false
     /// A bench wrote the index of files, and none of them is there.
@@ -107,6 +109,7 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
     r.panel.hear_front(!r.blast.settings.not_in.is_empty() || r.blast.returning is .Some(_))
     // Hidden, it draws what the next show needs. Shown, it is drawn before anyone sees it.
     r.panel.draw(r.blast.view())
+    if open { r.blast.reads_to(r.panel.read_to) }
     for p in gone { mackit.base.Cf.release(p) }
     if open && !r.shown { r.panel.show(); r.panel.look_front() }
     let given = std.mem.take(mut r.blast.giving)
@@ -243,6 +246,7 @@ priv fn serve(errands: std.sync.Channel<Errand>, done: std.sync.Sink<Done>, at: 
     let desk = Desk.new(at.home, at.folder, 0.0)
     desk.root = at.root.clone()
     desk.plugins = at.plugins.clone()
+    desk.font = at.font.clone()
     desk.apart = at.apart
     desk.is_app = at.own is .Some(_) && !at.apart
     desk.watch = at.watch
@@ -410,6 +414,7 @@ pub fn start(home: str, how: Start) -> u8
     let itself = std.sys.Process.self_path() ?? ""
     let at = match trial { .Some(folder) => Place { home: whose, folder: folder.clone(), root: "$folder/config", apart: true, environment: test_environment(folder).through(itself) }, .None => Place { home: whose, folder: folder_in(home), root: root_in(home), environment: blast.extend.Environment.read(itself) } }
     at.plugins = own_plugins()
+    at.font = own_font()
     if how.bundle is .Some(_) { at.own = own_program() }
     let past = read_past(at.folder, at.root)
     make_folder(at.folder)?
@@ -457,10 +462,14 @@ pub fn start(home: str, how: Start) -> u8
 }
 
 /// What reaches blast from outside its window, and its item in the menu bar.
-priv struct Outside { door: blast.mac.settings.Door, bar: Option<blast.mac.settings.MenuBar> = .None, says: str = "", history: Option<blast.mac.settings.History> = .None, first: bool }
+priv struct Outside { door: blast.mac.settings.Door, bar: Option<blast.mac.settings.MenuBar> = .None, says: str = "", history: Option<blast.mac.settings.History> = .None, first: bool, room: MakesRoom = MakesRoom {} }
+
+/// How far it is with making room for a newer Blast: since when that one waits, whether the file of errors says why, and
+/// whether this one ends for it.
+priv struct MakesRoom { waits: Option<i64> = .None, noted: bool = false, next: bool = false }
 
 /// One turn of the loop that serves the person.
-priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.shared.Rights, blast.mac.settings.Run, std.sys.Clock } {
+priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.shared.Rights, blast.mac.settings.Run, blast.mac.apps.Machine, std.sys.Clock, std.sys.Stdio } {
     if r.blast.settings.in_bar() != o.bar.is_some() {
         o.bar = match o.bar { .Some(m) => { m.remove(); .None }, .None => .Some(blast.mac.settings.MenuBar.show(o.door)) }
         o.says = ""
@@ -473,28 +482,32 @@ priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.m
     for k in o.door.knocks() { if k == .Opened && o.first { o.first = false } else { r.answer_knock(k) } }
     r.redraw()
     r.hand_out(lanes)
+    r.make_room(mut o.room)
+}
+
+/// Ends this Blast for a newer one as soon as nobody needs it. It belongs to every turn: while Blast listens to the keyboard,
+/// the turns are taken inside of `listen_beside`, which comes back only when Blast ends or stops listening.
+priv fn Running.make_room(mut r: Running, mut o: MakesRoom) needs { blast.mac.apps.Machine, std.sys.Stdio } {
+    if !r.blast.replaced || r.blast.is_open() || r.blast.quitting { o.waits = .None; return }
+    // macOS forgets that blast keeps the Mac awake when it ends, so that waits too.
+    let awake = blast.mac.apps.is_awake()
+    if r.blast.can_rest() && !awake { o.next = true; r.blast.quitting = true; return }
+    let since = o.waits ?? r.blast.now
+    o.waits = .Some(since)
+    if !o.noted && r.blast.now - since > LONG_NS { o.noted = true; std.sys.Stdio.eprintln("blast: a newer one waits: ${if r.blast.can_rest() { "the Mac is kept awake" } else { r.blast.holds() }}") }
 }
 
 priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, blast.mac.panel.Native, blast.mac.settings.Run, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     // What macOS says after the start is not the person's knock when blast was started without them.
     let o = Outside { door: blast.mac.settings.Door.open(), first: !show }
-    let next = false
-    // Since when a new Blast waits, and whether that was written down.
-    let (waits, noted): (Option<i64>, bool) = (.None, false)
     while !r.blast.quitting {
         if r.blast.listens() { listen_beside(mut r, lanes) { mut q => serve_turn(mut q, lanes, mut o) } } else { serve_turn(mut r, lanes, mut o) }
-        // macOS forgets that blast keeps the Mac awake when it ends, so that waits too.
-        if r.blast.replaced && !r.blast.quitting && r.blast.can_rest() && !blast.mac.apps.is_awake() { next = true; r.blast.quitting = true }
-        if !r.blast.replaced || r.blast.is_open() || r.blast.quitting { waits = .None; continue }
-        let since = waits ?? r.blast.now
-        waits = .Some(since)
-        if !noted && r.blast.now - since > LONG_NS { noted = true; std.sys.Stdio.eprintln("blast: a newer one waits: ${if r.blast.can_rest() { "the Mac is kept awake" } else { r.blast.holds() }}") }
     }
     r.panel.unbind()
     let page: Option<SettingsPage> = if r.blast.room.open { .Some(r.blast.room.page) } else { .None }
     finish(mut r, lanes)
     // The window goes with this process, and the new one opens it again.
-    if next { say_next(page) }
+    if o.room.next { say_next(page) }
     // Ardia may be waiting for an answer about blast, and a worker with it. Leaving does not wait for either.
     std.sys.Process.exit(0)
 }
