@@ -1,0 +1,57 @@
+/// Classes that blast makes itself, for macOS to call, and hearing news. macOS calls an object, an object needs a class,
+/// and a callback cannot see the program's state: it leaves a note in its object's own memory, and the event loop
+/// reads the notes.
+namespace blast.mac.base
+
+@target(os: "macos")
+pub shareable extern service Runtime {
+    fn selector(name: std.ffi.CStr) -> Ref = "sel_registerName"
+    fn find_class(name: std.ffi.CStr) -> Option<Ref> = "objc_lookUpClass"
+    priv fn new_class(super: Ref, name: std.ffi.CStr, extra: u64) -> Option<Ref> = "objc_allocateClassPair"
+    priv fn class_ready(class: Ref) = "objc_registerClassPair"
+    priv fn set_method(class: Ref, selector: Ref, work: Ref, types: std.ffi.CStr) -> Option<Ref> = "class_replaceMethod"
+    priv fn create(class: Ref, extra: u64) -> Option<Ref> = "class_createInstance"
+    /// The memory that `Ref.object` gave an object.
+    fn memory(o: Ref) -> Ref = "object_getIndexedIvars"
+    @objc_class("NSObject") fn c_object() -> Ref
+    @objc("respondsToSelector:") fn responds(o: Ref, selector: Ref) -> u8
+    @objc("addObserver:selector:name:object:") fn hear(center: Ref, who: Ref, selector: Ref, name: Ref, from: Option<Ref>)
+    priv fn far_center() -> Ref = "CFNotificationCenterGetDistributedCenter"
+    priv fn add_far(center: Ref, who: Ref, work: std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>) -> ()>, name: Ref, from: Option<Ref>, how: i64) = "CFNotificationCenterAddObserver"
+    priv fn drop_far(center: Ref, who: Ref) = "CFNotificationCenterRemoveEveryObserver"
+}
+
+/// The class called `name`, made from `super` the first time it is asked for. `fill` gives it its methods.
+pub fn class(name: std.ffi.CStr, super: Ref, fill: Ref -> ()) -> Ref needs { Runtime } {
+    if Runtime.find_class(name) is .Some(there) { return there }
+    let made = Runtime.new_class(super, name, 0)
+    assert made is .Some(_)
+    let class = made ?? super
+    fill(class)
+    Runtime.class_ready(class)
+    class
+}
+
+/// Has objects of `class` answer `selector` with `work`, in place of what they did before. `types` is how the runtime
+/// writes a signature: what comes back, then `@:`, then what goes in. It has to be what `work` really takes, for
+/// nobody can check it.
+pub fn Ref.answer<F>(class: Ref, selector: std.ffi.CStr, types: std.ffi.CStr, work: std.ffi.CFn<F>) needs { Runtime } {
+    let _ = Runtime.set_method(class, Runtime.selector(selector), ref_at(work.raw()), types)
+}
+
+/// A new object of `class`, with `bytes` of memory of its own that begin as zeros. The caller releases it.
+pub fn Ref.object(class: Ref, bytes: u64) -> Ref needs { Runtime } {
+    let made = Runtime.create(class, bytes)
+    assert made is .Some(_)
+    made ?? class
+}
+
+/// Has `work` called with `who` when any program on the Mac tells of `name`. Main thread.
+pub fn hear_far(who: Ref, name: str, work: std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>) -> ()>) needs { Cf, Runtime } {
+    let pool = Cf.push()
+    defer Cf.pop(pool)
+    // `CFNotificationSuspensionBehaviorDeliverImmediately`.
+    Runtime.add_far(Runtime.far_center(), who, work, pooled(name), .None, 4)
+}
+
+pub fn unhear_far(who: Ref) needs { Runtime } { Runtime.drop_far(Runtime.far_center(), who) }

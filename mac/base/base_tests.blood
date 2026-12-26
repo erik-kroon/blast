@@ -9,3 +9,94 @@ test "text survives the trip to macOS and back" {
         }
     }
 }
+
+test "an object answers only as what it is" {
+    provide { Native } {
+        let pool = Cf.push()
+        defer Cf.pop(pool)
+        let all = list()
+        for o in [pooled("x"), flag(true), whole(-7), real(0.5), list()] { all.add(o) }
+        assert all.count() == 5 && all.is_list() && !all.at(0).is_list()
+        assert [all.at(i).text() ?? "-" for i in 0..5u64] == ["x", "-", "-", "-", "-"]
+        assert all.at(1).flag() == .Some(true) && all.at(2).flag() is .None
+        assert all.at(2).whole() == .Some(-7) && all.at(1).whole() is .None
+        assert !all.at(0).is_element() && all.elements().is_empty() && all.at(0).elements().is_empty()
+    }
+}
+
+test "a dictionary gives back what it was given" {
+    provide { Native } {
+        let pool = Cf.push()
+        defer Cf.pop(pool)
+        let d = dictionary()
+        d.set(whole(3), pooled("three"))
+        assert d.value(pooled("three")) is .Some(n) && n.whole() == .Some(3)
+        assert d.value(pooled("four")) is .None
+        assert text_of(Cf.path(file_url(pooled("/tmp/a b")))) == .Some("/tmp/a b")
+        assert url(pooled("https://example.com")) is .Some(_)
+    }
+}
+
+test "an object made here has memory of its own, and a class is made once" {
+    provide { Native } {
+        let made: u64 = 0
+        let first = class(c"BlastBaseTest", Runtime.c_object()) { _ => made += 1 }
+        assert class(c"BlastBaseTest", Runtime.c_object()) { _ => made += 1 } == first && made == 1
+        let (a, b) = (first.object(16), first.object(16))
+        assert Runtime.memory(a).number() == 0 && Runtime.memory(a).offset(8).number() == 0
+        Runtime.memory(a).offset(8).set_number(std.u64.MAX - 1)
+        assert Runtime.memory(a).offset(8).number() == std.u64.MAX - 1 && Runtime.memory(b).offset(8).number() == 0
+        assert Runtime.memory(a).bytes(9) == [0, 0, 0, 0, 0, 0, 0, 0, 254]
+        assert ref_if(a.address()) == .Some(a) && ref_if(0) is .None
+        Cf.release(a)
+        Cf.release(b)
+    }
+}
+
+test "a position, a size and a range of text are not taken for each other" {
+    provide { Native } {
+        let pool = Cf.push()
+        defer Cf.pop(pool)
+        let .Some(at) = position(Point { x: -3.0, y: 4.5 }) else { assert false; return }
+        let .Some(big) = extent(Size { w: 800.0, h: 600.0 }) else { assert false; return }
+        let .Some(words) = new_value(RANGE, Point { x: std.f64.from_bits(4), y: std.f64.from_bits(3) }) else { assert false; return }
+        assert at.point() == .Some(Point { x: -3.0, y: 4.5 }) && at.size() is .None && at.span() is .None
+        assert big.size() == .Some(Size { w: 800.0, h: 600.0 }) && big.point() is .None
+        assert words.span() == .Some(Span { at: 4, len: 3 }) && words.point() is .None
+        assert whole(1).point() is .None && whole(1).span() is .None
+    }
+}
+
+test "every answer of Accessibility has a name" {
+    assert (try heard(0)).is_ok()
+    for (code, why) in [(DISABLED, Deaf.NotAllowed), (INVALID, .Gone), (CANNOT_COMPLETE, .Silent), (-25200, .Unwilling)] { assert (try heard(code)) == .Err(why) }
+}
+
+test "what is drawn comes back top row first, blue before red" {
+    provide { Native } {
+        let pool = Cf.push()
+        defer Cf.pop(pool)
+        // An upper pixel and a lower one.
+        let pixels: Vec<u8> = [10, 20, 30, 255, 40, 50, 60, 255]
+        let memory = Cf.calloc(8, 1)
+        defer Cf.free(memory)
+        let _ = Cf.put(memory, pixels)
+        let .Some(canvas) = Cg.canvas(.Some(memory), 1, 2, 8, 4, srgb(), BGRA) else { assert false; return }
+        defer Cf.release(canvas)
+        let .Some(picture) = Cg.picture_of(canvas) else { assert false; return }
+        defer Cf.release(picture)
+        assert Cg.wide(picture) == 1 && Cg.high(picture) == 2
+        assert drawn(1, 2) { c => Cg.draw(c, Rect { x: 0.0, y: 0.0, w: 1.0, h: 2.0 }, picture) } == .Some(pixels.clone())
+        assert drawn(1, 1) { _ => {} } == .Some([0, 0, 0, 0])
+        let c = color(1.0, 0.5, 0.0, 1.0)
+        assert c.rgba() is .Some(parts) && parts[0] == 1.0 && parts[2] == 0.0 && parts[3] == 1.0 && (parts[1] - 0.5).abs() < 0.001
+    }
+}
+
+test "a layout without a table types nothing" {
+    provide { Native } {
+        let dead: u32 = 5
+        assert typed_by([], 0, 0, 0, .Shown, mut dead) is .None
+        assert dead == 5
+    }
+}

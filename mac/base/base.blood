@@ -1,10 +1,18 @@
-/// The floor under the other `mac` packages: CoreFoundation strings, memory and pools.
+/// The floor under the other `mac` packages: everything that more than one of them asks of macOS, once. This file has
+/// CoreFoundation and Foundation: memory, text, numbers, lists and addresses. Beside it are `runtime` (classes made
+/// here, and hearing news), `appkit`, `graphics`, `elements` (Accessibility) and `input` (keys and layouts).
 ///
 /// Null rules. Blood stops the program when C hands back a null `Ref`, so anything that may be null is
 /// an `Option<Ref>`, out parameters included.
 /// Memory rules. A `new`, `alloc`, `copy`, `Create` or `Copy` result is yours to `release`. Any other
 /// result belongs to the pool: open one with `push`, and `pop` it before you return.
+///
+/// Blood has a package `objc` with handles that the compiler watches. It cannot stand here yet: at 0.0.23 no worker may
+/// use it, no class can be made with it from outside, and `blood check` refuses it. What it does well is done its way.
 namespace blast.mac.base
+
+/// Everything the floor asks of macOS.
+pub bundle Native = { Cf, Runtime, Kit, Cg, Ax, Input }
 
 @derive(Copy, Eq) @repr(transparent)
 pub struct Ref { priv raw: u64 }
@@ -12,33 +20,153 @@ pub struct Ref { priv raw: u64 }
 /// Its address, for a C call or a struct that holds it as a number.
 pub fn Ref.address(r: Ref) -> u64 { r.raw }
 
+/// `p`, `bytes` further on.
+pub fn Ref.offset(p: Ref, bytes: u64) -> Ref { Ref { raw: p.raw + bytes } }
+
+/// What is at an address that was kept as a number.
+pub fn ref_at(address: u64) -> Ref { Ref { raw: address } }
+
+/// The same for an address that may be 0, which stands for nothing.
+pub fn ref_if(address: u64) -> Option<Ref> { if address == 0 { .None } else { .Some(Ref { raw: address }) } }
+
 @derive(Copy, Eq) @repr(C) pub struct Point { pub x: f64, pub y: f64 }
+@derive(Copy, Eq) @repr(C) pub struct Size { pub w: f64, pub h: f64 }
 @derive(Copy, Eq) @repr(C) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+/// `CFRange` and `NSRange`.
+@derive(Copy, Eq) @repr(C) pub struct Span { pub at: i64, pub len: i64 }
 
 @target(os: "macos")
 pub shareable extern service Cf {
-    fn string(alloc: Option<Ref>, text: [u8], encoding: u32, external: u8) -> Option<Ref> = "CFStringCreateWithBytes"
+    // Memory
     fn release(o: Ref) = "CFRelease"
     fn retain(o: Ref) -> Ref = "CFRetain"
+    /// Hands `o` to the pool.
+    fn later(o: Ref) -> Ref = "objc_autorelease"
     fn push() -> Ref = "objc_autoreleasePoolPush"
     fn pop(pool: Ref) = "objc_autoreleasePoolPop"
     fn calloc(n: u64, size: u64) -> Ref = "calloc"
     fn free(p: Ref) = "free"
     fn put(to: Ref, from: [u8]) -> Ref = "memcpy"
     fn get(@ptr mut to: [u8], from: Ref, n: u64) -> Ref = "memcpy"
+    priv fn load(mut to: u64, from: Ref, n: u64) -> Ref = "memcpy"
+    priv fn store(to: Ref, mut from: u64, n: u64) -> Ref = "memcpy"
+    // Any object
+    @objc("alloc") fn alloc(class: Ref) -> Ref
+    @objc("init") fn init(o: Ref) -> Ref
+    @objc("new") fn new(class: Ref) -> Ref
+    fn kind_of(o: Ref) -> u64 = "CFGetTypeID"
+    fn text_kind() -> u64 = "CFStringGetTypeID"
+    fn flag_kind() -> u64 = "CFBooleanGetTypeID"
+    fn number_kind() -> u64 = "CFNumberGetTypeID"
+    fn list_kind() -> u64 = "CFArrayGetTypeID"
+    @objc("localizedDescription") fn says(error: Ref) -> Option<Ref>
+    // Text
+    fn string(alloc: Option<Ref>, text: [u8], encoding: u32, external: u8) -> Option<Ref> = "CFStringCreateWithBytes"
     @objc("UTF8String") fn utf8(s: Ref) -> Option<str>
+    fn text_len(text: Ref) -> i64 = "CFStringGetLength"
+    fn styled(alloc: Option<Ref>, text: Ref, style: Ref) -> Ref = "CFAttributedStringCreate"
+    // Numbers
+    @objc_class("NSNumber") priv fn c_number() -> Ref
+    @objc("numberWithBool:") priv fn number_flag(c: Ref, on: u8) -> Ref
+    @objc("numberWithInteger:") priv fn number_whole(c: Ref, n: i64) -> Ref
+    @objc("numberWithDouble:") priv fn number_real(c: Ref, n: f64) -> Ref
+    @objc("boolValue") fn flag_in(number: Ref) -> u8
+    @objc("longLongValue") fn whole_in(number: Ref) -> i64
+    // Lists and dictionaries
+    @objc_class("NSMutableArray") priv fn c_list() -> Ref
+    @objc("array") priv fn new_list(c: Ref) -> Ref
+    @objc("addObject:") priv fn list_add(list: Ref, o: Ref)
+    @objc("count") priv fn list_count(list: Ref) -> u64
+    @objc("objectAtIndex:") priv fn list_at(list: Ref, i: u64) -> Ref
+    @objc_class("NSMutableDictionary") priv fn c_dictionary() -> Ref
+    @objc("dictionary") priv fn new_dictionary(c: Ref) -> Ref
+    @objc("setObject:forKey:") priv fn dictionary_set(d: Ref, value: Ref, key: Ref)
+    @objc("objectForKey:") priv fn dictionary_get(d: Ref, key: Ref) -> Option<Ref>
+    // Bytes
+    fn new_data(alloc: Option<Ref>, bytes: [u8]) -> Ref = "CFDataCreate"
+    fn data_at(data: Ref) -> Option<Ref> = "CFDataGetBytePtr"
+    fn data_len(data: Ref) -> u64 = "CFDataGetLength"
+    // Files and addresses
+    @objc_class("NSURL") fn c_url() -> Ref
+    @objc("fileURLWithPath:") priv fn url_of_file(c: Ref, path: Ref) -> Ref
+    @objc("URLWithString:") priv fn url_of_text(c: Ref, text: Ref) -> Option<Ref>
+    @objc("path") fn path(url: Ref) -> Option<Ref>
+    @objc_class("NSFileManager") priv fn c_files() -> Ref
+    @objc("defaultManager") priv fn default_files(c: Ref) -> Ref
+    // This process
+    fn own_pid() -> i32 = "getpid"
+    fn clock(which: u32) -> u64 = "clock_gettime_nsec_np"
+    /// Which cores this thread gets.
+    fn set_priority(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
 }
+
+// ---- memory
+
+/// The number of eight bytes that lies here.
+pub fn Ref.number(at: Ref) -> u64 needs { Cf } {
+    let n: u64 = 0
+    let _ = Cf.load(mut n, at, 8)
+    n
+}
+
+pub fn Ref.set_number(at: Ref, n: u64) needs { Cf } {
+    let own = n
+    let _ = Cf.store(at, mut own, 8)
+}
+
+/// `n` bytes from here.
+pub fn Ref.bytes(at: Ref, n: u64) -> Vec<u8> needs { Cf } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = Cf.get(mut out.items.slice_mut(0, n), at, n) }
+    out
+}
+
+// ---- text
 
 /// `text` as an `NSString` that the caller releases. `None` when `text` is not UTF-8.
 pub fn string(text: str) -> Option<Ref> needs { Cf } { Cf.string(.None, text, 0x0800_0100, 0) }
+
+/// `text` as an `NSString` for the rest of this pool.
+pub fn pooled(text: str) -> Ref needs { Cf } {
+    // Only text that is not UTF-8 has none, and a `str` always is.
+    let made = string(text)
+    assert made is .Some(_)
+    let .Some(s) = made else { return pooled("") }
+    Cf.later(s)
+}
 
 /// An `NSString`'s text, or nothing for nil.
 pub fn text_of(s: Option<Ref>) -> Option<str> needs { Cf } {
     match s { .Some(text) => Cf.utf8(text), .None => .None }
 }
 
-/// `p`, `bytes` further on.
-pub fn Ref.offset(p: Ref, bytes: u64) -> Ref { Ref { raw: p.raw + bytes } }
+/// The text of an object that may be of another kind.
+pub fn Ref.text(o: Ref) -> Option<str> needs { Cf } { if Cf.kind_of(o) == Cf.text_kind() { Cf.utf8(o) } else { .None } }
 
-/// What is at an address that was kept as a number.
-pub fn ref_at(address: u64) -> Ref { Ref { raw: address } }
+// ---- numbers, lists and dictionaries. What is made here belongs to the pool
+
+pub fn flag(on: bool) -> Ref needs { Cf } { Cf.number_flag(Cf.c_number(), if on { 1 } else { 0 }) }
+pub fn whole(n: i64) -> Ref needs { Cf } { Cf.number_whole(Cf.c_number(), n) }
+pub fn real(n: f64) -> Ref needs { Cf } { Cf.number_real(Cf.c_number(), n) }
+
+pub fn Ref.flag(o: Ref) -> Option<bool> needs { Cf } { if Cf.kind_of(o) == Cf.flag_kind() { .Some(Cf.flag_in(o) != 0) } else { .None } }
+pub fn Ref.whole(o: Ref) -> Option<i64> needs { Cf } { if Cf.kind_of(o) == Cf.number_kind() { .Some(Cf.whole_in(o)) } else { .None } }
+
+pub fn list() -> Ref needs { Cf } { Cf.new_list(Cf.c_list()) }
+pub fn Ref.add(list: Ref, o: Ref) needs { Cf } { Cf.list_add(list, o) }
+pub fn Ref.count(list: Ref) -> u64 needs { Cf } { Cf.list_count(list) }
+pub fn Ref.at(list: Ref, i: u64) -> Ref needs { Cf } { Cf.list_at(list, i) }
+pub fn Ref.is_list(o: Ref) -> bool needs { Cf } { Cf.kind_of(o) == Cf.list_kind() }
+
+pub fn dictionary() -> Ref needs { Cf } { Cf.new_dictionary(Cf.c_dictionary()) }
+/// In Cocoa's order, the value first.
+pub fn Ref.set(dictionary: Ref, value: Ref, key: Ref) needs { Cf } { Cf.dictionary_set(dictionary, value, key) }
+pub fn Ref.value(dictionary: Ref, key: Ref) -> Option<Ref> needs { Cf } { Cf.dictionary_get(dictionary, key) }
+
+// ---- files and addresses
+
+pub fn file_url(path: Ref) -> Ref needs { Cf } { Cf.url_of_file(Cf.c_url(), path) }
+/// `None` when `text` is no address.
+pub fn url(text: Ref) -> Option<Ref> needs { Cf } { Cf.url_of_text(Cf.c_url(), text) }
+/// The one `NSFileManager`.
+pub fn files() -> Ref needs { Cf } { Cf.default_files(Cf.c_files()) }
