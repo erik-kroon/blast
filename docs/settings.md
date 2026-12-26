@@ -85,6 +85,8 @@ An editor that knows JSON schemas can complete and check it: `settings.schema.js
 | `look.tile_style` | How the small icons beside Blast's own commands are drawn: grid, in pixels on a tile of dots; pixels, the same on a plain tile; sprite, in larger pixels without a tile; smooth, in fine lines. Apps and files keep their own icons, and the icon of Blast itself is look.icon. | "grid", "pixels", "sprite", "smooth" | `"grid"` |
 | `look.glass` | How much of the desktop shows through. | "theme", "off", "little", "some", "lots" | `"theme"` |
 | `look.settings` | How the settings window is drawn: dots, in the theme with controls made of dots; plain, in the theme with solid controls; mac, with macOS's own controls and colors. | "dots", "plain", "mac" | `"dots"` |
+| `look.code_color` | Show code in color, in the colors of the theme: files, copies, snippets, and code in notes and plugins. The colors are a good guess, and now and then a word has the wrong one. | true or false | `true` |
+| `look.code_font` | The font of code: geist, Geist Mono, which comes with Blast, or mac, the one that macOS has for code. | "geist", "mac" | `"geist"` |
 | `preview.files` | Show a preview beside the list of files. | true or false | `true` |
 | `preview.clips` | Show a preview beside what was copied. | true or false | `true` |
 | `preview.uninstall` | Show what a file is beside what an app leaves behind. | true or false | `true` |
