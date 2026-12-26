@@ -3,10 +3,13 @@ namespace blast.mac.panel
 
 priv fn the_font() -> Option<Coder> needs { Native } { open_coder("fonts/GeistMonoHighlight.ttf") }
 
-/// The words of `line` that are of the kind `kind`.
-priv fn of_kind(c: Coder, line: str, kind: u8) -> str needs { Native } {
-    let (out, kinds): (str, Vec<u8>) = ("", c.look(line))
-    for i in 0..line.len() { out.push(if kinds[i] == kind && line.byte(i) != ' ' { line[i..i + 1].clone() } else { " " }) }
+/// What all of `text`, which is code, belongs to.
+priv fn known(c: Coder, text: str) -> Ink needs { Native } { Ink { kinds: c.go_on(text, Ink.of(text), 100_000), ..Ink.of(text) } }
+
+/// The words of `text` that are of the kind `kind`.
+priv fn of_kind(c: Coder, text: str, kind: u8) -> str needs { Native } {
+    let (out, kinds): (str, Vec<u8>) = ("", known(c, text).kinds)
+    for i in 0..text.len() { out.push(if kinds[i] == kind && text.byte(i) > ' ' { text[i..i + 1].clone() } else { " " }) }
     std.text.join(out.split_whitespace(), " ")
 }
 
@@ -14,20 +17,24 @@ test "every letter has its glyph where the font has it, in each color" {
     provide { Native } {
         let .Some(c) = the_font() else { assert "the font" == "is there"; return }
         // All of them, in lines that the font takes for a text, a comment and a name.
-        let all = std.text.from_utf8_lossy([b.to_u8() for b in 33..127u64])
+        let all = "${std.text.from_utf8_lossy([b.to_u8() for b in 33..127u64])}–—‘’‚“”„†‡•…‰′″‹›"
         let seen = Vec.filled<bool>(9, false)
         for line in [all.clone(), "// $all", "'${all.replace("'", "").replace("\\", "")}'", "const max = 42;", "function add(a, b) { return a + b }", "class Box extends Shape {}", "if (x === null) return true", "MAX_SIZE"] {
             let .Some(glyphs) = c.glyphs_of(line) else { assert line == "one glyph for each letter"; return }
-            for i in 0..line.len() {
-                if line.byte(i) == ' ' { continue }
-                let kind = ink_of(glyphs[i])
+            let i: u64 = 0
+            for c32 in line.chars() {
+                let letter: u32 = c32
+                let g = glyphs[i]
+                i += 1
+                if letter == ' ' { continue }
+                let kind = ink_of(g)
                 seen[kind.to_u64()] = true
-                let plain = if kind == PLAIN { glyphs[i] } else { glyphs[i] + OUTLINES.to_u16() }
-                assert "${line[i..i + 1]} as $kind: ${glyph_of(line.byte(i), kind) ?? 0}" == "${line[i..i + 1]} as $kind: $plain"
+                let plain = if kind == PLAIN { g } else { g + OUTLINES.to_u16() }
+                assert "$letter as $kind: ${glyph_of(letter, kind) ?? 0}" == "$letter as $kind: $plain"
             }
         }
         for k in [COMMENT, STRING, NUMBER, KEYWORD, CALL, SIGN] { assert "$k ${seen[k.to_u64()]}" == "$k true" }
-        assert glyph_of(' ', KEYWORD) is .None && glyph_of(0xc3, PLAIN) is .None
+        assert glyph_of(' ', KEYWORD) is .None && glyph_of(0xe9, PLAIN) is .None && glyph_of(0x6f22, PLAIN) is .None
     }
 }
 
@@ -41,42 +48,105 @@ test "comments, words of the language, texts and numbers are told apart in many 
     }
 }
 
-test "a code is looked at in pieces that come to the same as all of it" {
+test "letters that the font was not made for have the color of what they stand in" {
     provide { Native } {
         let .Some(c) = the_font() else { assert "the font" == "is there"; return }
-        let text = "import x from \"y\";\n\n// é is not in the font, so this line is plain\nconst a = 1;\n${std.text.repeat("a = 1; ", 100)}\nlast"
-        let whole = c.go_on(text, 0, 100_000)
-        assert whole.len() == text.len()
-        let (pieces, turns): (Vec<u8>, u64) = ([], 0)
-        while pieces.len() < text.len() && turns < 100 { pieces.append_move(c.go_on(text, pieces.len(), 1)); turns += 1 }
-        // An empty line and one that is too long take no time, so what follows comes with them.
-        assert pieces == whole && turns == 4
-        let bytes: [u8] = text
-        let plain = text.split("\n")[2].len()
-        let from = text.split("\n")[0].len() + 2
-        assert whole[from..from + plain].all({ k => k == PLAIN }) && whole[..6].all({ k => k == KEYWORD })
-        for i in 0..bytes.len() { if bytes[i] == '\n' { assert whole[i] == PLAIN } }
-        assert c.go_on(text, text.len(), 300).is_empty() && c.go_on("", 0, 300).is_empty()
+        for (text, kind) in [("// Süden – “漢字” 🎉", COMMENT), ("x = \"grün\"", STRING)] {
+            let (kinds, from) = (known(c, text).kinds, text.find(if kind == STRING { "\"" } else { "/" }) ?? 0)
+            assert kinds.len() == text.len()
+            for i in from..text.len() { if text.byte(i) != ' ' { assert "$text at $i: ${kinds[i]}" == "$text at $i: $kind" } }
+        }
+        // The end of a line as Windows writes it is no letter, and keeps nothing from its color.
+        assert of_kind(c, "// a\r\nconst b = 1;\r\n", COMMENT) == "// a" && of_kind(c, "// a\r\nconst b = 1;\r\n", KEYWORD) == "const"
     }
 }
 
-priv fn coded(text: str, move kinds: Vec<u8>, coder: Coder) -> Page needs { Native } { page_of(View { layout: .Split { preview: Preview { body: .Code(Code { text: text.clone(), kinds, coder }) } }, ..listed(3, 0, beside()) }, Scroll {}) }
+test "a code is looked at in pieces that end with a line, until all of it is known" {
+    provide { Native } {
+        let .Some(c) = the_font() else { assert "the font" == "is there"; return }
+        let text = "import x from \"y\";\n\nconst a = 1;\n${std.text.repeat("a = 1; ", 100)}\nlast"
+        let (ink, turns): (Ink, u64) = (Ink.of(text), 0)
+        while ink.lacks(text.len()) && turns < 100 {
+            let more = c.go_on(text, ink, 1)
+            assert !more.is_empty()
+            ink.kinds.append_move(move more)
+            assert ink.kinds.len() == text.len() || text.byte(ink.kinds.len() - 1) == '\n'
+            turns += 1
+        }
+        // An empty line comes with the next one, and so does one that is too long: that is plain, and takes no time.
+        assert ink.kinds.len() == text.len() && turns == 3
+        let long = text.find("a = 1; a") ?? 0
+        assert ink.between(long, long + 700).all({ k => k == PLAIN }) && ink.between(0, 6).all({ k => k == KEYWORD })
+        for i in 0..text.len() { if text.byte(i) == '\n' { assert ink.kinds[i] == PLAIN } }
+        assert c.go_on(text, ink, 300).is_empty() && c.go_on("", Ink.of(""), 300).is_empty() && !Ink.of("").lacks(10)
+    }
+}
+
+test "a comment of many lines stays one, however many pieces it is looked at in" {
+    provide { Native } {
+        let .Some(c) = the_font() else { assert "the font" == "is there"; return }
+        let comment = "/* Waters the beds that are dry.\n${std.text.repeat("   If the list is empty, it returns to the start and waits for new items.\n", 11)}*/\n"
+        let text = "${comment}const a = 1;\n"
+        let ink = Ink.of(text)
+        while ink.lacks(text.len()) { ink.kinds.append_move(c.go_on(text, ink, 300)) }
+        let (inside, letters): (u64, u64) = (0, 0)
+        for i in 0..comment.len() { if text.byte(i) > ' ' { letters += 1; if ink.kinds[i] == COMMENT { inside += 1 } } }
+        // A word here and there may be taken for something else. What comes after it is code again.
+        assert inside * 10 >= letters * 8 && ink.between(comment.len(), comment.len() + 5).all({ k => k == KEYWORD })
+    }
+}
+
+test "words around code are not looked at" {
+    provide { Native } {
+        let .Some(c) = the_font() else { assert "the font" == "is there"; return }
+        let (words, code) = ("return to me if you import this\n", "const a = 1;\n")
+        let text = "$words$code$words$code"
+        let (n, m) = (words.len(), code.len())
+        let ink = Ink { blocks: [(n.to_u32(), (n + m).to_u32()), ((n + m + n).to_u32(), text.len().to_u32())] }
+        assert !ink.lacks(n) && ink.lacks(n + 1)
+        ink.kinds = c.go_on(text, ink, 1)
+        assert ink.kinds.len() == n + m && !ink.lacks(n + m + n) && ink.lacks(n + m + n + 1)
+        ink.kinds.append_move(c.go_on(text, ink, 100))
+        assert ink.kinds.len() == text.len() && !ink.lacks(100_000)
+        for from in [0u64, n + m] { assert ink.between(from, from + n).all({ k => k == PLAIN }) && ink.between(from + n, from + n + 5).all({ k => k == KEYWORD }) }
+    }
+}
+
+priv fn coded(text: str, move ink: Ink, look: CodeLook) -> Page needs { Native } { page_of(View { code: look, layout: .Split { preview: Preview { body: .Code(Code { text: text.clone(), ink }) } }, ..listed(3, 0, beside()) }, Scroll {}) }
 
 /// How many letters of `kind` are drawn, or of all kinds.
 priv fn letters_on(p: Page, kind: Option<u8>) -> u64 {
     let n: u64 = 0
-    for m in p.marks { if m is .Glyphs { glyphs, places, tint: .Code(k), .. } { assert glyphs.len() == places.len(); if kind is .None || kind == .Some(k) { n += glyphs.len() } } }
+    for m in p.marks {
+        if m is .Glyphs { glyphs, places, tint, .. } {
+            assert glyphs.len() == places.len()
+            let own = match tint { .Code(k) => k, _ => PLAIN }
+            if kind is .None || kind == .Some(own) { n += glyphs.len() }
+        }
+    }
     n
 }
 
-test "all of a code is drawn, with its colors as far as they are known" {
+test "all of a code is drawn, with its colors as far as they are known and wanted, and none of it moves" {
     provide { Native } {
         let .Some(c) = the_font() else { assert "the font" == "is there"; return }
-        let text = "const a = 1;\n// Süden\nreturn a"
-        let (plain, known) = (coded(text, [], c), coded(text, c.go_on(text, 0, 1000), c))
-        assert letters_on(plain, .None) == "consta=1;returna".len() && letters_on(known, .None) == "consta=1;returna".len() && known.read_to == text.len()
-        assert letters_on(plain, .Some(PLAIN)) == "consta=1;returna".len() && letters_on(known, .Some(KEYWORD)) == "constreturn".len()
-        // The font has no ü, so another one draws that line.
-        assert words_on(plain) == words_on(known) && words_on(plain) == words_on(coded("// Süden", [], c))
+        let (text, letters, words) = ("const a = 1;\n// Süden\nreturn a", "consta=1;//Sdenreturna".len(), "constreturn".len())
+        for coder in [Option.Some(c), .None] {
+            let (plain, colored) = (coded(text, Ink.of(text), CodeLook { coder }), coded(text, known(c, text), CodeLook { coder }))
+            let off = coded(text, known(c, text), CodeLook { coder, color: false })
+            assert letters_on(plain, .None) == letters && letters_on(colored, .None) == letters && colored.read_to == text.len()
+            assert letters_on(plain, .Some(PLAIN)) == letters && letters_on(colored, .Some(KEYWORD)) == words && letters_on(off, .Some(PLAIN)) == letters
+            assert places_on(plain) == places_on(colored) && places_on(plain) == places_on(off)
+            // The font has no ü, so another one draws that letter, at the same place.
+            assert words_on(plain) == words_on(colored)
+        }
     }
+}
+
+/// Where the letters are, from the first to the last.
+priv fn places_on(p: Page) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for m in p.marks { if m is .Glyphs { places, .. } { for q in places { out.push(((q.y * 100.0).to_i64(), (q.x * 100.0).to_i64())) } } }
+    out.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    out
 }

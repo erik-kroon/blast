@@ -10,10 +10,12 @@ pub enum PeekJob {
     Icon { key: str, place: str }
     /// A picture's bytes, to go in `preview`.
     Picture { key: str, preview: blast.mac.panel.Preview, bytes: Vec<u8> }
-    /// A text in `preview` that is code.
+    /// A text in `preview` that is code, or has some in it.
     Code { key: str, preview: blast.mac.panel.Preview }
-    /// What the letters of a code belong to, from the byte `from` on.
-    Ink { key: str, text: str, from: u64 }
+    /// What the next letters of the code in `text` belong to, after those that `ink` knows.
+    Ink { text: str, ink: blast.mac.panel.Ink }
+    /// The font that knows code.
+    Font
 }
 
 /// What it saw. The main thread owns `picture`, which `preview` shows, from then on.
@@ -23,9 +25,6 @@ pub struct Peeked { pub key: str, pub preview: blast.mac.panel.Preview, pub pict
 pub struct Peek {
     priv seen: Peeked
     priv asked: Option<str> = .None
-    /// How many bytes of a code have been read, up to the end of the window, and whether a worker is coloring more of it.
-    priv read_to: u64 = 0
-    priv inking: bool = false
 }
 
 pub fn Peek.new() -> Peek { Peek { seen: Peeked { key: "", preview: blast.mac.panel.Preview {} } } }
@@ -59,43 +58,14 @@ pub fn Blast.land_peek(mut b: Blast, move new: Peeked) {
 priv fn Blast.show_peek(mut b: Blast, move new: Peeked) {
     if b.peek.seen.picture is .Some(old) { b.pictures.gone.push(old) }
     b.peek.seen = move new
-    b.peek.read_to = 0
+    b.inks.read_to = 0
+    // The first colors come with the text.
+    if b.peek.seen.preview.body is .Code(c) { b.inks.add(c.text, 0, c.ink.kinds.clone()) }
     b.want_ink()
 }
 
-/// How far down a code has been read, as the window drew it.
-pub fn Blast.reads_to(mut b: Blast, at: u64) { b.peek.read_to = at; b.want_ink() }
-
-/// How many bytes of the code that shows have their color.
-pub fn Peek.colored(p: Peek) -> u64 { if p.seen.preview.body is .Code(c) { c.kinds.len() } else { 0 } }
-
-/// Has a worker color what shows of a code, and about a page after that. The font takes 80 µs for each letter, so the rest
-/// waits until somebody scrolls there.
-priv fn Blast.want_ink(mut b: Blast) {
-    if b.peek.inking { return }
-    let .Code(c) = b.peek.seen.preview.body else { return }
-    if c.kinds.len() >= std.num.min(c.text.len(), b.peek.read_to + AHEAD) { return }
-    b.jobs.push(.Peek(.Ink { key: b.peek.seen.key.clone(), text: c.text.clone(), from: c.kinds.len() }))
-    b.peek.inking = true
-}
-
-/// Takes in the colors of what follows `from`, if that code still shows.
-pub fn Blast.land_ink(mut b: Blast, key: str, from: u64, move kinds: Vec<u8>) {
-    // The font can’t be read any more, and asking again would only go in a circle.
-    if kinds.is_empty() { return }
-    b.peek.inking = false
-    if b.peek.seen.key == key && b.peek.seen.preview.body is .Code(c) && c.kinds.len() == from {
-        let more = c.clone()
-        more.kinds.append_move(move kinds)
-        b.peek.seen.preview.body = .Code(move more)
-    }
-    b.want_ink()
-}
-
-/// How many letters are colored before the text shows, and at a time after that: 25 ms of work, which nobody waits for longer.
-priv const INK_AT_ONCE: u64 = 300
-/// How many bytes past the end of the window are colored ahead.
-priv const AHEAD: u64 = 1500
+/// What the preview on the screen shows.
+pub fn Peek.shown(p: Peek) -> blast.mac.panel.Preview { p.seen.preview.clone() }
 
 /// The start of the text that shows beside the row with `key`, once it is there.
 pub fn Blast.preview_text(b: Blast, key: str) -> Option<str> {
@@ -148,16 +118,22 @@ pub const BIG_ICON: u32 = 152
 /// What a peek asks of macOS.
 pub bundle Peeking = { Pixels, blast.mac.apps.IconSys, blast.files.Policy, std.os.Libc }
 
-/// A worker's part in a preview.
+/// A worker's part in a preview, and in the colors of all code.
 pub fn work_peek(move job: PeekJob, mut desk: Desk) -> Done needs { Peeking, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock } {
-    let coded = match job { .File { path, .. } => names_code(std.path.file_name(path) ?? ""), .Code { .. } => true, _ => false }
-    if job is .Ink { key, text, from } { return .Inked { key: key.clone(), from, kinds: match desk.coder() { .Some(c) => c.go_on(text, from, INK_AT_ONCE), .None => [] } } }
+    match job {
+        .Font => return .Coder(desk.coder())
+        .Ink { text, ink } => return .Inked { text: text.clone(), from: ink.kinds.len(), kinds: match desk.coder() { .Some(c) => c.go_on(text, ink, INK_AT_ONCE), .None => [] } }
+        _ => {}
+    }
     let out = peek(move job, desk.home)
-    if coded && out.preview.body is .Text(text) && desk.coder() is .Some(coder) { out.preview.body = .Code(blast.mac.panel.Code { text: text.clone(), kinds: coder.go_on(text, 0, INK_AT_ONCE), coder }) }
+    if desk.colors && out.preview.body is .Code(c) && desk.coder() is .Some(coder) {
+        let ink = blast.mac.panel.Ink { blocks: c.ink.blocks.clone(), kinds: coder.go_on(c.text, c.ink, INK_AT_ONCE) }
+        out.preview.body = .Code(blast.mac.panel.Code { text: c.text.clone(), ink })
+    }
     .Peeked(move out)
 }
 
-/// The font that knows code. It is read when the first code is looked at, and only once, whether that goes well or not. It
+/// The font that knows code. It is read only once, whether that goes well or not. It
 /// stays, for macOS keeps what it read of a font even when the font is let go of.
 priv fn Desk.coder(mut d: Desk) -> Option<blast.mac.panel.Coder> needs { mackit.kit.Native, blast.mac.panel.Native } {
     if !d.font.is_empty() { d.coded = blast.mac.panel.open_coder(std.mem.take(mut d.font)) }
@@ -176,7 +152,8 @@ pub fn peek(move job: PeekJob, home: str) -> Peeked needs { Peeking, blast.mac.p
             .None => Peeked { key, preview }
         }
         .Code { key, preview } => Peeked { key, preview }
-        .Ink { key, .. } => Peeked { key, preview: blast.mac.panel.Preview {} }
+        // `work_peek` does these.
+        .Ink { .. } | .Font => Peeked { key: "", preview: blast.mac.panel.Preview {} }
     }
 }
 
@@ -212,7 +189,7 @@ priv fn peek_file(path: str, home: str) -> (blast.mac.panel.Preview, Option<mack
     }
     match first_bytes(path) {
         .Some(raw) => if text_in(raw) is .Some(text) {
-            return if text.trim_view().is_empty() { about_file(path, title, "Empty", facts) } else { (blast.mac.panel.Preview { body: .Text(excerpt(text)), facts }, .None) }
+            return if text.trim_view().is_empty() { about_file(path, title, "Empty", facts) } else { (blast.mac.panel.Preview { body: body_of(excerpt(text), names_code(title)), facts }, .None) }
         }
         .None => return about_file(path, title, "macOS doesn’t let Blast read this one.", facts)
     }
@@ -235,17 +212,6 @@ pub fn is_in_cloud(path: str) -> bool needs { std.os.Libc } {
 priv fn is_picture(name: str) -> bool {
     let ending = std.text.lower(name[(std.bytes.rfind_byte(name, '.') ?? name.len())..])
     ending is ".png" | ".jpg" | ".jpeg" | ".heic" | ".gif" | ".tif" | ".tiff" | ".webp" | ".bmp" | ".pdf" | ".icns" | ".ico"
-}
-
-/// Whether a file called `name` holds code, or settings that are written like it.
-pub fn names_code(name: str) -> bool {
-    let low = std.text.lower(name)
-    if low is "makefile" | "dockerfile" | "justfile" | "gemfile" | "rakefile" | "podfile" | "brewfile" | "package.swift" | ".zshrc" | ".zprofile" | ".bashrc" | ".bash_profile" | ".profile" | ".vimrc" | ".gitconfig" { return true }
-    let ending: str = low[(std.bytes.rfind_byte(low, '.') ?? low.len())..].clone()
-    ending is ".blood" | ".c" | ".h" | ".cc" | ".cpp" | ".cxx" | ".hpp" | ".m" | ".mm" | ".metal" | ".cs" | ".fs" | ".go" | ".rs" | ".zig" | ".swift" | ".d" | ".nim" | ".v" | ".odin"
-        | ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts" | ".vue" | ".svelte" | ".astro" | ".css" | ".scss" | ".less" | ".html" | ".htm" | ".xml" | ".svg" | ".graphql"
-        | ".py" | ".rb" | ".php" | ".pl" | ".lua" | ".r" | ".jl" | ".ex" | ".exs" | ".erl" | ".hs" | ".ml" | ".clj" | ".scala" | ".java" | ".kt" | ".kts" | ".groovy" | ".gradle" | ".dart" | ".el" | ".lisp"
-        | ".sh" | ".bash" | ".zsh" | ".fish" | ".ps1" | ".sql" | ".json" | ".jsonc" | ".json5" | ".toml" | ".yaml" | ".yml" | ".ini" | ".conf" | ".env" | ".plist" | ".nix" | ".tf" | ".proto" | ".cmake" | ".mk" | ".vim" | ".sol" | ".wgsl" | ".glsl"
 }
 
 /// The first bytes of a file, or nothing when it can't be read.

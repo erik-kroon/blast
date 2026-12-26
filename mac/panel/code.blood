@@ -1,7 +1,7 @@
 /// Code in color. The font Geist Mono Highlight by Shu Ding (`fonts/`, OFL 1.1, with the model of gpu-lexer, MIT) knows what
-/// each letter of a line of code belongs to, in any language: macOS runs its rules as it sets the line, and then the letter
-/// has another glyph. That takes about 80 µs a letter, which no key can wait for. So a worker has the font look at a line
-/// once and keeps what it said, and the window draws the glyphs themselves, which takes no longer than any other text.
+/// each letter of code belongs to, in any language: macOS runs its rules as it sets the text, and then the letter has another
+/// glyph. That takes about 80 µs a letter, which no key can wait for. So a worker has the font look at the code once and
+/// keeps what it said, and the window draws the glyphs themselves, which takes no longer than any other text.
 namespace blast.mac.panel
 
 /// What a letter belongs to. After the first they are the font's own, in its order.
@@ -28,10 +28,16 @@ priv const IN_BLOCK: [u8; 95] = [
     89, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 90, 91, 92, 93
 ]
 
-/// The glyph of `letter` as part of something of the kind `kind`, or nothing for a space.
-fn glyph_of(letter: u8, kind: u8) -> Option<u16> {
-    if letter <= ' ' || letter >= 0x7f { return .None }
-    let at = FIRST + kind.to_u64() * BLOCK + IN_BLOCK[(letter - ' ').to_u64()].to_u64()
+/// What follows them there: – — ‘ ’ ‚ “ ” „ † ‡ • … ‰ ′ ″ ‹ ›
+priv const OF_PRINT: [u32; 17] = [0x2013, 0x2014, 0x2018, 0x2019, 0x201a, 0x201c, 0x201d, 0x201e, 0x2020, 0x2021, 0x2022, 0x2026, 0x2030, 0x2032, 0x2033, 0x2039, 0x203a]
+priv const FIRST_OF_PRINT: u64 = 94
+
+/// The glyph of `letter` as part of something of the kind `kind`, or nothing for a space and for what the font does not know.
+fn glyph_of(letter: u32, kind: u8) -> Option<u16> {
+    let place: u64 = if letter > ' ' && letter < 0x7f { IN_BLOCK[(letter - ' ').to_u64()].to_u64() } else {
+        match OF_PRINT.find_index({ x => x == letter }) { .Some(i) => FIRST_OF_PRINT + i, .None => return .None }
+    }
+    let at = FIRST + kind.to_u64() * BLOCK + place
     .Some((if kind == PLAIN { at } else { at + OUTLINES }).to_u16())
 }
 
@@ -45,12 +51,36 @@ fn ink_of(glyph: u16) -> u8 {
 @derive(Copy, Eq)
 pub struct Coder { font: mackit.base.Ref }
 
-/// A text that is code, and what its letters belong to as far as that is known.
+/// How code is drawn, which the person chooses: with the letters of `coder`, or without it with those of macOS, and whether
+/// what is known of its letters shows.
+@derive(Copy, Eq)
+pub struct CodeLook { pub coder: Option<Coder> = .None, pub color: bool = true }
+
+/// Where a text is code, by bytes and in whole lines, and what its letters belong to, one for each byte from the start of the
+/// text on, as far as that is known.
 @derive(Eq)
-pub struct Code { pub text: str, pub kinds: Vec<u8> = [], pub coder: Coder }
+pub struct Ink { pub blocks: Vec<(u32, u32)> = [], pub kinds: Vec<u8> = [] }
+
+/// For a `text` that is code from end to end.
+pub fn Ink.of(text: str) -> Ink { Ink { blocks: [(0, text.len().to_u32())] } }
+
+/// Whether some of the code before the byte `to` is not known yet.
+pub fn Ink.lacks(i: Ink, to: u64) -> bool { i.blocks.any({ b => b.0.to_u64() < to && i.kinds.len() < std.num.min(b.1.to_u64(), to) }) }
+
+fn Ink.is_code(i: Ink, at: u64) -> bool { i.blocks.any({ b => at >= b.0.to_u64() && at < b.1.to_u64() }) }
+
+/// What is known of the letters from `from` to `to`.
+pub fn Ink.between(i: Ink, from: u64, to: u64) -> [u8] { let n = i.kinds.len(); i.kinds.view_of()[std.num.min(from, n)..std.num.min(to, n)] }
+
+/// A text that is code, or has some in it.
+@derive(Eq)
+pub struct Code { pub text: str, pub ink: Ink }
 
 /// Longer lines are left plain: they are data more often than code, and each letter takes its time.
 priv const LONGEST: u64 = 400
+/// About how many letters the font reads again before it goes on, and how many in the middle of a comment or a text.
+priv const BEFORE: u64 = 150
+priv const BEFORE_QUOTED: u64 = 600
 
 /// `DPTH`, the axis for how much heavier a keyword is than a comment.
 priv const DEPTH: i64 = 0x4450_5448
@@ -66,66 +96,170 @@ pub fn open_coder(file: str) -> Option<Coder> needs { Native } {
     .Some(Coder { font: Mac.font_made(deep, style_of(.Code).size, .None) })
 }
 
-/// What each byte of `line` belongs to. Any worker.
-fn Coder.look(c: Coder, line: str) -> Vec<u8> needs { Native } {
-    if line.trim_view().is_empty() || line.len() > LONGEST || !is_drawn(line) { return Vec.filled<u8>(line.len(), PLAIN) }
-    match c.glyphs_of(line) { .Some(glyphs) => [ink_of(g) for g in glyphs], .None => Vec.filled<u8>(line.len(), PLAIN) }
-}
-
-/// The glyph that the font has for each letter of `line`, by its own rules. Whatever is not one glyph for each letter, in their
-/// order, is not understood here.
-fn Coder.glyphs_of(c: Coder, line: str) -> Option<Vec<u16>> needs { Native } {
-    let pool = mackit.base.Cf.push()
-    defer mackit.base.Cf.pop(pool)
-    let style = mackit.base.dictionary()
-    style.set(c.font, ns("NSFont"))
-    let runs = Mac.line_runs(pooled(Mac.line(pooled(mackit.base.Cf.styled(.None, ns(line), style)))))
-    if runs.count() != 1 || Mac.run_len(runs.at(0)) != line.len().to_i64() { return .None }
-    let out = Vec.filled<u16>(line.len(), 0)
-    Mac.run_glyphs(runs.at(0), mackit.base.Span { at: 0, len: 0 }, mut out)
-    .Some(out)
-}
-
-/// Goes on from the byte `from` of `text`, which begins a line, for about `most` letters. Answers what they belong to, up to
-/// the end of a line.
-pub fn Coder.go_on(c: Coder, text: str, from: u64, most: u64) -> Vec<u8> needs { Native } {
-    let out: Vec<u8> = []
-    let (at, looked): (u64, u64) = (from, 0)
+/// Goes on where `ink` ends, for about `most` letters of code. Answers what they belong to, up to the end of a line. What
+/// lies between two blocks is not looked at.
+pub fn Coder.go_on(c: Coder, text: str, ink: Ink, most: u64) -> Vec<u8> needs { Native } {
     let bytes: [u8] = text
-    while at < text.len() && looked < most {
-        let end = std.num.min(std.bytes.find_byte2(bytes, at, bytes.len(), '\n', '\n'), bytes.len())
-        let line: str = text[at..end].clone()
-        out.append_move(c.look(line))
-        looked += if line.len() > LONGEST { 0 } else { line.len() }
-        if end < bytes.len() { out.push(PLAIN) }
-        at = end + 1
+    let (kinds, looked): (Vec<u8>, u64) = (ink.kinds.clone(), 0)
+    for b in ink.blocks {
+        let (first, end) = (b.0.to_u64(), std.num.min(b.1.to_u64(), bytes.len()))
+        if end <= kinds.len() { continue }
+        while kinds.len() < first { kinds.push(PLAIN) }
+        while kinds.len() < end && looked < most {
+            let from = kinds.len()
+            // The lines that are next, up to `most` letters or a line that is too long.
+            let (to, next): (u64, u64) = (from, from)
+            while next < end && looked < most {
+                let stop = line_end(bytes, next, end)
+                if stop - next > LONGEST { break }
+                looked += stop - next
+                to = stop
+                next = std.num.min(stop + 1, end)
+            }
+            if next == from { next = std.num.min(line_end(bytes, from, end) + 1, end) } else { kinds.append_move(c.look(text, lead_in(bytes, first, from, kinds), from, to)) }
+            while kinds.len() < next { kinds.push(PLAIN) }
+        }
+        if looked >= most { break }
+    }
+    kinds.view_of()[ink.kinds.len()..].to_vec()
+}
+
+priv fn line_end(bytes: [u8], from: u64, end: u64) -> u64 { std.num.min(std.bytes.find_byte2(bytes, from, end, '\n', '\n'), end) }
+
+/// Where the line before the one at `at` begins, in a block that begins at `first`.
+priv fn line_before(bytes: [u8], first: u64, at: u64) -> u64 {
+    let i = at - 1
+    while i > first && bytes[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// Where the font begins to read before it goes on with the line at `from`: a few lines up, and in the middle of a comment or
+/// a text where that began, or it would take the rest for code.
+priv fn lead_in(bytes: [u8], first: u64, from: u64, kinds: [u8]) -> u64 {
+    let at = from
+    while at > first && (from - at < BEFORE || from - at < BEFORE_QUOTED && is_quoted(bytes, first, at, kinds)) {
+        let line = line_before(bytes, first, at)
+        if at - line > LONGEST { break }
+        at = line
+    }
+    at
+}
+
+/// Whether the last letter before `at` belongs to a comment or a text.
+priv fn is_quoted(bytes: [u8], first: u64, at: u64, kinds: [u8]) -> bool {
+    let i = at
+    while i > first { i -= 1; if bytes[i] > ' ' { return kinds[i] == COMMENT || kinds[i] == STRING } }
+    false
+}
+
+/// What each byte of `text` from `from` to `to` belongs to, when the font begins to read at `before`.
+priv fn Coder.look(c: Coder, text: str, before: u64, from: u64, to: u64) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(to - from, PLAIN)
+    if text[from..to].trim_view().is_empty() { return out }
+    let cells = std.bytes.Bytes.with_capacity(to - before + 64)
+    let at = put_cells(text, before, from, mut cells)
+    let _ = put_cells(text, from, to, mut cells)
+    let .Some(glyphs) = c.glyphs_of(cells.to_str() ?? "") else { return out }
+    let i = from
+    while i < to {
+        let size = std.text.decode_char(text, i).len
+        if text.byte(i) == SIGN_CODE { i += 1; continue }
+        let kind = ink_of(glyphs[at])
+        for k in i..i + size { out[k - from] = kind }
+        i += size
+        at += 1
     }
     out
 }
 
-/// How wide a letter is, in points. They are all as wide as each other.
-fn letter_width() -> f64 { style_of(.Code).size * 0.6 }
+/// The font reads on across this sign, and would begin anew at a line break.
+priv const LINE_BREAK: str = "\u{240a}"
 
-/// Whether the font has every letter of `line`.
-priv fn is_drawn(line: [u8]) -> bool { line.all({ b => b >= ' ' && b < 0x7f }) }
-
-/// Puts the letters of a line down, each with the others of its kind: `kinds` belongs to `line`, or is shorter.
-fn Page.put_code(mut p: Page, mut s: Setter, line: str, kinds: [u8], x: f64, middle: f64, mut to: Vec<Inked>) needs { Native } {
-    let bytes: [u8] = line
-    if !is_drawn(bytes) { let words = one_line(mut s, line, .Code); p.say(words, s, .Code, .Text, x, middle); return }
-    let base = middle + s.drops[slot_of(.Code)]
-    for i in 0..bytes.len() {
-        let kind = if i < kinds.len() { kinds[i] } else { PLAIN }
-        let .Some(glyph) = glyph_of(bytes[i], kind) else { continue }
-        to[kind.to_u64()].glyphs.push(glyph)
-        to[kind.to_u64()].places.push(mackit.kit.Point { x: x + i.to_f64() * letter_width(), y: base })
+/// Puts a part of `text` as the font reads it, with one sign for each letter, and answers how many. A letter that it was not
+/// made for stands there as an x, so that a word stays one word.
+priv fn put_cells(text: str, from: u64, to: u64, mut out: std.bytes.Bytes) -> u64 {
+    let (i, n): (u64, u64) = (from, 0)
+    while i < to {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        if d.c == SIGN_CODE { continue }
+        if d.c == '\n' { out.push_str(LINE_BREAK) } else if d.c < ' ' || d.c == 0x7f { out.push_byte(' ') } else if d.c < 0x7f { out.push_byte(d.c.to_u8()) } else if OF_PRINT.any({ x => x == d.c }) { out.push_str(text[i - d.len..i]) } else { out.push_byte('x') }
+        n += 1
     }
+    n
 }
+
+/// The glyph that the font has for each letter of `cells`, by its own rules. Whatever is not one glyph for each letter, in
+/// their order, is not understood here.
+fn Coder.glyphs_of(c: Coder, cells: str) -> Option<Vec<u16>> needs { Native } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let style = mackit.base.dictionary()
+    style.set(c.font, ns("NSFont"))
+    let runs = Mac.line_runs(pooled(Mac.line(pooled(mackit.base.Cf.styled(.None, ns(cells), style)))))
+    let n = std.text.char_count(cells)
+    if runs.count() != 1 || Mac.run_len(runs.at(0)) != n.to_i64() { return .None }
+    let out = Vec.filled<u16>(n, 0)
+    Mac.run_glyphs(runs.at(0), mackit.base.Span { at: 0, len: 0 }, mut out)
+    .Some(out)
+}
+
+// ---- drawing it
+
+/// macOS's own font for code, once as it is and once for the words of a language: the font, and the glyph of each letter from
+/// the space to `~`.
+priv struct Letters { font: mackit.base.Ref, glyphs: Vec<u16> }
+
+priv fn new_letters(weight: f64) -> Letters needs { Native } {
+    let font = mackit.base.Cf.retain(font_of(Type { weight, ..style_of(.Code) }))
+    let (letters, glyphs): (Vec<u16>, Vec<u16>) = ([i.to_u16() for i in 32..127u64], Vec.filled<u16>(95, 0))
+    let _ = Mac.font_glyphs(font, letters, mut glyphs, 95)
+    Letters { font, glyphs }
+}
+
+priv fn heavier(kind: u8) -> u64 { if kind == KEYWORD { 1 } else { 0 } }
+
+/// How wide a letter of code is, in points. They are all as wide as each other.
+fn code_letter(mut s: Setter, look: CodeLook) -> f64 needs { Native } { if look.coder is .Some(_) { style_of(.Code).size * 0.6 } else { one_line(mut s, "0", .Code).width } }
 
 /// The letters of one kind, wherever they are in the text.
 struct Inked { glyphs: Vec<u16> = [], places: Vec<mackit.kit.Point> = [] }
 
 fn no_ink() -> Vec<Inked> { [Inked {} for _ in 0..=SIGN] }
+
+/// Puts the letters of a line down, each with the others of its kind, until `draw_inked`. `kinds` belongs to `line`, or is
+/// shorter. What the font does not have is drawn at once, in another.
+fn Page.put_code(mut p: Page, mut s: Setter, line: str, kinds: [u8], x: f64, middle: f64, mut to: Vec<Inked>) needs { Native } {
+    let (base, letter) = (middle + s.drops[slot_of(.Code)], code_letter(mut s, p.code))
+    let (at, i): (f64, u64) = (x, 0)
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let kind = if p.code.color && i < kinds.len() { kinds[i] } else { PLAIN }
+        if d.c <= ' ' { i += d.len; at += letter; continue }
+        let glyph: Option<u16> = if p.code.coder is .Some(_) { glyph_of(d.c, kind) } else if d.c < 0x7f { .Some(s.letters[heavier(kind)].glyphs[(d.c - ' ').to_u64()]) } else { .None }
+        if glyph is .Some(g) {
+            to[kind.to_u64()].glyphs.push(g)
+            to[kind.to_u64()].places.push(mackit.kit.Point { x: at, y: base })
+            i += d.len
+            at += letter
+            continue
+        }
+        let from = i
+        while i < line.len() && line.byte(i) >= 0x80 { i += 1 }
+        let words = one_line(mut s, line[from..i].clone(), .Code)
+        p.say(words, s, .Code, .Code(kind), at, middle)
+        at += words.width
+    }
+}
+
+/// Draws what `put_code` put down. `plain` is for what belongs to nothing.
+fn Page.draw_inked(mut p: Page, s: Setter, inked: [Inked], plain: Tint) {
+    for k in 0..inked.len() {
+        if inked[k].glyphs.is_empty() { continue }
+        let font = match p.code.coder { .Some(c) => c.font, .None => s.letters[heavier(k.to_u8())].font }
+        p.marks.push(.Glyphs { font, glyphs: inked[k].glyphs.clone(), places: inked[k].places.clone(), tint: if k.to_u8() == PLAIN { plain } else { .Code(k.to_u8()) } })
+    }
+}
 
 // ---- its colors
 
@@ -147,3 +281,23 @@ fn code_color(kind: u8, theme: Theme) -> Color {
     let own = lab_of(theme.caret ?? theme.accent).turned(turn).as_strong(much)
     readable(color_of_lab(own.as_bright(if theme.mode == .Dark { bright } else { 1.06 - bright * 0.78 })), [ground], READ)
 }
+
+// ---- TRYING OUT, not to stay
+
+/// The glyphs that the font has for `text`, set as one line, and the runs that macOS makes of it.
+pub fn Coder.tried(c: Coder, text: str) -> (Vec<u16>, i64) needs { Native } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let style = mackit.base.dictionary()
+    style.set(c.font, ns("NSFont"))
+    let runs = Mac.line_runs(pooled(Mac.line(pooled(mackit.base.Cf.styled(.None, ns(text), style)))))
+    let all: Vec<u16> = []
+    for i in 0..runs.count() {
+        let n = Mac.run_len(runs.at(i))
+        let out = Vec.filled<u16>(n.to_u64(), 0)
+        Mac.run_glyphs(runs.at(i), mackit.base.Span { at: 0, len: 0 }, mut out)
+        all.append_move(move out)
+    }
+    (move all, runs.count().to_i64())
+}
+pub fn tried_ink(g: u16) -> u8 { ink_of(g) }

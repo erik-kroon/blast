@@ -1,0 +1,98 @@
+/// The colors of code, wherever it shows: beside a list, in a page of a plugin, or over a form. A worker asks the font for
+/// them (`mac/panel/code.blood`), as far as somebody has read and about a page on, and here is what it said of the last few
+/// texts. So a text is there at once, its colors come as they are known, and nothing moves when they do.
+namespace blast
+
+pub struct Inks {
+    /// The font, once a worker has read it, and whether one was asked to.
+    pub coder: Option<blast.mac.panel.Coder> = .None
+    priv sought: bool = false
+    /// The last few texts and what is known of them, the newest at the end.
+    priv known: Vec<Known> = []
+    /// A worker is coloring.
+    priv busy: bool = false
+    /// How many bytes of the text beside the list have been read, up to the end of the window.
+    priv read_to: u64 = 0
+}
+
+priv struct Known { text: str, kinds: Vec<u8> }
+
+/// Whoever goes back to one of so many finds it in color.
+priv const TEXTS_KEPT: u64 = 8
+/// How many letters are colored at a time: some 25 ms of work, which nobody waits for longer.
+pub const INK_AT_ONCE: u64 = 300
+/// How many bytes past the end of the window are colored ahead.
+priv const AHEAD: u64 = 1500
+
+/// What the letters of `text` belong to, as far as that is known.
+pub fn Inks.of(i: Inks, text: str) -> Vec<u8> { match i.known.find_index({ k => k.text == text }) { .Some(at) => i.known[at].kinds.clone(), .None => [] } }
+
+/// How many bytes of the text that was colored last are known.
+pub fn Inks.colored(i: Inks) -> u64 { if i.known.is_empty() { 0 } else { i.known[i.known.len() - 1].kinds.len() } }
+
+/// Adds what the bytes of `text` belong to from `from` on, if they are what comes next.
+fn Inks.add(mut i: Inks, text: str, from: u64, move kinds: Vec<u8>) {
+    let own = Known { text: text.clone(), kinds: [] }
+    if i.known.find_index({ k => k.text == text }) is .Some(at) && i.known.try_remove(at) is .Some(old) { own = move old }
+    if own.kinds.len() == from { own.kinds.append_move(move kinds) }
+    i.known.push(move own)
+    if i.known.len() > TEXTS_KEPT { let _ = i.known.try_remove(0) }
+}
+
+/// Has a worker read the font, once somebody wants it for its letters or its colors.
+pub fn Blast.want_coder(mut b: Blast) {
+    if b.inks.sought || b.settings.code_font != .Geist && !b.settings.code_color { return }
+    b.inks.sought = true
+    b.jobs.push(.Peek(.Font))
+}
+
+/// How the person wants code to look.
+pub fn Blast.code_look(b: Blast) -> blast.mac.panel.CodeLook { blast.mac.panel.CodeLook { coder: if b.settings.code_font == .Geist { b.inks.coder } else { .None }, color: b.settings.code_color } }
+
+/// How far down the text beside the list has been read, as the window drew it.
+pub fn Blast.reads_to(mut b: Blast, at: u64) { b.inks.read_to = at; b.want_ink() }
+
+/// Has a worker color what shows of a code, and about a page after that. The font takes 80 µs for each letter, so the rest
+/// waits until somebody scrolls there.
+pub fn Blast.want_ink(mut b: Blast) {
+    if b.inks.busy || !b.settings.code_color { return }
+    let .Some((text, ink, to)) = b.code_on_screen() else { return }
+    if !ink.lacks(to + AHEAD) { return }
+    b.jobs.push(.Peek(.Ink { text, ink }))
+    b.inks.busy = true
+}
+
+/// The text on the screen that is code or has some in it, and how far it has been read.
+priv fn Blast.code_on_screen(b: Blast) -> Option<(str, blast.mac.panel.Ink, u64)> {
+    if b.form is .Some(f) { return match f.long { .Some(t) => b.code_of(t, blast.mac.panel.FORM_LINES), .None => .None } }
+    if b.layer() is .Some(l) { return if l.over is .Page(p) { b.code_of(p.text, b.page_lines_shown(p)) } else { .None } }
+    let shown = if b.page.beside { b.peek.shown() } else if b.page.split && b.picked() is .Some(line) { b.preview_of(line) } else { return .None }
+    let .Code(c) = shown.body else { return .None }
+    .Some((c.text.clone(), blast.mac.panel.Ink { blocks: c.ink.blocks.clone(), kinds: b.inks.of(c.text) }, b.inks.read_to))
+}
+
+priv fn Blast.code_of(b: Blast, t: LongText, room: u64) -> Option<(str, blast.mac.panel.Ink, u64)> {
+    let .Some(s) = t.with_code() else { return .None }
+    .Some((s.text.clone(), blast.mac.panel.Ink { blocks: s.code.clone(), kinds: b.inks.of(s.text) }, t.read_to(room)))
+}
+
+/// The lines of `t` that show, with the colors that are known.
+pub fn Blast.paper_of(b: Blast, t: LongText, room: u64) -> blast.mac.panel.Paper { t.paper(room, match t.with_code() { .Some(s) => b.inks.of(s.text), .None => [] }) }
+
+/// `p` with the colors that are known.
+pub fn Blast.inked(b: Blast, move p: blast.mac.panel.Preview) -> blast.mac.panel.Preview {
+    if p.body is .Code(c) { p.body = .Code(blast.mac.panel.Code { text: c.text.clone(), ink: blast.mac.panel.Ink { blocks: c.ink.blocks.clone(), kinds: b.inks.of(c.text) } }) }
+    p
+}
+
+/// Takes in the colors of `text` from the byte `from` on.
+pub fn Blast.land_ink(mut b: Blast, text: str, from: u64, move kinds: Vec<u8>) {
+    // The font can’t be read, and asking again would only go in a circle.
+    if kinds.is_empty() { return }
+    b.inks.busy = false
+    if b.is_open() { b.inks.add(text, from, move kinds) }
+    b.want_ink()
+}
+
+/// Forgets them when Blast closes.
+pub fn Blast.drop_inks(mut b: Blast) { b.inks.known = [] }

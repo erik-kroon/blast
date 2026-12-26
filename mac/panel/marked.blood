@@ -14,8 +14,8 @@ pub enum LineKind {
     Usual
     /// A heading, and one below it.
     Large, Small
-    /// One of a block of code.
-    Block
+    /// One of a block that is set as it was written, and one of such a block that is code.
+    Block, Code
     /// A line across, without words.
     Rule
     Quote
@@ -31,6 +31,7 @@ priv const SIGN_QUOTE: u8 = 14
 priv const SIGN_ITEM: u8 = 15
 /// Between the mark of an item, such as `2.`, and its words.
 priv const SIGN_END: u8 = 16
+priv const SIGN_CODE: u8 = 17
 /// Deeper lists than this stand as deep as this.
 priv const DEEPEST: u64 = 6
 
@@ -43,6 +44,7 @@ pub fn marked_line(kind: LineKind, mark: str, words: str) -> str {
         .Large => b.push_byte(SIGN_LARGE)
         .Small => b.push_byte(SIGN_SMALL)
         .Block => b.push_byte(SIGN_BLOCK)
+        .Code => b.push_byte(SIGN_CODE)
         .Rule => b.push_byte(SIGN_RULE)
         .Quote => b.push_byte(SIGN_QUOTE)
         .Item(deep) => {
@@ -63,6 +65,7 @@ priv fn kind_of(line: str) -> (LineKind, str, u64) {
         SIGN_LARGE => (.Large, "", 1)
         SIGN_SMALL => (.Small, "", 1)
         SIGN_BLOCK => (.Block, "", 1)
+        SIGN_CODE => (.Code, "", 1)
         SIGN_RULE => (.Rule, "", 1)
         SIGN_QUOTE => (.Quote, "", 1)
         SIGN_ITEM if line.len() > 2 => {
@@ -87,12 +90,12 @@ pub fn bare(line: str) -> str {
     if mark.is_empty() { plain } else { "$mark $plain" }
 }
 
-priv fn face_of(k: LineKind) -> Face { match k { .Large => .Title, .Small => .Strong, .Block => .Code, _ => .Note } }
+priv fn face_of(k: LineKind) -> Face { match k { .Large => .Title, .Small => .Strong, .Block | .Code => .Code, _ => .Note } }
 
 /// How far from the edge of the page its mark and its words begin.
 priv fn places_of(k: LineKind) -> (f64, f64) {
     match k {
-        .Block => (0.0, BLOCK_ROOM)
+        .Block | .Code => (0.0, BLOCK_ROOM)
         .Quote => (0.0, QUOTE_ROOM)
         .Item(deep) => (deep.to_f64() * ITEM_STEP, (deep + 1).to_f64() * ITEM_STEP)
         _ => (0.0, 0.0)
@@ -170,7 +173,7 @@ pub const BULLET: str = "•"
 fn Page.put_blocks(mut p: Page, lines: [str], y: f64, leading: f64) {
     let from: Option<u64> = .None
     for i in 0..=lines.len() {
-        let code = i < lines.len() && !lines[i].is_empty() && lines[i].byte(0) == SIGN_BLOCK
+        let code = i < lines.len() && !lines[i].is_empty() && lines[i].byte(0) is SIGN_BLOCK | SIGN_CODE
         if code && from is .None { from = .Some(i) }
         if code { continue }
         if from is .Some(first) { p.marks.push(.Box { at: rect(PAPER.x, y + first.to_f64() * leading - BLOCK_OUT, PAPER.w, (i - first).to_f64() * leading + BLOCK_OUT * 2.0), round: ROUND_FIELD, tint: .Field }) }
@@ -181,7 +184,8 @@ fn Page.put_blocks(mut p: Page, lines: [str], y: f64, leading: f64) {
 // ---- on a worker
 
 /// `text`, whose lines came from `marked_line`, with every line that is too wide broken into several, and where each
-/// of them begins and ends. Any thread may call it.
+/// of them begins and ends. A line of code stays whole in the text, so that the font can read it: see `piece_of`. Any thread
+/// may call it.
 pub fn fold_marked(text: str) -> (str, Vec<(u32, u32)>) needs { Native } {
     let pool = mackit.base.Cf.push()
     defer mackit.base.Cf.pop(pool)
@@ -198,12 +202,46 @@ pub fn fold_marked(text: str) -> (str, Vec<(u32, u32)>) needs { Native } {
             keep_line(mut out, mut places, line)
             continue
         }
-        let looks = match kind { .Large => Looks { usual: title, strong: title, mono: code }, .Small => Looks { usual: strong, strong, mono: code }, .Block => Looks { usual: code, strong: code, mono: code }, _ => Looks { usual: note, strong, mono: code } }
+        let looks = match kind { .Large => Looks { usual: title, strong: title, mono: code }, .Small => Looks { usual: strong, strong, mono: code }, .Block | .Code => Looks { usual: code, strong: code, mono: code }, _ => Looks { usual: note, strong, mono: code } }
         let said: str = line[from..].clone()
         let parts = broken(said, looks, room)
+        if kind == .Code {
+            let at = out.len()
+            out.push_str(line)
+            out.push_byte('\n')
+            for i in 0..parts.len() { let end = at + parts[i].len() + (if i == 0 { from } else { 0 }); places.push((at.to_u32(), end.to_u32())); at = end }
+            continue
+        }
         for i in 0..parts.len() { keep_line(mut out, mut places, marked_line(kind, if i == 0 { mark } else { "" }, parts[i])) }
     }
     (out.to_str() ?? "", places)
+}
+
+/// The line of `text` from `from` to `to`, one of those that `fold_marked` found. A piece of a line of code says again that
+/// it is code.
+pub fn piece_of(text: str, from: u64, to: u64) -> str {
+    let begins = from
+    while begins > 0 && text.byte(begins - 1) != '\n' { begins -= 1 }
+    let piece: str = text[from..to].clone()
+    if begins < from && text.byte(begins) == SIGN_CODE { marked_line(.Code, "", piece) } else { piece }
+}
+
+/// What is known of the letters of that piece, without the sign that says that it is code.
+pub fn piece_ink(text: str, ink: Ink, from: u64, to: u64) -> Vec<u8> { ink.between(if from < to && text.byte(from) == SIGN_CODE { from + 1 } else { from }, to).to_vec() }
+
+/// Where `text`, whose lines came from `marked_line`, is code.
+pub fn code_in(text: str) -> Ink {
+    let bytes: [u8] = text
+    let (out, at): (Ink, u64) = (Ink {}, 0)
+    while at < bytes.len() {
+        let next = std.num.min(line_end(bytes, at, bytes.len()) + 1, bytes.len())
+        if bytes[at] == SIGN_CODE {
+            let n = out.blocks.len()
+            if n > 0 && out.blocks[n - 1].1.to_u64() == at { out.blocks[n - 1].1 = next.to_u32() } else { out.blocks.push((at.to_u32(), next.to_u32())) }
+        }
+        at = next
+    }
+    out
 }
 
 priv fn keep_line(mut out: std.bytes.Bytes, mut places: Vec<(u32, u32)>, line: str) {

@@ -2,8 +2,8 @@
 /// and finds its lines, so that the main thread only keeps the parts and copies the few lines that show.
 namespace blast
 
-/// A piece of a text, and where each of its lines is in it.
-pub struct Stretch { pub text: str = "", pub lines: Vec<(u32, u32)> = [] }
+/// A piece of a text, where each of its lines is in it, and where it is code that can have colors.
+pub struct Stretch { pub text: str = "", pub lines: Vec<(u32, u32)> = [], pub code: Vec<(u32, u32)> = [] }
 
 /// For a worker: `text` with its lines found. `code` sets it as a program's output.
 pub fn stretch_from(move text: str, code: bool) -> Stretch needs { blast.mac.panel.Native } {
@@ -15,7 +15,8 @@ pub fn stretch_from(move text: str, code: bool) -> Stretch needs { blast.mac.pan
 pub fn stretch_marked(text: str) -> Stretch needs { blast.mac.panel.Native } {
     if text.is_empty() { return Stretch {} }
     let (set, lines) = blast.mac.panel.fold_marked(text)
-    Stretch { text: set, lines }
+    let code = blast.mac.panel.code_in(set).blocks
+    Stretch { text: set, lines, code }
 }
 
 pub struct LongText {
@@ -78,8 +79,17 @@ pub fn LongText.scroll(mut t: LongText, by: i64, room: u64) {
 
 priv fn LongText.end(t: LongText, room: u64) -> u64 { t.len() - std.num.min(t.len(), room) }
 
-/// The `room` lines that show.
-pub fn LongText.paper(t: LongText, room: u64) -> blast.mac.panel.Paper {
+/// The part with code in it. Only a text that came whole has one.
+pub fn LongText.with_code(t: LongText) -> Option<view Stretch> { if t.parts.len() == 1 && !t.parts[0].code.is_empty() { t.parts.get_view(0) } else { .None } }
+
+/// How many bytes of that part are above the end of the `room` lines that show.
+pub fn LongText.read_to(t: LongText, room: u64) -> u64 {
+    let last = std.num.min(std.num.min(t.top, t.end(room)) + room, t.parts[0].lines.len())
+    if last == 0 { 0 } else { t.parts[0].lines[last - 1].1.to_u64() }
+}
+
+/// The `room` lines that show. `kinds` are of the part with code.
+pub fn LongText.paper(t: LongText, room: u64, kinds: Vec<u8> = []) -> blast.mac.panel.Paper {
     let end = t.end(room)
     let before = if t.follows { end } else { std.num.min(t.top, end) }
     let lines: Vec<str> = Vec.with_capacity(room)
@@ -90,7 +100,12 @@ pub fn LongText.paper(t: LongText, room: u64) -> blast.mac.panel.Paper {
         from += p.lines.len()
     }
     lines_from(t.tail, from, before, room, mut lines)
-    blast.mac.panel.Paper { lines: move lines, before, of: t.len(), code: t.code }
+    let inks: Vec<Vec<u8>> = []
+    if !kinds.is_empty() && t.with_code() is .Some(p) {
+        let ink = blast.mac.panel.Ink { kinds: kinds.clone() }
+        for i in before..before + lines.len() { inks.push(blast.mac.panel.piece_ink(p.text, ink, p.lines[i].0.to_u64(), p.lines[i].1.to_u64())) }
+    }
+    blast.mac.panel.Paper { lines: move lines, inks: move inks, before, of: t.len(), code: t.code }
 }
 
 /// The lines of `p`, whose first is line `from` of the text, that are at `before` or after it.
@@ -98,7 +113,7 @@ priv fn lines_from(p: Stretch, from: u64, before: u64, room: u64, mut out: Vec<s
     if from + p.lines.len() <= before { return }
     for i in before - std.num.min(before, from)..p.lines.len() {
         if out.len() == room { return }
-        out.push(spaced(p.text, p.lines[i].0.to_u64(), p.lines[i].1.to_u64()))
+        out.push(if p.code.is_empty() { spaced(p.text, p.lines[i].0.to_u64(), p.lines[i].1.to_u64()) } else { blast.mac.panel.piece_of(p.text, p.lines[i].0.to_u64(), p.lines[i].1.to_u64()) })
     }
 }
 

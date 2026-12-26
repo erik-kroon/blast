@@ -1,0 +1,156 @@
+/// Code in color, wherever it shows: a worker colors as much of it as somebody reads, and the text is there before.
+namespace blast
+
+/// The codes that a worker was asked to color, each with how much of it was known.
+priv fn inks_asked(b: Blast) -> Vec<(str, u64)> { let out: Vec<(str, u64)> = []; for j in b.jobs { if j is .Peek(.Ink { text, ink }) { out.push((text.clone(), ink.kinds.len())) } }; out }
+
+/// How far the code beside the list is in color in the window, and the text there.
+priv fn code_beside(b: Blast) -> Option<(str, u64)> { if b.view().layout is .Split { preview } && preview.body is .Code(c) { .Some((c.text.clone(), c.ink.kinds.len())) } else { .None } }
+
+/// Answers what was asked: from where that begins, `n` letters are words of a language.
+priv fn color(mut b: Blast, n: u64) {
+    for j in move std.mem.take(mut b.jobs) { if j is .Peek(.Ink { text, ink }) { b.land(.Inked { text: text.clone(), from: ink.kinds.len(), kinds: Vec.filled<u8>(n, blast.mac.panel.KEYWORD) }) } }
+}
+
+test "a file of code gets its colors as far as it shows, and the rest as somebody reads on" {
+    let b = in_files("on", ["/h/one.ts", "/h/two.ts"])
+    let text = std.text.repeat("const a = 1;\n", 1000)
+    let ink = blast.mac.panel.Ink { kinds: Vec.filled<u8>(300, 1), ..blast.mac.panel.Ink.of(text) }
+    b.land(.Peeked(Peeked { key: "file:/h/one.ts", preview: blast.mac.panel.Preview { body: .Code(blast.mac.panel.Code { text: text.clone(), ink }) } }))
+    // The first colors came with it.
+    assert inks_asked(b) == [(text.clone(), 300)] && code_beside(b) == .Some((text.clone(), 300)) && b.preview_text("file:/h/one.ts") is .Some(t) && t.starts_with("const a")
+    // One at a time, however often the window says how far it goes.
+    b.reads_to(600)
+    assert inks_asked(b).len() == 1
+    color(mut b, 1900)
+    assert code_beside(b) == .Some((text.clone(), 2200)) && inks_asked(b) == []
+    b.reads_to(3000)
+    assert inks_asked(b) == [(text.clone(), 2200)]
+    // What comes twice changes nothing.
+    b.land(.Inked { text: text.clone(), from: 0, kinds: [1, 1] })
+    assert code_beside(b) == .Some((text.clone(), 2200))
+    // Another preview is no code, and nothing is colored for it.
+    b.jobs = []
+    b.inks.busy = false
+    b.land(.Peeked(Peeked { key: "file:/h/one.ts", preview: blast.mac.panel.Preview { body: .Text("words") } }))
+    b.reads_to(9000)
+    assert inks_asked(b) == [] && code_beside(b) is .None
+}
+
+priv fn shows_code(mut b: Blast, text: str) { b.land(.Peeked(Peeked { key: "file:/h/one.ts", preview: blast.mac.panel.Preview { body: body_of(text, true) } })) }
+
+test "whoever goes back to a code finds it in color, until Blast closes" {
+    let b = in_files("on", ["/h/one.ts", "/h/two.ts"])
+    shows_code(mut b, "let a = 1;")
+    color(mut b, 10)
+    shows_code(mut b, "let b = 2;")
+    assert code_beside(b) == .Some(("let b = 2;", 0))
+    color(mut b, 10)
+    shows_code(mut b, "let a = 1;")
+    assert code_beside(b) == .Some(("let a = 1;", 10)) && inks_asked(b) == []
+    let _ = b.hear(.Hotkey(1))
+    assert b.inks.colored() == 0
+}
+
+test "a font that can’t be read is asked for once, and the code shows without it" {
+    let b = in_files("on", ["/h/one.ts"])
+    shows_code(mut b, "let a = 1;")
+    color(mut b, 0)
+    b.reads_to(10)
+    assert inks_asked(b) == [] && code_beside(b) == .Some(("let a = 1;", 0)) && b.view().code.coder is .None
+}
+
+test "without color nothing is looked at, and with another font only the letters change" {
+    let b = in_files("on", ["/h/one.ts"])
+    b.settings.code_color = false
+    shows_code(mut b, "let a = 1;")
+    assert inks_asked(b) == [] && !b.view().code.color
+    // Turned on while it shows, it gets its colors.
+    b.settings.code_color = true
+    b.reads_to(10)
+    assert inks_asked(b).len() == 1 && b.view().code.color
+    // Nobody needs the font of code who wants neither its colors nor its letters.
+    for (color, font, wants) in [(true, CodeFont.Geist, true), (false, .Geist, true), (true, .Mac, true), (false, .Mac, false)] {
+        let c = ready()
+        c.settings.code_color = color
+        c.settings.code_font = font
+        c.jobs = []
+        c.want_coder()
+        assert c.jobs.any({ j => j is .Peek(.Font) }) == wants
+        c.jobs = []
+        c.want_coder()
+        assert !c.jobs.any({ j => j is .Peek(.Font) })
+    }
+}
+
+test "a snippet, something in the inbox and a block in a note are code too, and the words around it are not" {
+    provide { std.sys.Host, mackit.trash.Trash.Live, mackit.trash.Mac, mackit.kit.Native, blast.mac.clipboard.Pb } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let desk = desk_with(temp.path(), [("wait.txt", "---\nname: Wait\n---\nawait sleep(5);\n"), ("bye.txt", "---\nname: Bye\n---\nreturn to me\n")])?
+        let b = ready()
+        let _ = b.hear(.Hotkey(1))
+        b.apply(.Go { screen: .Snippets })
+        b.jobs.push(.Snippets(.Read))
+        work_off(mut b, desk)
+        b.pick("snippet:wait.txt")
+        b.reads_to(0)
+        // The text is there at once.
+        assert code_beside(b) == .Some(("await sleep(5);", 0)) && inks_asked(b).len() == 1
+        color(mut b, 15)
+        assert code_beside(b) == .Some(("await sleep(5);", 15))
+        b.pick("snippet:bye.txt")
+        b.reads_to(0)
+        assert code_beside(b) is .None && inks_asked(b) == []
+        let (c, _) = with_notes(temp.path(), [("Garden.md", "return to me\n\n```js\nlet a = 1;\n```\n")])?
+        c.reads_to(0)
+        assert inks_asked(c).len() == 1
+        for j in c.jobs { if j is .Peek(.Ink { text, ink }) { assert [text[x.0.to_u64()..x.1.to_u64()].clone() for x in ink.blocks] == ["let a = 1;\n"] } }
+    }
+}
+
+test "code in the page of a plugin and over its form is colored as it is read" {
+    provide { blast.mac.panel.Native } {
+        let long = std.text.repeat("let a = 1;\\n", 400)
+        let b = with_demo("")
+        type_text(mut b, "fruit list")
+        hit(mut b, .Return)
+        gives(mut b, asked_run(mut b).0, "{ \"title\": \"Page\", \"detail\": \"return to me\\n\\n```js\\n$long```\\n\" }")
+        b.want_ink()
+        let first = inks_asked(b)
+        assert first.len() == 1 && first[0].1 == 0
+        color(mut b, 2000)
+        assert inks_asked(b) == []
+        let .Some(r) = b.view().reading else { assert "a page" == "shows"; return }
+        assert r.paper.lines[0] == "return to me" && r.paper.inks[0].len() == r.paper.lines[0].len() && r.paper.inks[2].len() == "let a = 1;".len()
+        // Only what is near the end of the window is colored ahead.
+        let _ = b.hear(.Chord("⌘↓"))
+        b.want_ink()
+        assert inks_asked(b).len() == 1 && inks_asked(b)[0].1 == 2000
+    }
+}
+
+test "a worker hands over a file of code with its first colors, and without the font or the wish for them as it is" {
+    provide { std.sys.Host, blast.mac.panel.Native, blast.mac.apps.IconSys, Pixels, blast.files.Mac } {
+        let temp = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        for name in ["a.ts", "a.txt"] { std.sys.write_text("$home/$name", std.text.repeat("const a = 1; // one\n", 100))? }
+        let desk = Desk.new(home, home, 0.0)
+        let cases: Vec<(str, str, bool, bool, u64)> = [("/nowhere.ttf", "a.ts", true, true, 0), (FONT.clone(), "a.txt", true, false, 0), (FONT.clone(), "a.ts", false, true, 0), (FONT.clone(), "a.ts", true, true, 300)]
+        for (font, name, colors, code, wants) in cases {
+            let own = desk.anew()
+            own.font = font.clone()
+            own.colors = colors
+            let .Peeked(p) = work_peek(.File { key: "k", path: "$home/$name" }, mut own) else { assert false; return }
+            assert "$name ${p.preview.body is .Code(_)}" == "$name $code"
+            let .Code(c) = p.preview.body else { continue }
+            let known = c.ink.kinds.len()
+            assert "$name ${known >= wants && (known > 0) == (wants > 0)}" == "$name true"
+            if known == 0 { continue }
+            assert c.ink.kinds[0] == blast.mac.panel.KEYWORD
+            let .Inked { from, kinds, .. } = work_peek(.Ink { text: c.text.clone(), ink: c.ink.clone() }, mut own) else { assert false; return }
+            assert from == known && kinds.len() >= 300 && kinds[0] == blast.mac.panel.KEYWORD
+        }
+    }
+}
