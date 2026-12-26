@@ -1,8 +1,6 @@
-/// TOML as blast's own files use it: tables, dotted keys, text, numbers, yes and no, lists and inline tables. A
-/// date or a list of tables is refused, because no file of blast's has one.
-///
-/// `read` keeps the line and the place of every entry. `set` and `unset` change one entry in the text itself, so
-/// comments, order and spacing stay as the person left them.
+/// The settings file and the themes, read and changed with Blood's own `toml`. That package knows all of TOML and leaves
+/// every byte alone that a change is not about. This adds what blast needs on top: the line of every entry, plain words
+/// for a mistake, and that a table goes with the last setting in it.
 namespace blast.toml
 
 @derive(Eq, Show)
@@ -11,6 +9,8 @@ pub enum Value {
     Whole(i64)
     Real(f64)
     Text(str)
+    /// A date or a time, as it is written. No setting takes one.
+    Date(str)
     List(Vec<Value>)
     /// An inline table. What it holds is listed as entries of their own.
     Table
@@ -22,21 +22,16 @@ pub struct Entry {
     pub path: Vec<str>
     pub value: Value
     pub line: u64
-    /// Where the key begins, where the value does, and where it ends.
-    priv from: u64
-    priv value_from: u64
-    priv to: u64
-    /// Inside an inline table.
-    priv inline: bool
-    /// The header it stands under, counted from 1. 0 is before the first one.
-    priv section: u64
+    /// An inline table with nothing in it, not even a comment.
+    priv bare: bool
 }
 
-priv struct Header { path: Vec<str>, line: u64, from: u64, to: u64 }
+/// A `[table]`. It is bare when nothing is in it or below it, and no comment is about it.
+priv struct Header { path: Vec<str>, line: u64, bare: bool }
 
 pub struct Doc { pub entries: Vec<Entry>, priv headers: Vec<Header> }
 
-/// The text is not TOML that blast can use.
+/// The text is not TOML.
 @derive(Eq, Show)
 pub struct Bad { pub line: u64, pub why: str }
 
@@ -45,250 +40,185 @@ pub fn Doc.find(d: Doc, path: [str]) -> Option<view Entry> {
     .None
 }
 
-priv fn same(a: [str], b: [str]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i] != b[i] { return false } }
+priv fn same(a: [str], b: [str]) -> bool { a.len() == b.len() && within(a, b) }
+
+/// Whether `path` is `table` or lies below it.
+priv fn within(path: [str], table: [str]) -> bool {
+    if path.len() < table.len() { return false }
+    for i in 0..table.len() { if path[i] != table[i] { return false } }
     true
 }
 
-priv struct Reader { text: str, at: u64 = 0, section: u64 = 0, entries: Vec<Entry> = [] }
+// ---- reading
 
 pub fn read(text: str) -> Doc fails { Bad } {
-    let r = Reader { text: text.clone() }
-    if text.starts_with("\u{feff}") { r.at = 3 }
+    try { read_tree(text)? } catch { e => fail in_words(text, e) }
+}
+
+/// Some editors begin a file with this mark, and Blood's `toml` takes it for a name.
+priv const MARK: str = "\u{feff}"
+
+priv fn unmarked(text: str) -> str { if text.starts_with(MARK) { text[MARK.len()..].clone() } else { text.clone() } }
+
+/// Goes through the text once and counts its lines on the way.
+priv struct Reader { text: str, at: u64 = 0, line: u64 = 1, entries: Vec<Entry> = [] }
+
+priv fn read_tree(marked: str) -> Doc fails { toml.Error } {
+    let text = unmarked(marked)
+    let tree = toml.parse_cst_bytes_with(text, .V1_1)?
+    let r = Reader { text }
     let headers: Vec<Header> = []
-    let table: Vec<str> = []
-    loop {
-        r.skip(true)
-        if r.at >= r.text.len() { break }
-        let from = r.at
-        if r.peek() != '[' {
-            r.entry(table, false)?
-            r.end_of_line()?
+    for s in tree.sections {
+        let path = [k.name.clone() for k in s.header_keys]
+        let line = r.line_of(s.header_line_span.start)
+        // A list of tables is one entry, where the first of them begins. Nothing in blast looks inside.
+        if s.addr.find_index({ a => a.aot_index is .Some(_) }) is .Some(i) {
+            let list = path.slice(0, i + 1)
+            if !r.entries.any({ e => same(e.path, list) }) { r.entries.push(Entry { path: list, value: .List([.Table]), line, bare: false }) }
             continue
         }
-        r.at += 1
-        if r.peek() == '[' { fail r.bad("blast’s files have no lists of tables, so [[ ]] means nothing here") }
-        table = r.key()?
-        if r.peek() != ']' { fail r.bad("a table’s name ends with ]") }
-        r.at += 1
-        for h in headers { if same(h.path, table) { fail Bad { line: line_at(text, from), why: "[${std.text.join(table, ".")}] is here twice, and line ${h.line} has it first" } } }
-        r.section += 1
-        headers.push(Header { path: table.clone(), line: line_at(text, from), from, to: r.at })
-        r.end_of_line()?
+        let bare = s.leading_comments.is_empty() && s.header_inline_comment is .None && !s.items.any({ i => !(i is .Blank(_)) })
+        for item in s.items { if item is .Entry(e) { r.entry(path, e.keys, e.key_span, e.value_span, e.value)? } }
+        if s.kind is .Table { headers.push(Header { path, line, bare }) }
     }
-    for i in 0..r.entries.len() {
-        for j in 0..i {
-            if same(r.entries[i].path, r.entries[j].path) { fail Bad { line: r.entries[i].line, why: "`${std.text.join(r.entries[i].path, ".")}` is here twice, and line ${r.entries[j].line} has it first" } }
-        }
+    for i in 0..headers.len() {
+        if headers.any({ h => h.path.len() > headers[i].path.len() && within(h.path, headers[i].path) }) { headers[i].bare = false }
     }
-    Doc { entries: move r.entries, headers: move headers }
+    Doc { entries: move r.entries, headers }
 }
 
-/// The line that byte `at` is on, from 1.
-priv fn line_at(text: str, at: u64) -> u64 {
-    let n: u64 = 1
-    for i in 0..std.num.min(at, text.len()) { if text.byte(i) == '\n' { n += 1 } }
-    n
-}
-
-priv fn Reader.bad(r: Reader, why: str) -> Bad { Bad { line: line_at(r.text, r.at), why: why.clone() } }
-
-/// The next byte, or 0 at the end.
-priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
-
-/// Goes past spaces, and with `lines` past line ends and comments too.
-priv fn Reader.skip(mut r: Reader, lines: bool) {
-    while r.at < r.text.len() {
-        let c = r.text.byte(r.at)
-        if c == ' ' || c == '\t' || lines && (c == '\n' || c == '\r') { r.at += 1 } else if lines && c == '#' { r.at = end_of(r.text, r.at) } else { return }
-    }
-}
-
-/// Where the line with byte `at` ends, before its line break.
-priv fn end_of(text: str, at: u64) -> u64 { text.find_from("\n", at) ?? text.len() }
-
-priv fn start_of(text: str, at: u64) -> u64 {
-    let i = at
-    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
-    i
-}
-
-priv fn Reader.end_of_line(mut r: Reader) fails { Bad } {
-    r.skip(false)
-    let c = r.peek()
-    if r.at < r.text.len() && c != '\n' && c != '\r' && c != '#' { fail r.bad("something stands after the value. Put each setting on a line of its own, and text in quotes") }
+priv fn Reader.line_of(mut r: Reader, at: u64) -> u64 {
+    while r.at < at { if r.text.byte(r.at) == '\n' { r.line += 1 }; r.at += 1 }
+    r.line
 }
 
 /// `key = value`, below `table`.
-priv fn Reader.entry(mut r: Reader, table: [str], inline: bool) fails { Bad } {
-    let from = r.at
+priv fn Reader.entry(mut r: Reader, table: [str], keys: [toml.KeySegment], key: toml.Span, at: toml.Span, value: toml.CstValue) fails { toml.Error } {
     let path = table.to_vec()
-    for part in move r.key()? { path.push(move part) }
-    if r.peek() != '=' { fail r.bad("a setting is written name = value") }
-    r.at += 1
-    r.skip(false)
-    let value_from = r.at
-    // Its place is kept before what an inline table holds.
-    let place = r.entries.len()
-    let line = line_at(r.text, from)
-    r.entries.push(Entry { path: path.clone(), value: .Table, line, from, value_from, to: from, inline, section: r.section })
-    let value = r.value(path)?
-    r.entries[place].value = move value
-    r.entries[place].to = r.at
+    for k in keys { path.push(k.name.clone()) }
+    let line = r.line_of(key.start)
+    let raw = r.text[at.start..at.end].clone()
+    let inside = value is .InlineTable(t) && !t.entries.is_empty()
+    r.entries.push(Entry { path: path.clone(), value: value_in(raw)?, line, bare: value is .InlineTable(_) && !inside && !raw.contains("#") })
+    if value is .InlineTable(t) { for e in t.entries { r.entry(path, e.keys, e.key_span, e.value_span, e.value)? } }
 }
 
-priv fn is_bare(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' }
+priv fn value_in(raw: str) -> Value fails { toml.Error } {
+    let .Table(held) = toml.parse("v = $raw")? else { return .Table }
+    Value.of(held[0].value)
+}
 
-/// A dotted key, and the spaces after it.
-priv fn Reader.key(mut r: Reader) -> Vec<str> fails { Bad } {
-    let out: Vec<str> = []
-    loop {
-        r.skip(false)
-        let c = r.peek()
-        if c == '"' || c == '\'' { out.push(r.quoted()?) } else {
-            let from = r.at
-            while is_bare(r.peek()) { r.at += 1 }
-            if r.at == from { fail r.bad("a name is missing here. Put one with other characters than letters, digits, - and _ in quotes") }
-            out.push(r.text[from..r.at].clone())
+priv fn Value.of(v: toml.Value) -> Value {
+    match v {
+        .Bool(yes) => .Flag(yes)
+        .Int(n) => .Whole(n)
+        .Float(n) => .Real(n)
+        .Str(t) => .Text(t.clone())
+        .DateTime { raw, .. } => .Date(raw.clone())
+        .Array(all) => .List([Value.of(one) for one in all])
+        .Table(_) => .Table
+    }
+}
+
+// ---- mistakes
+
+/// What Blood's `toml` found, as a person would say it.
+priv fn in_words(marked: str, e: toml.Error) -> Bad {
+    let text = unmarked(marked)
+    let in_word = e.offset > 0 && e.offset < text.len() && is_word(text.byte(e.offset - 1)) && is_word(text.byte(e.offset))
+    let why: str = match e.msg {
+        "duplicate key" | "table is defined more than once" | "cannot redefine an array of tables as a table" | "cannot extend an already-defined table with a dotted key" | "cannot extend an array of tables with a dotted key" => match earlier(text, e.offset) {
+            .Some(was) => "${was.0} is here twice, and line ${was.2} has it first"
+            // Inside an inline table.
+            .None => { let word = word_at(text, e.offset); "${if word.is_empty() { "a name" } else { "`$word`" }} is here twice in this table" }
         }
-        r.skip(false)
-        if r.peek() != '.' { return out }
-        r.at += 1
-    }
-}
-
-priv fn Reader.value(mut r: Reader, path: [str]) -> Value fails { Bad } {
-    let c = r.peek()
-    if c == '"' || c == '\'' { return .Text(r.quoted()?) }
-    if c == '[' { return r.list(path)? }
-    if c == '{' { return r.table(path)? }
-    let from = r.at
-    while is_bare(r.peek()) || r.peek() == '+' || r.peek() == '.' || r.peek() == ':' { r.at += 1 }
-    let word = r.text[from..r.at].clone()
-    if word == "true" { return .Flag(true) }
-    if word == "false" { return .Flag(false) }
-    let digits = word.replace("_", "")
-    let whole: Option<i64> = try std.num.parse_i64(digits)
-    if whole is .Some(n) { return .Whole(n) }
-    // `nan` and `inf` are numbers in TOML, and no setting.
-    let real: Option<f64> = if word.is_empty() || word.byte(0) >= 'a' { .None } else { try std.num.parse_f64(digits) }
-    if real is .Some(n) { return .Real(n) }
-    r.at = from
-    fail r.bad(if word.is_empty() { "a value is missing after =" } else { "$word is no value. Text goes in quotes" })
-}
-
-priv fn Reader.list(mut r: Reader, path: [str]) -> Value fails { Bad } {
-    let out: Vec<Value> = []
-    r.at += 1
-    loop {
-        r.skip(true)
-        if r.peek() == ']' { r.at += 1; return .List(move out) }
-        if r.peek() == '{' { fail r.bad("a list here holds text or numbers, and no tables") }
-        out.push(r.value(path)?)
-        r.skip(true)
-        if r.peek() == ',' { r.at += 1 } else if r.peek() != ']' { fail r.bad("a comma or a ] is missing in this list") }
-    }
-}
-
-priv fn Reader.table(mut r: Reader, path: [str]) -> Value fails { Bad } {
-    r.at += 1
-    loop {
-        r.skip(true)
-        if r.peek() == '}' { r.at += 1; return .Table }
-        r.entry(path, true)?
-        r.skip(true)
-        if r.peek() == ',' { r.at += 1 } else if r.peek() != '}' { fail r.bad("a comma or a } is missing in this table") }
-    }
-}
-
-/// Text in double or single quotes, on one line or between three of them on several.
-priv fn Reader.quoted(mut r: Reader) -> str fails { Bad } {
-    let q = r.peek()
-    let three = if q == '"' { "\"\"\"" } else { "'''" }
-    let long = r.text[r.at..].starts_with(three)
-    r.at += if long { 3 } else { 1 }
-    if long && r.peek() == '\r' { r.at += 1 }
-    if long && r.peek() == '\n' { r.at += 1 }
-    let out = std.bytes.Bytes.new()
-    loop {
-        if r.at >= r.text.len() || !long && r.peek() == '\n' { fail r.bad("the quote at the end of this text is missing") }
-        if if long { r.text[r.at..].starts_with(three) } else { r.peek() == q } { break }
-        if r.peek() == '\\' && q == '"' { r.escape(mut out)?; continue }
-        out.push_byte(r.peek())
-        r.at += 1
-    }
-    r.at += if long { 3 } else { 1 }
-    out.to_str() catch { std.Malformed { .. } => fail r.bad("this text is not UTF-8") }
-}
-
-priv fn Reader.escape(mut r: Reader, mut out: std.bytes.Bytes) fails { Bad } {
-    r.at += 1
-    let c = r.peek()
-    r.at += 1
-    match c {
-        'n' => out.push_byte('\n')
-        't' => out.push_byte('\t')
-        'r' => out.push_byte('\r')
-        '"' => out.push_byte('"')
-        '\\' => out.push_byte('\\')
-        '\n' => r.skip(true)
-        'u' | 'U' => {
-            let count: u64 = if c == 'u' { 4 } else { 8 }
-            let code: u32 = 0
-            for _ in 0..count {
-                let d = std.text.ascii_lower(r.peek())
-                if !(d >= '0' && d <= '9' || d >= 'a' && d <= 'f') || code >= 0x1000_0000 { fail r.bad("\\${if c == 'u' { "u" } else { "U" }} needs $count hexadecimal digits after it") }
-                code = code * 16 + (if d >= 'a' { d - 'a' + 10 } else { d - '0' }).to_u32()
-                r.at += 1
-            }
-            if code > 0x10_ffff || code >= 0xd800 && code < 0xe000 { fail r.bad("there is no such character") }
-            let one = ""
-            one.push_scalar(code)
-            out.push_str(one)
+        "cannot open a table under a plain value" | "cannot extend an inline table or array" => match earlier(text, e.offset) {
+            .Some(was) => "`${was.1}` has a value on line ${was.2} already, so nothing can go inside it"
+            .None => "something here has a value already, so nothing can go inside it"
         }
-        _ => {
-            r.at -= 1
-            fail r.bad("\\ stands before n, t, r, u, \" or another \\. For a plain \\ use single quotes")
+        "expected ']' to close the table header" => "a table’s name ends with ]"
+        "expected ']]' to close the array-of-tables header" => "the name of a list of tables ends with ]]"
+        // It took the beginning of a word for a number.
+        "expected a newline after the statement" | "expected ',' or ']' in an array" | "expected ',' or '}' in an inline table" if in_word => no_value(word_at(text, e.offset))
+        "expected a newline after the statement" => "something stands after the value. Put each setting on a line of its own, and text in quotes"
+        "expected '=' after a key" => "a setting is written name = value"
+        "expected a key" | "invalid character at the start of a key" => "a name is missing here. Put one with other characters than letters, digits, - and _ in quotes"
+        "expected ',' or ']' in an array" | "unterminated array" => "a comma or a ] is missing in this list"
+        "expected ',' or '}' in an inline table" | "unterminated inline table" => "a comma or a } is missing in this table"
+        "unterminated string" => OPEN_QUOTE
+        "control character in a string" => if text.byte(e.offset) == '\n' || text.byte(e.offset) == '\r' { OPEN_QUOTE } else { HIDDEN }
+        "control character in a comment" => HIDDEN
+        "invalid escape in a string" | "unterminated escape" | "a line-ending backslash must end its line" => "\\ stands before n, t, r, u, \" or another \\. For a plain \\ use single quotes"
+        "expected a hexadecimal digit in an escape" => {
+            let at = std.num.min(e.offset, text.len() - 1)
+            while text.byte(at) != '\\' { at -= 1 }
+            match text.byte(at + 1) { 'x' => "\\x needs 2 hexadecimal digits after it", 'u' => "\\u needs 4 hexadecimal digits after it", _ => "\\U needs 8 hexadecimal digits after it" }
         }
+        "escape is not a Unicode scalar value" => "there is no such character"
+        "a decimal integer cannot have a leading zero" => "a number cannot begin with 0"
+        "integer out of range for i64" => "${word_at(text, e.offset)} is too large"
+        "document nests deeper than 64 levels" | "value nests deeper than 64 levels" | "a key nests deeper than 64 levels" => "this lies too deep inside other tables or lists"
+        // Whatever else is wrong with a number, a date or a plain word.
+        _ => no_value(word_at(text, e.offset))
     }
+    Bad { line: e.line, why }
+}
+
+priv fn no_value(word: str) -> str {
+    let number: Option<u64> = try std.num.parse_u64(word.replace(".", ""))
+    if word.is_empty() { "a value is missing after =" } else if number is .Some(_) && (word.starts_with(".") || word.ends_with(".")) { "$word needs a digit on both sides of its point" } else { "$word is no value. Text goes in quotes" }
+}
+
+priv const OPEN_QUOTE: str = "the quote at the end of this text is missing"
+priv const HIDDEN: str = "a character that cannot be seen is here. Take it out, or write it as \\u and its number"
+
+/// The name at byte `at`, which was there before: as the file writes it, its path, and the line that has it first.
+priv fn earlier(text: str, at: u64) -> Option<(str, str, u64)> {
+    let from: u64 = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    // Everything up to this line is right, so it can be read.
+    let before = read_tree(text[..from].clone()) catch { toml.Error { .. } => return .None }
+    let line = text[from..text.find_from("\n", from) ?? text.len()].clone().trim_end()
+    let is_header = line.trim_start().starts_with("[")
+    let path: Vec<str> = if is_header || before.headers.is_empty() { [] } else { before.headers[before.headers.len() - 1].path.clone() }
+    for k in keys_of_line(line, is_header) { if k.span.start <= at - from { path.push(k.name.clone()) } }
+    if path.is_empty() { return .None }
+    let lines = [e.line for e in before.entries if within(e.path, path)]
+    for h in before.headers { if within(h.path, path) { lines.push(h.line) } }
+    lines.sort()
+    let name = std.text.join(path, ".")
+    .Some((if is_header { "[$name]" } else { "`$name`" }, name, lines.get_cloned(0)?))
+}
+
+/// The names in the key or the header that `line` begins with.
+priv fn keys_of_line(line: str, is_header: bool) -> Vec<toml.KeySegment> {
+    try {
+        let whole = if is_header { line.clone() } else { "${toml.split_assignment_with(line, .V1_1)?.0} = 0" }
+        let tree = toml.parse_cst_bytes_with(whole, .V1_1)?
+        let last = tree.sections.len() - 1
+        if is_header { return tree.sections[last].header_keys.clone() }
+        if tree.sections[0].items[0] is .Entry(e) { e.keys.clone() } else { [] }
+    } catch { toml.Error { .. } => [] }
+}
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '+' || c == '.' || c == ':' }
+
+priv fn word_at(text: str, at: u64) -> str {
+    let (from, to) = (at, at)
+    while from > 0 && is_word(text.byte(from - 1)) { from -= 1 }
+    while to < text.len() && is_word(text.byte(to)) { to += 1 }
+    text[from..to].clone()
 }
 
 // ---- writing
-
-/// `text` in quotes.
-pub fn quote(text: str) -> str {
-    let out = "\""
-    for c in text.chars() {
-        let n: u32 = c
-        match n {
-            '"' => out.push("\\\"")
-            '\\' => out.push("\\\\")
-            '\n' => out.push("\\n")
-            '\t' => out.push("\\t")
-            '\r' => out.push("\\r")
-            _ => if n < 32 || n == 127 { out.push("\\u00${HEX[(n / 16).to_u64()]}${HEX[(n % 16).to_u64()]}") } else { out.push_scalar(n) }
-        }
-    }
-    out.push("\"")
-    out
-}
-
-priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-
-/// `name` as a key, in quotes only where it needs them.
-pub fn key_text(name: str) -> str {
-    let plain = !name.is_empty()
-    for i in 0..name.len() { if !is_bare(name.byte(i)) { plain = false } }
-    if plain { name.clone() } else { quote(name) }
-}
 
 pub fn Value.text(v: Value) -> str {
     match v {
         .Flag(yes) => if yes { "true" } else { "false" }
         .Whole(n) => "$n"
         .Real(n) => "$n"
-        .Text(t) => quote(t)
+        .Text(t) => toml.format_toml_string(t)
+        .Date(raw) => raw.clone()
         .List(all) => {
             let parts = [one.text() for one in all]
             "[${std.text.join(parts, ", ")}]"
@@ -300,71 +230,37 @@ pub fn Value.text(v: Value) -> str {
 /// `text` with `path` set to `value`.
 pub fn set(text: str, path: [str], value: Value) -> str fails { Bad } {
     let d = read(text)?
-    let new = value.text()
-    if d.find(path) is .Some(e) { return "${text[..e.value_from]}$new${text[e.to..]}" }
-    let table = path[..path.len() - 1]
-    let line = "${key_text(path[path.len() - 1])} = $new"
-    if table.len() > 0 && d.find(table) is .Some(e) {
-        if !(e.value is .Table) { fail Bad { line: e.line, why: "`${std.text.join(table.to_vec(), ".")}` is a value here, so nothing can go inside it" } }
-        // Before the closing bracket, after whatever is in there.
-        let inside = text[e.value_from + 1..e.to - 1].clone()
-        let kept = inside.trim_end()
-        let comma = if kept.trim().is_empty() || kept.ends_with(",") { "" } else { "," }
-        return "${text[..e.value_from + 1]}$kept$comma $line }${text[e.to..]}"
+    for n in 1..path.len() {
+        if d.find(path[..n]) is .Some(e) && !(e.value is .Table) { fail Bad { line: e.line, why: "`${std.text.join(path[..n].to_vec(), ".")}` is a value here, so nothing can go inside it" } }
     }
-    let at: Option<u64> = if table.len() == 0 { .Some(0) } else { d.headers.find_index({ h => same(h.path, table) }).map({ move i => i + 1 }) }
-    if at is .Some(section) {
-        let after: Option<u64> = if section > 0 { .Some(d.headers[section - 1].to) } else { .None }
-        for e in d.entries { if e.section == section && !e.inline { after = .Some(std.num.max(after ?? 0, e.to)) } }
-        if after is .Some(byte) {
-            let end = end_of(text, byte)
-            return "${text[..end]}\n$line${text[end..]}${if end == text.len() { "\n" } else { "" }}"
-        }
-        // Nothing is outside a table yet, and what is has to come before the first one.
-        if !d.headers.is_empty() {
-            let from = d.headers[0].from
-            return "${text[..from]}$line\n\n${text[from..]}"
-        }
-        return "${ended(text)}$line\n"
-    }
-    let names = [key_text(t) for t in table]
-    "${ended(text)}${if text.trim_view().is_empty() { "" } else { "\n" }}[${std.text.join(names, ".")}]\n$line\n"
+    changed(text, d, path, .Set { path: dotted(path), raw_value: value.text(), as_string: false })?
 }
-
-/// `text` with a line break at its end, unless it is empty.
-priv fn ended(text: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "$text\n" } }
 
 /// `text` without `path`, and without a table that has nothing left in it. A comment of the person's keeps its table.
 pub fn unset(text: str, path: [str]) -> str fails { Bad } {
     let d = read(text)?
-    let .Some(e) = d.find(path) else { return text.clone() }
-    if e.inline {
-        let (from, to) = (e.from, e.to)
-        let next = to
-        while next < text.len() && (text.byte(next) == ' ' || text.byte(next) == '\t') { next += 1 }
-        if next < text.len() && text.byte(next) == ',' {
-            to = next + 1
-            while to < text.len() && text.byte(to) == ' ' { to += 1 }
-        } else {
-            while from > 0 && (text.byte(from - 1) == ' ' || text.byte(from - 1) == ',') { from -= 1 }
-            if text.byte(from) == ' ' && text.byte(from - 1) == '{' { from += 1 }
+    if d.find(path) is .None { return text.clone() }
+    let out = changed(text, d, path, .Del { path: dotted(path), if_exists: true })?
+    let table = path[..path.len() - 1]
+    let left = read(out)?
+    if left.find(table) is .Some(e) { return if e.bare { unset(out, table)? } else { out } }
+    if left.headers.any({ h => h.bare && same(h.path, table) }) { changed(out, left, table, .Del { path: dotted(table), if_exists: true })? } else { out }
+}
+
+priv fn dotted(path: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut out, path)
+    out.into_str_lossy()
+}
+
+priv fn changed(text: str, d: Doc, path: [str], move change: toml.EditOp) -> str fails { Bad } {
+    let new = toml.edit(unmarked(text), [move change]) catch {
+        toml.EditError.Parse(e) => fail in_words(text, e)
+        toml.EditError.NotFound { .. } | toml.EditError.Conflict { .. } => {
+            // Where a value should go there is a table.
+            let line: u64 = match d.entries.find_index({ e => within(e.path, path) }) { .Some(i) => d.entries[i].line, .None => match d.headers.find_index({ h => within(h.path, path) }) { .Some(i) => d.headers[i].line, .None => 1 } }
+            fail Bad { line, why: "`${std.text.join(path.to_vec(), ".")}` is a table here, and it takes one value" }
         }
-        let out = "${text[..from]}${text[to..]}"
-        let table = path[..path.len() - 1]
-        for other in d.entries { if other.inline && !same(other.path, path) && other.path.len() == path.len() && same(other.path.view_of()[..table.len()], table) { return out } }
-        return unset(out, table)?
     }
-    let (from, to) = (start_of(text, e.from), std.num.min(end_of(text, e.to) + 1, text.len()))
-    let section = e.section
-    let out = "${text[..from]}${text[to..]}"
-    if section == 0 || d.entries.any({ o => o.section == section && !same(o.path, path) && !o.inline }) { return out }
-    let h: view Header = d.headers[section - 1]
-    let next = if section < d.headers.len() { start_of(text, d.headers[section].from) - (to - from) } else { out.len() }
-    let begins = start_of(text, h.from)
-    let rest: view str = out[end_of(out, h.to)..next]
-    if rest.contains("#") || text[h.to..end_of(text, h.to)].contains("#") { return out }
-    // The empty line before the table goes with it.
-    let before = out[..begins].clone().trim_end()
-    let gap = if before.is_empty() { "" } else if next < out.len() { "\n\n" } else { "\n" }
-    "$before$gap${out[next..]}"
+    if text.starts_with(MARK) { "$MARK$new" } else { new }
 }
