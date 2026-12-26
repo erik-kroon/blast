@@ -1,0 +1,83 @@
+/// The clipboard history, paused for an hour.
+namespace blast
+
+priv const MINUTE: i64 = 60_000_000_000
+
+/// Whether the workers were told to keep copies, each time that they were told.
+priv fn kept_now(mut b: Blast) -> Vec<bool> {
+    let out: Vec<bool> = [r.keep for j in b.jobs if j is .Clips(.Rules(r))]
+    b.jobs = []
+    out
+}
+
+priv fn press_pause(mut b: Blast) { b.press(b.line_for("cmd:$PAUSE_CLIPS"), .Run) }
+
+test "a pause lasts an hour, says how long it goes on, and ends by itself" {
+    let b = ready()
+    b.jobs = []
+    press_pause(mut b)
+    assert kept_now(mut b) == [false] && b.notice() is .Some(n) && n.text == "What you copy isn’t kept for the next hour"
+    assert b.paused_for() == .Some("1 h left") && b.stands(PAUSE_CLIPS) == "Paused, 1 h left"
+    b.now += 21 * MINUTE
+    b.tick()
+    assert b.paused_for() == .Some("39 min left") && kept_now(mut b).is_empty()
+    // A hidden blast sleeps until then, and no longer.
+    b.now += 38 * MINUTE + MINUTE / 2
+    b.tick()
+    b.end_notice()
+    assert b.nap() is .Some(s) && s > 29.0 && s < 31.0 && b.paused_for() == .Some("less than a minute left")
+    b.now += MINUTE / 2
+    b.tick()
+    assert kept_now(mut b) == [true] && b.paused_for() is .None && b.nap() is .None && b.stands(PAUSE_CLIPS).is_empty()
+}
+
+test "the same command goes on, and so does the row on the clipboard's screen" {
+    for by_row in [false, true] {
+        let b = ready()
+        press_pause(mut b)
+        b.jobs = []
+        let _ = b.hear(.Hotkey(2))
+        let turn = b.state.turn
+        b.land(.Clips(.Found { turn, sections: [], more: false }))
+        assert b.page.sections[0].title == "Paused" && b.page.line(0) is .Some(l) && l.row.detail == "Paused, 1 h left"
+        if by_row { let _ = b.hear(.Key(.Return)) } else { b.pause_clips() }
+        assert kept_now(mut b) == [true] && b.view().count == "What you copy is kept again" && !b.page.sections.any({ s => s.title == "Paused" })
+    }
+}
+
+test "a pause outlasts Blast, and the settings do not end it" {
+    let b = ready()
+    press_pause(mut b)
+    let kept: Vec<Past> = [p.clone() for j in b.jobs if j is .Settings(.KeepPast(p))]
+    assert kept.len() == 1 && kept[0].paused == b.now + 60 * MINUTE
+    let again = ready()
+    again.begin_with(kept[0], "build")
+    assert !again.clip_rules().keep && again.pause_left() is .Some(_)
+    // Another limit is another rule, and still nothing is kept.
+    let s = b.settings.clone()
+    s.clip_days += 1
+    let _ = kept_now(mut b)
+    b.wear(s)
+    assert kept_now(mut b) == [false]
+    // The file of a blast that knew of no pause is read as ever.
+    assert (std.json.decode<Past>("{\"greeted\":true,\"trusted\":\"a\",\"told\":\"b\"}") ?? Past {}) == Past { greeted: true, trusted: "a", told: "b" }
+}
+
+test "a history that is turned off has nothing to pause" {
+    let b = ready()
+    b.settings.clips = false
+    b.jobs = []
+    press_pause(mut b)
+    assert kept_now(mut b).is_empty() && b.pause_left() is .None && b.notice() is .Some(n) && n.text == "Clipboard history is turned off"
+}
+
+test "Settings says that the history is paused, and its button goes on" {
+    let b = at_page("clipboard")
+    assert b.settings_view(false).groups[0].rows[0].say is .None
+    b.pause_clips()
+    let row = b.settings_view(false).groups[0].rows[0].clone()
+    assert row.say is .Some(s) && s.text == "Paused, 1 h left." && s.button is .Some(p) && p.title == "Resume"
+    b.jobs = []
+    does(mut b, .Pressed("clips-resume"))
+    assert kept_now(mut b) == [true] && b.settings_view(false).groups[0].rows[0].say is .None
+}

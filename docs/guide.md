@@ -158,7 +158,7 @@ If Blast can’t move windows after an update although macOS lists it as allowed
 ## What Blast sees
 
 - **When it opens**, it reads the folder and the selected text of the window in front, uses them once, and never saves them. You can turn that off in **Settings › Search**.
-- **What you copy** is kept on your Mac, for as long as you choose. Name the apps to ignore in **Settings › Clipboard**. A copy that its app marks as a secret is not kept, and one that is marked a little later is taken out again.
+- **What you copy** is kept on your Mac, for as long as you choose. Name the apps to ignore in **Settings › Clipboard**. A copy that its app marks as a secret is not kept, and one that is marked a little later is taken out again. **Pause Clipboard History**, in search and in the menu bar, keeps nothing for an hour.
 - **Shift Shift** for the inbox needs to know when you press Shift. It sees no other key for that, and nothing in password fields.
 - **Snippets that write themselves** need to see the keys you press. Blast keeps only the last few letters, never saves them, and stops in password fields.
 - **What you pick often** is remembered on your Mac, and you can have it forgotten.

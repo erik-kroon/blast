@@ -2,7 +2,11 @@
 namespace blast.mac.settings
 
 @derive(Copy)
-pub struct MenuBar { priv item: blast.mac.base.Ref }
+pub struct MenuBar { priv item: blast.mac.base.Ref, priv pause: Option<blast.mac.base.Ref> }
+
+/// How the clipboard history is, for its line in the menu. Without one there is no line.
+@derive(Copy, Eq)
+pub enum History { Off, Kept, Paused }
 
 /// As wide as the drawings of macOS's own items.
 priv const POINTS: f64 = 18.0
@@ -42,17 +46,34 @@ pub fn MenuBar.show(door: Door) -> MenuBar needs { Run, blast.mac.panel.Native }
     if Run.button(item) is .Some(b) { Run.set_image(b, image) }
     blast.mac.base.Cf.release(image)
     let menu = blast.mac.base.Cf.init(blast.mac.base.Cf.alloc(Run.c_menu()))
-    for (title, knock) in [("Open Blast", Knock.Show), ("Settings…", Knock.Settings), ("Quit Blast", Knock.Quit)] {
+    // The menu keeps it for as long as the item is there.
+    let pause: Option<blast.mac.base.Ref> = .None
+    for (title, knock) in [("Open Blast", Knock.Show), ("Pause Clipboard History", Knock.Pause), ("Settings…", Knock.Settings), ("Quit Blast", Knock.Quit)] {
         let (words, none) = (text(title), text(""))
         let line = Run.add_item(menu, words, .Some(blast.mac.base.Runtime.selector(c"blastPicked:")), none)
         blast.mac.base.Kit.target(line, .Some(door.ear))
+        if knock == .Pause { pause = .Some(line) }
         Run.set_tag(line, (KNOCKS.find_index({ k => k == knock }) ?? 0).to_i64())
         blast.mac.base.Cf.release(words)
         blast.mac.base.Cf.release(none)
     }
     Run.set_menu(item, menu)
     blast.mac.base.Cf.release(menu)
-    MenuBar { item }
+    MenuBar { item, pause }
+}
+
+/// Says how the clipboard history is: in its line, and while it is paused the icon is dim, as macOS shows what is off.
+pub fn MenuBar.tell(m: MenuBar, h: History) needs { blast.mac.base.Cf, blast.mac.base.Kit, Run } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    if m.pause is .Some(line) {
+        blast.mac.base.Kit.hidden(line, if h == .Off { 1 } else { 0 })
+        blast.mac.base.Kit.set_title(line, blast.mac.base.pooled(if h == .Paused { "Resume Clipboard History" } else { "Pause Clipboard History" }))
+    }
+    if Run.button(m.item) is .Some(b) {
+        Run.dim(b, if h == .Paused { 1 } else { 0 })
+        blast.mac.base.Kit.label(b, blast.mac.base.pooled(if h == .Paused { "Blast, clipboard history paused" } else { "Blast" }))
+    }
 }
 
 /// Shows `words` beside the icon, or nothing. Its digits are all as wide, so that nothing in the bar moves with each second.
