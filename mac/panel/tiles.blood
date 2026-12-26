@@ -1,0 +1,319 @@
+/// blast's own icons, in every way that a person can have them. One set of pictures serves all but the smooth one: a way
+/// only says what lies behind a picture, how large it is, and what becomes of its inside. All of that is in `Icons.way`,
+/// so another way is a name, a line there and a line in the settings.
+///
+/// Each icon is drawn once, on whole pixels of the display, and kept until the theme changes.
+namespace blast.mac.panel
+
+/// How the icons look that blast draws itself.
+@derive(Copy, Eq, std.Json)
+pub enum Icons {
+    /// Pixels on a tile of one color with an even pattern of dots.
+    Grid
+    /// Pixels on the plain tile.
+    Pixels
+    /// Pixels without a tile, larger, and shaded with dots.
+    Sprite
+    /// Lines on the plain tile.
+    Smooth
+}
+
+@derive(Copy, Eq)
+priv enum Behind {
+    /// The tile as the theme has it, or in the icon's own color.
+    Tile
+    /// The same in one color, with every second pixel a shade lighter in both directions.
+    Dots
+    Nothing
+}
+
+@derive(Copy, Eq)
+priv enum Drawing {
+    Lines
+    /// Drawn with the smallest pixels that give it at least this part of its place, and shaded where there is no tile.
+    Pixels(f64)
+}
+
+fn Icons.way(i: Icons) -> (Behind, Drawing) {
+    match i {
+        .Grid => (.Dots, .Pixels(0.55))
+        .Pixels => (.Tile, .Pixels(0.55))
+        .Sprite => (.Nothing, .Pixels(0.75))
+        .Smooth => (.Tile, .Lines)
+    }
+}
+
+/// One icon, wherever it stands. `color` is that of its tile, and none for one that keeps back.
+@derive(Eq)
+priv struct Stamp {
+    shape: Shape
+    color: Option<u32>
+    /// For the lines alone: how much of the tile they fill, and how thick they are, of 24 to a side.
+    share: f64
+    wide: f64 = DRAWN_LINE
+}
+
+/// How many pixels of the display one of the picture takes to a side, in a place of `px`.
+priv fn dot_in(px: u64, share: f64) -> u64 { std.num.max((px.to_f64() * share / GRID.to_f64()).ceil().to_u64(), 1) }
+
+/// How many pixels of the display the whole icon takes in a place of `px`. Without a tile it can reach a little past its
+/// place, since its margin is empty.
+fn Icons.side(i: Icons, px: u64) -> u64 { match i.way().1 { .Pixels(share) => std.num.max(px, dot_in(px, share) * GRID), .Lines => px } }
+
+// ---- colors
+
+/// How far a dot stands out from its tile, and a shade from the window behind it.
+priv const DOT: f64 = 1.45
+priv const SHADE: f64 = 2.2
+/// How much of that is left where an icon keeps back.
+priv const QUIETER: f64 = 0.75
+
+/// The colors of one icon. The tile goes from the first of `tile` to the second.
+@derive(Eq)
+priv struct StampInks { tile: Option<(Color, Color)>, dot: Color, ink: Color, shade: Color, edge: bool }
+
+priv fn stamp_inks(color: Option<u32>, theme: Theme) -> StampInks {
+    let none = rgb(0, 0.0)
+    let own: Option<(Color, Color)> = match color { .Some(hex) => .Some(match theme.plate { .Some(p) => (p.top, p.bottom), .None => (rgb(hex, 1.0), rgb(hex, 1.0)) }), .None => .None }
+    match theme.icons.way().0 {
+        .Tile => {
+            let .Some(tile) = own else { return StampInks { tile: .Some((color_of(.Field, theme), color_of(.Field, theme))), dot: none, ink: color_of(.Quiet, theme), shade: none, edge: false } }
+            StampInks { tile: .Some(tile), dot: none, ink: color_of(.OnPlate, theme), shade: none, edge: theme.plate is .Some(_) }
+        }
+        .Dots => {
+            // What keeps back lets the window through, so its dots are the same color once more.
+            let .Some((_, deep)) = own else { return StampInks { tile: .Some((color_of(.Field, theme), color_of(.Field, theme))), dot: color_of(.Field, theme), ink: color_of(.Quiet, theme), shade: none, edge: false } }
+            let ink = color_of(.OnPlate, theme)
+            let (flat, dot) = ground_of(deep, ink)
+            StampInks { tile: .Some((flat, flat)), dot, ink, shade: none, edge: true }
+        }
+        .Nothing => {
+            let page = Color { a: 1.0, ..theme.background }
+            let words = laid(theme.foreground, page)
+            // Never so strong that the ink is lost on it.
+            let enough = std.f64.min(SHADE, contrast(words, page) / SEEN)
+            let .Some((top, bottom)) = own else {
+                let quiet = laid(theme.dark_foreground, page)
+                return StampInks { tile: .None, dot: none, ink: quiet, shade: on_the_way([page, quiet], { c => contrast(c, page) >= enough * QUIETER }), edge: false }
+            }
+            let hue = mixed(top, bottom, 0.5)
+            StampInks { tile: .None, dot: none, ink: words, shade: on_the_way([page, hue, brightest(hue), words], { c => contrast(c, page) >= enough }), edge: false }
+        }
+    }
+}
+
+/// The color of a tile with dots, as near to `own` as the drawing in `ink` can be seen both on it and on its dots, and the
+/// color of those.
+priv fn ground_of(own: Color, ink: Color) -> (Color, Color) {
+    for end in [rgb(0, 1.0), rgb(0xffffff, 1.0)] {
+        let flat = moved(own, end, { c => takes_dots(c, ink) })
+        if takes_dots(flat, ink) { return (flat, lighter(flat)) }
+    }
+    (own, own)
+}
+
+priv fn takes_dots(c: Color, ink: Color) -> bool { let dot = lighter(c); contrast(dot, c) >= DOT && lowest(ink, [c, dot]) >= SEEN }
+
+/// `c` with more light on it, by the step from a tile to its dots.
+priv fn lighter(c: Color) -> Color { on_the_way([c, brightest(c), rgb(0xffffff, 1.0)], { x => contrast(x, c) >= DOT }) }
+
+/// The brightest color of the same hue.
+priv fn brightest(c: Color) -> Color {
+    let most = std.f64.max(c.r, std.f64.max(c.g, c.b))
+    if most == 0.0 { rgb(0xffffff, 1.0) } else { Color { r: c.r / most, g: c.g / most, b: c.b / most } }
+}
+
+/// The first color that is `good` on the way from the first of `stops` through all of them, or the last.
+priv fn on_the_way(stops: [Color], good: Color -> bool) -> Color {
+    for i in 1..stops.len() {
+        let c = moved(stops[i - 1], stops[i], good)
+        if good(c) { return c }
+    }
+    stops[stops.len() - 1]
+}
+
+// ---- drawing
+
+/// How many icons are kept. The tallest window with the smallest rows shows 20.
+priv const MOST_STAMPS: u64 = 32
+
+priv struct KeptStamp { stamp: Stamp, px: u64, scale: f64, picture: blast.mac.base.Ref }
+
+/// The icon in a place of `px` pixels, `scale` of them to a point, drawn if it isn't there yet.
+fn Pictures.stamp(mut k: Pictures, e: Stamp, theme: Theme, px: u64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    for s in k.stamps { if s.px == px && s.scale == scale && s.stamp == e { return .Some(s.picture) } }
+    let .Some(picture) = draw_stamp(e, theme, px, scale) else { return .None }
+    if k.stamps.len() >= MOST_STAMPS { if (try k.stamps.remove(0)) is .Ok(old) { blast.mac.base.Cf.release(old.picture) } }
+    k.stamps.push(KeptStamp { stamp: e.clone(), px, scale, picture })
+    .Some(picture)
+}
+
+/// Lets go of the icons when they were drawn for another theme.
+fn Pictures.wear(mut k: Pictures, theme: Theme) needs { Native } {
+    if k.theme is .Some(t) && t == theme { return }
+    for s in k.stamps { blast.mac.base.Cf.release(s.picture) }
+    k.stamps.clear()
+    k.theme = .Some(theme.clone())
+}
+
+priv fn draw_stamp(e: Stamp, theme: Theme, px: u64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
+    let all = theme.icons.side(px)
+    let .Some(c) = new_canvas(.None, all, all, 0) else { return .None }
+    defer blast.mac.base.Cf.release(c)
+    paint_stamp(c, e, theme, px, all, scale)
+    Mac.picture_of(c)
+}
+
+/// Draws the icon on `all` by `all` pixels, with its place of `px` in the middle.
+priv fn paint_stamp(c: blast.mac.base.Ref, e: Stamp, theme: Theme, px: u64, all: u64, scale: f64) needs { Native } {
+    let (inks, (behind, drawing)) = (stamp_inks(e.color, theme), theme.icons.way())
+    let side = px.to_f64()
+    let place = rect(((all - px) / 2).to_f64(), ((all - px) / 2).to_f64(), side, side)
+    if inks.tile is .Some((top, bottom)) {
+        Mac.save(c)
+        add_rounded(c, place, side * TILE_CORNER)
+        Mac.clip(c)
+        if top == bottom { fill_with(c, top); Mac.fill_rect(c, place) } else {
+            let parts: [f64; 8] = [top.r, top.g, top.b, top.a, bottom.r, bottom.g, bottom.b, bottom.a]
+            Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, place.y + side), point(0.0, place.y), 0)
+        }
+        if behind == .Dots && drawing is .Pixels(share) { paint_pattern(c, e.shape.grid(), inks.dot, all, dot_in(px, share)) }
+        if inks.edge {
+            // A thin light edge, or it would melt into a row that burns in the same red.
+            Mac.line_color(c, 1.0, 1.0, 1.0, 0.16)
+            // Half of the line is clipped away.
+            Mac.line_width(c, TILE_LINE * 2.0 * scale)
+            add_rounded(c, place, side * TILE_CORNER)
+            Mac.stroke(c)
+        }
+        Mac.restore(c)
+    }
+    match drawing {
+        .Lines => {
+            let inside = side * e.share
+            // `paint_shape` counts down from the panel's top.
+            paint_shape(c, rect(place.x + (side - inside) / 2.0, HEIGHT - place.y - (side + inside) / 2.0, inside, inside), e.wide, e.shape, inks.ink)
+        }
+        .Pixels(share) => paint_pixels(c, e.shape.grid(), inks, behind == .Nothing, all, dot_in(px, share))
+    }
+}
+
+/// Every second dot in both directions, wherever the picture is not. The dots lie on the picture's own grid, so none is
+/// cut in half beside it.
+priv fn paint_pattern(c: blast.mac.base.Ref, p: Pixels, color: Color, all: u64, dot: u64) needs { Native } {
+    let from = (all - dot * GRID) / 2
+    // How many dots there are before the picture, counting one that the edge cuts.
+    let before = (from + dot - 1) / dot
+    fill_with(c, color)
+    for j in 0..GRID + before * 2 {
+        for i in 0..GRID + before * 2 {
+            if (i + before) % 2 == 1 || (j + before) % 2 == 1 { continue }
+            let within = i >= before && j >= before && i < before + GRID && j < before + GRID
+            if within && (p.is_ink(i - before, j - before) || p.is_inside(i - before, j - before)) { continue }
+            fill_dots_at(c, from.to_i64() + (i.to_i64() - before.to_i64()) * dot.to_i64(), from.to_i64() + (j.to_i64() - before.to_i64()) * dot.to_i64(), 1, dot, all)
+        }
+    }
+}
+
+/// The picture itself, and with `shaded` its inside in dots that get fewer toward the bottom. A picture of strokes alone
+/// has no inside, so it casts its shade one pixel down and to the right.
+priv fn paint_pixels(c: blast.mac.base.Ref, p: Pixels, inks: StampInks, shaded: bool, all: u64, dot: u64) needs { Native } {
+    let from = (all - dot * GRID) / 2
+    if shaded {
+        fill_with(c, inks.shade)
+        let open = p.is_open()
+        for y in 0..GRID { for x in 0..GRID { if (if open { p.is_behind(x, y) } else { p.is_inside(x, y) && 0.95 - y.to_f64() / 17.0 > ordered(x, y) }) { fill_dots_at(c, (from + x * dot).to_i64(), (from + y * dot).to_i64(), 1, dot, all) } } }
+    }
+    fill_with(c, inks.ink)
+    for y in 0..GRID {
+        let begin: Option<u64> = .None
+        // What touches is one box.
+        for x in 0..=GRID {
+            let inked = x < GRID && p.is_ink(x, y)
+            if inked && begin is .None { begin = .Some(x) }
+            if inked { continue }
+            if begin is .Some(first) { fill_dots_at(c, (from + first * dot).to_i64(), (from + y * dot).to_i64(), x - first, dot, all) }
+            begin = .None
+        }
+    }
+}
+
+/// `count` dots beside each other, the first with its corner `x` pixels from the left and `y` from the top.
+priv fn fill_dots_at(c: blast.mac.base.Ref, x: i64, y: i64, count: u64, dot: u64, all: u64) needs { Native } {
+    Mac.fill_rect(c, rect(x.to_f64(), all.to_f64() - y.to_f64() - dot.to_f64(), (count * dot).to_f64(), dot.to_f64()))
+}
+
+// ---- lines on the grid
+
+/// The picture in pixels: the one drawn by hand, or else the lines as well as a program can lay them on the grid.
+fn Shape.grid(s: Shape) -> Pixels { s.pixels ?? traced(s) }
+
+priv fn traced(s: Shape) -> Pixels {
+    let out = Pixels {}
+    for line in polylines(steps_of(s.lines)) {
+        for i in 1..line.len() {
+            let ((ax, ay), (bx, by)) = (line[i - 1], line[i])
+            let parts = (std.f64.max((bx - ax).abs(), (by - ay).abs()) * 4.0).ceil().max(1.0)
+            for n in 0..=parts.to_u64() { out.ink(on_grid(ax + (bx - ax) * n.to_f64() / parts), on_grid(ay + (by - ay) * n.to_f64() / parts)) }
+        }
+    }
+    let solid = polylines(steps_of(s.solid))
+    for y in 0..GRID { for x in 0..GRID { if is_within(solid, x.to_f64() + 0.5, y.to_f64() + 0.5) { out.ink(x, y) } } }
+    out.with_inside()
+}
+
+priv fn on_grid(n: f64) -> u64 { std.num.min(std.f64.max(n, 0.0).to_u64(), GRID - 1) }
+
+/// The steps as straight lines, in pixels of the grid.
+priv fn polylines(steps: Vec<Step>) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let unit = GRID.to_f64() / 24.0
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for s in steps {
+        if s is .Move { .. } || out.is_empty() { out.push([]) }
+        let last = out.len() - 1
+        match s {
+            .Move { x: tx, y: ty } | .Line { x: tx, y: ty } => { out[last].push((tx * unit, ty * unit)); x = tx; y = ty }
+            .Curve { ax, ay, bx, by, x: tx, y: ty } => {
+                for n in 1..=12u64 {
+                    let t = n.to_f64() / 12.0
+                    let u = 1.0 - t
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    out[last].push(((x * a + ax * b + bx * c + tx * d) * unit, (y * a + ay * b + by * c + ty * d) * unit))
+                }
+                x = tx
+                y = ty
+            }
+            .Close => if !out[last].is_empty() { let first = out[last][0]; out[last].push(first) }
+        }
+    }
+    out
+}
+
+/// Whether a point lies inside the closed `lines`.
+priv fn is_within(lines: Vec<Vec<(f64, f64)>>, x: f64, y: f64) -> bool {
+    let inside = false
+    for l in lines { for i in 0..l.len() {
+        let ((ax, ay), (bx, by)) = (l[i], l[(i + 1) % l.len()])
+        if (ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax) { inside = !inside }
+    } }
+    inside
+}
+
+/// The same with all that ink goes around marked as inside.
+priv fn Pixels.with_inside(p: Pixels) -> Pixels {
+    let outside: [[bool; 18]; 18] = [[false; 18]; 18]
+    // One more on every side, so that the outside is in one piece.
+    let next: Vec<(u64, u64)> = [(0, 0)]
+    while (try next.pop()) is .Ok((x, y)) {
+        if outside[y][x] || x >= 1 && y >= 1 && x <= GRID && y <= GRID && p.is_ink(x - 1, y - 1) { continue }
+        outside[y][x] = true
+        if x > 0 { next.push((x - 1, y)) }
+        if y > 0 { next.push((x, y - 1)) }
+        if x <= GRID { next.push((x + 1, y)) }
+        if y <= GRID { next.push((x, y + 1)) }
+    }
+    let out = p
+    for y in 0..GRID { for x in 0..GRID { if !outside[y + 1][x + 1] && !p.is_ink(x, y) { out.hollow(x, y) } } }
+    out
+}
