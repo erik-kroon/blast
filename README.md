@@ -165,10 +165,9 @@ Next: [settings and files](docs/settings.md), [writing a plugin](extend/PLUGINS.
 
 ## Privacy
 
-<!-- The daily check for a newer version gets one sentence in this list once it is in, and "for one thing" changes with it. The guide says it too, under "What Blast sees". -->
-
 - There is no account, no telemetry and no sync.
-- Blast uses the network by itself for one thing: a public table of exchange rates, once a day at most, and only after you type an amount of money.
+- Blast uses the network by itself for two things. One is a public table of exchange rates, once a day at most, and only after you type an amount of money.
+- The other is the number of the newest version, which Blast asks GitHub for once a day. It sends nothing but the request, which says “blast” and nothing about you, and **Settings › General** turns it off.
 - What you copy and what you pick stay on your Mac. Copies that an app marks as a password are never kept.
 - Files that you remove go to the Trash, so you can put them back.
 - A plugin can do nothing outside Blast until you allow it, one website or program at a time.

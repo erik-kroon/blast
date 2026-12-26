@@ -1,0 +1,103 @@
+/// Telling that a newer version is out. Once a day blast asks GitHub for the number of the latest release, when its window
+/// closes, so that no key waits for it and a hidden blast is not woken for it. It downloads nothing: to get the new version
+/// is up to the person, on its page.
+///
+/// Adapted from Bloodcast by chloevpin (github.com/ChloeVPin/Bloodcast), MIT, Copyright (c) 2026 chloevpin.
+namespace blast
+
+pub const SOURCE: str = "https://github.com/erik-kroon/blast"
+priv const LATEST: str = "https://api.github.com/repos/erik-kroon/blast/releases/latest"
+
+/// How long until the next question, after an answer and after none.
+priv const ASK_EVERY: i64 = 86_400_000_000_000
+priv const ASK_AGAIN: i64 = 3_600_000_000_000
+
+/// What GitHub says.
+@derive(Eq, Show)
+pub enum Newest {
+    Is(str)
+    /// No version has come out yet.
+    NoneYet
+    /// No network, or nothing that is a version.
+    NoAnswer
+}
+
+/// `v0.1.10` or `0.1.10` as numbers. Whatever else GitHub may answer is no version.
+priv fn version_in(text: str) -> Option<(u64, u64, u64)> {
+    let parts = (text.strip_prefix("v") ?? text.clone()).split(".")
+    if parts.len() != 3 { return .None }
+    let out: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 6 { return .None }
+        for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return .None } }
+        out.push(std.num.parse_u64(p) ?? 0)
+    }
+    .Some((out[0], out[1], out[2]))
+}
+
+priv fn is_newer(found: str, own: str) -> bool {
+    let (.Some(a), .Some(b)) = (version_in(found), version_in(own)) else { return false }
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// The newer version, if one is out and the person wants to know.
+pub fn Blast.newer(b: Blast) -> Option<str> { if b.settings.updates && is_newer(b.first.past.latest, VERSION) { .Some(b.first.past.latest.clone()) } else { .None } }
+
+/// Asks, when it is time. Only the app does: what a terminal starts was built by whoever starts it. A clock that was set
+/// back puts it off by a day at most.
+fn Blast.ask_for_newer(mut b: Blast) {
+    let at = b.first.past.ask_at
+    if !b.settings.updates || b.first.build.is_empty() || b.first.asks || at > b.now && at - b.now <= ASK_EVERY { return }
+    b.first.asks = true
+    b.jobs.push(.Settings(.AskNewest))
+}
+
+pub fn Blast.hear_newest(mut b: Blast, said: Newest) {
+    b.first.asks = false
+    b.first.past.ask_at = b.now + (if said is .NoAnswer { ASK_AGAIN } else { ASK_EVERY })
+    match said { .Is(v) => b.first.past.latest = v.clone(), .NoneYet => b.first.past.latest = "", .NoAnswer => {} }
+    b.keep_past()
+    b.show_settings()
+}
+
+/// The row that says so before anything is typed.
+fn Blast.newer_section(b: Blast) -> Option<Section> {
+    let .Some(v) = b.newer() else { return .None }
+    .Some(Section { title: "New version", lines: [first_line("newer", "Blast $v is out", "You have $VERSION", "", .Box, "See What’s New")] })
+}
+
+/// The page on the web that a button or a row leads to.
+pub fn page_on_web(name: str) -> str { match name { "newer" => "$SOURCE/releases/latest", "issues" => "$SOURCE/issues", _ => SOURCE.clone() } }
+
+// ---- the question
+
+/// Nothing is sent but the request itself. `--disable` keeps out what the person has set up for curl, which could add
+/// cookies or a name, and it only counts as the first.
+priv fn curl_words(address: str) -> Vec<str> {
+    ["--disable", "--silent", "--location", "--max-redirs", "2", "--proto", "=https", "--proto-redir", "=https", "--user-agent", "blast", "--max-time", "10", "--max-filesize", "1000000", "--write-out", "\n%{http_code}", address.clone()]
+}
+
+/// What curl gave: what GitHub answered, and on the last line the number that says how it went.
+priv fn newest_in(out: str) -> Newest {
+    let .Ok(end) = try out.rfind("\n") else { return .NoAnswer }
+    match out[end + 1..] {
+        // There is no release, or none that everyone may see.
+        "404" => .NoneYet
+        "200" => {
+            let tag = try { std.json.Cursor.new(out[..end]).field("tag_name")?.as_str()? } catch { _ => return .NoAnswer }
+            match version_in(tag) { .Some(v) => .Is("${v.0}.${v.1}.${v.2}"), .None => .NoAnswer }
+        }
+        _ => .NoAnswer
+    }
+}
+
+pub fn ask_newest() -> Newest needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in curl_words(LATEST) { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let .Ok(out) = (try std.sys.run_bytes(cmd, 1_100_000)) else { return .NoAnswer }
+    if !(out.status is .Code(0)) || out.truncated { return .NoAnswer }
+    newest_in(std.text.from_utf8_slice(out.stdout) ?? "")
+}

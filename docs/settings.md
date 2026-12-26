@@ -60,6 +60,7 @@ An editor that knows JSON schemas can complete and check it: `settings.schema.js
 | --- | --- | --- | --- |
 | `general.menu_bar` | Show Blast in the menu bar. | true or false | `false` |
 | `general.notices` | Say in a small notice what was done, such as Copied, once Blast has closed. | true or false | `true` |
+| `general.updates` | Say when a newer version of Blast is out. For that, Blast asks GitHub once a day for the number of the newest one. It sends nothing but that request, and downloads nothing. | true or false | `true` |
 | `general.opens_on` | The display that Blast opens on: the one with the pointer, the main one, or the one with the front window. | "pointer", "main", "front" | `"pointer"` |
 | `general.height` | How tall the window is. It stays so tall whatever it shows. | "usual", "short", "tall" | `"usual"` |
 | `general.sits` | Where on its display it opens: a little above the middle, in the middle, or near the top. | "upper", "middle", "top" | `"upper"` |

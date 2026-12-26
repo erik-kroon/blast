@@ -165,7 +165,7 @@ If Blast can’t move windows after an update although macOS lists it as allowed
 
 Both Shift Shift and the snippets are off until you turn them on.
 
-By itself Blast uses the network for one thing: a public table of exchange rates. It downloads that once a day at most, and only after you type an amount of money. Links, searches and plugins go out when you use them.
+By itself Blast uses the network for two things. One is a public table of exchange rates: it downloads that once a day at most, and only after you type an amount of money. The other is the number of the newest version: Blast asks GitHub for it once a day, sends nothing but that request, and downloads nothing. **Settings › General** turns it off. Links, searches and plugins go out when you use them.
 
 ## From the terminal
 

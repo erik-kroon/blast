@@ -1,0 +1,124 @@
+/// Telling that a newer version is out.
+namespace blast
+
+priv const DAY: i64 = 86_400_000_000_000
+
+/// blast as the app, with nothing asked yet.
+priv fn in_app() -> Blast {
+    let b = ready()
+    b.begin_with(Past { greeted: true }, "build-1")
+    b.jobs.clear()
+    b
+}
+
+/// Opens and closes it, and whether GitHub is asked then.
+priv fn asks_after_closing(mut b: Blast) -> bool {
+    b.apply(.Hotkey)
+    let early = b.jobs.any({ j => j is .Settings(.AskNewest) })
+    b.apply(.Hotkey)
+    let asks = b.jobs.any({ j => j is .Settings(.AskNewest) })
+    b.jobs.clear()
+    asks && !early
+}
+
+priv fn tells(mut b: Blast) -> str {
+    let page = b.fill_empty()
+    match page.sections.find_index({ s => s.title == "New version" }) {
+        .Some(i) => if i + 1 == page.sections.len() { page.sections[i].lines[0].row.title.clone() } else { "not at the end" }
+        .None => ""
+    }
+}
+
+test "GitHub is asked once a day, when the window closes, and again after an hour without an answer" {
+    let b = in_app()
+    assert asks_after_closing(mut b)
+    // One question at a time.
+    assert !asks_after_closing(mut b)
+    for (said, waits) in [(Newest.NoAnswer, DAY / 24), (.NoneYet, DAY), (.Is(VERSION), DAY)] {
+        b.land(.Settings(.Newest(said.clone())))
+        b.now += waits - 1_000_000_000
+        assert !asks_after_closing(mut b)
+        b.now += 2_000_000_000
+        assert asks_after_closing(mut b)
+    }
+    // A clock that was wrong for a while.
+    b.land(.Settings(.Newest(.NoneYet)))
+    b.now -= 400 * DAY
+    assert asks_after_closing(mut b)
+}
+
+test "nobody is asked once that is turned off, nor by a program that is not the app" {
+    let b = in_app()
+    b.settings.updates = false
+    assert !asks_after_closing(mut b)
+    let c = ready()
+    assert !asks_after_closing(mut c)
+}
+
+test "a newer version has a row at the end of the empty search and a line in Settings, and both lead to its page" {
+    let b = in_app()
+    b.land(.Settings(.Newest(.Is("7.0.12"))))
+    assert b.jobs.any({ j => j is .Settings(.KeepPast(p)) && p.latest == "7.0.12" && p.ask_at == b.now + DAY })
+    b.apply(.Hotkey)
+    assert tells(mut b) == "Blast 7.0.12 is out"
+    let about = b.settings_view(true).groups[0].rows
+    assert about[1].title == "Blast 7.0.12 is out" && about[1].controls == [blast.mac.settings.Control.Press { id: "web:newer", title: "See What’s New" }]
+    let at = b.page.rows().find_index({ r => r.key == "choice:first/newer" }) ?? 0
+    assert at > 0
+    b.jobs.clear()
+    let _ = b.hear(.Click { on: .Item(at), twice: false })
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["open https://github.com/erik-kroon/blast/releases/latest"]
+    // Once it is off, blast says nothing of what it heard before.
+    b.settings.updates = false
+    assert tells(mut b) == "" && b.settings_view(true).groups[0].rows.len() == 1
+}
+
+test "the same version, an older one and none at all say nothing" {
+    for said in [Newest.Is(VERSION), .Is("0.0.9"), .NoneYet, .NoAnswer] {
+        let b = in_app()
+        b.land(.Settings(.Newest(said.clone())))
+        b.apply(.Hotkey)
+        assert tells(mut b) == "" && b.settings_view(true).groups[0].rows.len() == 1
+    }
+    // A version that was taken back is forgotten, and no network is no reason to.
+    let b = in_app()
+    b.land(.Settings(.Newest(.Is("7.0.0"))))
+    b.land(.Settings(.Newest(.NoAnswer)))
+    assert b.newer() == .Some("7.0.0")
+    b.land(.Settings(.Newest(.NoneYet)))
+    assert b.newer() is .None
+}
+
+test "versions are told apart by their numbers" {
+    for (found, own, newer) in [("0.2.0", "0.1.0", true), ("0.10.0", "0.9.9", true), ("1.0.0", "0.99.99", true), ("0.1.1", "0.1.0", true), ("0.1.0", "0.1.0", false), ("0.0.9", "0.1.0", false), ("", "0.1.0", false), ("9.9", "0.1.0", false), ("9.9.9", "", false)] {
+        assert is_newer(found, own) == newer
+    }
+}
+
+test "only a version number is believed" {
+    let release = "{\"name\":\"<b>Run this</b>\",\"tag_name\":\"v0.2.0\",\"body\":\"x\\n200\"}"
+    assert newest_in("$release\n200") == .Is("0.2.0")
+    assert newest_in("{\"tag_name\":\"0.2.0\"}\n200") == .Is("0.2.0")
+    assert newest_in("{\"message\":\"Not Found\"}\n404") == .NoneYet
+    for out in [
+        "", "\n", "200", "\n200", "\n000", "$release\n403", "$release\n500", "$release\n", release, "<html>\n200", "[]\n200", "{}\n200", "{\"tag_name\":7}\n200", "{\"tag_name\":null}\n200"
+        "{\"tag_name\":\"v0.2.0-beta\"}\n200", "{\"tag_name\":\"v0.2\"}\n200", "{\"tag_name\":\"0.2.0; rm\"}\n200", "{\"tag_name\":\"0.2.12345678901234567890\"}\n200", "{\"tag_name\":\"0..1\"}\n200", "{\"tag_name\":\"-1.0.0\"}\n200"
+    ] { assert "$out: ${std.text.show(newest_in(out))}" == "$out: ${std.text.show(Newest.NoAnswer)}" }
+}
+
+test "the question says only who asks" {
+    let all = curl_words(LATEST)
+    // Whatever is set up for curl could add cookies or a name.
+    assert all[0] == "--disable" && all[all.len() - 1] == LATEST
+    assert LATEST.starts_with("https://") && !all.any({ a => a.contains("cookie") || a == "--header" })
+    let i = all.find_index({ a => a == "--user-agent" }) ?? 0
+    assert all[i + 1] == "blast"
+}
+
+test "a test never asks" {
+    provide { std.sys.Host } {
+        let desk = Desk.new("/nowhere", "/nowhere", 0.0)
+        assert !desk.is_app
+    }
+}
