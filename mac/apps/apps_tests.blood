@@ -181,3 +181,30 @@ test "the apps count as changed when one came, went or was updated, and not when
         for i in 0..seen.len() { for j in 0..i { assert seen[i] != seen[j] } }
     }
 }
+
+test "the watch hears of an app that comes or goes, looks when it is asked, and ends" {
+    provide { std.sys.Host, blast.mac.base.Cf, PlistSys, WatchSys, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("blast-apps")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path().clone()
+        let all: Vec<str> = ["$root/a", "$root/later"]
+        std.sys.Fs.make_dir_all("$root/a")?
+        let w = watch_folders(all)?
+        assert w.print == print_of(all, true) && wait(w, .Some(20)) == .Quiet
+        write_app("$root/a/One.app", described("a.one", "One", "1"))?
+        assert wait(w, .Some(2000)) == .Folders && print_of(all, true) != w.print
+        while wait(w, .Some(20)) == .Folders {}
+        // Nobody says that an app was updated in its place, or that one came into a folder that was not there. Looking tells.
+        let before = print_of(all, true)
+        write_app("$root/a/One.app", described("a.one", "One", "22"))?
+        let updated = print_of(all, true)
+        write_app("$root/later/Two.app", described("a.two", "Two", "1"))?
+        assert wait(w, .Some(20)) == .Quiet && updated != before && print_of(all, true) != updated
+        ask(w)
+        assert wait(w, .None) == .Asked
+        std.sys.Fs.remove_tree("$root/a/One.app")?
+        assert wait(w, .Some(2000)) == .Folders
+        stop_watch(w)
+        while wait(w, .None) != .Stopped {}
+    }
+}
