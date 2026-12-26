@@ -67,10 +67,17 @@ pub fn Index.rest(mut ix: Index) { ix.work = Work {} }
 /// Words after this many are not compared: their scores together would not fit where one is kept.
 priv const MOST_WORDS: u64 = 7
 
-priv fn words(text: str) -> Vec<blast.find.Query> {
-    let out: Vec<blast.find.Query> = []
+/// What was typed, as blast asks for a name with it, here and in the main search. Whoever types an accent means it: `ö` finds
+/// Östen before Olsson, and `o` finds both as before.
+pub fn query_of(typed: str) -> hunch.Query { hunch.Query.new(typed) }
+
+/// There are thousands, and each is wanted less often than anything else.
+pub const FILES: hunch.Group = hunch.Group { place: 15, wanted: .Rarely }
+
+priv fn words(text: str) -> Vec<hunch.Query> {
+    let out: Vec<hunch.Query> = []
     for w in text.split(" ") {
-        let q = blast.find.Query.new(w)
+        let q = query_of(w)
         if !q.text.is_empty() && out.len() < MOST_WORDS { out.push(move q) }
     }
     out
@@ -149,7 +156,7 @@ pub fn Index.search(mut ix: Index, text: str, here: Here, limit: u64) -> Vec<bla
     // This many better names keep a name off the list, however near and late its files are. An entry
     // that went may have been a name's last. Several words can take any name off, so then all are kept.
     // One letter says too little to weigh closeness against it, and nearly every name has it.
-    let step: u64 = if text.trim_view().len() < 2 { 0 } else { blast.find.STEP.to_u64() }
+    let step: u64 = if text.trim_view().len() < 2 { 0 } else { hunch.STEP.to_u64() }
     ix.work.step = step
     let enough = if asked.len() > 1 { std.u64.MAX } else { limit + ix.went_count }
     let above = ix.score_folders(asked)
@@ -194,10 +201,10 @@ priv fn parts_of(count: u32) -> Vec<(u32, u32)> {
 
 /// The most that a file with this name can come to for all the words, wherever it is: 0 when none of them is in its name,
 /// or one of them is neither there nor in any folder. `above` has the most that each can come to in a folder.
-@inline priv fn reach(name: [u8], mask: u64, asked: [blast.find.Query], above: [u64]) -> u64 {
+@inline priv fn reach(name: [u8], mask: u64, asked: [hunch.Query], above: [u64]) -> u64 {
     let (sum, named): (u64, bool) = (0, false)
     for w in 0..asked.len() {
-        let s = if mask & asked[w].mask == asked[w].mask { blast.find.score(name, asked[w]).to_u64() } else { 0 }
+        let s = if mask & asked[w].mask == asked[w].mask { asked[w].score(name, FILES).to_u64() } else { 0 }
         named = named || s > 0
         let most = if above.is_empty() { s } else { std.num.max(s, above[w]) }
         if most == 0 { return 0 }
@@ -208,7 +215,7 @@ priv fn parts_of(count: u32) -> Vec<(u32, u32)> {
 
 /// Fills `found` with the names that answer `asked` and may reach the list, and returns the best score.
 /// Nearly all of a search is spent here, so it uses every core.
-priv fn Index.score_names(mut ix: Index, asked: [blast.find.Query], above: [u64], enough: u64) -> u64 needs { std.tasks.Tasks } {
+priv fn Index.score_names(mut ix: Index, asked: [hunch.Query], above: [u64], enough: u64) -> u64 needs { std.tasks.Tasks } {
     let raw = ix.map.view_of()
     let l: view Layout = ix.lay
     let parts = [p for p in 0..PARTS]
@@ -229,7 +236,7 @@ priv fn Index.score_names(mut ix: Index, asked: [blast.find.Query], above: [u64]
 /// Scores every `PARTS`th block of names, from block `part` on. Names are in byte order, so blocks from
 /// all over show each part early what a good score is. Once it has seen `enough` good names, it drops
 /// those that can no longer matter.
-priv fn score_part(l: Layout, raw: [u8], asked: [blast.find.Query], above: [u64], part: u32, enough: u64, step: u64) -> Vec<u64> {
+priv fn score_part(l: Layout, raw: [u8], asked: [hunch.Query], above: [u64], part: u32, enough: u64, step: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let best: Vec<u64> = []
     let floor: u64 = 0
@@ -260,7 +267,7 @@ priv fn score_part(l: Layout, raw: [u8], asked: [blast.find.Query], above: [u64]
 
 /// Scores each folder for each of several words. Returns the most each word can come to that way. One word alone names
 /// the file.
-priv fn Index.score_folders(mut ix: Index, asked: [blast.find.Query]) -> Vec<u64> needs { std.tasks.Tasks } {
+priv fn Index.score_folders(mut ix: Index, asked: [hunch.Query]) -> Vec<u64> needs { std.tasks.Tasks } {
     let above: Vec<Vec<u32>> = []
     let tops: Vec<u64> = []
     if asked.len() < 2 { ix.work.above = move above; return tops }
@@ -270,7 +277,7 @@ priv fn Index.score_folders(mut ix: Index, asked: [blast.find.Query]) -> Vec<u64
         let own = std.tasks.par_map_dynamic(parts_of(l.folders), 1) { p => score_folder_part(l, raw, q, p) }
         let one: Vec<u32> = Vec.with_capacity(l.folders.to_u64() + ix.added.len())
         for part in own { one.append_copy(part) }
-        for a in ix.added { one.push(blast.find.score(ix.name(a.name), q)) }
+        for a in ix.added { one.push(q.score(ix.name(a.name), FILES)) }
         // A folder is numbered after its parent, so the parent's best is known by then.
         let most: u32 = 0
         for f in l.roots..one.len().to_u32() {
@@ -284,12 +291,12 @@ priv fn Index.score_folders(mut ix: Index, asked: [blast.find.Query]) -> Vec<u64
     tops
 }
 
-priv fn score_folder_part(l: Layout, raw: [u8], q: blast.find.Query, part: (u32, u32)) -> Vec<u32> {
+priv fn score_folder_part(l: Layout, raw: [u8], q: hunch.Query, part: (u32, u32)) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity((part.1 - part.0).to_u64())
     for f in part.0..part.1 {
         let name = num(raw, l.called, f)
         let may = f >= l.roots && std.bytes.load_u64_le(raw, l.masks + name.to_u64() * 8) & q.mask == q.mask
-        out.push(if may { blast.find.score(l.name(raw, name), q) } else { 0 })
+        out.push(if may { q.score(l.name(raw, name), FILES) } else { 0 })
     }
     out
 }
@@ -345,7 +352,7 @@ priv fn step_width(top: u64) -> u64 {
 }
 
 /// How well a name answers each word.
-priv fn Index.score_words(ix: Index, asked: [blast.find.Query], name: u32) -> Vec<u32> { [blast.find.score(ix.name(name), q) for q in asked] }
+priv fn Index.score_words(ix: Index, asked: [hunch.Query], name: u32) -> Vec<u32> { [q.score(ix.name(name), FILES) for q in asked] }
 
 /// Calls `f` with every file called `name` that has all the words: first those in the file, then the
 /// ones that came later. With no words that is all of them.
@@ -384,7 +391,7 @@ priv fn Index.best_copy(ix: Index, in_name: [u32], name: u32, now: u64) -> Optio
 }
 
 /// Lays out the chosen names: each with its copies worth showing, then a row for the rest.
-priv fn Index.rows_of(ix: Index, asked: [blast.find.Query], best: [Pick], now: u64, limit: u64) -> Vec<blast.core.Hit> {
+priv fn Index.rows_of(ix: Index, asked: [hunch.Query], best: [Pick], now: u64, limit: u64) -> Vec<blast.core.Hit> {
     let out: Vec<blast.core.Hit> = Vec.with_capacity(limit)
     for b in best {
         if out.len() >= limit { break }

@@ -1,0 +1,126 @@
+/// Accessibility: asking other apps about their windows, menus and controls, and having them do something. Every
+/// question goes to that app and waits for it, so each says how long it may take. Workers only. Adapted from Blood Type
+/// (MIT).
+namespace blast.mac.base
+
+@target(os: "macos")
+pub shareable extern service Ax {
+    priv fn trusted() -> u8 = "AXIsProcessTrusted"
+    priv fn trusted_with(options: Ref) -> u8 = "AXIsProcessTrustedWithOptions"
+    /// Where a name of macOS's lies, for those that not every macOS has.
+    priv fn find(within: Ref, name: std.ffi.CStr) -> Option<Ref> = "dlsym"
+    priv fn application(pid: i32) -> Option<Ref> = "AXUIElementCreateApplication"
+    priv fn set_timeout(e: Ref, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    priv fn copy_values(e: Ref, names: Ref, options: u32, mut out: Option<Ref>) -> i32 = "AXUIElementCopyMultipleAttributeValues"
+    priv fn set_value(e: Ref, name: Ref, value: Ref) -> i32 = "AXUIElementSetAttributeValue"
+    priv fn settable(e: Ref, name: Ref, mut out: u8) -> i32 = "AXUIElementIsAttributeSettable"
+    priv fn perform(e: Ref, action: Ref) -> i32 = "AXUIElementPerformAction"
+    priv fn element_kind() -> u64 = "AXUIElementGetTypeID"
+    priv fn value_kind() -> u64 = "AXValueGetTypeID"
+    /// `AXValue` holds two numbers in one of several meanings, and answers 0 to any other than its own.
+    priv fn pair_in(value: Ref, kind: u32, mut out: Point) -> u8 = "AXValueGetValue"
+    priv fn span_in(value: Ref, kind: u32, mut out: Span) -> u8 = "AXValueGetValue"
+    priv fn new_pair(kind: u32, from: Point) -> Option<Ref> = "AXValueCreate"
+}
+
+/// Why an app did not do or say what it was asked.
+@derive(Copy, Eq, Show)
+pub enum Deaf {
+    /// macOS does not let blast ask.
+    NotAllowed
+    /// What was asked is not there any more.
+    Gone
+    /// No answer in time.
+    Silent
+    /// It cannot, or will not.
+    Unwilling
+}
+
+/// `kAXErrorInvalidUIElement`, `kAXErrorCannotComplete`, `kAXErrorAPIDisabled`.
+priv const INVALID: i32 = -25202
+priv const CANNOT_COMPLETE: i32 = -25204
+priv const DISABLED: i32 = -25211
+
+/// `AXError`, for calls that a package makes itself.
+pub fn heard(code: i32) fails { Deaf } {
+    match code {
+        0 => {}
+        DISABLED => fail .NotAllowed
+        INVALID => fail .Gone
+        CANNOT_COMPLETE => fail .Silent
+        _ => fail .Unwilling
+    }
+}
+
+/// The app with this process number, for the rest of this pool.
+pub fn element_of_app(pid: i32) -> Option<Ref> needs { Cf, Ax } { match Ax.application(pid) { .Some(e) => .Some(Cf.later(e)), .None => .None } }
+
+/// How long the next question to `e` may take, in nanoseconds. macOS keeps this for each element and passes it on to
+/// none, so it is set before every question. Setting it sends nothing to the app. Zero would mean the default of six
+/// seconds.
+pub fn Ref.patience(e: Ref, wait: u64) needs { Ax } { let _ = Ax.set_timeout(e, std.f32.max(wait.to_f32() / 1_000_000_000.0, 0.001)) }
+
+/// The attributes `names` of `e` in the same order, in one question. One that it does not have comes back as an error
+/// value, which every reader here takes for nothing.
+pub fn Ref.ask(e: Ref, names: [str], wait: u64) -> Ref needs { Cf, Ax } fails { Deaf } {
+    e.patience(wait)
+    let wanted = list()
+    for n in names { wanted.add(pooled(n)) }
+    let out: Option<Ref> = .None
+    heard(Ax.copy_values(e, wanted, 0, mut out))?
+    let .Some(got) = out else { fail .Unwilling }
+    let answers = Cf.later(got)
+    if answers.count() != names.len() { fail .Unwilling }
+    answers
+}
+
+pub fn Ref.tell(e: Ref, name: str, value: Ref, wait: u64) needs { Cf, Ax } fails { Deaf } {
+    e.patience(wait)
+    heard(Ax.set_value(e, pooled(name), value))?
+}
+
+/// Whether `tell` could change `name`.
+pub fn Ref.can_tell(e: Ref, name: str, wait: u64) -> bool needs { Cf, Ax } fails { Deaf } {
+    e.patience(wait)
+    let can: u8 = 0
+    // An attribute that is not there cannot be written, which is an answer and no failure.
+    try { heard(Ax.settable(e, pooled(name), mut can))? } catch { Deaf.Unwilling => return false, _ => ? }
+    can != 0
+}
+
+pub fn Ref.act(e: Ref, action: str, wait: u64) needs { Cf, Ax } fails { Deaf } {
+    e.patience(wait)
+    heard(Ax.perform(e, pooled(action)))?
+}
+
+pub fn Ref.is_element(o: Ref) -> bool needs { Cf, Ax } { Cf.kind_of(o) == Ax.element_kind() }
+
+/// The elements in a list, and none when `o` is no list.
+pub fn Ref.elements(o: Ref) -> Vec<Ref> needs { Cf, Ax } {
+    if !o.is_list() { return [] }
+    let out: Vec<Ref> = []
+    for i in 0..o.count() { let e = o.at(i); if e.is_element() { out.push(e) } }
+    out
+}
+
+/// `kAXValueCGPointType`, `kAXValueCGSizeType` and `kAXValueCFRangeType`.
+priv const POINT: u32 = 1
+priv const SIZE: u32 = 2
+priv const RANGE: u32 = 4
+
+priv fn Ref.pair(o: Ref, kind: u32) -> Option<Point> needs { Cf, Ax } {
+    let out = Point { x: 0.0, y: 0.0 }
+    if Cf.kind_of(o) == Ax.value_kind() && Ax.pair_in(o, kind, mut out) != 0 { .Some(out) } else { .None }
+}
+pub fn Ref.point(o: Ref) -> Option<Point> needs { Cf, Ax } { o.pair(POINT) }
+pub fn Ref.size(o: Ref) -> Option<Size> needs { Cf, Ax } { match o.pair(SIZE) { .Some(p) => .Some(Size { w: p.x, h: p.y }), .None => .None } }
+/// Counted in UTF-16 units.
+pub fn Ref.span(o: Ref) -> Option<Span> needs { Cf, Ax } {
+    let out = Span { at: 0, len: 0 }
+    if Cf.kind_of(o) == Ax.value_kind() && Ax.span_in(o, RANGE, mut out) != 0 && out.at >= 0 && out.len >= 0 { .Some(out) } else { .None }
+}
+
+/// A position or a size to `tell`, for the rest of this pool.
+pub fn position(p: Point) -> Option<Ref> needs { Cf, Ax } { new_value(POINT, p) }
+pub fn extent(s: Size) -> Option<Ref> needs { Cf, Ax } { new_value(SIZE, Point { x: s.w, y: s.h }) }
+priv fn new_value(kind: u32, p: Point) -> Option<Ref> needs { Cf, Ax } { match Ax.new_pair(kind, p) { .Some(v) => .Some(Cf.later(v)), .None => .None } }

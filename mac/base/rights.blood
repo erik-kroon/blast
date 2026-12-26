@@ -58,30 +58,7 @@ pub shareable service Rights {
     fn ask()
 }
 
-@target(os: "macos")
-pub shareable extern service RightsSys {
-    fn trusted() -> u8 = "AXIsProcessTrusted"
-    fn trusted_with(options: Ref) -> u8 = "AXIsProcessTrustedWithOptions"
-    fn find(within: Ref, name: std.ffi.CStr) -> Option<Ref> = "dlsym"
-    fn follow(mut to: Option<Ref>, from: Ref, n: u64) -> Ref = "memcpy"
-    fn own_pid() -> i32 = "getpid"
-    @objc_class("NSMutableDictionary") fn c_options() -> Ref
-    @objc("dictionary") fn options(c: Ref) -> Ref
-    @objc("setObject:forKey:") fn set(options: Ref, value: Ref, key: Ref)
-    @objc_class("NSNumber") fn c_number() -> Ref
-    @objc("numberWithBool:") fn flag(c: Ref, on: u8) -> Ref
-    @objc_class("NSWorkspace") fn c_workspace() -> Ref
-    @objc("sharedWorkspace") fn workspace(c: Ref) -> Ref
-    @objc("frontmostApplication") fn front(workspace: Ref) -> Option<Ref>
-    @objc("menuBarOwningApplication") fn menu_owner(workspace: Ref) -> Option<Ref>
-    @objc_class("NSRunningApplication") fn c_app() -> Ref
-    @objc("runningApplicationWithProcessIdentifier:") fn app(c: Ref, pid: i32) -> Option<Ref>
-    @objc("processIdentifier") fn pid(app: Ref) -> i32
-    @objc("bundleIdentifier") fn id(app: Ref) -> Option<Ref>
-    @objc("localizedName") fn name(app: Ref) -> Option<Ref>
-}
-
-pub layer Rights.Live: Rights needs { Cf, RightsSys } {
+pub layer Rights.Live: Rights needs { Cf, Kit, Ax } {
     fn reach() -> Reach { live_reach() }
     fn barred(pid: i32) -> Option<Barred> { live_barred(.Some(pid)) }
     fn barred_in_front() -> Option<Barred> { live_barred(.None) }
@@ -100,51 +77,45 @@ pub layer Rights.OfItself: Rights {
 
 /// The key that names what is asked about, and the value for every app. macOS has had both since 27.3, so they are looked
 /// up while blast runs.
-priv fn which() -> Option<(Ref, Ref)> needs { RightsSys } {
+priv fn which() -> Option<(Ref, Ref)> needs { Cf, Ax } {
     let (.Some(key), .Some(all)) = (held_by(c"kAXTrustedCheckOptionTargetBundleIdentifier"), held_by(c"kAXTrustedCheckTargetAllApplications")) else { return .None }
     .Some((key, all))
 }
 
 /// The object that a variable of macOS's holds, if there is such a variable.
-priv fn held_by(name: std.ffi.CStr) -> Option<Ref> needs { RightsSys } {
+priv fn held_by(name: std.ffi.CStr) -> Option<Ref> needs { Cf, Ax } {
     // `RTLD_DEFAULT` is -2.
-    let .Some(at) = RightsSys.find(ref_at(0xffff_ffff_ffff_fffe), name) else { return .None }
-    let out: Option<Ref> = .None
-    let _ = RightsSys.follow(mut out, at, 8)
-    out
+    match Ax.find(ref_at(0xffff_ffff_ffff_fffe), name) { .Some(at) => ref_if(at.number()), .None => .None }
 }
 
 /// Whether blast may control the app with this bundle ID, or every app for none.
-priv fn trusted(app: Option<Ref>, ask: bool) -> bool needs { Cf, RightsSys } {
+priv fn trusted(app: Option<Ref>, ask: bool) -> bool needs { Cf, Ax } {
     let pool = Cf.push()
     defer Cf.pop(pool)
     let target = which()
-    if target is .None && !ask { return RightsSys.trusted() != 0 }
-    let options = RightsSys.options(RightsSys.c_options())
-    let .Some(prompt) = string("AXTrustedCheckOptionPrompt") else { return false }
-    defer Cf.release(prompt)
-    RightsSys.set(options, RightsSys.flag(RightsSys.c_number(), if ask { 1 } else { 0 }), prompt)
-    if target is .Some((key, all)) { RightsSys.set(options, app ?? all, key) }
-    RightsSys.trusted_with(options) != 0
+    if target is .None && !ask { return Ax.trusted() != 0 }
+    let options = dictionary()
+    options.set(flag(ask), pooled("AXTrustedCheckOptionPrompt"))
+    if target is .Some((key, all)) { options.set(app ?? all, key) }
+    Ax.trusted_with(options) != 0
 }
 
-priv fn live_reach() -> Reach needs { Cf, RightsSys } { if trusted(.None, false) { .All } else if RightsSys.trusted() != 0 { .Some } else { .None } }
+priv fn live_reach() -> Reach needs { Cf, Ax } { if trusted(.None, false) { .All } else if Ax.trusted() != 0 { .Some } else { .None } }
 
 /// The usual answer, every app, comes from the first question.
-priv fn live_barred(pid: Option<i32>) -> Option<Barred> needs { Cf, RightsSys } {
+priv fn live_barred(pid: Option<i32>) -> Option<Barred> needs { Cf, Kit, Ax } {
     match live_reach() { .All => return .None, .None => return .Some(.Everywhere), .Some => {} }
     let pool = Cf.push()
     defer Cf.pop(pool)
-    let app: Option<Ref> = match pid { .Some(n) => RightsSys.app(RightsSys.c_app(), n), .None => in_front() }
+    let app: Option<Ref> = match pid { .Some(n) => Kit.with_pid(Kit.c_running(), n), .None => app_in_front() }
     // It has quit, and whoever asks it something hears that.
     let .Some(a) = app else { return .None }
-    if RightsSys.id(a) is .Some(id) && trusted(.Some(id), false) { .None } else { .Some(.In { app: text_of(RightsSys.name(a)) ?? "That app" }) }
+    if Kit.bundle(a) is .Some(id) && trusted(.Some(id), false) { .None } else { .Some(.In { app: text_of(Kit.name(a)) ?? "That app" }) }
 }
 
 /// blast itself can be in front, with its settings open. The app whose menu bar shows is the one the person came from.
-priv fn in_front() -> Option<Ref> needs { RightsSys } {
-    let own = RightsSys.own_pid()
-    let w = RightsSys.workspace(RightsSys.c_workspace())
-    for found in [RightsSys.front(w), RightsSys.menu_owner(w)] { if found is .Some(app) && RightsSys.pid(app) != own { return .Some(app) } }
+pub fn app_in_front() -> Option<Ref> needs { Cf, Kit } {
+    let own = Cf.own_pid()
+    for found in [Kit.frontmost(workspace()), Kit.menu_owner(workspace())] { if found is .Some(app) && Kit.pid(app) != own { return .Some(app) } }
     .None
 }

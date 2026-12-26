@@ -57,12 +57,12 @@ const HELD: u64 = 13
 @derive(Copy, Eq)
 struct Message { kind: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0 }
 
-fn at(b: blast.mac.base.Ref, cell: u64) -> u64 needs { Mac } { let n: u64 = 0; let _ = Mac.load(mut n, b.offset(cell * 8), 8); n }
-fn put(b: blast.mac.base.Ref, cell: u64, n: u64) needs { Mac } { let own = n; let _ = Mac.store(b.offset(cell * 8), mut own, 8) }
-fn ref_at(b: blast.mac.base.Ref, cell: u64) -> Option<blast.mac.base.Ref> needs { Mac } { let o: Option<blast.mac.base.Ref> = .None; let _ = Mac.load_ref(mut o, b.offset(cell * 8), 8); o }
-fn put_ref(b: blast.mac.base.Ref, cell: u64, o: Option<blast.mac.base.Ref>) needs { Mac } { let own = o; let _ = Mac.store_ref(b.offset(cell * 8), mut own, 8) }
+fn at(b: blast.mac.base.Ref, cell: u64) -> u64 needs { blast.mac.base.Cf } { b.offset(cell * 8).number() }
+fn put(b: blast.mac.base.Ref, cell: u64, n: u64) needs { blast.mac.base.Cf } { b.offset(cell * 8).set_number(n) }
+fn ref_at(b: blast.mac.base.Ref, cell: u64) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf } { blast.mac.base.ref_if(at(b, cell)) }
+fn put_ref(b: blast.mac.base.Ref, cell: u64, o: Option<blast.mac.base.Ref>) needs { blast.mac.base.Cf } { put(b, cell, match o { .Some(r) => r.address(), .None => 0 }) }
 
-fn leave(b: blast.mac.base.Ref, m: Message) needs { Mac } {
+fn leave(b: blast.mac.base.Ref, m: Message) needs { blast.mac.base.Cf } {
     let n = at(b, LEFT_COUNT)
     if n - at(b, TAKEN) == ROOM { put(b, MISSED, 1); return }
     let cell = NOTES + n % ROOM * 4
@@ -74,7 +74,7 @@ fn leave(b: blast.mac.base.Ref, m: Message) needs { Mac } {
 }
 
 /// The oldest note. Nothing of a key stays behind in the box.
-fn take(b: blast.mac.base.Ref) -> Option<Message> needs { Mac } {
+fn take(b: blast.mac.base.Ref) -> Option<Message> needs { blast.mac.base.Cf } {
     let n = at(b, TAKEN)
     if n == at(b, LEFT_COUNT) {
         if at(b, MISSED) == 0 { return .None }
@@ -89,13 +89,13 @@ fn take(b: blast.mac.base.Ref) -> Option<Message> needs { Mac } {
 }
 
 /// The app that macOS sends an event to.
-priv fn target(event: blast.mac.base.Ref, b: blast.mac.base.Ref) -> i32 needs { Mac } {
-    let pid = Mac.field(event, TARGET)
+priv fn target(event: blast.mac.base.Ref, b: blast.mac.base.Ref) -> i32 needs { blast.mac.base.Cf, blast.mac.base.Input } {
+    let pid = blast.mac.base.Input.field(event, TARGET)
     if pid != 0 { pid.to_i32() } else { at(b, IN_FRONT).to_i32() }
 }
 
 @c_fn("blast_typing_heard")
-pub fn on_heard(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> {
+pub fn on_heard(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
     if box is .Some(b) { provide { Mac } { heard(kind, event, b) } }
     event
 }
@@ -110,14 +110,14 @@ fn pressed() -> u64 needs { Mac } {
 
 /// The listener. macOS has sent the event on already, so nothing here can hold it up. Which key it was is read
 /// last, and only for the one app that `look` allows.
-fn heard(kind: u32, event: Option<blast.mac.base.Ref>, b: blast.mac.base.Ref) needs { Mac } {
+fn heard(kind: u32, event: Option<blast.mac.base.Ref>, b: blast.mac.base.Ref) needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
     if kind == OFF_BY_TIMEOUT || kind == OFF_BY_INPUT {
         if ref_at(b, TAP) is .Some(tap) { Mac.enable(tap, 1) }
         leave(b, Message { kind: LOST })
         return
     }
     let .Some(e) = event else { return }
-    match sign_of(Mac.field(e, USER_DATA)) {
+    match sign_of(blast.mac.base.Input.field(e, USER_DATA)) {
         .Fence(n) => { leave(b, Message { kind: FENCE_CAME, a: n, b: target(e, b).to_u64() }); return }
         .Go(_) | .Own => return
         .Person => {}
@@ -125,19 +125,19 @@ fn heard(kind: u32, event: Option<blast.mac.base.Ref>, b: blast.mac.base.Ref) ne
     if kind == KEY_UP { return }
     if kind == HELD_CHANGED {
         // A password field: nothing is noted, and what came before does not count any more.
-        if Mac.secure_input() != 0 { leave(b, Message { kind: SECRET }) } else { leave(b, Message { kind: HELD, a: Mac.flags(e), b: pressed() }) }
+        if Mac.secure_input() != 0 { leave(b, Message { kind: SECRET }) } else { leave(b, Message { kind: HELD, a: blast.mac.base.Input.flags(e), b: pressed() }) }
         return
     }
     if kind != KEY_DOWN { leave(b, Message { kind: CLICK }); return }
     if Mac.secure_input() != 0 { leave(b, Message { kind: SECRET }); return }
     let pid = target(e, b)
     if pid == 0 || pid.to_u64() != at(b, LOOK) { leave(b, Message { kind: UNSEEN, a: pid.to_u64() }); return }
-    let a = Mac.field(e, CODE).to_u64() & 0xffff | (if Mac.field(e, AGAIN) != 0 { 1u64 << 16 } else { 0 }) | Mac.field(e, KEYBOARD).to_u64() << 32
-    leave(b, Message { kind: KEY, a, b: Mac.flags(e), c: pid.to_u64() })
+    let a = blast.mac.base.Input.field(e, CODE).to_u64() & 0xffff | (if blast.mac.base.Input.field(e, AGAIN) != 0 { 1u64 << 16 } else { 0 }) | blast.mac.base.Input.field(e, KEYBOARD).to_u64() << 32
+    leave(b, Message { kind: KEY, a, b: blast.mac.base.Input.flags(e), c: pid.to_u64() })
 }
 
 @c_fn("blast_typing_gate")
-pub fn on_gate(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> {
+pub fn on_gate(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref> needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
     let (.Some(e), .Some(b)) = (event, box) else { return event }
     let passes = true
     provide { Mac } { passes = lets_through(kind, e, b) }
@@ -145,10 +145,10 @@ pub fn on_gate(_proxy: Option<blast.mac.base.Ref>, kind: u32, event: Option<blas
 }
 
 /// The gate. macOS waits for its answer to each event, so it only counts, and hands over what is ready.
-fn lets_through(kind: u32, e: blast.mac.base.Ref, b: blast.mac.base.Ref) -> bool needs { Mac } {
+fn lets_through(kind: u32, e: blast.mac.base.Ref, b: blast.mac.base.Ref) -> bool needs { blast.mac.base.Cf, blast.mac.base.Input, Mac } {
     // macOS has taken the gate away for being slow. The replacement ends when its time is up.
     if kind == OFF_BY_TIMEOUT || kind == OFF_BY_INPUT { return true }
-    let sign = sign_of(Mac.field(e, USER_DATA))
+    let sign = sign_of(blast.mac.base.Input.field(e, USER_DATA))
     if sign == .Person && kind == KEY_UP { return true }
     let g = Gate { fenced: at(b, FENCED), since: at(b, SINCE), planned: at(b, PLANNED), to: at(b, TO).to_i32() }
     let act = g.step(sign, target(e, b))
@@ -165,23 +165,23 @@ fn lets_through(kind: u32, e: blast.mac.base.Ref, b: blast.mac.base.Ref) -> bool
 }
 
 @c_fn("blast_typing_moved")
-pub fn on_moved(_observer: Option<blast.mac.base.Ref>, _control: Option<blast.mac.base.Ref>, _what: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) {
+pub fn on_moved(_observer: Option<blast.mac.base.Ref>, _control: Option<blast.mac.base.Ref>, _what: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) needs { blast.mac.base.Cf, Mac } {
     if box is .Some(b) { provide { Mac } { leave(b, Message { kind: MOVED }) } }
 }
 
 @c_fn("blast_typing_line")
-pub fn on_line(_watch: Option<blast.mac.base.Ref>, _what: u64, box: Option<blast.mac.base.Ref>) {
+pub fn on_line(_watch: Option<blast.mac.base.Ref>, _what: u64, box: Option<blast.mac.base.Ref>) needs { blast.mac.base.Cf, Mac } {
     if box is .Some(b) { provide { Mac } { leave(b, Message { kind: LINE }) } }
 }
 
 /// Main thread: the person picked another keyboard layout or input method.
 @c_fn("blast_typing_layout")
 pub fn on_layout(_center: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>, _name: Option<blast.mac.base.Ref>, _of: Option<blast.mac.base.Ref>, _info: Option<blast.mac.base.Ref>) {
-    if box is .Some(b) { provide { blast.mac.base.Cf, Mac } { send_layout(at(b, LINE_END).to_i32()) } }
+    if box is .Some(b) { provide { blast.mac.base.Native, Mac } { send_layout(at(b, LINE_END).to_i32()) } }
 }
 
 /// Main thread: another app came to the front. The observer's own memory holds the box.
 @c_fn("blast_typing_front")
 pub fn on_front(me: Option<blast.mac.base.Ref>, _selector: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { blast.mac.base.Cf, Mac } { if ref_at(Mac.memory(ear), 0) is .Some(b) { send_front(at(b, LINE_END).to_i32()) } } }
+    if me is .Some(ear) { provide { blast.mac.base.Native, Mac } { if ref_at(blast.mac.base.Runtime.memory(ear), 0) is .Some(b) { send_front(at(b, LINE_END).to_i32()) } } }
 }

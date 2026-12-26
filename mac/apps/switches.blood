@@ -53,24 +53,23 @@ pub shareable extern service RadioSys {
     @objc("interface") fn interface(client: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
     @objc("powerOn") fn is_on(interface: blast.mac.base.Ref) -> u8
     @objc("setPower:error:") fn set_power(interface: blast.mac.base.Ref, on: u8, mut error: Option<blast.mac.base.Ref>) -> u8
-    @objc("localizedDescription") fn why(error: blast.mac.base.Ref) -> Option<blast.mac.base.Ref>
 }
 
 /// This Mac's Wi-Fi, through CoreWLAN, which is loaded only when it is first asked for.
-priv fn wifi_interface() -> Option<blast.mac.base.Ref> needs { RadioSys, LookupSys } {
+priv fn wifi_interface() -> Option<blast.mac.base.Ref> needs { RadioSys, LookupSys, blast.mac.base.Runtime } {
     if LookupSys.load(c"/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN", LAZY) is .None { return .None }
-    let .Some(class) = LookupSys.class(c"CWWiFiClient") else { return .None }
+    let .Some(class) = blast.mac.base.Runtime.find_class(c"CWWiFiClient") else { return .None }
     let .Some(client) = RadioSys.client(class) else { return .None }
     RadioSys.interface(client)
 }
 
-priv fn read_wifi() -> Option<bool> needs { blast.mac.base.Cf, RadioSys, LookupSys } {
+priv fn read_wifi() -> Option<bool> needs { blast.mac.base.Cf, blast.mac.base.Runtime, RadioSys, LookupSys } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     match wifi_interface() { .Some(i) => .Some(RadioSys.is_on(i) != 0), .None => .None }
 }
 
-priv fn set_wifi(on: bool) needs { blast.mac.base.Cf, PlistSys, RadioSys, LookupSys } fails { Refused } {
+priv fn set_wifi(on: bool) needs { blast.mac.base.Cf, blast.mac.base.Runtime, RadioSys, LookupSys } fails { Refused } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let .Some(interface) = wifi_interface() else { fail Refused { why: "This Mac has no Wi-Fi" } }
@@ -78,7 +77,7 @@ priv fn set_wifi(on: bool) needs { blast.mac.base.Cf, PlistSys, RadioSys, Lookup
     if RadioSys.set_power(interface, if on { 1 } else { 0 }, mut error) == 0 { fail Refused { why: said(error) ?? "macOS didn't switch Wi-Fi" } }
 }
 
-priv fn said(error: Option<blast.mac.base.Ref>) -> Option<str> needs { blast.mac.base.Cf, PlistSys, RadioSys } { match error { .Some(e) => as_text(RadioSys.why(e)), .None => .None } }
+priv fn said(error: Option<blast.mac.base.Ref>) -> Option<str> needs { blast.mac.base.Cf } { match error { .Some(e) => as_text(blast.mac.base.Cf.says(e)), .None => .None } }
 
 priv fn bluetooth(name: std.ffi.CStr) -> Option<u64> needs { LookupSys } { look_up(c"/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth", name) }
 
@@ -87,7 +86,7 @@ priv fn read_bluetooth() -> Option<bool> needs { LookupSys } {
 }
 
 /// The switch returns before the radio has followed, so this looks for up to 5 seconds.
-priv fn set_bluetooth(on: bool) needs { LookupSys, std.sys.Clock } fails { Refused } {
+priv fn set_bluetooth(on: bool) needs { std.sys.Clock, LookupSys } fails { Refused } {
     let .Some(work) = bluetooth(c"IOBluetoothPreferenceSetControllerPowerState") else { fail Refused { why: "This version of macOS has no way for Blast to switch Bluetooth" } }
     let _ = call_found(work, if on { 1 } else { 0 })
     for _ in 0..50u64 {
@@ -99,8 +98,6 @@ priv fn set_bluetooth(on: bool) needs { LookupSys, std.sys.Clock } fails { Refus
 
 @target(os: "macos")
 pub shareable extern service DiskSys {
-    @objc_class("NSFileManager") fn files_class() -> blast.mac.base.Ref
-    @objc("defaultManager") fn files(class: blast.mac.base.Ref) -> blast.mac.base.Ref
     @objc("mountedVolumeURLsIncludingResourceValuesForKeys:options:") fn mounted(files: blast.mac.base.Ref, keys: Option<blast.mac.base.Ref>, options: u64) -> Option<blast.mac.base.Ref>
     @objc("resourceValuesForKeys:error:") fn facts(url: blast.mac.base.Ref, keys: blast.mac.base.Ref, error: Option<blast.mac.base.Ref>) -> Option<blast.mac.base.Ref>
     @objc("unmountAndEjectDeviceAtURL:error:") fn eject(workspace: blast.mac.base.Ref, url: blast.mac.base.Ref, mut error: Option<blast.mac.base.Ref>) -> u8
@@ -113,25 +110,25 @@ priv struct Disk { root: bool, ejectable: bool, removable: bool, internal: bool,
 /// Whether Finder shows an eject button beside it: anything but the Mac's own disks.
 priv fn can_go(d: Disk) -> bool { !d.root && (d.ejectable || d.removable || !d.internal || !d.local) }
 
-priv fn list_disks() -> Vec<str> needs { blast.mac.base.Cf, PlistSys, OpenSys, DiskSys } {
+priv fn list_disks() -> Vec<str> needs { blast.mac.base.Cf, DiskSys, PlistSys } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let names = ["NSURLVolumeIsRootFileSystemKey", "NSURLVolumeIsEjectableKey", "NSURLVolumeIsRemovableKey", "NSURLVolumeIsInternalKey", "NSURLVolumeIsLocalKey"]
     let keys = text_array(names)
     let out: Vec<str> = []
     // `NSVolumeEnumerationSkipHiddenVolumes`
-    for url in as_list(DiskSys.mounted(DiskSys.files(DiskSys.files_class()), .None, 2)) {
+    for url in as_list(DiskSys.mounted(blast.mac.base.files(), .None, 2)) {
         let .Some(facts) = as_dict(DiskSys.facts(url, keys, .None)) else { continue }
         let disk = Disk { root: as_yes(dict_value(facts, names[0])), ejectable: as_yes(dict_value(facts, names[1])), removable: as_yes(dict_value(facts, names[2])), internal: as_yes(dict_value(facts, names[3])), local: as_yes(dict_value(facts, names[4])) }
-        if can_go(disk) { if as_text(OpenSys.path(url)) is .Some(path) { out.push(path.clone()) } }
+        if can_go(disk) { if as_text(blast.mac.base.Cf.path(url)) is .Some(path) { out.push(path.clone()) } }
     }
     out
 }
 
-priv fn eject_now(path: str) needs { blast.mac.base.Cf, PlistSys, IconSys, OpenSys, RadioSys, DiskSys } fails { Refused } {
+priv fn eject_now(path: str) needs { blast.mac.base.Cf, blast.mac.base.Kit, DiskSys } fails { Refused } {
     let pool = blast.mac.base.Cf.push()
     defer blast.mac.base.Cf.pop(pool)
     let .Some(url) = url_of(path) else { return }
     let error: Option<blast.mac.base.Ref> = .None
-    if DiskSys.eject(IconSys.workspace(IconSys.workspace_class()), url, mut error) == 0 { fail Refused { why: said(error) ?? "$path couldn't be ejected" } }
+    if DiskSys.eject(blast.mac.base.workspace(), url, mut error) == 0 { fail Refused { why: said(error) ?? "$path couldn't be ejected" } }
 }

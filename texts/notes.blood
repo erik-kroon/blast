@@ -37,7 +37,7 @@ struct Kept {
 
 /// What a note says.
 struct Said {
-    /// As `blast.find` compares it, and the letters in it.
+    /// As hunch compares it, and the letters in it.
     low: Vec<u8>
     mask: u64
     /// The first line that says anything, for a row.
@@ -73,7 +73,7 @@ pub fn Notes.look(mut n: Notes, folder: str) needs { std.sys.Fs } {
     for f in move now {
         while before.len() > 0 && before[before.len() - 1].file > f.file { before.truncate(before.len() - 1) }
         let stayed = before.len() > 0 && before[before.len() - 1].file == f.file && before[before.len() - 1].stamp == f.stamp
-        if stayed { if (try before.pop()).ok() is .Some(k) { n.all.push(k) } } else { n.all.push(Kept { mask: blast.find.letters_of(note_name(f.file)), file: f.file.clone(), stamp: f.stamp, said: .None }) }
+        if stayed { if (try before.pop()).ok() is .Some(k) { n.all.push(k) } } else { n.all.push(Kept { mask: hunch.letters_of(note_name(f.file)), file: f.file.clone(), stamp: f.stamp, said: .None }) }
     }
     n.all.sort_by { a, b => if a.stamp.modified != b.stamp.modified { b.stamp.modified.cmp(a.stamp.modified) } else { a.file.cmp(b.file) } }
     n.is_read = false
@@ -89,7 +89,7 @@ priv fn Notes.read_texts(mut n: Notes) needs { std.sys.Fs } {
     while i < n.all.len() {
         if n.all[i].said is .None {
             let (text, low) = (n.text_of(i), std.bytes.Bytes.new())
-            let mask = blast.find.push_folded(mut low, text)
+            let mask = hunch.push_folded(mut low, text)
             n.all[i].said = .Some(Box.new(Said { mask, first: first_line_of(text, note_name(n.all[i].file)), low: low.view_of().to_vec() }))
         }
         if n.all[i].said is .Some(s) { sum += s.view().low.len() }
@@ -124,21 +124,21 @@ pub fn Notes.files(n: Notes) -> Vec<str> {
 
 pub fn Notes.len(n: Notes) -> u64 { n.all.len() }
 
-/// The notes that answer `sought`, best first and then the newest: see `blast.find.rank_of`. Every note when nothing was
+/// The notes that answer `sought`, best first and then the newest: see `rank_of`. Every note when nothing was
 /// typed. Of notes whose text is not kept only the name is looked at: `look_on` does the rest.
-pub fn Notes.search(mut n: Notes, sought: blast.find.Sought) -> Vec<blast.core.Hit> needs { std.sys.Fs } {
+pub fn Notes.search(mut n: Notes, sought: hunch.Query) -> Vec<blast.core.Hit> needs { std.sys.Fs } {
     n.read_texts()
     let out: Vec<blast.core.Hit> = []
     for i in 0..n.all.len() {
         let one: view Kept = n.all[i]
-        let score = if sought.is_empty() { 1 } else { blast.find.rank_of(one.name_fit(sought), match one.said { .Some(s) if s.view().mask & sought.mask == sought.mask => sought.fit(s.view().low), _ => .Nowhere }) }
+        let score = if sought.is_empty() { 1 } else { rank_of(one.name_fit(sought), match one.said { .Some(s) if sought.may_be_in(s.view().mask) => sought.fit(s.view().low), _ => .Nowhere }) }
         if score > 0 { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score }) }
     }
     best_first(mut out)
     out
 }
 
-@inline priv fn Kept.name_fit(k: Kept, sought: blast.find.Sought) -> blast.find.Fit { if k.mask & sought.mask == sought.mask { sought.name_fit(note_name(k.file)) } else { .Nowhere } }
+@inline priv fn Kept.name_fit(k: Kept, sought: hunch.Query) -> hunch.Fit { if sought.may_be_in(k.mask) { sought.fit_name(note_name(k.file)) } else { .Nowhere } }
 
 priv fn best_first(mut hits: Vec<blast.core.Hit>) { hits.sort_by { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.at.cmp(b.at) } } }
 
@@ -147,19 +147,19 @@ pub fn Notes.rest(n: Notes) -> Option<u64> { if n.is_read && n.kept < n.all.len(
 
 /// Reads some notes from `from` on, whose text is not kept, and answers those that hold the words and were not found by
 /// their names, and where to go on, if there are more.
-pub fn Notes.look_on(n: Notes, sought: blast.find.Sought, from: u64) -> (Vec<blast.core.Hit>, Option<u64>) needs { std.sys.Fs } {
+pub fn Notes.look_on(n: Notes, sought: hunch.Query, from: u64) -> (Vec<blast.core.Hit>, Option<u64>) needs { std.sys.Fs } {
     let (out, end): (Vec<blast.core.Hit>, u64) = ([], std.num.min(from + AT_ONCE, n.all.len()))
     if sought.is_empty() { return (out, .None) }
     for i in from..std.num.max(from, end) {
-        let fit = sought.fit(blast.find.folded(n.text_of(i)))
-        if fit != .Nowhere && n.all[i].name_fit(sought) == .Nowhere { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: blast.find.rank_of(.Nowhere, fit) }) }
+        let fit = sought.fit(hunch.folded(n.text_of(i)))
+        if fit != .Nowhere && n.all[i].name_fit(sought) == .Nowhere { out.push(blast.core.Hit { kind: .Note, at: i.to_u32(), score: rank_of(.Nowhere, fit) }) }
     }
     best_first(mut out)
     (out, if end < n.all.len() { .Some(end) } else { .None })
 }
 
 /// A note as a row, with the line that answers `sought` best beside its name.
-pub fn Notes.row(n: Notes, at: u32, sought: blast.find.Sought) -> blast.core.Row needs { std.sys.Fs } {
+pub fn Notes.row(n: Notes, at: u32, sought: hunch.Query) -> blast.core.Row needs { std.sys.Fs } {
     let k: view Kept = n.all[at]
     let name = note_name(k.file)
     // The file is read for the line only when one of the words is in it.
@@ -173,12 +173,12 @@ pub fn Notes.row(n: Notes, at: u32, sought: blast.find.Sought) -> blast.core.Row
 pub fn Notes.modified(n: Notes, at: u32) -> i64 { n.all[at].stamp.modified }
 
 /// The first line that says anything, no longer than a row has room for.
-priv fn first_line_of(text: str, name: str) -> str { line_for(text, name, blast.find.Sought.new("")) }
+priv fn first_line_of(text: str, name: str) -> str { line_for(text, name, hunch.Query.new("")) }
 
 /// The line that answers `sought` best, the first of several. Without one, the first that has any of its words, and
 /// without that the first that says anything.
-priv fn line_for(text: str, name: str, sought: blast.find.Sought) -> str {
-    let (first, some, best, fit): (str, str, str, blast.find.Fit) = ("", "", "", .Nowhere)
+priv fn line_for(text: str, name: str, sought: hunch.Query) -> str {
+    let (first, some, best, fit): (str, str, str, hunch.Fit) = ("", "", "", .Nowhere)
     let from: u64 = 0
     while from < text.len() {
         let end = text.find_from("\n", from) ?? text.len()
@@ -188,10 +188,10 @@ priv fn line_for(text: str, name: str, sought: blast.find.Sought) -> str {
         if line.is_empty() || line.starts_with("#") && line.replace("#", "").trim() == name { continue }
         if first.is_empty() { first = line.clone() }
         if sought.is_empty() { break }
-        let low = blast.find.folded(line)
+        let low = hunch.folded(line)
         let one = sought.fit(low)
         if one > fit { fit = one; best = line.clone() }
-        if fit >= blast.find.Fit.Words { break }
+        if fit >= hunch.Fit.Words { break }
         if some.is_empty() && sought.any_in(low) { some = line }
     }
     let out = if !best.is_empty() { best } else if !some.is_empty() { some } else { first }

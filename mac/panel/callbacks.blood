@@ -65,25 +65,11 @@ priv fn note_of(code: u64) -> Note {
     }
 }
 
-priv fn poke(at: blast.mac.base.Ref, n: u64) needs { Native } {
-    let bytes: [u8; 8] = [0u8; 8]
-    for i in 0..8u64 { bytes[i] = (n >> (i * 8) & 255).to_u8() }
-    let _ = blast.mac.base.Cf.put(at, bytes)
-}
-
-priv fn peek(at: blast.mac.base.Ref) -> u64 needs { Native } {
-    let bytes: [u8; 8] = [0u8; 8]
-    let _ = blast.mac.base.Cf.get(mut bytes[0..8], at, 8)
-    let n: u64 = 0
-    for i in 0..8u64 { n |= bytes[i].to_u64() << (i * 8) }
-    n
-}
-
 priv fn leave(box: blast.mac.base.Ref, n: Note) needs { Native } {
-    let count = peek(box)
+    let count = box.number()
     if count == NOTES { return }
-    poke(box.offset(8 + count * 8), n.code())
-    poke(box, count + 1)
+    box.offset(8 + count * 8).set_number(n.code())
+    box.set_number(count + 1)
 }
 
 /// Leaves a note that can come while the loop waits for an event, and ends the wait.
@@ -94,35 +80,26 @@ priv fn leave_and_wake(box: blast.mac.base.Ref, n: Note) needs { Native } {
 
 /// Empties the box, oldest first.
 priv fn collect(box: blast.mac.base.Ref) -> Vec<Note> needs { Native } {
-    let out = [note_of(peek(box.offset(8 + i * 8))) for i in 0..peek(box)]
-    if out.len() > 0 { poke(box, 0) }
+    let out = [note_of(box.offset(8 + i * 8).number()) for i in 0..box.number()]
+    if out.len() > 0 { box.set_number(0) }
     out
 }
 
 /// The object macOS calls: the text box's delegate, the window's, and the one that hears of a new theme.
 /// Its box is the memory after it.
 priv fn new_ear() -> blast.mac.base.Ref needs { Native } {
-    let class = new_class(Mac.c_object(), c"BlastEar")
-    let _ = Mac.class_note(class, Mac.selector(c"controlTextDidChange:"), Mac.typed_work(), c"v@:@")
-    let _ = Mac.class_note(class, Mac.selector(c"windowDidResignKey:"), Mac.left_work(), c"v@:@")
-    let _ = Mac.class_command(class, Mac.selector(c"control:textView:doCommandBySelector:"), Mac.command_work(), c"B@:@@:")
-    // The same two for a long text, which is no control.
-    let _ = Mac.class_note(class, Mac.selector(c"textDidChange:"), Mac.typed_work(), c"v@:@")
-    let _ = Mac.class_area(class, Mac.selector(c"textView:doCommandBySelector:"), Mac.area_work(), c"B@:@:")
-    // What macOS asks of whoever has something dragged away.
-    let _ = Mac.class_drags(class, Mac.selector(c"draggingSession:sourceOperationMaskForDraggingContext:"), Mac.drags_work(), c"Q@:@q")
-    let _ = Mac.class_change(class, Mac.selector(c"observeValueForKeyPath:ofObject:change:context:"), Mac.theme_work(), c"v@:@@@^v")
-    Mac.class_ready(class)
-    let made = Mac.create(class, BOX)
-    assert made is .Some(_)
-    made ?? class
-}
-
-/// A class macOS does not have yet. A program makes each one once.
-priv fn new_class(super: blast.mac.base.Ref, name: std.ffi.CStr) -> blast.mac.base.Ref needs { Native } {
-    let made = Mac.class_new(super, name, 0)
-    assert made is .Some(_)
-    made ?? super
+    let class = blast.mac.base.class(c"BlastEar", blast.mac.base.Runtime.c_object()) { made =>
+        made.answer(c"controlTextDidChange:", c"v@:@", Mac.typed_work())
+        made.answer(c"windowDidResignKey:", c"v@:@", Mac.left_work())
+        made.answer(c"control:textView:doCommandBySelector:", c"B@:@@:", Mac.command_work())
+        // The same two for a long text, which is no control.
+        made.answer(c"textDidChange:", c"v@:@", Mac.typed_work())
+        made.answer(c"textView:doCommandBySelector:", c"B@:@:", Mac.area_work())
+        // What macOS asks of whoever has something dragged away.
+        made.answer(c"draggingSession:sourceOperationMaskForDraggingContext:", c"Q@:@q", Mac.drags_work())
+        made.answer(c"observeValueForKeyPath:ofObject:change:context:", c"v@:@@@^v", Mac.theme_work())
+    }
+    class.object(BOX)
 }
 
 @c_fn("blast_panel_yes")
@@ -133,18 +110,18 @@ pub fn on_no(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) 
 
 @c_fn("blast_panel_typed")
 pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { let box = Mac.memory(ear); poke(box.offset(CAME_BACK_AT), 0); leave(box, .Typed) } }
+    if me is .Some(ear) { provide { Native } { let box = blast.mac.base.Runtime.memory(ear); box.offset(CAME_BACK_AT).set_number(0); leave(box, .Typed) } }
 }
 
 @c_fn("blast_panel_left")
 pub fn on_left(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { leave_and_wake(Mac.memory(ear), .Left) } }
+    if me is .Some(ear) { provide { Native } { leave_and_wake(blast.mac.base.Runtime.memory(ear), .Left) } }
 }
 
 /// `observeValueForKeyPath:`, only ever asked for this app's appearance, and for which app is in front.
 @c_fn("blast_panel_theme")
 pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _path: Option<blast.mac.base.Ref>, of: Option<blast.mac.base.Ref>, _change: Option<blast.mac.base.Ref>, _context: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { leave_and_wake(Mac.memory(ear), if of == .Some(Mac.workspace(Mac.c_workspace())) { .Front } else { .Theme }) } }
+    if me is .Some(ear) { provide { Native } { leave_and_wake(blast.mac.base.Runtime.memory(ear), if of == .Some(blast.mac.base.workspace()) { .Front } else { .Theme }) } }
 }
 
 /// The text box asks before it acts on a key. By then an input method has had its turn, so Return that
@@ -153,11 +130,11 @@ pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>
 pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
     let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
     provide { Native } {
-        let box = Mac.memory(ear)
-        let keyboard = peek(box.offset(KEYBOARD_AT))
+        let box = blast.mac.base.Runtime.memory(ear)
+        let keyboard = box.offset(KEYBOARD_AT).number()
         let key = key_of(command, keyboard)
-        if key is .None && keyboard == Keyboard.Rows.code() && editor is .Some(e) { key = way_of(command, e, peek(box.offset(CAME_BACK_AT)) == 1) }
-        poke(box.offset(CAME_BACK_AT), 0)
+        if key is .None && keyboard == Keyboard.Rows.code() && editor is .Some(e) { key = way_of(command, e, box.offset(CAME_BACK_AT).number() == 1) }
+        box.offset(CAME_BACK_AT).set_number(0)
         let .Some(key) = key else { return 0 }
         leave(box, .Key(key))
         1
@@ -167,10 +144,10 @@ pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Re
 /// ← with the caret before the first letter, and → with it behind the last: the text has nothing left for them. Whoever
 /// `came_back` has words selected that nobody selected, and goes on back with the next ←.
 priv fn way_of(sel: blast.mac.base.Ref, editor: blast.mac.base.Ref, came_back: bool) -> Option<Key> needs { Native } {
-    let left = sel == Mac.selector(c"moveLeft:")
-    if !left && sel != Mac.selector(c"moveRight:") { return .None }
-    let at = Mac.selected(editor)
-    let end = match Mac.string(editor) { .Some(s) => Mac.string_len(s).to_i64(), .None => 0 }
+    let left = sel == blast.mac.base.Runtime.selector(c"moveLeft:")
+    if !left && sel != blast.mac.base.Runtime.selector(c"moveRight:") { return .None }
+    let at = blast.mac.base.Kit.selected(editor)
+    let end = match blast.mac.base.Kit.string(editor) { .Some(s) => Mac.string_len(s).to_i64(), .None => 0 }
     if left && came_back && at.at == 0 && at.len == end { return .Some(.Left) }
     if at.len != 0 { return .None }
     if left && at.at == 0 { .Some(.Left) } else if !left && at.at == end { .Some(.Right) } else { .None }
@@ -183,26 +160,26 @@ pub fn on_area(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>,
     provide { Native } {
         let .Some(key) = key_of(command, Keyboard.Form.code()) else { return 0 }
         // With a long text above the fields, a page up or down is for that one.
-        let paged = key is .PageUp | .PageDown && peek(Mac.memory(ear).offset(KEYBOARD_AT)) == Keyboard.Paper.code()
+        let paged = key is .PageUp | .PageDown && blast.mac.base.Runtime.memory(ear).offset(KEYBOARD_AT).number() == Keyboard.Paper.code()
         if !(paged || key is .Escape | .Tab | .BackTab) { return 0 }
-        leave(Mac.memory(ear), .Key(key))
+        leave(blast.mac.base.Runtime.memory(ear), .Key(key))
         1
     }
 }
 
 priv fn key_of(sel: blast.mac.base.Ref, keyboard: u64) -> Option<Key> needs { Native } {
     if keyboard == Keyboard.Grid.code() {
-        if sel == Mac.selector(c"moveLeft:") { return .Some(.Left) }
-        if sel == Mac.selector(c"moveRight:") { return .Some(.Right) }
+        if sel == blast.mac.base.Runtime.selector(c"moveLeft:") { return .Some(.Left) }
+        if sel == blast.mac.base.Runtime.selector(c"moveRight:") { return .Some(.Right) }
     }
-    if (keyboard == Keyboard.Form.code() || keyboard == Keyboard.Paper.code()) && sel == Mac.selector(c"insertBacktab:") { return .Some(.BackTab) }
-    if sel == Mac.selector(c"moveUp:") { return .Some(.Up) }
-    if sel == Mac.selector(c"moveDown:") { return .Some(.Down) }
-    if sel == Mac.selector(c"insertNewline:") { return .Some(.Return) }
-    if sel == Mac.selector(c"cancelOperation:") { return .Some(.Escape) }
-    if sel == Mac.selector(c"insertTab:") { return .Some(.Tab) }
-    if sel == Mac.selector(c"pageUp:") || sel == Mac.selector(c"scrollPageUp:") { return .Some(.PageUp) }
-    if sel == Mac.selector(c"pageDown:") || sel == Mac.selector(c"scrollPageDown:") { return .Some(.PageDown) }
+    if (keyboard == Keyboard.Form.code() || keyboard == Keyboard.Paper.code()) && sel == blast.mac.base.Runtime.selector(c"insertBacktab:") { return .Some(.BackTab) }
+    if sel == blast.mac.base.Runtime.selector(c"moveUp:") { return .Some(.Up) }
+    if sel == blast.mac.base.Runtime.selector(c"moveDown:") { return .Some(.Down) }
+    if sel == blast.mac.base.Runtime.selector(c"insertNewline:") { return .Some(.Return) }
+    if sel == blast.mac.base.Runtime.selector(c"cancelOperation:") { return .Some(.Escape) }
+    if sel == blast.mac.base.Runtime.selector(c"insertTab:") { return .Some(.Tab) }
+    if sel == blast.mac.base.Runtime.selector(c"pageUp:") || sel == blast.mac.base.Runtime.selector(c"scrollPageUp:") { return .Some(.PageUp) }
+    if sel == blast.mac.base.Runtime.selector(c"pageDown:") || sel == blast.mac.base.Runtime.selector(c"scrollPageDown:") { return .Some(.PageDown) }
     .None
 }
 

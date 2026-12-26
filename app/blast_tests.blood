@@ -252,7 +252,7 @@ test "what was selected never leaves for the disk, and is gone once Blast closes
         for _ in 0..at { let _ = now.hear(.Key(.Down)) }
         let _ = now.hear(.Key(.Return))
         for text in saves(now) { assert !text.lower().contains("zebra") && !text.contains("private-folder") && !text.contains("selected") }
-        assert !now.find.history.write(1_800_000_000).lower().contains("zebra")
+        assert !saved_text(now).lower().contains("zebra")
     }
     type_text(mut b, "upper")
     let _ = b.hear(.Key(.Return))
@@ -275,8 +275,7 @@ test "tabs and answers are never learned" {
     assert b.view().item(0) is .Some(i) && i.row.title == "48"
     let _ = b.hear(.Key(.Return))
     assert acts(b) == ["copy “48”"]
-    let text = b.find.history.write(1_800_000_000)
-    assert text == ""
+    assert saved_text(b) == "hunch 1\n"
 }
 
 test "without Accessibility everything else works, and a window command says what to do" {
@@ -355,7 +354,7 @@ test "a learned result can be forgotten with a key" {
     let b = ready()
     let first = { let c = ready(); open_it(mut c); type_text(mut c, "s"); keys_shown(c)[0].clone() }
     let other = if first == "app:com.test.Slate" { "app:com.test.Sketch" } else { "app:com.test.Slate" }
-    b.find.history.learn("s", other, 1_799_999_999)
+    picked(mut b, "s", other, 1_799_999_999)
     open_it(mut b)
     type_text(mut b, "s")
     assert keys_shown(b)[0] == other
@@ -383,7 +382,7 @@ test "a learned result has forgetting among its actions, and one that is not lea
     let _ = b.hear(.Key(.Up))
     let _ = b.hear(.Key(.Return))
     assert b.is_open() && b.view().count == "Forgotten" && keys_shown(b)[0] == "app:com.test.Slate" && !offers_forgetting(b)
-    assert !b.is_learned(blast.find.Query.new("s"), "app:com.test.Sketch")
+    assert !b.is_learned(blast.files.query_of("s"), "app:com.test.Sketch")
 }
 
 test "one typing mistake still finds the app, and only where nothing else fits" {
@@ -413,8 +412,8 @@ test "one typing mistake still finds the app, and only where nothing else fits" 
 
 test "with nothing typed, what is used most comes first" {
     let b = ready()
-    for _ in 0..3u64 { b.find.history.learn("we", "app:com.test.Weather", 1_799_999_000) }
-    b.find.history.learn("sk", "app:com.test.Sketch", 1_799_999_000)
+    for _ in 0..3u64 { picked(mut b, "we", "app:com.test.Weather", 1_799_999_000) }
+    picked(mut b, "sk", "app:com.test.Sketch", 1_799_999_000)
     let page = b.fill(.Search, "")
     assert page.sections[0].lines.len() == Settings.new().suggestions
     assert [l.row.key.clone() for l in page.sections[0].lines].slice(0, 2) == ["app:com.test.Weather", "app:com.test.Sketch"]
@@ -422,8 +421,8 @@ test "with nothing typed, what is used most comes first" {
 
 test "a pick from the empty screen counts as use, and does not reorder it at once" {
     let b = ready()
-    for _ in 0..3u64 { b.find.history.learn("we", "app:com.test.Weather", 1_799_999_000) }
-    b.find.history.learn("sk", "app:com.test.Sketch", 1_799_999_000)
+    for _ in 0..3u64 { picked(mut b, "we", "app:com.test.Weather", 1_799_999_000) }
+    picked(mut b, "sk", "app:com.test.Sketch", 1_799_999_000)
     b.page = b.fill(.Search, "")
     open_it(mut b)
     let before = keys_shown(b)
@@ -844,4 +843,28 @@ test "Command-N makes a new snippet or note, on the row for one, on any other, a
     open_it(mut d)
     type_text(mut d, "sl")
     assert !d.hear(.Chord("⌘N")) && d.form is .None
+}
+
+/// What blast would keep of what was learned.
+priv fn saved_text(b: Blast) -> str { b.find.save(std.time.Timestamp { ns: NOW }) }
+
+/// Has blast learn that `key` was picked for `query`, at a time in seconds.
+priv fn picked(mut b: Blast, query: str, key: str, at: i64) { b.find.learn(hunch.Query.new(query), blast.core.kind_of(key) ?? .App, key, std.time.Timestamp { ns: at * 1_000_000_000 }) }
+
+test "what Blast learned before hunch is kept, and a text from a newer Blast is left alone" {
+    let old = "1799999999\t1799999998\tapp:com.test.Slate\tsl\n0\t0\tcmd:blast.quit\tq\nodd\n1799999999\t1799999999\tnothing\ts\n"
+    assert learned_text(old) == "hunch 1\n1799999999\t1799999998\tapp\tapp:com.test.Slate\tsl\n0\t0\tcmd\tcmd:blast.quit\tq\n"
+    assert learned_text("").is_empty() && learned_text("hunch 1\nx") == "hunch 1\nx"
+    let b = Blast.new(Settings.new(), 54, NOW)
+    b.jobs = []
+    b.land(.Recalled(.Ok(old)))
+    assert b.is_learned(hunch.Query.new("sl"), "app:com.test.Slate")
+    let newer = Blast.new(Settings.new(), 54, NOW)
+    newer.jobs = []
+    newer.land(.Recalled(.Ok("hunch 2\n?")))
+    newer.land(.Listed { apps: [app("Slate")], panes: [] })
+    open_it(mut newer)
+    type_text(mut newer, "sl")
+    let _ = newer.hear(.Key(.Return))
+    assert saves(newer).is_empty()
 }

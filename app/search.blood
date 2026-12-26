@@ -1,4 +1,4 @@
-/// The main list: apps, settings pages, commands, open tabs and answers, ranked together by `blast.find`.
+/// The main list: apps, settings pages, commands, open tabs and answers, ranked together by hunch: see `rules_of`.
 namespace blast
 
 pub const HINT: str = "Search apps, files and commands"
@@ -42,8 +42,8 @@ pub fn Blast.fill(mut b: Blast, screen: blast.core.Screen, query: str) -> Page {
 priv fn Blast.fill_found(mut b: Blast, query: str, read: [Reading]) -> Page {
     let out = Page { hint: HINT }
     let guesses = b.guess(query, read)
-    let typed = blast.find.Query.new(query)
-    let hits = b.find.search(typed, b.secs(), MOST_HITS)
+    let typed = blast.files.query_of(query)
+    let hits = hits_of(b.find.search(typed, b.time(), MOST_HITS))
     b.lean(mut hits)
     b.gather(mut hits)
     // `settings` is in the name of each page of blast's, and one row leads to all of them.
@@ -52,10 +52,10 @@ priv fn Blast.fill_found(mut b: Blast, query: str, read: [Reading]) -> Page {
     if read.any({ r => r.means is .ThisMac(f) && f != Fact.Of(.Disk) }) { hits.retain { h => h.kind != .Command || b.commands[h.at.to_u64()].id != THIS_MAC } }
     if guesses.sure.is_empty() { out.sections = b.sections_of(hits) } else {
         // What a page is titled is no name that anyone gave it.
-        let named = [h for h in hits if blast.find.is_named(h.score) && h.kind != .Tab]
+        let named = [h for h in hits if hunch.is_named(h.score) && h.kind != .Tab]
         out.sections = b.sections_of(named)
         out.sections.append_move(std.mem.take(mut guesses.sure))
-        let rest = [h for h in hits if !(blast.find.is_named(h.score) && h.kind != .Tab)]
+        let rest = [h for h in hits if !(hunch.is_named(h.score) && h.kind != .Tab)]
         out.sections.append_move(b.sections_of(rest, if named.is_empty() { RESULTS } else { "More results" }))
     }
     let kept = b.inbox_found(query)
@@ -95,11 +95,11 @@ pub fn Blast.for_selection(b: Blast) -> Vec<Line> {
 /// What the person picks most, whatever they typed for it, and until there is enough of that, the commands
 /// that have a hotkey.
 pub fn Blast.suggestions(b: Blast) -> Vec<Line> {
-    let (empty, most) = (blast.find.Query.new(""), b.settings.suggestions)
+    let (empty, most) = (blast.files.query_of(""), b.settings.suggestions)
     // What is pinned shows already.
     let pinned: Vec<str> = if b.settings.shows.contains(.Pinned) { [l.row.key.clone() for l in b.pinned_lines()] } else { [] }
     let out: Vec<Line> = []
-    for hit in b.find.search(empty, b.secs(), most + pinned.len()) {
+    for hit in hits_of(b.find.search(empty, b.time(), most + pinned.len())) {
         if out.len() < most && b.line_of(hit) is .Some(l) && b.is_learned(empty, l.row.key) && !b.settings.hides(l.row.key) && !pinned.contains(l.row.key) { out.push(l.clone()) }
     }
     let more = [h.key.clone() for h in b.settings.hotkeys if h.key != OPEN]
@@ -128,8 +128,8 @@ priv fn Blast.lean(b: Blast, mut hits: Vec<blast.core.Hit>) {
 
 /// One step up, for a score that only the ordinary rules made and that has a step left.
 priv fn closer(score: u32) -> u32 {
-    let step = score / blast.find.STEP
-    if step / 32 == 1 && step % 32 < 31 { score + blast.find.STEP } else { score }
+    let step = score / hunch.STEP
+    if step / 32 == 1 && step % 32 < 31 { score + hunch.STEP } else { score }
 }
 
 priv fn Blast.ardia(b: Blast) -> Option<view blast.mac.apps.App> {
@@ -152,9 +152,9 @@ priv fn Blast.sections_of(b: Blast, hits: [blast.core.Hit], results: str = RESUL
 }
 
 /// What was meant, where nothing is called what was typed and one mistake explains it.
-priv fn Blast.meant(b: Blast, typed: blast.find.Query) -> Vec<Section> {
+priv fn Blast.meant(b: Blast, typed: hunch.Query) -> Vec<Section> {
     let lines: Vec<Line> = []
-    for hit in b.find.near(typed, b.secs(), MOST_MEANT) { if b.line_of(hit) is .Some(l) { lines.push(l.clone()) } }
+    for hit in hits_of(b.find.guess(typed, b.time(), MOST_MEANT)) { if b.line_of(hit) is .Some(l) { lines.push(l.clone()) } }
     if lines.is_empty() { [] } else { [Section { title: "Did you mean", lines: move lines }] }
 }
 
@@ -180,7 +180,7 @@ priv fn Blast.line_at(b: Blast, hit: blast.core.Hit) -> Option<Line> {
         .Snippet => if b.snippets is .Some(.Ok(s)) && at < s.all.len() { .Some(b.found_snippet(s, hit.at)) } else { .None }
         .File => if b.folders.get_view(at) is .Some(f) { .Some(b.folder_line(f)) } else { .None }
         .Note => if at < b.noted.titles.files.len() { .Some(b.titled_note(b.noted.titles.files[at])) } else { .None }
-        _ => match b.find.row(hit) { .Some(row) => .Some(Line { row, art: .Drawn(Tile.More.icon()) }), .None => .None }
+        _ => .None
     }
 }
 
@@ -197,8 +197,7 @@ priv fn Blast.line_with(b: Blast, key: str) -> Line {
     if key.starts_with("snippet:") && b.snippet_line_for(key) is .Some(l) { return l.clone() }
     if key.starts_with("note:") && b.note_line_for(key) is .Some(l) { return l.clone() }
     if b.extra_for(key) is .Some(l) { return l.clone() }
-    let kind = blast.core.KINDS.find_index({ k => key.starts_with(blast.core.key_of(k, "")) })
-    b.command_line(own_command(id, id, "")).with_kind(match kind { .Some(i) => blast.core.KINDS[i], .None => .Command }, key)
+    b.command_line(own_command(id, id, "")).with_kind(blast.core.kind_of(key) ?? .Command, key)
 }
 
 priv fn Line.with_kind(move l: Line, kind: blast.core.Kind, key: str) -> Line { Line { row: blast.core.Row { kind, key: key.clone(), ..l.row }, ..l } }

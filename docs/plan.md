@@ -87,7 +87,7 @@ Each folder is one Blood package with one owner per wave.
 | Folder | Contents | May reach |
 | --- | --- | --- |
 | `core/` | Types, `update`, the command table | nothing |
-| `find/` | Matching, ranking, learned history | nothing |
+| `hunch` | Matching, ranking, learned history: a library of its own, github.com/erik-kroon/hunch | nothing |
 | `calc/` | Calculator, units, dates, currency | nothing. Rates arrive as data |
 | `mac/*` | Every AppKit, CoreText, Accessibility, and Carbon call, in one package per area: `base`, `panel`, `apps`, `clipboard`, `access`, `trash`, `browser`, and later `menus`, `login`, `typing` | macOS |
 | `files/` | Index format, search, live updates, `blast-index` | files |
@@ -151,7 +151,7 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 ### U3 Search
 
 - [x] Needs: U1
-- [x] Edits: `find/`
+- [x] Edits: `find/`, which is `hunch` now
 - [x] Builds: matching, ranking, and learned history
 - [x] Result: `find/cases.txt` lists what is typed and what must come first
 - [x] Unit: every case passes, including `readme`, `schema`, initials such as `vsc`, accents, and an alias. Picking a result for `c` makes it first for `c`
