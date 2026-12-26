@@ -59,7 +59,7 @@ build/blast start --test /tmp/blast-trial   # run it off screen, away from your 
 | --- | --- |
 | `core/` | What Blast finds and what can be done with it. It touches nothing |
 | `app/` | The screens, the settings, startup and the command line |
-| `find/`, `files/`, `calc/` | Ranking, the file index, the calculator |
+| `files/`, `calc/` | The file index, the calculator. Ranking is [hunch](https://github.com/erik-kroon/hunch), a library of its own |
 | `clips/`, `texts/`, `windows/`, `procs/`, `remove/`, `space/` | One tool each: clipboard, snippets and notes, windows, processes, uninstalling, disk space |
 | `extend/` | Quicklinks, scripts and plugins |
 | `mac/` | Every call into macOS |

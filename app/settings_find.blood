@@ -73,10 +73,15 @@ priv const EMPTY_WORDS: [str; 16] = ["a", "an", "the", "of", "in", "for", "to", 
 /// `query` with only the words that count. Nothing when none do.
 priv fn words_that_count(query: str) -> str { std.text.join([w.clone() for w in query.lower().split(" ") if !w.is_empty() && !EMPTY_WORDS.any({ e => e == w.replace("’", "'") })], " ") }
 
-/// The least a match is worth: a whole word or the start of one for each word that was typed, in any order.
-priv const GOOD: u32 = 27
+/// The most a match may cost: a whole word or the start of one for each word that was typed, in any order.
+priv const GOOD: u8 = 4
 
-priv fn is_good(score: u32) -> bool { blast.find.is_named(score) || score / blast.find.STEP % 32 >= GOOD }
+priv fn is_good(score: u32) -> bool { hunch.is_named(score) || hunch.cost_of(score) <= GOOD }
+
+/// The places that answer `query` well, no more than the best `most`.
+priv fn good_places(f: hunch.Finder<()>, query: str, most: u64) -> Vec<u64> {
+    [h.at.to_u64() for h in f.search(blast.files.query_of(query), std.time.Timestamp { ns: 0 }, most) if is_good(h.score)]
+}
 
 /// What people call each setting besides, and what it does, by its control.
 priv fn told_words() -> Map<str, (str, str)> {
@@ -87,16 +92,14 @@ priv fn told_words() -> Map<str, (str, str)> {
 }
 
 /// An index of `rows`, in their order. `all` says that explanations count too.
-priv fn index_of(rows: [Placed], told: Map<str, (str, str)>, all: bool) -> blast.find.Index {
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(rows.len())
+priv fn index_of(rows: [Placed], told: Map<str, (str, str)>, all: bool) -> hunch.Finder<()> {
+    let entries: Vec<hunch.Item> = Vec.with_capacity(rows.len())
     for p in rows {
         let (words, says): (str, str) = match told.get_view(p.id) { .Some(t) => (t.0.clone(), t.1.clone()), .None => ("", "") }
         // Only the start of a long text is looked at, so what tells most comes first.
-        entries.push(blast.find.Entry { key: p.id.clone(), title: if p.row.title.is_empty() { p.heading.clone() } else { p.row.title.clone() }, words: "${p.page.name()} ${p.heading} $words ${if all { "${p.row.detail} $says" } else { "" }}" })
+        entries.push(hunch.Item { id: p.id.clone(), name: if p.row.title.is_empty() { p.heading.clone() } else { p.row.title.clone() }, words: "${p.page.name()} ${p.heading} $words ${if all { "${p.row.detail} $says" } else { "" }}" })
     }
-    let out = blast.find.Index.new()
-    out.put(.Choice, move entries, .Private)
-    out
+    list_finder(entries)
 }
 
 // ---- in the settings window
@@ -113,9 +116,9 @@ priv const HOTKEY_WORDS: [str; 6] = ["hotkey", "hotkeys", "shortcut", "shortcuts
 priv fn Blast.things_called(b: Blast, wanted: str) -> Vec<blast.mac.settings.Row> {
     let name = std.text.join([w.clone() for w in wanted.split(" ") if !HOTKEY_WORDS.any({ k => k == w })], " ")
     if name.is_empty() { return [] }
-    let (all, x) = (b.nameable(true), blast.find.Index.new())
-    x.put(.Choice, [blast.find.Entry { key: t.0.clone(), title: t.1.clone() } for t in all], .Private)
-    [b.keys_row(all[h.at.to_u64()].0, all[h.at.to_u64()].1, "", true) for h in x.search(blast.find.Query.new(name), 0, MOST_THINGS) if is_good(h.score)]
+    let all = b.nameable(true)
+    let named = list_finder([hunch.Item { id: t.0.clone(), name: t.1.clone() } for t in all])
+    [b.keys_row(all[i].0, all[i].1, "", true) for i in good_places(named, name, MOST_THINGS)]
 }
 
 /// What was typed into the box, without the space around it.
@@ -127,9 +130,8 @@ pub fn Blast.found_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
     let (rows, wanted) = (b.placed_rows(), words_that_count(b.room.wanted()))
     if wanted.is_empty() { wanted = b.room.wanted() }
     let out: Vec<blast.mac.settings.Group> = []
-    for h in index_of(rows, known.told, true).search(blast.find.Query.new(wanted), 0, MOST_ANSWERS) {
-        if !is_good(h.score) { continue }
-        let p: view Placed = rows[h.at.to_u64()]
+    for i in good_places(index_of(rows, known.told, true), wanted, MOST_ANSWERS) {
+        let p: view Placed = rows[i]
         let title: str = if p.heading.is_empty() || p.row.title.is_empty() && p.heading == p.page.name() { p.page.name() } else { "${p.page.name()} › ${p.heading}" }
         match out.find_index({ g => g.title == title }) { .Some(i) => out[i].rows.push(p.row.clone()), .None => out.push(blast.mac.settings.Group { title, rows: [p.row.clone()], tight: p.tight }) }
     }
@@ -147,7 +149,7 @@ pub fn Blast.found_settings(b: Blast) -> Vec<blast.mac.settings.Group> {
 pub const ONE_SETTING: str = "setting."
 
 /// The settings as blast's own search has them: where each one is, and its row.
-pub struct SettingRows { priv index: blast.find.Index, priv rows: Vec<(SettingsPage, str, str)>, priv told: Map<str, (str, str)> }
+pub struct SettingRows { priv index: hunch.Finder<()>, priv rows: Vec<(SettingsPage, str, str)>, priv told: Map<str, (str, str)> }
 
 /// How many letters it takes, and how many show.
 priv const LEAST_LETTERS: u64 = 3
@@ -171,7 +173,7 @@ pub fn Blast.settings_for(b: Blast, query: str) -> Vec<Line> {
     let .Some(all) = b.setting_rows else { return [] }
     let wanted = words_that_count(query)
     if wanted.len() < LEAST_LETTERS || !b.settings.find_commands { return [] }
-    [b.setting_line(all.rows[h.at.to_u64()]) for h in all.index.search(blast.find.Query.new(wanted), 0, MOST_SETTINGS) if is_good(h.score)]
+    [b.setting_line(all.rows[i]) for i in good_places(all.index, wanted, MOST_SETTINGS)]
 }
 
 priv fn Blast.setting_line(b: Blast, r: (SettingsPage, str, str)) -> Line {

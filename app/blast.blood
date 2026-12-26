@@ -24,7 +24,7 @@ pub struct Blast {
     /// For the workers, in order. The loop hands them out once the window is as it should be, so whatever
     /// needs the front app finds blast gone.
     pub jobs: Vec<Job>
-    pub find: blast.find.Index
+    pub find: hunch.Finder<blast.core.Kind>
     pub pictures: Pictures
     /// The person wants blast to end. It does once nothing is left to save.
     pub quitting: bool = false
@@ -159,10 +159,7 @@ priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
 /// blast with its commands and nothing else. `px` is how many pixels wide an icon is on this display.
 pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
-    let b = Blast { state: blast.core.State { ways: settings.ways.clone() }, page: Page { hint: "" }, settings: move settings, config: Configured {}, room: Room {}, permits: Permits { grants: blast.extend.Grants.none() }, expanding: Expanding {}, now, jobs: [], find: blast.find.Index.new(), pictures: Pictures.new(), px, glyphs: [], money: money_words(), peek: Peek.new(), files: Files.new(), clips: Clips.new(), procs: Procs.new(), removal: Removal.new(), space: Space.new() }
-    // Whatever these hold, no history keeps it: titles and addresses of pages, and what was calculated.
-    b.find.put(.Tab, [], .Private)
-    b.find.put(.Answer, [], .Private)
+    let b = Blast { state: blast.core.State { ways: settings.ways.clone() }, page: Page { hint: "" }, settings: move settings, config: Configured {}, room: Room {}, permits: Permits { grants: blast.extend.Grants.none() }, expanding: Expanding {}, now, jobs: [], find: new_finder([]), pictures: Pictures.new(), px, glyphs: [], money: money_words(), peek: Peek.new(), files: Files.new(), clips: Clips.new(), procs: Procs.new(), removal: Removal.new(), space: Space.new() }
     b.list_commands()
     b.list_settings()
     b.page = b.fill(.Search, "")
@@ -173,6 +170,7 @@ pub fn Blast.new(move settings: Settings, px: u32, now: i64) -> Blast {
 pub fn Blast.is_open(b: Blast) -> bool { !(b.state.phase is .Hidden) }
 
 pub fn Blast.secs(b: Blast) -> u64 { std.num.max(b.now, 0).to_u64() / 1_000_000_000 }
+pub fn Blast.time(b: Blast) -> std.time.Timestamp { std.time.Timestamp { ns: b.now } }
 
 /// Tells the person `news` the next time blast opens, or now if it is open.
 pub fn Blast.report(mut b: Blast, news: str) {
@@ -422,7 +420,7 @@ priv fn Blast.closed(mut b: Blast) {
     b.visit(.Search)
     b.end_question()
     b.tabs = []
-    b.find.put(.Tab, [], .Private)
+    b.find.put(.Tab, [])
     b.standing = Standing {}
     b.page = b.fill(.Search, "")
     b.want_icons()
@@ -478,7 +476,7 @@ pub fn Blast.land(mut b: Blast, move done: Done) {
         .Replaced => b.replaced = true
         .Recalled(text) => match text {
             .Ok(text) => {
-                b.find.history.read(text, b.secs())
+                b.find.load(learned_text(text), b.time()) catch { hunch.LoadError.NotSaved | hunch.LoadError.Newer => { b.report("What was learned comes from a newer Blast, so it stays as it is"); return } }
                 b.recalled = true
                 b.sort_shelves()
                 if b.unsaved { b.save() }
@@ -571,27 +569,27 @@ priv fn Blast.take_lists(mut b: Blast, move apps: Vec<blast.mac.apps.App>, move 
 }
 
 /// What search knows of the row with `key`. One without a title is left out of it, and keeps its place.
-pub fn Blast.entry(b: Blast, key: str, title: str, words: str) -> blast.find.Entry {
-    if b.settings.hides(key) { return blast.find.Entry { key: key.clone(), title: "", words: "" } }
+pub fn Blast.entry(b: Blast, key: str, title: str, words: str) -> hunch.Item {
+    if b.settings.hides(key) { return hunch.Item { id: key.clone(), name: "" } }
     let (name, more) = b.settings.named(key, title, words)
-    blast.find.Entry { title: name, words: more, alias: b.settings.alias_of(key), key: key.clone() }
+    hunch.Item { id: key.clone(), name, words: more, alias: b.settings.alias_of(key) }
 }
 
 pub fn Blast.put_apps(mut b: Blast) {
-    let entries: Vec<blast.find.Entry> = []
+    let entries: Vec<hunch.Item> = []
     if b.settings.find_apps { for a in b.apps { entries.push(b.entry(blast.core.key_of(.App, a.key), a.name, std.text.join(a.others, " "))) } }
-    b.find.put(.App, move entries)
+    b.find.put(.App, entries)
 }
 
 pub fn Blast.put_panes(mut b: Blast) {
-    let entries: Vec<blast.find.Entry> = []
+    let entries: Vec<hunch.Item> = []
     if b.settings.find_panes {
         for p in b.panes {
             let e = b.entry(blast.core.key_of(.Pane, p.key), p.name, p.words)
-            entries.push(blast.find.Entry { within: if e.title.is_empty() { "" } else { p.within.clone() }, ..e })
+            entries.push(hunch.Item { part: !p.within.is_empty(), ..e })
         }
     }
-    b.find.put(.Pane, move entries)
+    b.find.put(.Pane, entries)
 }
 
 /// Every command that has a row, and those that ask for something blast does not have yet.
@@ -602,16 +600,16 @@ pub fn Blast.list_commands(mut b: Blast) {
     if b.settings.find_tabs && b.no_tabs is .Some(.NotAsked | .Refused) { b.commands.push(own_command(ALLOW_TABS, "Let Blast Search Ardia’s Tabs", "browser open tabs permission allow")) }
     if b.no_windows { b.commands.push(own_command(ALLOW_WINDOWS, "Let Blast Move Windows", "accessibility permission allow")) }
     for l in b.room.facts.layouts { b.commands.push(own_command("$LAYOUT${l.name}", l.name, "window layout arrange")) }
-    let entries: Vec<blast.find.Entry> = []
+    let entries: Vec<hunch.Item> = []
     if b.settings.find_commands {
         for c in b.commands {
             let e = b.entry(blast.core.key_of(.Command, c.id), c.title, c.words)
-            if is_beside_tool(c.id) && !e.title.is_empty() { e.within = "Blast" }
+            if is_beside_tool(c.id) { e.part = true }
             // With all of a shelf in the search, a row for it would be one too many.
-            entries.push(if shelf_called(c.id) is .Some(s) && b.settings.shows_of(s) == .All { blast.find.Entry { title: "", words: "", ..e } } else { e })
+            entries.push(if shelf_called(c.id) is .Some(s) && b.settings.shows_of(s) == .All { hunch.Item { name: "", words: "", ..e } } else { e })
         }
     }
-    b.find.put(.Command, move entries)
+    b.find.put(.Command, entries)
     b.sort_shelves()
 }
 
@@ -657,9 +655,9 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
 
 pub fn Blast.put_tabs(mut b: Blast, move tabs: Vec<blast.mac.browser.Tab>) {
     b.tabs = if b.settings.find_tabs { tabs } else { [] }
-    let entries: Vec<blast.find.Entry> = Vec.with_capacity(b.tabs.len())
-    for t in b.tabs { entries.push(blast.find.Entry { key: t.at.key(), title: t.row().title, words: plain_address(t.address) }) }
-    b.find.put(.Tab, move entries, .Private)
+    let entries: Vec<hunch.Item> = Vec.with_capacity(b.tabs.len())
+    for t in b.tabs { entries.push(hunch.Item { id: t.at.key(), name: t.row().title, words: plain_address(t.address) }) }
+    b.find.put(.Tab, entries)
 }
 
 /// An address without the part that every page has.
@@ -692,7 +690,7 @@ pub fn Blast.learn(mut b: Blast, query: str, key: str) {
     if !line.learned || !b.settings.learn { return }
     // With nothing typed it counts as its name. As a pick for nothing it would jump to the top each time, and
     // that list is ordered by use.
-    b.find.history.learn(if query.trim_view().is_empty() { line.row.title } else { query }, key, b.secs())
+    b.find.learn(blast.files.query_of(if query.trim_view().is_empty() { line.row.title } else { query }), line.row.kind, key, b.time())
     if line.row.kind == .Command { b.sort_shelves() }
     b.save()
 }
@@ -701,9 +699,9 @@ pub fn Blast.learn(mut b: Blast, query: str, key: str) {
 pub fn Blast.forget(mut b: Blast) {
     let .Shown { screen: .Search, query, .. } = b.state.phase.clone() else { return }
     let .Some(line) = b.picked() else { return }
-    let key = line.row.key.clone()
-    if !b.is_learned(blast.find.Query.new(query), key) { b.said = "Nothing was learned about this one"; return }
-    if query.trim_view().is_empty() { b.find.history.forget_key(key) } else { b.find.history.forget(query, key) }
+    let (key, kind) = (line.row.key.clone(), line.row.kind)
+    if !b.is_learned(blast.files.query_of(query), key) { b.said = "Nothing was learned about this one"; return }
+    if query.trim_view().is_empty() { b.find.forget_item(kind, key) } else { b.find.forget(blast.files.query_of(query), kind, key) }
     b.sort_shelves()
     b.save()
     b.answer_again()
@@ -712,26 +710,22 @@ pub fn Blast.forget(mut b: Blast) {
 
 /// Forgets everything that was learned, for good.
 pub fn Blast.forget_all(mut b: Blast) {
-    b.find.history = blast.find.History.new()
-    // It also knew what must never be learned.
-    b.find.put(.Answer, [], .Private)
-    b.put_tabs([])
+    b.find.forget_all()
     b.sort_shelves()
     b.save()
     b.answer_again()
 }
 
 /// Whether something was learned about `line` that moves it for what is typed now.
-pub fn Blast.can_forget(b: Blast, line: Line) -> bool { b.on(.Search) && b.is_learned(blast.find.Query.new(b.query_now() ?? ""), line.row.key) }
+pub fn Blast.can_forget(b: Blast, line: Line) -> bool { b.on(.Search) && b.is_learned(blast.files.query_of(b.query_now() ?? ""), line.row.key) }
 
 /// Whether anything that was picked moves `key` for `query`.
-pub fn Blast.is_learned(b: Blast, query: blast.find.Query, key: str) -> bool {
-    let plain: u32 = 1 << 28
-    b.find.history.raise(query, key, plain, b.secs()) != plain
+pub fn Blast.is_learned(b: Blast, query: hunch.Query, key: str) -> bool {
+    blast.core.kind_of(key) is .Some(kind) && b.find.is_learned(query, kind, key, b.time())
 }
 
 priv fn Blast.save(mut b: Blast) {
     if !b.recalled { b.unsaved = true; return }
     b.unsaved = false
-    b.jobs.push(.Save(b.find.history.write(b.secs())))
+    b.jobs.push(.Save(b.find.save(b.time())))
 }
