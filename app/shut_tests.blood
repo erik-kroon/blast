@@ -1,0 +1,60 @@
+/// A file of blast's own that it cannot read is named, left alone, and never written over: whoever took it for empty would
+/// lose all that is in it.
+namespace blast
+
+/// No text in any encoding that blast reads.
+priv const NOISE: [u8; 4] = [0xff, 0xfe, 0x00, 0xd8]
+
+test "nothing that Blast keeps is written over when it cannot be read" {
+    provide { std.sys.Host, std.os.Libc, blast.mac.settings.Keychain.Plain("/nowhere/key"), blast.procs.Kernel, blast.mac.panel.Native } {
+        let temp = std.r#test.TempDir.with_prefix("shut")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let desk = Desk.new(temp.path(), "${temp.path()}/own", 0.0)
+        desk.root = "${temp.path()}/config"
+        let f = blast.extend.Folders { root: desk.root.clone(), home: desk.home.clone() }
+        let all = kept_files(desk.root, desk.folder)
+        all.push(settings_path(desk.root))
+        all.push(f.links())
+        assert all.len() == 11
+        for path in all {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, NOISE[0..4].to_vec())?
+        }
+        // Everything that saves one of them, in the way that the person makes it happen.
+        assert (try change_config(desk.root, [edit_setting(.Gap, .Whole(4))])) is .Err(_)
+        assert (try add_link(desk, blast.extend.Link { name: "x", keyword: "", target: "https://example.com" })) is .Err(_)
+        assert (try layouts_to_change(desk)) is .Err(_)
+        assert (try write_layouts(desk, [])) is .Err(_)
+        assert (try write_allowed(desk.root, Allowed { expand: true }, [1, 2, 3])) is .Err(_)
+        let h = blast.extend.History.load(f)
+        assert (try h.add("ls", f)) is .Err(_)
+        save_past(desk.folder, Past { greeted: true, trusted: "x" })
+        assert recall(desk.folder) is .Err(_)
+        assert !keep_paused(desk.folder, [])
+        assert work_emoji(.Tone(.Dark), desk.folder) is .Kept(.Some(_))
+        let e = blast.texts.Emojis.open(used_path(desk.folder), .Default)
+        e.used(0)?
+        for path in all { let now = std.sys.Fs.read(path)?; if now.view_of() != NOISE[0..4] { dbg(path.clone()) }; assert now.view_of() == NOISE[0..4] }
+        // Each is named, by its place, with what the person can do.
+        let (_, c) = read_all(read_config(desk.root, desk.folder))
+        for path in kept_files(desk.root, desk.folder) { assert c.faults.any({ x => x.file == path && x.code == "unreadable-file" && x.what.contains("leaves it alone") }) }
+        assert c.faults.any({ x => x.file == "settings.toml" && x.code == "unreadable-file" })
+    }
+}
+
+test "a file that this person may not read is left alone too, and one that is not there is made" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("shut")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (locked, new) = ("${temp.path()}/locked.json", "${temp.path()}/new.json")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(locked), .CreateNew, 0o200)?
+        std.sys.Fs.close_quiet(move fd)
+        assert blast.extend.is_shut(locked) && (try save_file(locked, "x")) is .Err(_) && (try blast.extend.save_private(locked, "x")) is .Err(_)
+        assert std.sys.Fs.stat(locked)?.len == 0
+        // A folder in its place is no text either.
+        assert blast.extend.is_shut(temp.path()) && !blast.extend.is_shut(new)
+        save_file(new, "one")?
+        blast.extend.save_private(new, "two")?
+        assert std.sys.Fs.read_text(new)? == "two"
+    }
+}

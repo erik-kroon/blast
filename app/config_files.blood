@@ -15,20 +15,35 @@ pub struct Config {
     pub text: Result<str, str>
     /// The theme files, by name.
     pub themes: Vec<(str, str)> = []
+    /// Other files that blast writes and now cannot read. It leaves them alone, and the person hears which they are.
+    pub shut: Vec<str> = []
 }
 
 /// Nobody writes a longer one by hand.
 priv const CONFIG_BYTES: u64 = 1_048_576
 
-pub fn read_config(root: str) -> Config needs { std.sys.Fs } {
+/// `folder` is where blast keeps its own files.
+pub fn read_config(root: str, folder: str = "") -> Config needs { std.sys.Fs } {
     let c = Config { text: read_file(settings_path(root)) }
     for e in std.sys.Fs.list(themes_folder(root)) ?? [] {
         if e.name.starts_with(".") || !e.name.ends_with(".toml") { continue }
-        if read_file("${themes_folder(root)}/${e.name}") is .Ok(text) { c.themes.push((e.name[..e.name.len() - 5].clone(), text)) }
+        let path = "${themes_folder(root)}/${e.name}"
+        if read_file(path) is .Ok(text) { c.themes.push((e.name[..e.name.len() - 5].clone(), text)) } else { c.shut.push(path) }
     }
     // A folder has no order of its own, and the cards in Settings are to stay where they are.
     c.themes.sort_by { x, y => x.0.cmp(y.0) }
+    for path in kept_files(root, folder) { if blast.extend.is_shut(path) { c.shut.push(path.clone()) } }
     c
+}
+
+/// What blast writes besides the settings, the themes, and what has a page of its own that says so: notes, snippets,
+/// quicklinks and what was copied.
+priv fn kept_files(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let f = blast.extend.Folders { root: root.clone(), home: "" }
+    let out: Vec<str> = [layouts_path(root), allowed_path(root), blast.extend.Grants.path(f), blast.extend.History.path(f)]
+    for e in std.sys.Fs.list("${f.data()}/plugins") ?? [] { for name in ["storage.json", "preferences.json"] { out.push("${f.data()}/plugins/${e.name}/$name") } }
+    if !folder.is_empty() { out.append_move([history_path(folder), past_path(folder), used_path(folder), tone_path(folder), paused_path(folder)]) }
+    out
 }
 
 priv fn read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
@@ -37,12 +52,12 @@ priv fn read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
 }
 
 /// Puts `edits` into the settings file as it is now, and answers what the folder holds then.
-pub fn change_config(root: str, edits: [Edit]) -> Config needs { std.sys.Fs } fails { Trouble } {
+pub fn change_config(root: str, edits: [Edit], folder: str = "") -> Config needs { std.sys.Fs } fails { Trouble } {
     let path = settings_path(root)
     let text = match read_file(path) { .Ok(t) => t, .Err(why) => fail Trouble { text: why } }
     let new = try { edited(text, edits)? } catch { blast.toml.Bad { line, why } => fail Trouble { text: "Blast can’t change settings.toml until line $line is right: $why." } }
     if new != text { save_file(path, new) catch { std.sys.IoError { .. } => fail Trouble { text: "Blast can’t write $path." } } }
-    read_config(root)
+    read_config(root, folder)
 }
 
 /// Makes the settings file when there is none, so that an editor has one to open.
@@ -50,8 +65,10 @@ pub fn make_config(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(settings_path(root))? { save_file(settings_path(root), NEW_FILE)? }
 }
 
-/// Replaces the file whole, or the one it links to: many keep their settings elsewhere and link them here.
+/// Replaces the file whole, or the one it links to: many keep their settings elsewhere and link them here. One that cannot
+/// be read stays as it is.
 pub fn save_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if blast.extend.is_shut(path) { fail std.sys.io(.Denied, path) }
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
     let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
     let mode: u32 = match (try std.sys.Fs.stat(target)) { .Ok(s) => (s.mode & 0o777).to_u32(), .Err(_) => 0o644 }
