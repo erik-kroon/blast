@@ -11,8 +11,6 @@ priv enum Note {
     Theme
     /// Another app came to the front.
     Front
-    /// The number the hotkey was bound with.
-    Hotkey(u32)
 }
 
 /// A key the text box does not use itself.
@@ -25,10 +23,10 @@ pub enum Key {
     BackTab, Space
 }
 
-/// How many notes a box holds. The loop empties it after every event, and an event leaves one or two.
+/// How many notes a box holds, each with its time. The loop empties it after every event, and an event leaves one or two.
 priv const NOTES: u64 = 63
 /// After the notes comes the `Keyboard` that shows, for a callback to know which keys blast wants.
-priv const KEYBOARD_AT: u64 = 8 + NOTES * 8
+priv const KEYBOARD_AT: u64 = 8 + NOTES * 16
 /// 1 while the words that blast selected on the way back still stand so, with another step back to take.
 priv const CAME_BACK_AT: u64 = KEYBOARD_AT + 8
 priv const BOX: u64 = CAME_BACK_AT + 8
@@ -40,12 +38,10 @@ priv fn Note.code(n: Note) -> u64 {
         .Theme => 2
         .Front => 3
         .Key(key) => 16 + match key { .Up => 0, .Down => 1, .PageUp => 2, .PageDown => 3, .Return => 4, .Escape => 5, .Tab => 6, .Left => 7, .Right => 8, .BackTab => 9, .Space => 10 }
-        .Hotkey(id) => 1u64 << 32 | id.to_u64()
     }
 }
 
 priv fn note_of(code: u64) -> Note {
-    if code >> 32 != 0 { return .Hotkey((code & 0xffff_ffff).to_u32()) }
     match code {
         0 => .Typed
         1 => .Left
@@ -65,30 +61,31 @@ priv fn note_of(code: u64) -> Note {
     }
 }
 
-priv fn leave(box: blast.mac.base.Ref, n: Note) needs { Native } {
+priv fn leave(box: mackit.base.Ref, n: Note) needs { Native } {
     let count = box.number()
     if count == NOTES { return }
-    box.offset(8 + count * 8).set_number(n.code())
+    box.offset(8 + count * 16).set_number(n.code())
+    box.offset(16 + count * 16).set_number(std.perf.now_ns())
     box.set_number(count + 1)
 }
 
 /// Leaves a note that can come while the loop waits for an event, and ends the wait.
-priv fn leave_and_wake(box: blast.mac.base.Ref, n: Note) needs { Native } {
+priv fn leave_and_wake(box: mackit.base.Ref, n: Note) needs { Native } {
     leave(box, n)
     post_own(NOTED)
 }
 
-/// Empties the box, oldest first.
-priv fn collect(box: blast.mac.base.Ref) -> Vec<Note> needs { Native } {
-    let out = [note_of(box.offset(8 + i * 8).number()) for i in 0..box.number()]
+/// Empties the box, oldest first, each note with its time.
+priv fn collect(box: mackit.base.Ref) -> Vec<(Note, u64)> needs { Native } {
+    let out = [(note_of(box.offset(8 + i * 16).number()), box.offset(16 + i * 16).number()) for i in 0..box.number()]
     if out.len() > 0 { box.set_number(0) }
     out
 }
 
 /// The object macOS calls: the text box's delegate, the window's, and the one that hears of a new theme.
 /// Its box is the memory after it.
-priv fn new_ear() -> blast.mac.base.Ref needs { Native } {
-    let class = blast.mac.base.class(c"BlastEar", blast.mac.base.Runtime.c_object()) { made =>
+priv fn new_ear() -> mackit.base.Ref needs { Native } {
+    let class = mackit.base.class(c"BlastEar", mackit.base.Runtime.c_object()) { made =>
         made.answer(c"controlTextDidChange:", c"v@:@", Mac.typed_work())
         made.answer(c"windowDidResignKey:", c"v@:@", Mac.left_work())
         made.answer(c"control:textView:doCommandBySelector:", c"B@:@@:", Mac.command_work())
@@ -103,34 +100,34 @@ priv fn new_ear() -> blast.mac.base.Ref needs { Native } {
 }
 
 @c_fn("blast_panel_yes")
-pub fn on_yes(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 1 }
+pub fn on_yes(_me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>) -> u8 { 1 }
 
 @c_fn("blast_panel_no")
-pub fn on_no(_me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>) -> u8 { 0 }
+pub fn on_no(_me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>) -> u8 { 0 }
 
 @c_fn("blast_panel_typed")
-pub fn on_typed(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { let box = blast.mac.base.Runtime.memory(ear); box.offset(CAME_BACK_AT).set_number(0); leave(box, .Typed) } }
+pub fn on_typed(me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>, _note: Option<mackit.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { let box = mackit.base.Runtime.memory(ear); box.offset(CAME_BACK_AT).set_number(0); leave(box, .Typed) } }
 }
 
 @c_fn("blast_panel_left")
-pub fn on_left(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _note: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { leave_and_wake(blast.mac.base.Runtime.memory(ear), .Left) } }
+pub fn on_left(me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>, _note: Option<mackit.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { leave_and_wake(mackit.base.Runtime.memory(ear), .Left) } }
 }
 
 /// `observeValueForKeyPath:`, only ever asked for this app's appearance, and for which app is in front.
 @c_fn("blast_panel_theme")
-pub fn on_theme(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _path: Option<blast.mac.base.Ref>, of: Option<blast.mac.base.Ref>, _change: Option<blast.mac.base.Ref>, _context: Option<blast.mac.base.Ref>) {
-    if me is .Some(ear) { provide { Native } { leave_and_wake(blast.mac.base.Runtime.memory(ear), if of == .Some(blast.mac.base.workspace()) { .Front } else { .Theme }) } }
+pub fn on_theme(me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>, _path: Option<mackit.base.Ref>, of: Option<mackit.base.Ref>, _change: Option<mackit.base.Ref>, _context: Option<mackit.base.Ref>) {
+    if me is .Some(ear) { provide { Native } { leave_and_wake(mackit.base.Runtime.memory(ear), if of == .Some(mackit.kit.workspace()) { .Front } else { .Theme }) } }
 }
 
 /// The text box asks before it acts on a key. By then an input method has had its turn, so Return that
 /// picks a Japanese word never gets here.
 @c_fn("blast_panel_command")
-pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _field: Option<blast.mac.base.Ref>, editor: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+pub fn on_command(me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>, _field: Option<mackit.base.Ref>, editor: Option<mackit.base.Ref>, what: Option<mackit.base.Ref>) -> u8 {
     let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
     provide { Native } {
-        let box = blast.mac.base.Runtime.memory(ear)
+        let box = mackit.base.Runtime.memory(ear)
         let keyboard = box.offset(KEYBOARD_AT).number()
         let key = key_of(command, keyboard)
         if key is .None && keyboard == Keyboard.Rows.code() && editor is .Some(e) { key = way_of(command, e, box.offset(CAME_BACK_AT).number() == 1) }
@@ -143,11 +140,11 @@ pub fn on_command(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Re
 
 /// ← with the caret before the first letter, and → with it behind the last: the text has nothing left for them. Whoever
 /// `came_back` has words selected that nobody selected, and goes on back with the next ←.
-priv fn way_of(sel: blast.mac.base.Ref, editor: blast.mac.base.Ref, came_back: bool) -> Option<Key> needs { Native } {
-    let left = sel == blast.mac.base.Runtime.selector(c"moveLeft:")
-    if !left && sel != blast.mac.base.Runtime.selector(c"moveRight:") { return .None }
-    let at = blast.mac.base.Kit.selected(editor)
-    let end = match blast.mac.base.Kit.string(editor) { .Some(s) => Mac.string_len(s).to_i64(), .None => 0 }
+priv fn way_of(sel: mackit.base.Ref, editor: mackit.base.Ref, came_back: bool) -> Option<Key> needs { Native } {
+    let left = sel == mackit.base.Runtime.selector(c"moveLeft:")
+    if !left && sel != mackit.base.Runtime.selector(c"moveRight:") { return .None }
+    let at = mackit.kit.AppKit.selected(editor)
+    let end = match mackit.kit.AppKit.string(editor) { .Some(s) => Mac.string_len(s).to_i64(), .None => 0 }
     if left && came_back && at.at == 0 && at.len == end { return .Some(.Left) }
     if at.len != 0 { return .None }
     if left && at.at == 0 { .Some(.Left) } else if !left && at.at == end { .Some(.Right) } else { .None }
@@ -155,50 +152,38 @@ priv fn way_of(sel: blast.mac.base.Ref, editor: blast.mac.base.Ref, came_back: b
 
 /// A long text keeps Return and the arrows. Only what leads out of it is blast's.
 @c_fn("blast_panel_area")
-pub fn on_area(me: Option<blast.mac.base.Ref>, _sel: Option<blast.mac.base.Ref>, _text: Option<blast.mac.base.Ref>, what: Option<blast.mac.base.Ref>) -> u8 {
+pub fn on_area(me: Option<mackit.base.Ref>, _sel: Option<mackit.base.Ref>, _text: Option<mackit.base.Ref>, what: Option<mackit.base.Ref>) -> u8 {
     let (.Some(ear), .Some(command)) = (me, what) else { return 0 }
     provide { Native } {
         let .Some(key) = key_of(command, Keyboard.Form.code()) else { return 0 }
         // With a long text above the fields, a page up or down is for that one.
-        let paged = key is .PageUp | .PageDown && blast.mac.base.Runtime.memory(ear).offset(KEYBOARD_AT).number() == Keyboard.Paper.code()
+        let paged = key is .PageUp | .PageDown && mackit.base.Runtime.memory(ear).offset(KEYBOARD_AT).number() == Keyboard.Paper.code()
         if !(paged || key is .Escape | .Tab | .BackTab) { return 0 }
-        leave(blast.mac.base.Runtime.memory(ear), .Key(key))
+        leave(mackit.base.Runtime.memory(ear), .Key(key))
         1
     }
 }
 
-priv fn key_of(sel: blast.mac.base.Ref, keyboard: u64) -> Option<Key> needs { Native } {
+priv fn key_of(sel: mackit.base.Ref, keyboard: u64) -> Option<Key> needs { Native } {
     if keyboard == Keyboard.Grid.code() {
-        if sel == blast.mac.base.Runtime.selector(c"moveLeft:") { return .Some(.Left) }
-        if sel == blast.mac.base.Runtime.selector(c"moveRight:") { return .Some(.Right) }
+        if sel == mackit.base.Runtime.selector(c"moveLeft:") { return .Some(.Left) }
+        if sel == mackit.base.Runtime.selector(c"moveRight:") { return .Some(.Right) }
     }
-    if (keyboard == Keyboard.Form.code() || keyboard == Keyboard.Paper.code()) && sel == blast.mac.base.Runtime.selector(c"insertBacktab:") { return .Some(.BackTab) }
-    if sel == blast.mac.base.Runtime.selector(c"moveUp:") { return .Some(.Up) }
-    if sel == blast.mac.base.Runtime.selector(c"moveDown:") { return .Some(.Down) }
-    if sel == blast.mac.base.Runtime.selector(c"insertNewline:") { return .Some(.Return) }
-    if sel == blast.mac.base.Runtime.selector(c"cancelOperation:") { return .Some(.Escape) }
-    if sel == blast.mac.base.Runtime.selector(c"insertTab:") { return .Some(.Tab) }
-    if sel == blast.mac.base.Runtime.selector(c"pageUp:") || sel == blast.mac.base.Runtime.selector(c"scrollPageUp:") { return .Some(.PageUp) }
-    if sel == blast.mac.base.Runtime.selector(c"pageDown:") || sel == blast.mac.base.Runtime.selector(c"scrollPageDown:") { return .Some(.PageDown) }
+    if (keyboard == Keyboard.Form.code() || keyboard == Keyboard.Paper.code()) && sel == mackit.base.Runtime.selector(c"insertBacktab:") { return .Some(.BackTab) }
+    if sel == mackit.base.Runtime.selector(c"moveUp:") { return .Some(.Up) }
+    if sel == mackit.base.Runtime.selector(c"moveDown:") { return .Some(.Down) }
+    if sel == mackit.base.Runtime.selector(c"insertNewline:") { return .Some(.Return) }
+    if sel == mackit.base.Runtime.selector(c"cancelOperation:") { return .Some(.Escape) }
+    if sel == mackit.base.Runtime.selector(c"insertTab:") { return .Some(.Tab) }
+    if sel == mackit.base.Runtime.selector(c"pageUp:") || sel == mackit.base.Runtime.selector(c"scrollPageUp:") { return .Some(.PageUp) }
+    if sel == mackit.base.Runtime.selector(c"pageDown:") || sel == mackit.base.Runtime.selector(c"scrollPageDown:") { return .Some(.PageDown) }
     .None
 }
 
 /// A button went down over another app, while the window shows. macOS tells a window that it has lost the keyboard after
 /// most clicks and not after all of them, so the click itself counts.
 @c_fn("blast_panel_click")
-pub fn on_click(_next: Option<blast.mac.base.Ref>, _event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> i32 {
+pub fn on_click(_next: Option<mackit.base.Ref>, _event: Option<mackit.base.Ref>, box: Option<mackit.base.Ref>) -> i32 {
     if box is .Some(notes) { provide { Native } { leave_and_wake(notes, .Left) } }
     NOT_OURS
-}
-
-/// Carbon calls this on the main thread, while the loop waits for an event.
-@c_fn("blast_panel_hotkey")
-pub fn on_hotkey(_next: Option<blast.mac.base.Ref>, event: Option<blast.mac.base.Ref>, box: Option<blast.mac.base.Ref>) -> i32 {
-    let (.Some(press), .Some(notes)) = (event, box) else { return NOT_OURS }
-    provide { Native } {
-        let id: [u32; 2] = [0u32; 2]
-        if Mac.hot_get(press, DIRECT_OBJECT, HOTKEY_ID, .None, 8, .None, mut id[0..2]) != 0 || id[0] != SIGNATURE { return NOT_OURS }
-        leave_and_wake(notes, .Hotkey(id[1]))
-        0
-    }
 }

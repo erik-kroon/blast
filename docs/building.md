@@ -74,5 +74,5 @@ build/blast start --test /tmp/blast-trial   # run it off screen, away from your 
 | `files/`, `calc/` | The file index, the calculator. Ranking is [hunch](https://github.com/erik-kroon/hunch), a library of its own |
 | `clips/`, `texts/`, `windows/`, `procs/`, `remove/`, `space/` | One tool each: clipboard, snippets and notes, windows, processes, uninstalling, disk space |
 | `extend/` | Quicklinks, scripts and plugins |
-| `mac/` | Every call into macOS |
+| `mac/` | Every call into macOS that is Blast’s own. Hotkeys, the Trash, opening at login and what the rest of `mac/` stands on are in [mackit](https://github.com/erik-kroon/mackit), a library of its own |
 | `plugins/` | The plugins that come with Blast |
