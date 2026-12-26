@@ -46,3 +46,30 @@ test "the schema names every setting and every command" {
     for c in blast.core.commands() { if !(c.does is .Ask) { assert text.contains("\"${c.id}\"") } }
     assert text.contains("\"$$ref\"") && text.contains("\"$$schema\"")
 }
+
+test "a change of the settings or a theme is noticed however it was saved, and nothing else is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blast")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all(themes_folder(root))?
+        std.sys.write_text("${themes_folder(root)}/ember.toml", "x")?
+        // Before some of the looks one thing happens: in its place, by a new file with the same name, in a theme, and beside them.
+        let seen = Shared.new_mutex<(u64, Vec<u64>)>((0, []))
+        defer Shared.release_mutex(move seen)
+        watch_config(root, { =>
+            let at = seen.with_mutex { mut s => s.0 += 1; s.0 }
+            match at {
+                4 => { let _ = try std.sys.write_text(settings_path(root), "[look]\n") }
+                8 => { let _ = try std.sys.Fs.write_atomic(settings_path(root), "[look]\nrows = \"compact\"\n") }
+                12 => { let _ = try std.sys.write_text("${themes_folder(root)}/ember.toml", "another") }
+                16 => { let _ = try std.sys.write_text("$root/notes.txt", "x") }
+                _ => {}
+            }
+            at > 24
+        }, { => seen.with_mutex { mut s => s.1.push(s.0) } }, 2)
+        let heard = seen.with_mutex { mut s => s.1.clone() }
+        // At rest one look in three, and every time after the first change.
+        assert heard.len() == 3 && heard[0] >= 4 && heard[0] <= 7 && heard[1] == 8 && heard[2] == 12
+    }
+}

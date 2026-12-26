@@ -37,8 +37,8 @@ Every unit keeps these limits with every feature switched on.
 | Work per keystroke, p99 | over 4 ms | 3.4 to 3.7 ms, three runs of 783 keys in a throwaway panel |
 | Hotkey to window listed by macOS, median | over 10 ms | 6 to 7 ms, 240 shows of an empty panel |
 | Memory while hidden | over 40 MB | 31 MB. Tinycast showed 67 MB on the same Mac |
-| CPU while hidden, helpers included, while four compilers work for a minute: `blast bench hidden` | over 0.1% of one core | 0.02%. It was 4.9% while blast listed every folder that changed |
-| Search after that, opened a second after the last file was saved: `blast bench hidden` | not right within 1 second, or a file is offered that is gone | 0.1 to 0.3 s |
+| CPU while hidden, helpers included, while four compilers work for a minute: `blast bench hidden` | over 0.1% of one core | 0.03 to 0.04%, five runs. It was 4.9% while blast listed every folder that changed |
+| Search after that, opened a second after the last file was saved: `blast bench hidden` | not right within 1 second, or a file is offered that is gone | 0.2 s |
 
 ## What the measurements decided
 

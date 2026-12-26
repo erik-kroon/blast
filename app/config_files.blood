@@ -78,37 +78,25 @@ pub fn write_schema(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 // ---- noticing changes
 
-/// How long the watch sleeps when nothing happens, so that it can end when blast does.
-priv const NAP_MS: i32 = 1_000
+/// How long a nap is, after how many the folder is looked at, and how many are followed by a look once something changed:
+/// whoever edits a theme wants to see each save.
+priv const NAP_MS: i64 = 1_000
+priv const NAPS: u64 = 3
+priv const LIVELY: u64 = 60
 
-/// Calls `changed` when something in the folder is not as it was, until `over`. macOS says so at once. Where it
-/// allows no watch, as in a sandbox, blast looks for itself every second.
-///
-/// A settings file that is a link is watched where it leads as well.
-pub fn watch_config(root: str, over: () -> bool, changed: () -> ()) needs { std.sys.Fs, std.sys.Clock } {
-    let last = stamps(root)
-    let watched: Vec<WatchedFolder> = []
-    for folder in folders_of(root) { if WatchedFolder.open(folder) is .Some(w) { watched.push(move w) } }
+/// Calls `changed` when a setting or a theme is not as it was, until `over`. It looks at the files itself, which takes 0.1 ms,
+/// and waits for nobody's word: macOS's service for file changes can end and start anew, and then says nothing any more to
+/// whoever asked before.
+pub fn watch_config(root: str, over: () -> bool, changed: () -> (), nap_ms: i64 = NAP_MS) needs { std.sys.Fs, std.sys.Clock } {
+    let (last, naps, lively): (Vec<(str, i64, u64)>, u64, u64) = (stamps(root), 0, 0)
     while !over() {
-        if watched.is_empty() { std.sys.Clock.sleep(std.time.millis(NAP_MS.to_i64())) } else {
-            let (woke, nap): (bool, i32) = (false, NAP_MS / watched.len().to_i32())
-            for w in mut watched { if w.wait(if woke { 0 } else { nap }) { woke = true } }
-            if !woke { continue }
-            // One save can be several changes.
-            std.sys.Clock.sleep(std.time.millis(15))
-            for w in mut watched { w.drain() }
-        }
+        std.sys.Clock.sleep(std.time.millis(nap_ms))
+        naps += 1
+        if naps % NAPS != 0 && lively == 0 { continue }
+        lively = lively.saturating_sub(1)
         let now = stamps(root)
-        if now != last { last = now; changed() }
+        if now != last { last = now; lively = LIVELY; changed() }
     }
-    for w in move watched { w.close() }
-}
-
-priv fn folders_of(root: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = [root.clone()]
-    let real = std.path.parent(std.sys.Fs.resolve(settings_path(root)) ?? "") ?? root
-    if real != (std.sys.Fs.resolve(root) ?? root) { out.push(real) }
-    out
 }
 
 /// When the files that matter last changed.
@@ -121,27 +109,4 @@ priv fn stamps(root: str) -> Vec<(str, i64, u64)> needs { std.sys.Fs } {
         if found is .Ok(s) { out.push((f, s.modified.ns, s.inode)) }
     }
     out
-}
-
-priv struct WatchedFolder { handles: std.sys.DarwinWatchHandles, stream: std.sys.DarwinWatchCtx, path: std.bytes.Bytes }
-
-priv fn WatchedFolder.open(folder: str) -> Option<WatchedFolder> needs { std.sys.Fs } {
-    let .Some(real) = std.sys.pal_watch_darwin_canonical(folder) else { return .None }
-    let .Ok(handles) = move (try std.sys.pal_watch_darwin_open()) else { return .None }
-    match move std.sys.pal_watch_darwin_stream_open(handles, real) {
-        .Some(stream) => .Some(WatchedFolder { handles: move handles, stream: move stream, path: std.bytes.Bytes.new() })
-        .None => { std.sys.pal_watch_darwin_close(move handles); .None }
-    }
-}
-
-priv fn WatchedFolder.wait(w: WatchedFolder, ms: i32) -> bool needs { std.sys.Fs } { std.sys.pal_watch_darwin_wait(w.handles, ms) ?? false }
-
-priv fn WatchedFolder.drain(mut w: WatchedFolder) needs { std.sys.Fs } { while std.sys.pal_watch_darwin_next(w.stream, mut w.path) is .Some(_) {} }
-
-priv fn WatchedFolder.close(move w: WatchedFolder) needs { std.sys.Fs } {
-    let WatchedFolder { handles, stream, .. } = move w
-    std.sys.pal_watch_darwin_stream_stop(handles, stream)
-    std.sys.pal_watch_darwin_queue_barrier(handles)
-    std.sys.pal_watch_darwin_ctx_free(move stream)
-    std.sys.pal_watch_darwin_close(move handles)
 }
