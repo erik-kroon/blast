@@ -36,6 +36,60 @@ test "a paste presses V with command held, and lets it go" {
     }
 }
 
+/// A watch over no clipboard at all, at `count`. What it does is decided without one.
+priv fn watch_at(count: i64, excluded: Vec<str>) -> Watch { Watch { board: Board { ref: blast.mac.base.ref_at(1) }, count, front: app_called("Notes"), excluded: excluded.clone() } }
+priv fn app_called(name: str) -> blast.clips.App { blast.clips.App { id: name.clone(), name: name.clone() } }
+
+test "a copy stands for a moment before it is read" {
+    let (w, notes) = (watch_at(4, []), app_called("Notes"))
+    assert w.step(4, notes, Lent {}) == .Nothing && w.stands is .None
+    // It is noticed, and the next look comes soon.
+    assert w.step(5, notes, Lent {}) == .Nothing && w.stands is .Some(_)
+    assert w.step(5, notes, Lent {}) == .Read { from: notes.clone(), returned: false } && w.stands is .None && w.count == 5
+    assert w.step(5, notes, Lent {}) == .Nothing
+}
+
+test "the app of a copy is the one that was in front when it was noticed" {
+    let w = watch_at(4, ["Vault"])
+    // The person copied in Notes and went on to Mail.
+    assert w.step(5, app_called("Mail"), Lent {}) == .Nothing
+    assert w.step(5, app_called("Safari"), Lent {}) == .Read { from: app_called("Notes"), returned: false }
+    // One that is excluded is left alone at once, whether they came from it or have just gone there.
+    assert w.step(6, app_called("Vault"), Lent {}) == .Leave(.Excluded) && w.step(7, app_called("Mail"), Lent {}) == .Leave(.Excluded)
+    assert w.step(7, app_called("Mail"), Lent {}) == .Nothing && w.stands is .None
+}
+
+test "a copy that is followed by another one makes way for it, and a program that copies all the time is still read" {
+    let (w, notes) = (watch_at(4, []), app_called("Notes"))
+    for count in 5..=7i64 { assert w.step(count, notes, Lent {}) == .Nothing }
+    assert w.step(8, notes, Lent {}) == .Read { from: notes.clone(), returned: false } && w.count == 8
+}
+
+test "after a copy its marks are looked at for ten seconds, and then no more" {
+    let (w, notes) = (watch_at(4, []), app_called("Notes"))
+    w.late = LATE_LOOKS
+    for _ in 0..LATE_LOOKS { assert w.step(4, notes, Lent {}) == .MarksAgain }
+    assert w.step(4, notes, Lent {}) == .Nothing && LATE_LOOKS * EVERY_MS == 10_000
+    // The next copy ends it for the one before, which nobody can look at any more.
+    w.late = LATE_LOOKS
+    let _ = w.step(5, notes, Lent {})
+    assert w.late == 0
+}
+
+test "what blast put back is news only if the person copied it after the last look" {
+    let notes = app_called("Notes")
+    let w = watch_at(4, [])
+    assert w.step(7, notes, Lent { from: 4, to: 7 }) == .Nothing && w.stands is .None && w.count == 7
+    // Something was copied, and before anyone looked blast borrowed the clipboard and gave it back.
+    let w = watch_at(4, [])
+    assert w.step(8, notes, Lent { from: 5, to: 8 }) == .Nothing
+    assert w.step(8, notes, Lent { from: 5, to: 8 }) == .Read { from: notes.clone(), returned: true }
+    // The same while the copy stood.
+    let w = watch_at(4, [])
+    assert w.step(5, notes, Lent {}) == .Nothing && w.step(8, notes, Lent { from: 5, to: 8 }) == .Nothing
+    assert w.step(8, notes, Lent { from: 5, to: 8 }) == .Read { from: notes, returned: true }
+}
+
 fn editor_says(on: bool) -> str { "{\"version\":1,\"isFromEmptySelection\":$on,\"multicursorText\":null,\"mode\":\"markdown\"}" }
 
 test "an editor that copies the whole line says that nothing was selected" {

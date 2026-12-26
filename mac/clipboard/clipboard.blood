@@ -160,7 +160,19 @@ fn Board.read_marked(b: Board, app: blast.clips.App, most: u64, own: bool) -> Re
     let count = Pb.change_count(b.ref)
     let found = b.take(app, most, own)
     // Two copies in a row could otherwise be mixed.
-    if Pb.change_count(b.ref) != count { .Err(.Changed) } else { found }
+    if Pb.change_count(b.ref) != count { return .Err(.Changed) }
+    if found is .Ok(_) && b.marked() is .Some(why) { .Err(why) } else { found }
+}
+
+/// Whether an app has marked what is on the clipboard by now, which does not move the counter. It looks where marks are:
+/// in the clipboard's own list and at the first piece. blast's own mark is nothing that comes late.
+fn Board.marked(b: Board) -> Option<Why> needs { blast.mac.base.Cf, Pb } {
+    let pool = blast.mac.base.Cf.push()
+    defer blast.mac.base.Cf.pop(pool)
+    let all = types_of(b.ref)
+    if Pb.items(b.ref) is .Some(items) && Pb.count(items) > 0 { all.append_move(types_of(Pb.at(items, 0))) }
+    for t in all { if mark_of(t) is .Some(why) && why != .Own { return .Some(why) } }
+    .None
 }
 
 priv fn Board.take(b: Board, app: blast.clips.App, most: u64, own: bool) -> Result<blast.clips.Copied, Why> needs { blast.mac.base.Cf, Pb, Pics } {
@@ -266,6 +278,16 @@ pub fn Board.write_text(b: Board, text: str) needs { blast.mac.base.Cf, Pb } fai
 
 /// Writes text without blast's own mark, so that the watcher takes it for another app's. For tests.
 pub fn Board.write_unmarked(b: Board, text: str) needs { blast.mac.base.Cf, Pb } fails { Trouble } { put_on(b, blast.clips.Copied.of(text).pieces, [])? }
+
+/// Marks what this program has put there as a secret, as an app does that says so late. False when it is not its own any
+/// more. For tests.
+pub fn Board.mark_as_secret(b: Board) -> bool needs { blast.mac.base.Cf, Pb } {
+    let .Some(kind) = blast.mac.base.string("org.nspasteboard.ConcealedType") else { return false }
+    defer blast.mac.base.Cf.release(kind)
+    let data = Pb.new_data(.None, [])
+    defer blast.mac.base.Cf.release(data)
+    Pb.set_data(b.ref, data, kind) != 0
+}
 
 /// Writes with these marks beside the first piece.
 priv fn put_on(b: Board, pieces: Vec<Vec<blast.clips.Part>>, marks: Vec<str>) needs { blast.mac.base.Cf, Pb } fails { Trouble } {

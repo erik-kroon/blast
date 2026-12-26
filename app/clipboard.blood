@@ -22,6 +22,8 @@ pub enum ClipJob {
     Thumb { place: str }
     /// A new copy, from the watcher.
     Add(blast.clips.Fresh)
+    /// It turned out to be a secret, so nothing of it may stay.
+    Withdraw(blast.clips.Seal)
     Pin { key: str, on: bool }
     Delete { key: str }
     /// Put it on the clipboard as it was copied, and with `paste` have ⌘V pressed.
@@ -59,6 +61,10 @@ pub enum ClipDone {
     Found { turn: u64, sections: Vec<Section>, more: bool }
     /// Something was copied, pinned or deleted.
     Changed
+    /// The item with `key` is gone for good, whatever is being done with it.
+    Withdrawn { key: str }
+    /// A secret is still in there, since the disk would not have it changed.
+    NotWithdrawn
     /// The store can't be opened, and why.
     Broken(str)
     /// The store can't take new copies.
@@ -181,6 +187,16 @@ pub fn Blast.land_clips(mut b: Blast, move done: ClipDone) {
             b.answered()
         }
         .Changed => if here && b.awaits is .None && b.clips.formatting is .None { b.ask_clips(b.query_now() ?? "") }
+        .Withdrawn { key } => {
+            if b.peek.shows(key) { b.drop_peek() }
+            for s in mut b.clips.sections { s.lines.retain { l => l.row.key != key } }
+            b.clips.sections.retain { s => !s.lines.is_empty() }
+            if b.clips.formatting is .Some(f) && f.key == key { b.clips.formatting = .None; if here { b.apply(.Typed { text: "" }) }; return }
+            if !here || b.clips.formatting is .Some(_) { return }
+            if b.awaits is .None { b.answered() }
+            b.ask_clips(b.query_now() ?? "")
+        }
+        .NotWithdrawn => b.report("Blast can’t take a secret out of your clipboard history. Delete it there yourself")
         .Broken(why) => {
             b.clips.broken = .Some(why)
             if here { b.answered() }
@@ -289,6 +305,11 @@ pub fn serve_clips(jobs: std.sync.Channel<ClipJob>, done: std.sync.Sink<Done>, b
             .Peek { key } => hand_back(done, peek_clip(store, key))
             .Thumb { place } => hand_back(done, .Drawn { picture: thumb_at(mut store, place), path: place })
             .Add(fresh) => hand_back(done, .Clips(if (try store.add(move fresh)) is .Ok(_) { .Changed } else { .Unsaved }))
+            .Withdraw(which) => match (try store.withdraw(which)) {
+                .Ok(.Some(id)) => hand_back(done, .Clips(.Withdrawn { key: blast.core.key_of(.Clip, "$id") }))
+                .Ok(.None) => {}
+                .Err(_) => hand_back(done, .Clips(.NotWithdrawn))
+            }
             .Pin { key, on } => {
                 hand_back(done, .Did { said: try pin_clip(mut store, key, on), key })
                 hand_back(done, .Clips(.Changed))
@@ -611,7 +632,7 @@ priv fn save_snippet(text: str, folder: str) -> str needs { std.sys.Fs } fails {
 
 // The watcher.
 
-/// Gives each new copy to the keeper, until `told` closes. The slow part, saving a big one, is done here. A
+/// Gives each new copy to the keeper, and takes it back when its app says too late that it is a secret, until `told` closes. The slow part, saving a big one, is done here. A
 /// test says which app every copy is `from`, so that it learns nothing of the person's own.
 pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards: [blast.mac.clipboard.Board], from: Option<str>, clips: std.sync.Sink<ClipJob>, done: std.sync.Sink<Done>, folder: str, lent: std.sync.Shared<std.sync.Mutex<blast.mac.clipboard.Lent>>)
     needs { Hands, blast.mac.panel.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -619,6 +640,8 @@ pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards:
     let (board, rules) = (boards[0], first.clone())
     let w = blast.mac.clipboard.Watch.new(board, rules.never.clone())
     let known: Option<blast.mac.clipboard.Access> = .None
+    // The last copy that was kept, for as long as nothing else is known of it.
+    let last: Option<blast.clips.Seal> = .None
     loop {
         // While no history is kept, blast doesn't even look at the clipboard. What is copied then stays unknown.
         let news: Option<ClipRules> = if rules.keep { match told.try_recv() { .Ok(r) => .Some(r), .Err(_) => .None } } else { .Some(try { told.recv()? } catch { std.sync.ChannelClosed {} => return }) }
@@ -631,18 +654,20 @@ pub fn serve_copies(told: std.sync.Channel<ClipRules>, first: ClipRules, boards:
         if told.is_closed() { return }
         let pool = blast.mac.base.Cf.push()
         defer blast.mac.base.Cf.pop(pool)
-        blast.mac.clipboard.wait()
+        w.wait()
         let seen = lent.with_mutex { mut l => blast.mac.clipboard.look(mut w, l) }
         // It costs a question to macOS, so only at the start, after a copy, and while blast is kept out.
         if known is .None | .Some(.Asks | .Denied) || !(seen is .Same) {
             let now = board.access()
             if known != .Some(now) { known = .Some(now); hand_back(done, .Clips(.Access(now))) }
         }
+        if seen is .Marked(_) { if last is .Some(which) { let _ = clips.try_send(.Withdraw(which)) } }
+        if !(seen is .Same) { last = .None }
         let .New(copied) = move seen else { continue }
         if from is .Some(name) { copied.app = blast.clips.App { name: name.clone() } }
         if !rules.images && !without_image(mut copied) { continue }
         match move (try blast.clips.stow(clips_folder(folder), move copied, now_ms())) {
-            .Ok(.Some(fresh)) => { let _ = clips.try_send(.Add(move fresh)) }
+            .Ok(.Some(fresh)) => { last = .Some(fresh.seal()); let _ = clips.try_send(.Add(move fresh)) }
             .Ok(.None) => {}
             .Err(_) => hand_back(done, .Clips(.Unsaved))
         }

@@ -1,11 +1,23 @@
 /// Noticing copies. macOS tells nobody when something is copied, so blast compares the change counter twice
 /// a second, and reads the clipboard only after the counter moved.
+///
+/// An app can say that a copy is a secret a moment after it put it there, and the counter does not move then. So a copy
+/// stands for a moment before it is read, its marks are looked at again after that, and then at every look for a while. That
+/// the counter stays the same is known from Bloodcast by chloevpin (github.com/ChloeVPin/Bloodcast), MIT, Copyright (c)
+/// 2026 chloevpin.
 namespace blast.mac.clipboard
 
 /// How long to wait between looks, and how much later macOS may wake blast to save power. A run loop's timer
 /// that calls `look` should use the same two.
 pub const EVERY_MS: u64 = 500
 pub const SLACK_MS: u64 = 100
+/// How long a copy stands before it is read, and how often it may be another one by then before it is read all the same: a
+/// program that copies all the time would keep everything out of the history.
+priv const STAND_MS: u64 = 150
+priv const MOST_STANDS: u64 = 3
+/// For how many looks after a copy was read its marks are looked at again: ten seconds. After that a look is the counter
+/// alone.
+priv const LATE_LOOKS: u64 = 20
 
 /// A kernel event, as `kevent64` takes it.
 @derive(Copy) @repr(C)
@@ -29,6 +41,24 @@ pub struct Watch {
     /// The app in front at the last look, and the number of its process.
     priv front: blast.clips.App
     priv number: i32 = 0
+    /// A copy that was noticed and not read yet.
+    priv stands: Option<Standing> = .None
+    /// For how many more looks a mark may still come for the copy that was read last.
+    priv late: u64 = 0
+}
+
+/// `from` is the app it seems to come from, and `returned` says that blast put it back after it had borrowed the clipboard.
+@derive(Eq)
+priv struct Standing { count: i64, from: blast.clips.App, returned: bool, times: u64 }
+
+/// What one look is for.
+@derive(Eq)
+priv enum Step {
+    Nothing
+    /// It may have been marked by now.
+    MarksAgain
+    Leave(Why)
+    Read { from: blast.clips.App, returned: bool }
 }
 
 pub enum Seen {
@@ -37,6 +67,8 @@ pub enum Seen {
     /// Something was copied that blast doesn't keep.
     Skipped(Why)
     New(blast.clips.Copied)
+    /// The last `New` was marked meanwhile, so it must go from wherever it is by now.
+    Marked(Why)
 }
 
 /// Starts from what is on the clipboard now, which was there before anyone watched and isn't read.
@@ -44,8 +76,9 @@ pub fn Watch.new(board: Board, excluded: Vec<str>) -> Watch needs { blast.mac.ba
     Watch { excluded: excluded.clone(), board, count: board.count(), front: front_app() }
 }
 
-/// Waits about half a second. Call it before each `look` on a worker, and check in between whether to stop.
-pub fn wait() needs { Naps } { nap(EVERY_MS, SLACK_MS) }
+/// Waits about half a second, or less for a copy that stands. Call it before each `look` on a worker, and check in between
+/// whether to stop.
+pub fn Watch.wait(w: Watch) needs { Naps } { if w.stands is .Some(_) { nap(STAND_MS, 0) } else { nap(EVERY_MS, SLACK_MS) } }
 
 /// Looks once, without waiting. Whoever borrows the clipboard says in `lent` what of it is no copy of the person's.
 pub fn look(mut w: Watch, lent: Lent = Lent {}) -> Seen needs { blast.mac.base.Cf, Pb, Pics } {
@@ -67,24 +100,47 @@ priv fn Watch.in_front(mut w: Watch) -> blast.clips.App needs { blast.mac.base.C
 
 /// The same, with the app that is in front given.
 priv fn look_with(mut w: Watch, front: blast.clips.App, lent: Lent = Lent {}) -> Seen needs { blast.mac.base.Cf, Pb, Pics } {
-    let before = std.mem.replace(mut w.front, front.clone())
-    let count = w.board.count()
-    if count == w.count { return .Same }
-    let seen = std.mem.replace(mut w.count, count)
-    // What blast has put back is the person's own last copy. It is news only if it was copied after the last look.
-    let returned = count == lent.to && lent.to != 0
-    if returned && seen == lent.from { return .Same }
-    // An app may have come to the front since the copy, so either one could have made it.
-    if w.excluded.contains(front.id) || w.excluded.contains(before.id) { return .Skipped(.Excluded) }
-    if w.board.access() is .Asks | .Denied { return .Skipped(.NoAccess) }
-    // A person copies and then changes apps far more often than the other way round.
-    match move w.board.read_marked(if before.id.is_empty() { front } else { before }, w.most, returned) {
-        .Ok(copied) => .New(move copied)
-        .Err(why) => {
-            if why is .Changed { w.count -= 1 }
-            .Skipped(why)
+    match w.step(w.board.count(), front, lent) {
+        .Nothing => .Same
+        .Leave(why) => .Skipped(why)
+        .MarksAgain => match w.board.marked() { .Some(why) => { w.late = 0; .Marked(why) }, .None => .Same }
+        .Read { from, returned } => {
+            if w.board.access() is .Asks | .Denied { return .Skipped(.NoAccess) }
+            match move w.board.read_marked(from, w.most, returned) {
+                .Ok(copied) => { w.late = LATE_LOOKS; .New(move copied) }
+                .Err(why) => {
+                    if why is .Changed { w.count -= 1 }
+                    .Skipped(why)
+                }
+            }
         }
     }
+}
+
+/// What to do now that the counter says `count`. It asks macOS nothing.
+fn Watch.step(mut w: Watch, count: i64, front: blast.clips.App, lent: Lent) -> Step {
+    let before = std.mem.replace(mut w.front, front.clone())
+    if count == w.count {
+        w.stands = .None
+        if w.late == 0 { return .Nothing }
+        w.late -= 1
+        return .MarksAgain
+    }
+    w.late = 0
+    let stood = std.mem.replace(mut w.stands, .None)
+    if stood is .Some(s) && (s.count == count || s.times == MOST_STANDS) {
+        w.count = count
+        return .Read { from: s.from.clone(), returned: s.returned && s.count == count }
+    }
+    // What blast has put back is the person's own last copy. It is news only if it was copied after the last look.
+    let returned = count == lent.to && lent.to != 0
+    if returned && w.count == lent.from { w.count = count; return .Nothing }
+    // An app may have come to the front since the copy, so either one could have made it.
+    if w.excluded.contains(front.id) || w.excluded.contains(before.id) { w.count = count; return .Leave(.Excluded) }
+    let times: u64 = match stood { .Some(s) => s.times + 1, .None => 1 }
+    // A person copies and then changes apps far more often than the other way round.
+    w.stands = .Some(Standing { count, from: if before.id.is_empty() { front.clone() } else { before }, returned, times })
+    .Nothing
 }
 
 /// Sleeps for `ms`, and up to `slack` longer when that lets macOS wake up once for several programs.
