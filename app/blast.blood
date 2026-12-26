@@ -154,15 +154,6 @@ priv struct Moving {
     key: str
 }
 
-/// Something that was asked of a worker, to be asked again if it fails.
-pub struct Doing { verb: blast.core.Verb, line: Line, at: i64 }
-
-/// Something that did not happen, shown over the rows until the person answers.
-pub struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
-
-/// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
-/// from whatever the person does by then.
-priv const SOON: i64 = 3_000_000_000
 /// How old the calculator may be when blast opens: an hour.
 priv const RECKON_AGAIN: i64 = 3_600_000_000_000
 
@@ -482,11 +473,6 @@ priv fn Blast.want_icon(mut b: Blast, path: str) {
 
 /// What a worker found or did.
 pub fn Blast.land(mut b: Blast, move done: Done) {
-    b.take_in(move done)
-    if !b.pending.is_empty() { b.answer_finished() }
-}
-
-priv fn Blast.take_in(mut b: Blast, move done: Done) {
     match move done {
         .Listed { apps, panes, folders } => {
             if folders != b.folders { b.folders = move folders; b.put_folders() }
@@ -527,31 +513,24 @@ priv fn Blast.take_in(mut b: Blast, move done: Done) {
         }
         .Switches { opening, all } => b.land_switches(opening, all)
         .Front { opening, window } => if opening == b.opening && b.is_open() { b.front = window }
-        .WindowOf { key, app, window } => {
-            let doing = b.done_with(key)
-            match window {
-                .Ok(window) => if b.is_open() {
-                    b.moving = .Some(Moving { app: app.clone(), window, from: b.query_now() ?? "", key: key.clone() })
-                    b.apply(.Typed { text: "" })
-                }
-                .Err(why) => b.tell(why, doing)
+        .WindowOf { key, app, window } => match window {
+            .Ok(window) => {
+                b.went(key, .Done(""))
+                if !b.is_open() { return }
+                b.moving = .Some(Moving { app: app.clone(), window, from: b.query_now() ?? "", key: key.clone() })
+                b.apply(.Typed { text: "" })
             }
+            .Err(why) => b.went(key, .Failed(why))
         }
         .Tabs(told) => b.land_tabs(move told)
         .Did { key, said } if key.starts_with(TICKET) => b.did_for_plugin(key, said)
         .Did { key, said } => {
-            let doing = b.done_with(key)
             if key == "cmd:system.keep-awake" && said is .Ok(words) { b.happened("awake.changed", [if words.starts_with("Keeping") { "on" } else { "off" }]) }
             b.switch_used(key)
-            if b.answer_cli(key, said) { return }
-            let pasted = doing is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item
-            if pasted { b.pasted_items(said is .Ok(_)) }
+            if b.begun(key) is .Some(d) && d.verb == .Paste && d.line.row.kind == .Item { b.pasted_items(said is .Ok(_)) }
             if key == EMPTY_TRASH && said is .Ok(_) { b.space_emptied() }
             if key.starts_with("proc:") && b.on(.Search) { b.jobs.push(.Procs(.Look)) }
-            match said {
-                .Ok(words) => b.say(if words.is_empty() && doing is .Some(d) { word_after(d.verb, d.line, 1) } else { words })
-                .Err(why) => b.tell(why, doing)
-            }
+            b.went(key, Went.of(said))
         }
         .Ready { key } => b.pasting = .Some(key)
         .Configured(found) => match move found { .Ok(c) => b.take_config(c), .Err(why) => b.report(why.text) }
@@ -664,23 +643,19 @@ priv fn Blast.land_tabs(mut b: Blast, move done: blast.mac.browser.Done) {
             }
             b.catch_up()
         }
-        .Focused { at, trouble } => {
-            let doing = b.done_with(at.key())
-            if trouble is .Some(why) { b.tell(tab_trouble(why), doing) }
-        }
+        .Focused { at, trouble } => b.went(at.key(), match trouble { .Some(why) => .Failed(tab_trouble(why)), .None => .Done("") })
         .Closed { at, trouble } => {
-            let doing = b.done_with(at.key())
             // Either way it is not there any more.
             if trouble is .None | .Some(.Gone) {
                 let left = [t.clone() for t in b.tabs if t.at != at]
                 b.put_tabs(move left)
                 b.answer_again()
             }
-            if trouble is .Some(why) && why != .Gone { b.tell(tab_trouble(why), doing) } else { b.say("Closed") }
+            b.went(at.key(), if trouble is .Some(why) && why != .Gone { .Failed(tab_trouble(why)) } else { .Done("Closed") })
         }
         .Address { at, address } => match address {
             .Ok(text) => b.jobs.push(.Do { act: .Copy(text.clone()), key: at.key() })
-            .Err(why) => { let doing = b.done_with(at.key()); b.tell(tab_trouble(why), doing) }
+            .Err(why) => b.went(at.key(), .Failed(tab_trouble(why)))
         }
         .Permission(_) => {}
     }
@@ -715,54 +690,6 @@ pub fn Blast.answer_again(mut b: Blast) {
 pub fn Blast.pick(mut b: Blast, key: str) {
     let .Shown { picked, menu: .None, .. } = b.state.phase else { return }
     if b.state.rows.find_index({ r => r.key == key }) is .Some(at) { b.apply(.Move { by: at.to_i64() - picked.to_i64() }) }
-}
-
-/// Takes back that a worker was asked to do something to `key`.
-pub fn Blast.is_doing(b: Blast, key: str) -> bool { b.doing.any({ d => d.line.row.key == key }) }
-
-pub fn Blast.done_with(mut b: Blast, key: str) -> Option<Doing> {
-    let .Some(i) = b.doing.find_index({ d => d.line.row.key == key }) else { return .None }
-    (try b.doing.swap_remove(i)).ok()
-}
-
-/// Shows why something did not happen, and opens blast to say so if the pick was only just made.
-pub fn Blast.tell(mut b: Blast, trouble: Trouble, move doing: Option<Doing>) {
-    let .Some(d) = move doing else { b.report(trouble.text); return }
-    if b.answer_cli(d.line.row.key, .Err(trouble.clone())) { return }
-    if !b.is_open() {
-        if b.now - d.at > SOON { b.report(trouble.text); b.warn(trouble.text); return }
-        b.apply(.Hotkey)
-    }
-    b.told = .Some(Told { trouble: trouble.clone(), verb: d.verb, line: d.line.clone() })
-}
-
-/// The person's answer to what went wrong. False when they went on typing instead.
-priv fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool {
-    match input {
-        // Whoever holds Return for too long has not said yes.
-        .Key(.Return) if b.held_down => {}
-        .Key(.Return) | .Click { on: .Agree, .. } => {
-            let .Some(told) = std.mem.take(mut b.told) else { return true }
-            let line = match told.trouble.fix {
-                .Again | .Open | .Sure => { b.press(told.line, told.verb); return true }
-                .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
-                .Automation => b.line_for(AUTOMATION)
-                .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
-            }
-            b.press(line, b.usual(line))
-        }
-        .Key(.Escape) | .Click { on: .Cancel, .. } => b.told = .None
-        .Left => b.apply(.Hotkey)
-        .Typed(text) => {
-            // The text box says so again when nothing was typed.
-            if b.box_says() != text {
-                b.told = .None
-                return false
-            }
-        }
-        _ => {}
-    }
-    true
 }
 
 /// Records a pick, unless it came from what the person had selected.

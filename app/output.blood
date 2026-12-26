@@ -11,6 +11,9 @@ pub enum Ran {
     Script { file: str, values: Vec<str> }
 }
 
+/// The key of the row that runs it.
+priv fn Ran.key(r: Ran) -> str { match r { .Typed(_) => TYPED, .Saved { name, .. } => "script:saved/$name", .Script { file, .. } => blast.core.key_of(.Script, file) } }
+
 @derive(Eq)
 pub enum Going {
     On
@@ -182,7 +185,8 @@ pub fn Blast.next_order(mut b: Blast) -> u64 {
 pub fn Blast.start_run(mut b: Blast, what: Ran) {
     let going: u64 = 0
     for r in b.extras.runs { if !r.now.is_over() { going += 1 } }
-    if going >= MOST_RUNS { b.report("$MOST_RUNS commands are running already. Stop one first"); return }
+    let own = b.line_for(what.key())
+    if going >= MOST_RUNS { b.failed(.Run, own, Trouble { text: "$MOST_RUNS commands are running already. Stop one first", fix: .Nothing }); return }
     let home = b.extras.folders.home.clone()
     let script: Option<blast.extend.Script> = match what { .Script { file, .. } => b.script_of(blast.core.key_of(.Script, file)), _ => .None }
     let (title, program): (str, Option<blast.extend.Program>) = match what {
@@ -190,13 +194,15 @@ pub fn Blast.start_run(mut b: Blast, what: Ran) {
         .Saved { name, text } => (on_one_line(name, 120), match b.extras.saved.find({ s => s.name == name }) { .Some(s) => .Some(s.program(text, home, b.extras.around)), .None => .None })
         .Script { file, values } => match script { .Some(s) => (on_one_line(s.title, 120), (try s.program(values)).ok()), .None => (file.clone(), .None) }
     }
-    let .Some(p) = program else { b.report("“$title” isn’t there any more, or needs something that is missing"); return }
+    let .Some(p) = program else { b.failed(.Run, own, Trouble { text: "“$title” isn’t there any more, or needs something that is missing", fix: .Nothing }); return }
     let id = b.next_order()
     let mode: blast.extend.Mode = match script { .Some(s) => s.mode, .None => .Full }
     let shows = mode == .Full
     b.extras.runs.push(Started { id, title: title.clone(), what: what.clone(), text: LongText { follows: true, code: true }, now: .On, shows })
     b.jobs.push(.Extra(.Start(Order { id, program: p, script: if shows { .None } else { script } })))
-    if shows { b.put_over(.Output(id)); return }
+    // The window shows how that one goes. The others end with a line, and that says it.
+    if shows { b.put_over(.Output(id)); b.over_at_once(own.row.key); return }
+    b.expect(.Run, own)
     if mode == .Silent { if b.is_open() { b.apply(.Hotkey) }; return }
     if b.is_open() { b.catch_up(); b.said = "Running “$title”…" }
 }
@@ -234,11 +240,13 @@ priv fn Blast.run_ended(mut b: Blast, id: u64, now: Going, said: str) {
     let .Some(i) = b.run_at(id) else { return }
     let crashed = now is .Over { how: .Killed, .. } && b.extras.runs[i].now == .On
     b.extras.runs[i].now = if now is .Over { ms, .. } && crashed { .Crashed { ms } } else { now.clone() }
-    let (title, shows) = (b.extras.runs[i].title.clone(), b.extras.runs[i].shows)
+    let (title, shows, key) = (b.extras.runs[i].title.clone(), b.extras.runs[i].shows, b.extras.runs[i].what.key())
     if !shows {
         b.extras.runs.retain { r => r.id != id }
         let words: str = match now { .Never(why) => why.clone(), _ => if said.is_empty() { now.words() } else { said.clone() } }
-        b.report(if now.failed() || crashed { "“$title”: $words" } else { words })
+        // A long one may end while nobody looks, so the window says it once more.
+        if !b.is_open() && b.begun(key) is .Some(d) && b.now - d.at > SOON && !b.is_asked(key) { b.report(words) }
+        b.went(key, if now.failed() || crashed { .Failed(Trouble { text: "“$title”: $words", fix: .Nothing }) } else { .Done(words) })
     }
     // Only the last few that nobody has looked at are kept.
     let over = [r.id for r in b.extras.runs if r.now.is_over()]

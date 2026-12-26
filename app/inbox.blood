@@ -59,8 +59,6 @@ pub struct InboxDesk {
     priv fresh: bool = false
     /// What is being pasted and is done once it is.
     priv pasted: Vec<blast.texts.Entry> = []
-    /// blast looks for what is selected, or has the clipboard for that.
-    pub catching: bool = false
     /// Tells one addition from the next, so that each that fails can be tried again.
     priv added: u64 = 0
 }
@@ -277,7 +275,7 @@ pub fn Blast.do_item(mut b: Blast, verb: blast.core.Verb, line: Line) {
 /// Adds what is typed, or has it written in a form when nothing is.
 pub fn Blast.new_item(mut b: Blast) {
     let typed = (b.query_now() ?? "").trim()
-    if typed.is_empty() { b.open_form(item_form("inbox.new", "Add to the Inbox", "", .NewItem)) } else { b.add_item(add_line(typed, "")) }
+    if typed.is_empty() { b.open_form(item_form("inbox.new", "Add to the Inbox", "", .NewItem)) } else { let _ = b.add_item(add_line(typed, "")) }
 }
 
 priv fn item_form(id: str, title: str, text: str, move purpose: Purpose) -> Filling {
@@ -291,16 +289,18 @@ priv fn Blast.change_inbox(mut b: Blast, move edit: blast.texts.InboxEdit, verb:
 
 /// Adds what `line` gives. On its own screen there may be more to add, and from anywhere else the person goes on with what
 /// they did.
-pub fn Blast.add_item(mut b: Blast, line: Line) {
+pub fn Blast.add_item(mut b: Blast, line: Line) -> str {
     if b.on(.Inbox) { b.apply(.Typed { text: "" }) } else if b.is_open() { b.apply(.Hotkey) }
     b.put_item(line)
 }
 
-priv fn Blast.put_item(mut b: Blast, line: Line) {
+/// Has a worker add it, and answers the key that says how it went.
+pub fn Blast.put_item(mut b: Blast, line: Line) -> str {
     b.inbox.added += 1
     let own = Line { row: blast.core.Row { key: blast.core.key_of(.Command, "$ADD_ITEM/${b.inbox.added}"), ..line.row.clone() }, ..line.clone() }
     b.expect(.Run, own)
     b.jobs.push(.Inbox(.Add { text: own.gives.clone(), key: own.row.key.clone(), form: "" }))
+    own.row.key.clone()
 }
 
 /// Something was chosen among the rows that are no entries.
@@ -347,27 +347,29 @@ pub fn Blast.pasted_items(mut b: Blast, worked: bool) {
 }
 
 /// blast's window closes, and nothing of the inbox stays in it.
-pub fn Blast.drop_inbox(mut b: Blast) { b.inbox = InboxDesk { undo: std.mem.take(mut b.inbox.undo), fresh: b.inbox.fresh, pasted: std.mem.take(mut b.inbox.pasted), added: b.inbox.added, catching: b.inbox.catching } }
+pub fn Blast.drop_inbox(mut b: Blast) { b.inbox = InboxDesk { undo: std.mem.take(mut b.inbox.undo), fresh: b.inbox.fresh, pasted: std.mem.take(mut b.inbox.pasted), added: b.inbox.added } }
 
 // ---- catching
 
 /// Puts what is selected into the inbox. The app in front keeps the keyboard, and blast stays closed. With nothing
 /// selected the inbox opens, ready to be written in.
 pub fn Blast.catch_selected(mut b: Blast) {
-    if !b.is_open() { b.inbox.catching = true; b.jobs.push(.Inbox(.Look)); return }
+    let own = b.line_for(blast.core.key_of(.Command, CATCH))
+    b.expect(.Run, own)
+    if !b.is_open() { b.jobs.push(.Inbox(.Look)); return }
     let selected: Option<str> = match b.seen { .Some(s) => s.context.selection.clone(), .None => .None }
-    match selected { .Some(text) => b.add_item(add_line(text, "")), .None => b.apply(.Go { screen: .Inbox }) }
+    match selected { .Some(text) => { let next = b.add_item(add_line(text, "")); b.goes_on(own.row.key, next) }, .None => b.land_caught(.Nothing, "") }
 }
 
 priv fn Blast.land_caught(mut b: Blast, move what: Caught, link: str) {
-    b.inbox.catching = what is .Unsure
+    let key = blast.core.key_of(.Command, CATCH)
     match move what {
-        .Text(text) => b.put_item(add_line(if link.is_empty() { text } else { "${blast.texts.tidy(text)}\n<$link>" }, ""))
-        .Nothing => b.apply(.Go { screen: .Inbox })
+        .Text(text) => { let next = b.put_item(add_line(if link.is_empty() { text } else { "${blast.texts.tidy(text)}\n<$link>" }, "")); b.goes_on(key, next) }
+        .Nothing => { b.went(key, .Done("")); b.apply(.Go { screen: .Inbox }) }
         .Unsure => b.jobs.push(.Clips(.Catch { copy: blast.mac.clipboard.USUAL_C, link: link.clone() }))
-        .Secret => b.warn("Couldn’t add that. blast doesn’t read password fields")
-        .TooLong => b.warn("Couldn’t add that. It’s too long for the inbox")
-        .Refused(why) => b.tell(why, .Some(Doing { verb: .Run, line: b.line_for(blast.core.key_of(.Command, CATCH)), at: b.now }))
+        .Secret => b.went(key, .Failed(Trouble { text: "Couldn’t add that. blast doesn’t read password fields", fix: .Nothing }))
+        .TooLong => b.went(key, .Failed(Trouble { text: "Couldn’t add that. It’s too long for the inbox", fix: .Nothing }))
+        .Refused(why) => b.went(key, .Failed(why))
     }
 }
 
@@ -382,13 +384,12 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
         }
         .Caught { what, link } => b.land_caught(move what, link)
         .Changed { key, form, now } => {
-            let doing = b.done_with(key)
             match move now {
-                .Err(why) => if form.is_empty() { if !b.answer_cli(key, .Err(why.clone())) { b.tell(why, doing) } } else { b.form_failed(form, why.text) }
+                .Err(why) => if form.is_empty() { b.went(key, .Failed(why)) } else { b.form_failed(form, why.text) }
                 .Ok(n) => {
                     if !form.is_empty() { b.form_done(form) }
-                    let words = inbox_word(key, doing, n, form)
-                    let added = key.contains(ADD_ITEM) || key == "note" || form == "inbox.new"
+                    let words = inbox_word(key, b.begun(key), n, form)
+                    let added = key.contains(ADD_ITEM) || form == "inbox.new"
                     // A new heading is no change that anyone would take back, and neither is what ⌘Z itself did.
                     let kept = key == UNDO_ITEM || key.contains(TO_SECTION)
                     if n.undo is .Some(_) || kept { b.inbox.undo = if kept { .None } else { n.undo.clone() } }
@@ -405,7 +406,7 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
                         b.answer_again()
                         if added && b.on(.Inbox) { b.pick(at) }
                     }
-                    if !b.answer_cli(key, .Ok(words.clone())) { b.say(words) }
+                    b.went(key, .Done(words))
                 }
             }
         }
@@ -413,11 +414,11 @@ pub fn Blast.land_inbox(mut b: Blast, move done: InboxDone) {
 }
 
 /// What there is to say of a change that worked.
-priv fn inbox_word(key: str, doing: Option<Doing>, n: InboxNow, form: str) -> str {
+priv fn inbox_word(key: str, doing: Option<view Doing>, n: InboxNow, form: str) -> str {
     let into = n.list.into.clone()
     if key == UNDO_ITEM { return if n.found == 0 { "Another program has written in it since, so it stays as it is" } else { "Back as it was" } }
     if key.contains(TO_SECTION) && doing is .Some(d) && d.verb == .Choose { return if into.is_empty() { "New ones go to no section now" } else { "New ones go to “$into” now" } }
-    if key.contains(ADD_ITEM) || key == "note" || form == "inbox.new" { let how = if n.again { "Already in" } else { "Added to" }; return if into.is_empty() { "$how your inbox" } else { "$how “$into”" } }
+    if key.contains(ADD_ITEM) || form == "inbox.new" { let how = if n.again { "Already in" } else { "Added to" }; return if into.is_empty() { "$how your inbox" } else { "$how “$into”" } }
     // Another program had changed that one, so both are there.
     if !form.is_empty() { return if n.found == 0 { "It had changed meanwhile, so yours is a new one" } else { "Saved" } }
     let .Some(d) = doing else { return "" }
