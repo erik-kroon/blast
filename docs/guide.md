@@ -32,6 +32,7 @@ The first time, three rows help you to begin: the keys that open Blast, opening 
 | <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>↓</kbd> or <kbd>↑</kbd> | read on in a long text beside the list, or go back. The wheel does it too |
 | <kbd>→</kbd> | go in: into a tool or a folder, and at any other row to its actions |
 | <kbd>←</kbd> | go back to where you were, with the same words and the same row |
+| <kbd>⌫</kbd> with nothing typed | the same. Hold it to clear what you typed, and you stay where you are |
 | <kbd>Tab</kbd> | look for files instead. In the clipboard history, show one kind at a time |
 | <kbd>Esc</kbd> | go back one thing at a time: a question, the menu, what you typed, and then the way you came. It closes Blast at the end, and leads from Settings back into it |
 | <kbd>⌘</kbd> <kbd>W</kbd> | close Blast |
