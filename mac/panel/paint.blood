@@ -125,15 +125,21 @@ priv fn new_shade(at: blast.mac.base.Rect, round: f64, theme: Theme, scale: f64)
 }
 
 /// Pictures that a page draws again and again, and that take longer to make than to copy.
-struct Pictures { shade: Option<Shade> = .None, all: Vec<Stored> = [] }
+struct Pictures {
+    shade: Option<Shade> = .None
+    all: Vec<Stored> = []
+    /// blast's own icons, and the theme that they were drawn for.
+    stamps: Vec<KeptStamp> = []
+    theme: Option<Theme> = .None
+}
 
 priv struct Stored { what: What, w: f64, h: f64, round: f64, scale: f64, picture: blast.mac.base.Ref }
 
 @derive(Eq)
-priv enum What { Burn(Burn), Plate(Plate), Map { cells: Vec<Cell>, ink: Color } }
+priv enum What { Burn(Burn), Map { cells: Vec<Cell>, ink: Color } }
 
-/// How many it holds. Each layout has a row, an action and a tile or two, and a picture takes up to 0.4 MB.
-priv const MOST_KEPT: u64 = 8
+/// How many it holds. Each layout has a row and an action, and a picture takes up to 0.4 MB.
+priv const MOST_KEPT: u64 = 6
 
 /// The picture of `what` in a box of this size, made if it isn't there yet.
 fn Pictures.picture(mut k: Pictures, what: What, at: blast.mac.base.Rect, round: f64, scale: f64) -> Option<blast.mac.base.Ref> needs { Native } {
@@ -160,15 +166,6 @@ priv fn store(what: What, w: f64, h: f64, round: f64, scale: f64) -> Option<blas
     match what {
         .Burn(b) => paint_burn(c, b, w * scale, h * scale, scale)
         .Map { cells, ink } => paint_cells(c, cells, ink, (h * scale + 0.5).to_u64(), scale)
-        .Plate(p) => {
-            let parts: [f64; 8] = [p.top.r, p.top.g, p.top.b, p.top.a, p.bottom.r, p.bottom.g, p.bottom.b, p.bottom.a]
-            Mac.draw_linear(c, pooled(Mac.gradient(srgb(), parts, [0.0, 1.0], 2)), point(0.0, h * scale), point(0.0, 0.0), 0)
-            // A thin light edge, or it would melt into a row that burns in the same red.
-            Mac.line_color(c, 1.0, 1.0, 1.0, 0.16)
-            Mac.line_width(c, scale)
-            add_rounded(c, rect(0.0, 0.0, w * scale, h * scale), round * scale)
-            Mac.stroke(c)
-        }
     }
     Mac.picture_of(c)
 }
@@ -271,6 +268,7 @@ priv fn ordered(i: u64, j: u64) -> f64 {
 priv fn free_kept(k: Pictures) needs { Native } {
     if k.shade is .Some(s) { blast.mac.base.Cf.release(s.picture) }
     for s in k.all { blast.mac.base.Cf.release(s.picture) }
+    for s in k.stamps { blast.mac.base.Cf.release(s.picture) }
 }
 
 /// Draws `p` on `c`, which is the page's size and empty in its corners. `kept` has pictures from earlier pages.
@@ -282,6 +280,7 @@ priv fn paint(c: blast.mac.base.Ref, p: Page, theme: Theme, scale: f64, mut kept
     Mac.save(c)
     Mac.scale(c, scale, scale)
     if under != 0.0 { Mac.shift(c, 0.0, -under) }
+    kept.wear(theme)
     for mark in p.marks { paint_mark(mut b, mark, mut kept) }
     if !p.marks.any({ m => m is .Map { .. } }) { kept.drop_maps() }
     Mac.restore(c)
@@ -297,10 +296,13 @@ priv fn paint_mark(mut b: Brush, mark: Mark, mut kept: Pictures) needs { Native 
             fill_box(mut b, r, round, faded(burn.ash, b.fade))
             if kept.picture(.Burn(burn), r, round, scale) is .Some(picture) { b.lay(r, picture) }
         }
-        .Plate { at, color } => {
+        .Stamp { at, stamp } => {
             let r = placed(at, scale)
-            let .Some(plate) = b.theme.plate else { fill_box(mut b, r, at.w * TILE_CORNER, b.ink(.Plain(color))); return }
-            if kept.picture(.Plate(plate), r, at.w * TILE_CORNER, scale) is .Some(picture) { b.lay(r, picture) }
+            let px = (r.w * scale + 0.5).to_u64()
+            let all = b.theme.icons.side(px)
+            // Its place in the middle, on whole pixels.
+            let out = ((all - px) / 2).to_f64() / scale
+            if kept.stamp(stamp, b.theme, px, scale) is .Some(picture) { b.lay(rect(r.x - out, r.y - out, all.to_f64() / scale, all.to_f64() / scale), picture) }
         }
         .Ring { at, round, wide, tint } => {
             let color = b.ink(tint)
