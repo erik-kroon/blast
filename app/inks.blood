@@ -56,24 +56,27 @@ pub fn Blast.reads_to(mut b: Blast, at: u64) { b.inks.read_to = at; b.want_ink()
 /// waits until somebody scrolls there.
 pub fn Blast.want_ink(mut b: Blast) {
     if b.inks.busy || !b.settings.code_color { return }
-    let .Some((text, ink, to)) = b.code_on_screen() else { return }
-    if !ink.lacks(to + AHEAD) { return }
+    let .Some((text, ink)) = b.uncolored() else { return }
     b.jobs.push(.Peek(.Ink { text, ink }))
     b.inks.busy = true
 }
 
-/// The text on the screen that is code or has some in it, and how far it has been read.
-priv fn Blast.code_on_screen(b: Blast) -> Option<(str, blast.mac.panel.Ink, u64)> {
-    if b.form is .Some(f) { return match f.long { .Some(t) => b.code_of(t, blast.mac.panel.FORM_LINES), .None => .None } }
-    if b.layer() is .Some(l) { return if l.over is .Page(p) { b.code_of(p.text, b.page_lines_shown(p)) } else { .None } }
-    let shown = if b.page.beside { b.peek.shown() } else if b.page.split && b.picked() is .Some(line) { b.preview_of(line) } else { return .None }
-    let .Code(c) = shown.body else { return .None }
-    .Some((c.text.clone(), blast.mac.panel.Ink { blocks: c.ink.blocks.clone(), kinds: b.inks.of(c.text) }, b.inks.read_to))
+/// The text on the screen that is code or has some in it, unless its colors are known as far as it is read. This is looked at
+/// for every frame, so nothing is copied before something is missing.
+priv fn Blast.uncolored(b: Blast) -> Option<(str, blast.mac.panel.Ink)> {
+    if b.form is .Some(f) { return match f.long { .Some(t) => b.inks.missing_in(t, blast.mac.panel.FORM_LINES), .None => .None } }
+    if b.layer() is .Some(l) { return if l.over is .Page(p) { b.inks.missing_in(p.text, b.page_lines_shown(p)) } else { .None } }
+    if b.page.beside { return if b.peek.seen.preview.body is .Code(c) { b.inks.missing(c.text, c.ink.blocks, b.inks.read_to) } else { .None } }
+    if !b.page.split { return .None }
+    let .Some(line) = b.picked() else { return .None }
+    if b.preview_of(line).body is .Code(c) { b.inks.missing(c.text, c.ink.blocks, b.inks.read_to) } else { .None }
 }
 
-priv fn Blast.code_of(b: Blast, t: LongText, room: u64) -> Option<(str, blast.mac.panel.Ink, u64)> {
-    let .Some(s) = t.with_code() else { return .None }
-    .Some((s.text.clone(), blast.mac.panel.Ink { blocks: s.code.clone(), kinds: b.inks.of(s.text) }, t.read_to(room)))
+priv fn Inks.missing_in(i: Inks, t: LongText, room: u64) -> Option<(str, blast.mac.panel.Ink)> { match t.with_code() { .Some(s) => i.missing(s.text, s.code, t.read_to(room)), .None => .None } }
+
+priv fn Inks.missing(i: Inks, text: str, blocks: [(u32, u32)], to: u64) -> Option<(str, blast.mac.panel.Ink)> {
+    let known = match i.known.find_index({ k => k.text == text }) { .Some(at) => i.known[at].kinds.len(), .None => 0 }
+    if blast.mac.panel.is_lacking(blocks, known, to + AHEAD) { .Some((text.clone(), blast.mac.panel.Ink { blocks: blocks.to_vec(), kinds: i.of(text) })) } else { .None }
 }
 
 /// The lines of `t` that show, with the colors that are known.

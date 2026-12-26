@@ -65,7 +65,10 @@ pub struct Ink { pub blocks: Vec<(u32, u32)> = [], pub kinds: Vec<u8> = [] }
 pub fn Ink.of(text: str) -> Ink { Ink { blocks: [(0, text.len().to_u32())] } }
 
 /// Whether some of the code before the byte `to` is not known yet.
-pub fn Ink.lacks(i: Ink, to: u64) -> bool { i.blocks.any({ b => b.0.to_u64() < to && i.kinds.len() < std.num.min(b.1.to_u64(), to) }) }
+pub fn Ink.lacks(i: Ink, to: u64) -> bool { is_lacking(i.blocks, i.kinds.len(), to) }
+
+/// The same for a text with code in `blocks` of which so many bytes are known.
+pub fn is_lacking(blocks: [(u32, u32)], known: u64, to: u64) -> bool { blocks.any({ b => b.0.to_u64() < to && known < std.num.min(b.1.to_u64(), to) }) }
 
 fn Ink.is_code(i: Ink, at: u64) -> bool { i.blocks.any({ b => at >= b.0.to_u64() && at < b.1.to_u64() }) }
 
@@ -79,7 +82,7 @@ pub struct Code { pub text: str, pub ink: Ink }
 /// Longer lines are left plain: they are data more often than code, and each letter takes its time.
 priv const LONGEST: u64 = 400
 /// About how many letters the font reads again before it goes on, and how many in the middle of a comment or a text.
-priv const BEFORE: u64 = 150
+priv const BEFORE: u64 = 100
 priv const BEFORE_QUOTED: u64 = 600
 
 /// `DPTH`, the axis for how much heavier a keyword is than a comment.
@@ -104,7 +107,7 @@ pub fn Coder.go_on(c: Coder, text: str, ink: Ink, most: u64) -> Vec<u8> needs { 
     for b in ink.blocks {
         let (first, end) = (b.0.to_u64(), std.num.min(b.1.to_u64(), bytes.len()))
         if end <= kinds.len() { continue }
-        while kinds.len() < first { kinds.push(PLAIN) }
+        fill_plain(mut kinds, first)
         while kinds.len() < end && looked < most {
             let from = kinds.len()
             // The lines that are next, up to `most` letters or a line that is too long.
@@ -117,12 +120,15 @@ pub fn Coder.go_on(c: Coder, text: str, ink: Ink, most: u64) -> Vec<u8> needs { 
                 next = std.num.min(stop + 1, end)
             }
             if next == from { next = std.num.min(line_end(bytes, from, end) + 1, end) } else { kinds.append_move(c.look(text, lead_in(bytes, first, from, kinds), from, to)) }
-            while kinds.len() < next { kinds.push(PLAIN) }
+            fill_plain(mut kinds, next)
         }
         if looked >= most { break }
     }
     kinds.view_of()[ink.kinds.len()..].to_vec()
 }
+
+/// Up to `to`, nothing more is known.
+priv fn fill_plain(mut kinds: Vec<u8>, to: u64) { if kinds.len() < to { kinds.append_move(Vec.filled<u8>(to - kinds.len(), PLAIN)) } }
 
 priv fn line_end(bytes: [u8], from: u64, end: u64) -> u64 { std.num.min(std.bytes.find_byte2(bytes, from, end, '\n', '\n'), end) }
 

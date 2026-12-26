@@ -18,7 +18,7 @@ These are from an Apple M6 with 32 GB, a 120 Hz display and macOS 27.3, on 26 De
 - **Hidden:** 10 seconds in which nothing happens, and 60 seconds in which four made-up compilers write files.
 - **Memory:** with the file index and the clipboard history open. Right after you used every tool and looked at code it is 42 MB, and half a minute later 41.
 
-- **Code in color:** the first lines beside a file of code are there after 31 ms, and all that shows after 111 ms. A worker does it, so no key waits.
+- **Code in color:** the first lines beside a file of code are there after 35 ms, and all that shows and about a page more after 209 ms. A worker does it, so no key waits. It took 111 ms while each line was read by itself, but then a comment of several lines was taken for code.
 
 On 25 December 2026, finding a file among 898,000 took less than 0.5 ms at the median. That was not measured again.
 
