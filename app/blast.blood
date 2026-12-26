@@ -120,6 +120,8 @@ pub struct Blast {
     priv news: Vec<str> = []
     priv told: Option<Told> = .None
     priv doing: Vec<Doing> = []
+    /// Whether a Return may still be for a row that has gone.
+    priv slip: Slip = Slip {}
     /// Why there are no tabs, and whether Accessibility is missing, as last seen.
     priv no_tabs: Option<blast.mac.browser.Trouble> = .None
     priv no_windows: bool = false
@@ -238,6 +240,7 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     }
     if input is .Key(.Escape) && b.state.phase is .Shown { query: "", menu: .None, .. } && (b.stop_moving() || b.leave_shelf()) { return true }
     if b.must_wait(input) { b.later.push(input.clone()); return true }
+    if input is .Key(.Return) && b.has_slipped() { b.said = "That row has just gone, so nothing was done"; return true }
     if b.hear_way(input) { return true }
     if b.take_key(input) { return true }
     let events: Vec<blast.core.Event> = if input is .Chord(name) {
@@ -250,6 +253,26 @@ pub fn Blast.hear(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     b.said = ""
     for event in move events { b.apply(move event) }
     true
+}
+
+/// A picked row that goes by itself, such as a process that ends, leaves the pick to the row that takes its place. A Return
+/// that was on its way was not meant for that one.
+pub struct Slip {
+    /// When that happened last.
+    priv at: Option<i64> = .None
+    /// The question that the rows on the screen are for, and the row that the person did something with last: that one goes
+    /// because they said so, and the next Return is for the next row.
+    priv turn: u64 = 0
+    priv own: str = ""
+}
+
+/// Longer than it takes to see that a row has changed and to stop a finger.
+priv const SLIP_NS: i64 = 700_000_000
+
+/// Whether the pick has just come to lie on another row. Asked once: the next Return is for what shows now.
+priv fn Blast.has_slipped(mut b: Blast) -> bool {
+    if !(b.state.phase is .Shown { menu: .None, .. }) { return false }
+    std.mem.replace(mut b.slip.at, .None) is .Some(at) && b.now - at < SLIP_NS
 }
 
 /// `id` counts the hotkeys of the settings from 1.
@@ -327,6 +350,7 @@ priv fn Blast.do_event(mut b: Blast, move event: blast.core.Event) {
             }
             .Learn { query, key } => b.learn(query, key)
             .Do { verb, key } => {
+                b.slip.own = key.clone()
                 let line = b.line_picked(key)
                 b.carry_out(verb, line)
             }
@@ -358,6 +382,10 @@ priv fn Blast.line_picked(b: Blast, key: str) -> Line {
 
 pub fn Blast.show_rows(mut b: Blast, turn: u64) {
     let rows = b.page.rows()
+    // The first rows for a question take no row from anyone.
+    let before: str = if b.slip.turn == turn && b.state.spot() is .Some(s) { s.key.clone() } else { "" }
+    b.slip.turn = turn
+    if !before.is_empty() && before != b.slip.own && !rows.any({ r => r.key == before }) { b.slip.at = .Some(b.now) }
     let _ = blast.core.update(mut b.state, .Landed { turn, rows })
     b.want_icons()
     b.ask_switches()
