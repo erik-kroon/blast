@@ -445,8 +445,8 @@ Erik picks the icon in U21, and reviews U2, U13, U14, U16, U18, U22, and U23 on 
 - [ ] Needs: U22
 - [ ] Edits: `app/jobs.blood`, `app/run.blood`, `app/keepers.blood`, `app/rehearse.blood`, `app/snap.blood`, and the tool screens
 - [x] What a job touches is named for every kind, and the compiler asks about a new one. A test cannot reach the person's clipboard or files through a kind that nobody thought of
-- [ ] Builds: a job's worker, its order and its stand-in in one place, and the starting and closing of the workers with them
-- [ ] Builds: what waits for its rows in one place for files, the clipboard, processes and search: an answer that is too old, keys that are held, the next page, and when nothing found is certain. Processes still never move a row, and search never waits
+- [x] Builds: a job's worker, its order and its stand-in in one place, and the starting and closing of the workers with them
+- [x] Builds: what waits for its rows in one place for files, the clipboard, processes and search: an answer that is too old, keys that are held, the next page, and when nothing found is certain. Processes still never move a row, and search never waits
 - [ ] Unit: late answers, without a screen
 
 ### U22 Design pass
