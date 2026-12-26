@@ -4,6 +4,11 @@ namespace blast
 
 /// Does `verb` to `line`.
 pub fn Blast.carry_out(mut b: Blast, verb: blast.core.Verb, line: Line) {
+    b.do_to(verb, line)
+    b.over_at_once(line.row.key)
+}
+
+priv fn Blast.do_to(mut b: Blast, verb: blast.core.Verb, line: Line) {
     match verb {
         // These are the same whatever the row is. A clip has a pin of its own.
         .Pin if line.row.kind != .Clip => { b.pin_or_not(line); return }
@@ -38,7 +43,7 @@ pub fn Blast.carry_out(mut b: Blast, verb: blast.core.Verb, line: Line) {
         .Link => b.do_link(verb, line)
         .Script => b.do_script(verb, line)
         .Plugin => b.do_added(verb, line)
-        .Window => b.report("This build of blast can’t do that yet")
+        .Window => b.failed(verb, line, Trouble { text: "This build of Blast can’t do that yet", fix: .Nothing })
     }
 }
 
@@ -52,19 +57,22 @@ pub fn Blast.start(mut b: Blast, act: Act, verb: blast.core.Verb, line: Line) {
     b.start_here(act, verb, line)
 }
 
-/// The same with blast left open, to say how it went.
+/// Goes on with what was begun with the row `key`, now that a worker has brought what it takes.
+pub fn Blast.hand_on(mut b: Blast, act: Act, key: str) {
+    if b.is_open() { b.apply(.Hotkey) }
+    b.jobs.push(.Do { act: act.clone(), key: key.clone() })
+}
+
+/// The same as `start` with blast left open, to say how it went.
 pub fn Blast.start_here(mut b: Blast, act: Act, verb: blast.core.Verb, line: Line) {
     b.expect(verb, line)
     b.jobs.push(.Do { act: act.clone(), key: line.row.key.clone() })
 }
 
-/// Remembers what was asked for, in case it fails.
-pub fn Blast.expect(mut b: Blast, verb: blast.core.Verb, line: Line) { b.doing.push(Doing { verb, line: line.clone(), at: b.now }) }
-
 priv fn Blast.do_app(mut b: Blast, verb: blast.core.Verb, line: Line) {
     let id = id_of(line.row.key)
     let .Some(i) = b.apps.find_index({ a => a.key == id }) else {
-        b.tell(Trouble { text: "${line.row.title} isn’t on this Mac any more." }, .Some(Doing { verb, line: line.clone(), at: b.now }))
+        b.failed(verb, line, Trouble { text: "${line.row.title} isn’t on this Mac any more." })
         return
     }
     let app = b.apps[i].clone()
@@ -95,7 +103,6 @@ priv fn Blast.do_command(mut b: Blast, verb: blast.core.Verb, line: Line) {
         return
     }
     if shelf_called(id) is .Some(s) { b.open_shelf(s); return }
-    if id == THIS_MAC { b.open_this_mac(); return }
     if id == NEW_SNIPPET { b.new_snippet(line.gives); return }
     if id == NEW_NOTE { b.new_note(line.gives); return }
     if id.starts_with(ADD_ITEM) { b.add_item(line); return }
@@ -111,7 +118,7 @@ priv fn Blast.do_command(mut b: Blast, verb: blast.core.Verb, line: Line) {
         return
     }
     if id.starts_with(LAYOUT) {
-        let .Some(at) = b.room.facts.layouts.find_index({ l => l.name == id[LAYOUT.len()..] }) else { b.report("There is no layout called “${id[LAYOUT.len()..]}” any more"); return }
+        let .Some(at) = b.room.facts.layouts.find_index({ l => l.name == id[LAYOUT.len()..] }) else { b.failed(verb, line, Trouble { text: "There is no layout called “${id[LAYOUT.len()..]}” any more", fix: .Nothing }); return }
         b.start(.Arrange(b.room.facts.layouts[at].clone()), verb, line)
         return
     }
@@ -151,7 +158,7 @@ priv fn says_something(id: str) -> bool {
 priv fn tab_trouble(why: blast.mac.browser.Trouble) -> Trouble {
     let (text, fix): (str, Fix) = match why {
         .NotRunning => ("Ardia isn’t running any more.", .Again)
-        .NotAsked | .Refused => ("macOS doesn’t let blast use Ardia until you allow it under Automation.", .Automation)
+        .NotAsked | .Refused => ("macOS doesn’t let Blast use Ardia until you allow it under Automation.", .Automation)
         .Slow => ("Ardia didn’t answer in time.", .Again)
         .Gone => ("That tab has been closed.", .Again)
         .NoAddress => ("That tab shows no page, so it has no address to copy.", .Again)
