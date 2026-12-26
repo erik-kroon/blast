@@ -1,0 +1,66 @@
+# Building and changing Blast
+
+[What you need](#what-you-need) · [Build and install](#build-and-install) · [Keep your permissions](#keep-your-permissions) · [A disk image](#a-disk-image) · [Work on it](#work-on-it) · [Where things are](#where-things-are)
+
+## What you need
+
+- A Mac with Apple silicon and macOS 15 or later.
+- Apple’s command line tools: `xcode-select --install`.
+- [Blood](https://blood-lang.org) 0.0.23. With another version, run `blood toolchain install 0.0.23`, and Blast’s scripts pick it by themselves.
+
+## Build and install
+
+```sh
+git clone https://github.com/erik-kroon/blast.git
+cd blast
+scripts/bundle --install
+open /Applications/Blast.app
+```
+
+The first build downloads what Blast depends on and takes about a minute. Without `--install` the app is left in `build/Blast.app`.
+
+For a newer version, run `git pull` and `scripts/bundle --install` again. A Blast that is running starts the new one by itself, as soon as its window is closed and nothing in it is unsaved. The one before stays in `build/Blast.before.zip`.
+
+## Keep your permissions
+
+macOS ties the permissions you give an app to its signature. Without a certificate every build has a new one, so macOS forgets what Blast may do, though its list still shows Blast as allowed. Blast says so when that happens. Take it off the list with the minus button and add it again.
+
+A certificate that you make yourself ends that:
+
+1. Open **Keychain Access › Certificate Assistant › Create a Certificate**.
+2. Name it `blast` and choose the type **Code Signing**.
+3. Build with `scripts/bundle --sign blast --install`, and choose **Always Allow** when macOS asks about the key.
+
+## A disk image
+
+`scripts/bundle --dmg` also packs `build/Blast-0.1.0.dmg`, about 6 MB, for Macs with Apple silicon.
+
+It is not signed with a certificate from Apple yet, so macOS stops it the first time on a Mac that downloads it. Open **System Settings › Privacy & Security** there and choose **Open Anyway**.
+
+## Work on it
+
+```sh
+blood pkg fetch                             # what it depends on, once
+blood check                                 # types
+blood test                                  # all tests
+blood build blast.main -o build/blast       # the program, and its two helpers
+blood build blast.index.main -o build/blast-index
+blood build blast.plugins.main -o build/blast-plugins
+build/blast start --test /tmp/blast-trial   # run it off screen, away from your real files
+```
+
+`--test` takes no hotkeys and does nothing to your Mac. It reads steps such as `open`, `type window` and `rows` from standard input, and `build/blast help` lists them all. `build/blast look search out.png --test /tmp/blast-trial` draws a screen into a file.
+
+[AGENTS.md](../AGENTS.md) has the rules for the code, and [the plan](plan.md) says why it is built the way it is. What a change may cost is in [Speed](speed.md).
+
+## Where things are
+
+| Folder | What is in it |
+| --- | --- |
+| `core/` | What Blast finds and what can be done with it. It touches nothing |
+| `app/` | The screens, the settings, startup and the command line |
+| `find/`, `files/`, `calc/` | Ranking, the file index, the calculator |
+| `clips/`, `texts/`, `windows/`, `procs/`, `remove/`, `space/` | One tool each: clipboard, snippets and notes, windows, processes, uninstalling, disk space |
+| `extend/` | Quicklinks, scripts and plugins |
+| `mac/` | Every call into macOS |
+| `plugins/` | The plugins that come with Blast |
