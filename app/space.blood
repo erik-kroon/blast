@@ -66,8 +66,6 @@ pub struct Space {
     priv told: Option<SpaceNews> = .None
     /// What is ticked, by path, with what comes free or what it takes.
     priv ticked: Map<str, u64>
-    /// The person has done something since the rows came.
-    priv touched: bool = false
     priv most: u64 = SPACE_ROWS
     /// How often the surveyor was told that something went, came back or is gone for good.
     priv sent: u64 = 0
@@ -151,17 +149,16 @@ priv fn times(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else 
 
 // ---- the pages
 
-/// The page for `query`, in its order. A folder that is not known yet is asked for, and the rows of before stay until then.
-pub fn Blast.fill_space(mut b: Blast, query: str) -> Page {
-    b.space.touched = false
+/// A question begins, and its rows come in their order. A folder that is not known yet is asked for.
+pub fn Blast.begin_space(mut b: Blast) {
     let path = b.space.path()
-    if b.space.told is .Some(t) && t.path == path { return b.space_page(query) }
+    if b.space.told is .Some(t) && t.path == path { return }
     b.jobs.push(.Space(.Look { path, most: b.space.most }))
-    b.awaits = .Some(b.state.turn)
-    let out = b.space_page(query)
-    if b.space.told is .Some(_) { out.sections = [s.clone() for s in b.page.sections] }
-    out
+    b.question.wait()
 }
+
+/// Whether the surveyor's news are of what shows, and it had heard of all that was done here.
+pub fn Space.asks(s: Space, news: SpaceNews) -> bool { news.path == s.path() && news.heard == s.sent }
 
 /// What a worker is to look at for the row of a folder or a file. A sort needs nobody: see `beside_disk`.
 pub fn Blast.peek_on_disk(b: Blast, line: Line) -> Option<Job> {
@@ -185,7 +182,8 @@ pub fn Blast.space_page(b: Blast, query: str) -> Page {
     }
     let .Some(t) = s.told else { out.empty = "Looking at what takes the space…"; return out }
     if !s.ticked.is_empty() { out.count = s.ticked_text(t) }
-    if t.path != s.path() { return out }
+    // The rows of before stay until this folder is known.
+    if t.path != s.path() { out.sections = b.page.sections.clone(); return out }
     let (sought, lines): (blast.find.Sought, Vec<Line>) = (blast.find.Sought.new(query), [])
     match s.at {
         .Sort(k) => {
@@ -353,7 +351,7 @@ pub fn Blast.do_disk(mut b: Blast, verb: blast.core.Verb, line: Line) {
             for p in all { if on { b.space.ticked.insert(p.clone(), t.size_at(p)) } else { let _ = b.space.ticked.remove(p) } }
             if all.is_empty() { b.said = "This one has to stay where it is" }
             b.space.told = .Some(move t)
-            b.renew_space()
+            b.catch_up()
         }
         _ => {
             let all: Vec<(str, u64)> = match b.space.told { .Some(t) => [(p.clone(), t.size_at(p)) for p in b.space.meant(key, t)], .None => [] }
@@ -413,16 +411,14 @@ pub fn Blast.show_more_space(mut b: Blast) {
     b.jobs.push(.Space(.Look { path: b.space.path(), most: b.space.most }))
 }
 
-/// Notes that the person did something. From then on no row moves by itself.
-pub fn Blast.touch_space(mut b: Blast, input: blast.mac.panel.Input) { if input is .Key(_) | .Click { .. } | .RightClick(_) | .Chord(_) | .Scrolled(_) { b.space.touched = true } }
-
 pub fn Blast.land_space(mut b: Blast, move done: SpaceDone) {
     match move done {
         .Told(t) => {
-            if !b.on(.Disk) || t.path != b.space.path() || t.heard != b.space.sent { return }
             let busy = t.inside.busy
             b.space.told = .Some(move t)
-            if b.awaits is .Some(_) { b.answered() } else { b.renew_space() }
+            // Whoever has picked nothing yet stays at the top, and whoever came back on their own row.
+            if !b.question.waits() && !b.question.touched { b.stay_at_top() }
+            b.answered(.Disk)
             // The map grows with what is read.
             if busy { b.doubt_peek(); b.want_peek() }
         }
@@ -464,11 +460,9 @@ pub fn Blast.space_back(mut b: Blast, paths: [str], row: str) {
     if paths.is_empty() { return }
     b.tell_surveyor(.Back(paths.to_vec()))
     if !b.on(.Disk) { return }
-    b.space.touched = false
     b.doubt_peek()
-    b.awaits = .Some(b.state.turn)
-    // An open menu and a question are about the row that they were opened on.
-    if b.state.phase is .Shown { menu: .None, .. } { b.state.wanted = b.space.row_back(paths, row) }
+    b.question.wait()
+    b.come_back_to(b.space.row_back(paths, row))
 }
 
 /// The row to pick on this page when `paths` are back, which went from `row`: that one, if it is here and stands for some of
@@ -480,22 +474,6 @@ priv fn Space.row_back(s: Space, paths: [str], row: str) -> str {
     for p in paths { all.push(p.clone()) }
     for p in all { if paths.any({ o => o == p }) && (s.at is .Sort(_) || (std.path.parent(p) ?? "") == folder) { return blast.core.key_of(.Disk, p) } }
     ""
-}
-
-/// Shows what is known now. While nobody has touched the list it is in order. Then every row stays where it is.
-priv fn Blast.renew_space(mut b: Blast) {
-    let fresh = b.space_page(b.query_now() ?? "")
-    if b.space.touched && b.page.len() > 0 {
-        let page = std.mem.replace(mut b.page, Page { hint: "" })
-        page.renew(move fresh) { move l => left_on_disk(move l) }
-        b.page = move page
-    } else {
-        b.page = move fresh
-        // Whoever has picked nothing yet stays at the top, and whoever came back on their own row.
-        if b.state.phase is .Shown { picked: 0, .. } { b.state.answered = false }
-    }
-    let turn = b.state.turn
-    b.show_rows(turn)
 }
 
 /// A row that the last news do not have, once somebody has touched the list. One that only says how much there is of the rest

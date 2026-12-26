@@ -1,5 +1,5 @@
-/// What the tool screens share: a question whose rows come from a worker, the keys that wait for those rows,
-/// steps that Escape takes back, and the Trash with its way back.
+/// How rows come to the screen, whoever found them, and what the tool screens share: steps that Escape takes back, and the
+/// Trash with its way back. `question.blood` decides what belongs to the question on the screen.
 namespace blast
 
 /// Files that blast moved to the Trash last.
@@ -51,66 +51,138 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
     }
 }
 
-/// The page of a tool for `query`, from what is known by now.
-pub fn Blast.tool_page(b: Blast, screen: blast.core.Screen, query: str) -> Option<Page> {
+// ---- the question on the screen, and its rows
+
+/// Asks the worker that has the rows of `screen`, where one has. The main search asks for what it lacks as it looks: see `fill`.
+priv fn Blast.ask(mut b: Blast, screen: blast.core.Screen, query: str) {
     match screen {
-        .Files => .Some(b.files_page(query))
-        .Clipboard => .Some(b.clips_page(query))
-        .Processes => .Some(b.procs_page(query))
-        .Ports => .Some(b.ports_page(query))
-        .Uninstall => .Some(b.removal_page(query))
-        .Disk => .Some(b.space_page(query))
-        .Notes => .Some(b.notes_page(query))
-        _ => .None
+        .Files => b.begin_files(query)
+        .Clipboard => b.begin_clips()
+        .Notes => b.ask_notes(query)
+        .Disk => b.begin_space()
+        // A refresh every second brings them up to date, and no letter waits for that.
+        .Processes | .Ports => if b.procs.list is .None { b.question.wait_long(b.procs.since) }
+        .Search | .Uninstall | .Emoji | .Snippets | .Inbox | .Menus => {}
     }
 }
 
-/// Whether a worker is about to give the screen the rows it opened for. The processes come at once or in a quarter of a second,
-/// and no letter waits for the second.
-pub fn Blast.expects_rows(b: Blast) -> bool { b.awaits is .Some(_) || (b.on(.Processes) || b.on(.Ports)) && b.procs.list is .None && b.now - b.procs.since < WITHOUT_WAIT }
+/// Asks `query` on `screen`, and shows what is known of it. Rows that a worker still looks for come with `answered`.
+pub fn Blast.begin(mut b: Blast, screen: blast.core.Screen, query: str) {
+    b.ask(screen, query)
+    let page = b.fill(screen, query)
+    // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
+    if !b.question.waits() || screen != .Search || b.mac.open { b.page = move page }
+    if !b.question.waits() { b.show_rows() }
+}
 
-/// How long after a screen has opened its rows can still be called there at once, in nanoseconds.
-priv const WITHOUT_WAIT: i64 = 10_000_000
-
-/// Shows what a worker found out for the question on the screen. The first time, the list starts at its top,
-/// or at the row that a step was taken from, and the keys that waited are heard. After that the rows are brought
-/// up to date and the pick stays on its own.
-pub fn Blast.answered(mut b: Blast) {
-    let (.Shown { screen, query, .. } | .Asking { screen, query, .. }) = b.state.phase.clone() else { return }
-    let waited = std.mem.replace(mut b.awaits, .None) is .Some(_)
-    match move b.tool_page(screen, query) {
-        .Some(page) => b.page = move page
-        .None => { if screen != .Search || !waited { return }; b.page = b.fill(screen, query) }
+/// How more rows come to a screen that has some. This is the one place that says it.
+priv fn Blast.way(b: Blast, screen: blast.core.Screen) -> Way {
+    match screen {
+        .Files | .Clipboard | .Notes | .Uninstall | .Emoji | .Snippets | .Inbox | .Menus => .Whole
+        // Return ends what it is on, so no refresh may move a row.
+        .Processes | .Ports => .InPlace
+        // In order, until the person does something.
+        .Disk => if b.question.touched && b.page.len() > 0 { .InPlace } else { .Whole }
+        // Whoever reads on finds each row where it was. A layer is a list of its own.
+        .Search => if b.layer() is .Some(_) { .Whole } else if b.mac.open { .InPlace } else { .Below }
     }
-    let turn = b.state.turn
-    let (asking, back) = (b.state.phase is .Asking { .. }, !b.state.wanted.is_empty())
-    b.show_rows(turn)
+}
+
+/// Puts `fresh` on the screen, which answers the question there once more.
+pub fn Blast.put(mut b: Blast, move fresh: Page, way: Way) {
+    let asking = b.state.phase is .Asking { .. }
+    match way {
+        .Whole => b.page = move fresh
+        .Below => b.page.add(move fresh)
+        .InPlace => {
+            let page = std.mem.replace(mut b.page, Page { hint: "" })
+            page.renew(move fresh) { move l => if b.on(.Disk) { left_on_disk(move l) } else { .Some(b.left_running(move l)) } }
+            b.page = move page
+        }
+    }
+    b.show_rows()
     // The row it was about went away, and the question with it.
     if asking && !(b.state.phase is .Asking { .. }) { b.said = "That isn’t there any more" }
-    if waited {
-        // What was copied last is below what is pinned. Whoever comes back is on their own row by now.
-        if screen == .Clipboard && query.is_empty() && !(back && b.state.wanted.is_empty()) { b.apply(.Move { by: b.clips.first().to_i64() }) }
-        for input in move std.mem.replace(mut b.later, []) { let _ = b.hear(input) }
-    }
+}
+
+/// Tells `blast.core` which rows show, and asks for what they lack.
+pub fn Blast.show_rows(mut b: Blast) {
+    let (turn, rows) = (b.state.turn, b.page.rows())
+    let _ = blast.core.update(mut b.state, .Landed { turn, rows })
+    b.want_icons()
+    b.ask_switches()
+}
+
+/// The worker that `screen` waits for has said what it found. The first time, the list starts at its top, or at the row that a
+/// step was taken from, and the keys that waited are heard. After that it is only more that is known.
+pub fn Blast.answered(mut b: Blast, screen: blast.core.Screen) {
+    if !b.on(screen) { return }
+    let .Some(keys) = b.question.come() else { b.catch_up(); return }
+    let back = !b.state.wanted.is_empty()
+    let page = b.fill(screen, b.query_now() ?? "")
+    b.put(move page, .Whole)
+    // Whoever comes back is on their own row by now.
+    if b.page.starts is .Some(at) && !(back && b.state.wanted.is_empty()) { b.apply(.Move { by: at.to_i64() }) }
+    for input in move keys { let _ = b.hear(input) }
     b.settle()
 }
 
+/// Shows what is known by now, the way the screen has for that.
+pub fn Blast.catch_up(mut b: Blast) {
+    let (.Shown { screen, .. } | .Asking { screen, .. }) = b.state.phase else {
+        b.page = b.fill(.Search, "")
+        b.want_icons()
+        return
+    }
+    b.renew(b.way(screen))
+}
+
+/// Answers the question on the screen from what is known. While its rows are still to come, they bring all of it.
+priv fn Blast.renew(mut b: Blast, way: Way) {
+    let (.Shown { screen, query, .. } | .Asking { screen, query, .. }) = b.state.phase.clone() else { return }
+    // Under a question about something else, what lies over the search has nothing to add.
+    if b.question.waits() || b.layer() is .Some(_) && b.state.phase is .Asking { .. } { return }
+    let fresh = b.fill(screen, query)
+    b.question.stay()
+    b.put(move fresh, way)
+    b.settle()
+}
+
+/// The same question from the start, for when the person changed what answers it and the rows may move.
+pub fn Blast.answer_again(mut b: Blast) {
+    let .Shown { screen, query, .. } = b.state.phase.clone() else { return }
+    b.ask(screen, query)
+    let fresh = b.fill(screen, query)
+    b.put(move fresh, .Whole)
+}
+
+/// Files went to the Trash or came back. That is the person's own doing, so the other rows may move.
+priv fn Blast.files_moved(mut b: Blast) { if b.on(.Search) { b.renew_beside() } else { b.renew(.Whole) } }
+
+/// Picks the row with `key` as soon as it is there. An open menu and a question are about the row that they were opened on.
+pub fn Blast.come_back_to(mut b: Blast, key: str) { if b.state.phase is .Shown { menu: .None, .. } { b.state.wanted = key.clone() } }
+
+/// Whoever is on the first row and has not picked it stays at the top, whatever comes above it.
+pub fn Blast.stay_at_top(mut b: Blast) { if b.state.phase is .Shown { picked: 0, .. } { b.state.answered = false } }
+
 /// After the pick or the rows changed: a preview for the row, and more rows when it is near the last.
 pub fn Blast.settle(mut b: Blast) {
-    if b.awaits is .None && b.state.phase is .Shown { screen, picked, .. } {
-        match screen {
-            .Files => b.want_more_files(picked)
-            .Clipboard => b.want_more_clips(picked)
-            _ => {}
-        }
-    }
+    if !b.question.waits() && b.state.phase is .Shown { screen, picked, .. } { b.next_page(screen, picked) }
     b.want_peek()
 }
 
-/// Whether `input` acts on a row while the rows are still an earlier question's. A worker answers within a few
-/// milliseconds, so this is for whoever types a name and Return in one go.
-pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
-    if b.awaits is .None { return false }
+/// Asks for a longer list when `at` comes near the end of this one.
+priv fn Blast.next_page(mut b: Blast, screen: blast.core.Screen, at: u64) {
+    if screen == .Files && b.files.more && b.question.goes_on(at, b.files.lines.len(), FILE_PAGES) { b.ask_files_again() }
+    if screen == .Clipboard && b.clips.more && b.clips.formatting is .None && b.question.goes_on(at, b.page.len(), CLIP_PAGES) { b.ask_clips() }
+}
+
+/// Whether the loop has the rows come before it draws, so that a letter and its rows are in one frame.
+pub fn Blast.expects_rows(b: Blast) -> bool { b.question.expects(b.now) }
+
+/// Whether `input` acts on a row, and so means nothing before there are rows. A worker answers within a few milliseconds, so
+/// this is for whoever types a name and Return in one go.
+pub fn Blast.needs_rows(b: Blast, input: blast.mac.panel.Input) -> bool {
     match input {
         // The way back needs no rows either.
         .Key(key) => key != .Escape && key != .Left
@@ -123,18 +195,18 @@ pub fn Blast.must_wait(b: Blast, input: blast.mac.panel.Input) -> bool {
     }
 }
 
+// ---- keys
+
 /// The keys that mean something of their own on a tool's screen. False when it is not one of them.
 pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
     if b.on(.Uninstall) && b.take_removal_key(input) { return true }
     if b.on(.Clipboard) && b.take_clip_key(input) { return true }
-    if b.on(.Disk) { b.touch_space(input) }
-    if input is .Click { .. } | .RightClick(_) { b.browsing = true }
+    b.question.note(input, !(b.state.phase is .Shown { menu: .None, .. }))
     // What is pressed in the menu is about the menu, and what is typed there is not the query.
     let .Shown { query, menu: .None, .. } = b.state.phase.clone() else { return false }
     match input {
         .Key(.Escape) if query.is_empty() => return b.step_within()
         .Key(.Tab) => if b.complete_path() { return true }
-        .Key(.Up | .Down | .PageUp | .PageDown) => b.browsing = true
         .Typed(text) => {
             if text == query { return false }
             let act: Option<blast.core.Verb> = if text == "$query " && b.keys_act() { b.verb_on_space() } else { .None }
@@ -143,7 +215,6 @@ pub fn Blast.take_key(mut b: Blast, input: blast.mac.panel.Input) -> bool {
                 b.apply(.Do { verb })
                 return true
             }
-            b.browsing = false
             if b.binned is .Some(bin) { b.binned = .Some(Bin { fresh: false, ..bin.clone() }) }
             b.settle_item_undo()
         }
@@ -164,7 +235,7 @@ priv fn Blast.verb_on_space(b: Blast) -> Option<blast.core.Verb> {
 
 /// Whether the space bar can do `verb`. Marking something as done takes that the person has gone to the list: a space before
 /// the first word must change nothing.
-pub fn Blast.is_on_space(b: Blast, verb: blast.core.Verb) -> bool { verb is .Tick | .QuickLook || verb == .Finish && b.browsing }
+pub fn Blast.is_on_space(b: Blast, verb: blast.core.Verb) -> bool { verb is .Tick | .QuickLook || verb == .Finish && b.question.among }
 
 /// Whether ⌘Z puts something back now: files from the Trash, or the inbox as it was.
 pub fn Blast.can_put_back(b: Blast) -> bool { b.just_binned() || b.can_undo_item() }
@@ -226,7 +297,7 @@ pub fn Blast.choose(mut b: Blast, line: Line) {
         // The new rows come where this one is, below the last that is known.
         let end = b.page.len()
         b.apply(.Move { by: -1 })
-        match b.visited { .Files => b.want_more_files(end), .Clipboard => b.want_more_clips(end), _ => {} }
+        b.next_page(b.visited, end)
     }
     if id == MORE_SPACE { b.show_more_space() }
     if id == CLOSED_FOLDERS || id == UNREAD { b.start(.Open(DISK_ACCESS), verb, line) }
@@ -236,7 +307,7 @@ pub fn Blast.choose(mut b: Blast, line: Line) {
     if id == LIST_FILES {
         b.files.state = .Listing
         b.jobs.push(.Files(.Rebuild))
-        b.answered()
+        b.catch_up()
     }
 }
 
@@ -260,8 +331,7 @@ pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
         b.files_went(went)
         b.binned = .Some(Bin { moved: out.moved.clone(), what: what.clone(), many: out.moved.len() > 1, main: b.on(.Search) })
         b.settle_item_undo()
-        b.answered()
-        b.renew_beside()
+        b.files_moved()
         b.say(if b.is_open() { "$what is in the Trash. ⌘Z puts it back" } else { "$what is in the Trash" })
     }
     if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }, doing) }
@@ -278,8 +348,7 @@ pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
     b.binned = if left_none { .None } else { .Some(Bin { what: moved_name(left), many: left.len() > 1, moved: move left, fresh: false }) }
     if b.on(.Files) { b.ask_files_again() }
     if b.on(.Uninstall) && left_none { b.removal_undone() }
-    b.answered()
+    b.files_moved()
     b.space_back(back, bin.row)
-    b.renew_beside()
     if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else { b.say(if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" }) }
 }

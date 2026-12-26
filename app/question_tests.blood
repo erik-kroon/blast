@@ -1,4 +1,5 @@
-/// What belongs to the question on the screen ends with it, and whoever asked for something hears how it went.
+/// What belongs to the question on the screen ends with it, no answer to an older one gets in, and whoever asked for something
+/// hears how it went.
 namespace blast
 
 priv fn running_app(pid: u32, name: str) -> blast.procs.Process {
@@ -36,10 +37,10 @@ test "whoever closes the window from among the rows begins with the text the nex
     open_it(mut b)
     type_text(mut b, "s")
     let _ = b.hear(.Key(.Down))
-    assert b.browsing
+    assert b.question.among
     b.apply(.Hotkey)
     open_it(mut b)
-    assert !b.browsing
+    assert !b.question.among
 }
 
 test "the loop wakes to say that blast is still reading" {
@@ -51,6 +52,190 @@ test "the loop wakes to say that blast is still reading" {
     b.now += NOTICED
     assert !b.view().early && !(b.nap() is .Some(more) && more < 1.0)
 }
+
+// ---- the question by itself
+
+test "keys wait for the rows of their own question, are heard once, and go with it" {
+    let q = Question.new(3, 1)
+    assert !q.waits() && q.come() is .None
+    q.wait()
+    q.hold(.Key(.Down))
+    q.hold(.Key(.Return))
+    assert q.waits() && q.expects(0) && !q.is_certain()
+    assert q.come() is .Some(keys) && keys == [blast.mac.panel.Input.Key(.Down), .Key(.Return)]
+    assert !q.waits() && q.come() is .None
+    // Asked once more, it has nothing left of the first time.
+    q.wait()
+    assert q.come() is .Some(keys) && keys.is_empty()
+    q.wait()
+    q.hold(.Key(.Return))
+    q = Question.new(4, 1)
+    assert !q.waits() && q.come() is .None
+}
+
+test "a frame waits a moment for rows that take long, and no key does" {
+    let q = Question.new(1, 1)
+    q.wait_long(1_000)
+    assert !q.waits() && q.expects(1_000) && !q.expects(1_000 + WITHOUT_WAIT)
+    assert q.come() is .Some(_) && !q.expects(1_000)
+}
+
+test "rows that are here stay here, whoever else is asked for more" {
+    let q = Question.new(1, 1)
+    q.wait()
+    q.stay()
+    assert !q.waits() && q.come() is .None
+    q.wait_long(0)
+    q.stay()
+    assert q.come() is .Some(_)
+}
+
+test "nothing found is certain once everyone has answered" {
+    let q = Question.new(1, 1)
+    assert q.is_certain() && q.found_beside().0.is_empty()
+    let note = walk_line("note:a.md")
+    q.beside = Beside { asked: true, notes: .Some([note.clone()]) }
+    // A row that shows never moves, so what goes last waits for what goes before it.
+    assert !q.is_certain() && q.found_beside().1.is_empty()
+    q.beside = Beside { asked: true, notes: .Some([note]), files: .Some([]) }
+    assert q.is_certain() && q.found_beside().1.len() == 1
+    q.looks_on = true
+    assert !q.is_certain()
+}
+
+priv fn walk_line(key: str) -> Line { Line { row: blast.core.Row { kind: .Note, key: key.clone(), title: "a" }, art: .Drawn(Tile.Note.icon()) } }
+
+test "the next page is asked for once, near the end, and never past the most there is" {
+    let (q, pages) = (Question.new(1, 1), Paging { first: 60, most: 500 })
+    assert q.depth(pages) == 60 && !q.goes_on(0, 60, pages) && !q.goes_on(47, 60, pages)
+    assert q.goes_on(48, 60, pages) && q.depth(pages) == 180
+    // It is on its way.
+    assert !q.goes_on(59, 60, pages) && q.depth(pages) == 180
+    let _ = q.come()
+    assert q.goes_on(179, 180, pages) && q.depth(pages) == 500
+    let _ = q.come()
+    assert !q.goes_on(499, 500, pages)
+    assert Question.new(2, 1).depth(pages) == 60
+}
+
+test "an arrow leads to the rows unless something lies over them, and a click always does" {
+    for (input, over, among, touched) in [
+        (blast.mac.panel.Input.Key(.Down), false, true, true), (.Key(.PageUp), false, true, true), (.Key(.Down), true, false, true), (.Key(.Return), false, false, true)
+        (.Click { on: .Item(0), twice: false }, true, true, true), (.Typed("a"), false, false, false), (.Held("⌘"), false, false, false), (.Scrolled(2), false, false, true)
+    ] {
+        let q = Question.new(1, 1)
+        q.note(input, over)
+        assert q.among == among && q.touched == touched
+    }
+}
+
+test "what blast waits for is said after a moment, and typing on does not begin that anew" {
+    let w = Waiting {}
+    assert w.early(0) is .None
+    w.note("Notes: Reading…", 100)
+    assert w.early(100) == .Some(NOTICED) && w.early(100 + NOTICED) is .None
+    w.note("Notes: Reading…", 50 + NOTICED)
+    assert w.early(100 + NOTICED) is .None
+    w.note("Ports: Reading…", 100 + NOTICED)
+    assert w.early(100 + NOTICED) is .Some(_)
+    w.note("", 100 + NOTICED)
+    assert w.early(100 + NOTICED) is .None
+}
+
+// ---- answers that come late
+
+/// An answer of every kind that has a number, for the question `turn` in the opening `opening`.
+priv fn numbered(turn: u64, opening: u64) -> Vec<Done> {
+    let seen = blast.mac.access.Seen { context: blast.core.Context { app: "Late" }, pid: .Some(9), trouble: .None }
+    [
+        .Files(.Found { turn, lines: [walk_line("file:/late")], more: true }), .Clips(.Found { turn, sections: [Section { title: "Late", lines: [walk_line("clip:9")] }], more: true })
+        .Notes(.Listed { turn, lines: [walk_line("note:late.md")], count: 1, next: .Some(3) }), .Notes(.Unread { turn, why: "late" }), .Notes(.Found { turn, lines: [walk_line("note:late.md")], next: .None })
+        .Holders { path: "/late", turn, pids: [] }, .Seen { opening, seen, offers: [walk_line("answer:late")] }, .Front { opening, window: .None }, .Switches { opening, all: [(.Mute, true)] }
+        .Tabs(.Listed { turn: opening, tabs: .Ok(made_up_tabs(3)) }), .Inbox(.Listed { opening, all: .Err("late") }), .Files(.Opened { opening, files: [("/late", 1)] })
+    ]
+}
+
+test "an answer to an older question, or from an earlier opening, changes nothing on any screen" {
+    for screen in [blast.core.Screen.Search, .Files, .Clipboard, .Notes, .Processes, .Disk, .Inbox, .Menus] {
+        let b = ready()
+        open_it(mut b)
+        type_text(mut b, "s")
+        let old = (b.question.turn, b.question.opening)
+        b.apply(.Hotkey)
+        open_it(mut b)
+        if screen != .Search { b.apply(.Go { screen }) }
+        type_text(mut b, "sl")
+        b.jobs = []
+        let (before, waits) = (b.view(), b.question.waits())
+        for done in move numbered(old.0, old.1) { assert b.is_late(done); b.land(move done) }
+        assert b.view() == before && b.jobs.is_empty() && b.question.waits() == waits
+        // And nothing at all is awaited while blast is closed.
+        b.apply(.Hotkey)
+        for done in move numbered(b.state.turn, b.opening) { assert b.is_late(done) }
+    }
+}
+
+test "only the worker of a screen ends its wait" {
+    for (screen, answer) in [(blast.core.Screen.Clipboard, "clips"), (.Files, "files"), (.Notes, "notes")] {
+        let b = ready()
+        open_it(mut b)
+        b.apply(.Go { screen })
+        let _ = b.hear(.Key(.Return))
+        assert b.question.waits()
+        // The finder has trouble, macOS says something of the clipboard, and files are back from the Trash.
+        if screen != .Files { b.land(.Files(.Listing)); b.land(.Files(.Failed("no list"))) }
+        b.land(.Clips(.Access(.Denied)))
+        b.land(.Clips(.Unsaved))
+        b.land(.Binned { key: "file:/w/a", out: blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: "/w/a", to: "/t/a" }] } })
+        assert b.question.waits() && acts(b).is_empty()
+        let turn = b.question.turn
+        match answer {
+            "clips" => b.land(.Clips(.Found { turn, sections: [], more: false }))
+            "files" => b.land(.Files(.Found { turn, lines: [], more: false }))
+            _ => b.land(.Notes(.Listed { turn, lines: [], count: 0, next: .None }))
+        }
+        assert !b.question.waits()
+    }
+}
+
+test "a question that a hotkey asks waits for no rows, so Return answers it" {
+    for screen in [blast.core.Screen.Files, .Clipboard, .Notes] {
+        let b = ready()
+        open_it(mut b)
+        b.apply(.Go { screen })
+        let _ = b.hear(.Key(.Return))
+        b.press(b.line_for("cmd:system.restart"), .Run)
+        assert b.view().ask is .Some(_) && acts(b).is_empty()
+        let _ = b.hear(.Key(.Return))
+        assert acts(b) == ["run system.restart"]
+    }
+    // This Mac is still being read.
+    let b = ready()
+    open_it(mut b)
+    b.open_this_mac()
+    b.press(b.line_for("cmd:system.restart"), .Run)
+    b.catch_up()
+    let _ = b.hear(.Key(.Return))
+    assert acts(b) == ["run system.restart"]
+}
+
+test "no news from elsewhere moves a process" {
+    let b = ready()
+    open_it(mut b)
+    b.apply(.Go { screen: .Processes })
+    processes_come(mut b)
+    let first = keys_shown(b)
+    assert first.len() == 2
+    b.land(.Procs(.Listed { list: blast.procs.List { all: [running_app(12, "Sketch"), running_app(30, "Weather")] }, home: "/h" }))
+    let known = keys_shown(b)
+    assert known[..2].to_vec() == first && known.len() == 3
+    b.land(.Files(.Failed("no list")))
+    b.land(.Files(.Listing))
+    b.catch_up()
+    assert keys_shown(b) == known && b.page.rows().any({ r => r.side == "Ended" })
+}
+
+// ---- how it went
 
 /// What the command line has heard by now, and what it heard is taken away.
 priv fn heard_by(mut b: Blast, to: i32) -> str {
