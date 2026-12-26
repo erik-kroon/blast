@@ -1,0 +1,184 @@
+namespace blast.mac.panel
+
+priv const WAYS: [Icons; 4] = [.Grid, .Pixels, .Sprite, .Smooth]
+
+/// Every size at which blast draws an icon, in points: a row, a row beside a preview, a compact one, the notice, a page of the
+/// settings, a question, an empty screen, and beside the list.
+priv const SIDES_USED: [f64; 8] = [27.0, 28.0, 18.0, 20.0, 20.0, 40.0, 48.0, 76.0]
+
+priv const RING: str = "M4 12a8 8 0 0 1 16 0a8 8 0 0 1-16 0z"
+
+priv fn a_picture() -> Pixels {
+    sketch("""
+        ................
+        .....####.......
+        ...##++++##.....
+        ..#++++++++#....
+        ..#++++++++#....
+        .#++++++++++#...
+        .#++++++++++#...
+        .#++++++++++#...
+        .#++++++++++#...
+        ..#++++++++#....
+        ..#++++++++#....
+        ...##++++####...
+        .....####..###..
+        ............###.
+        .............##.
+        ................
+        """)
+}
+
+priv fn a_stamp(color: Option<u32>) -> Stamp { Stamp { shape: Shape { lines: RING, pixels: .Some(a_picture()) }, color, share: DRAWN } }
+
+priv fn worn(t: Theme, icons: Icons, colors: bool) -> Theme { Theme { icons, plate: if colors { .None } else { t.plate.clone() }, ..t.clone() } }
+
+/// The pixels of `e`, blue first, from the top, and how many there are to a side.
+priv fn stamp_pixels(e: Stamp, theme: Theme, px: u64, scale: f64) -> (Vec<u8>, u64) needs { Native } {
+    let .Some(picture) = draw_stamp(e, theme, px, scale) else { return ([], 0) }
+    defer blast.mac.base.Cf.release(picture)
+    (pixels_in(picture), Mac.picture_w(picture))
+}
+
+test "a picture is read and written as rows of text, and nothing but 16 by 16 is one" {
+    let p = a_picture()
+    assert p.is_ink(5, 1) && !p.is_ink(4, 1) && p.is_inside(5, 2) && !p.is_inside(5, 1) && !p.is_inside(0, 0)
+    assert read_sketch(p.text()) == .Some(p) && std.json.decode<Pixels>(std.json.encode(p))? == p
+    let rows = p.text().lines()
+    for wrong in ["", "${std.text.join(rows.slice(0, 15), "\n")}\n", "${p.text()}................\n", p.text().replace("#", "##"), p.text().replace("+", "-")] { assert read_sketch(wrong) is .None }
+}
+
+test "a pixel of a picture is a whole number of the display's, as large as its place wants" {
+    // In rows, on a 1x display and on a 2x one.
+    assert [dot_in((p * 1.0).to_u64(), 0.55) for p in SIDES_USED] == [1u64, 1, 1, 1, 1, 2, 2, 3]
+    assert [dot_in((p * 2.0).to_u64(), 0.55) for p in SIDES_USED] == [2u64, 2, 2, 2, 2, 3, 4, 6]
+    assert [dot_in((p * 1.0).to_u64(), 0.75) for p in SIDES_USED] == [2u64, 2, 1, 1, 1, 2, 3, 4]
+    assert [dot_in((p * 2.0).to_u64(), 0.75) for p in SIDES_USED] == [3u64, 3, 2, 2, 2, 4, 5, 8]
+    for scale in [1.0f64, 2.0] { for p in SIDES_USED { for w in WAYS {
+        let px = (p * scale).to_u64()
+        // What is drawn, without the margin, goes no more than a pixel past its place.
+        if w.way().1 is .Pixels(share) { assert dot_in(px, share) * 14 <= px + 2 }
+        assert w.side(px) >= px && w.side(px) <= px + 6
+    } } }
+}
+
+test "every pixel of a picture is one color, and nothing is smoothed" {
+    provide { Native } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let p = a_picture()
+        for theme in [DARK, LIGHT] { for way in [(Icons.Grid, 0.55f64), (.Sprite, 0.75)] { for scale in [1.0f64, 2.0] { for place in SIDES_USED {
+            let px = (place * scale).to_u64()
+            let (all, side) = stamp_pixels(a_stamp(.Some(0x3a72b8)), worn(theme, way.0, false), px, scale)
+            let dot = dot_in(px, way.1)
+            let from = (side - dot * GRID) / 2
+            let ink: Option<[u8; 4]> = .None
+            for y in 0..GRID { for x in 0..GRID {
+                if !p.is_ink(x, y) { continue }
+                for j in 0..dot { for i in 0..dot {
+                    let at = ((from + y * dot + j) * side + from + x * dot + i) * 4
+                    let here: [u8; 4] = [all[at], all[at + 1], all[at + 2], all[at + 3]]
+                    if ink is .None { ink = .Some(here) }
+                    assert ink == .Some(here) && here[3] == 255
+                } }
+            } }
+            // The inside is calm on a tile: one color, whatever the ground does around it.
+            if way.0 == .Grid { let at = ((from + 5 * dot) * side + from + 4 * dot) * 4; for y in 5..9u64 { for x in 2..12u64 { let o = ((from + y * dot) * side + from + x * dot) * 4; assert all[o] == all[at] && all[o + 1] == all[at + 1] && all[o + 2] == all[at + 2] } } }
+        } } } }
+    }
+}
+
+test "every tile has the same even pattern, every second dot in both directions" {
+    provide { Native } {
+        let pool = blast.mac.base.Cf.push()
+        defer blast.mac.base.Cf.pop(pool)
+        let bare = Stamp { shape: Shape { lines: "", pixels: .Some(Pixels {}) }, ..a_stamp(.Some(0x3a72b8)) }
+        for theme in [worn(DARK, .Grid, false), worn(LIGHT, .Grid, true)] {
+            let ((all, side), (other, _)) = (stamp_pixels(bare, theme, 54, 2.0), stamp_pixels(a_stamp(.Some(0x3a72b8)), theme, 54, 2.0))
+            assert side == 54
+            // The picture begins 11 pixels from the edge, and the dots go by it.
+            let (dot, flat) = ((11 * side + 11) * 4, (11 * side + 13) * 4)
+            assert all[dot + 2] > all[flat + 2]
+            for y in 8..46u64 { for x in 8..46u64 {
+                let at = (y * side + x) * 4
+                let like = if (x + 1) / 2 % 2 == 0 && (y + 1) / 2 % 2 == 0 { dot } else { flat }
+                assert all[at] == all[like] && all[at + 1] == all[like + 1] && all[at + 2] == all[like + 2]
+                // A picture changes nothing beside itself.
+                let (i, j) = ((x + 1) / 2, (y + 1) / 2)
+                let covered = i >= 6 && j >= 6 && i < 22 && j < 22 && (a_picture().is_ink(i - 6, j - 6) || a_picture().is_inside(i - 6, j - 6))
+                if !covered { assert other[at] == all[at] && other[at + 2] == all[at + 2] }
+            } }
+        }
+    }
+}
+
+/// The colors that blast gives its own tiles, and some that it does not.
+priv const HUES: [u32; 14] = [0x5b6b78, 0x4f5a66, 0x74777d, 0x2f7f86, 0x3a72b8, 0xb9453a, 0xc7772e, 0x5c8a3c, 0x7a6248, 0xb0603f, 0x4a5a94, 0x2b8fc4, 0x7a5aa6, 0x6a5a94]
+
+test "a picture stands out from its tile and from every dot on it, in every theme and color" {
+    for theme in [DARK, LIGHT, PLAIN_DARK, PLAIN_LIGHT] { for colors in [false, true] { for hue in HUES {
+        let t = worn(theme, .Grid, colors)
+        let inks = stamp_inks(.Some(hue), t)
+        let .Some((flat, _)) = inks.tile else { assert false; return }
+        assert contrast(inks.ink, flat) >= SEEN && contrast(inks.ink, inks.dot) >= SEEN
+        // The dots can be seen, and are lighter.
+        assert contrast(inks.dot, flat) >= DOT && luminance(inks.dot) > luminance(flat)
+    } } }
+}
+
+test "a theme of somebody's own keeps its dots, however dark or light its tiles are" {
+    for own in [0x000000u32, 0xffffff, 0x101010, 0xf4f4f4, 0x777777, 0xffe000, 0x0000ff, 0x00ff00] {
+        for ink in [rgb(0xffffff, 1.0), rgb(0, 1.0)] {
+            // A theme is held to this when it is read.
+            if contrast(ink, rgb(own, 1.0)) < SEEN { continue }
+            let (flat, dot) = ground_of(rgb(own, 1.0), ink)
+            assert lowest(ink, [flat, dot]) >= SEEN && contrast(flat, dot) >= DOT
+        }
+    }
+}
+
+test "without a tile the ink is as easy to read as a name, on the picked row too, and the shade can be seen" {
+    for theme in [DARK, LIGHT, PLAIN_DARK, PLAIN_LIGHT] { for colors in [false, true] { for hue in HUES {
+        let t = worn(theme, .Sprite, colors)
+        let (inks, page) = (stamp_inks(.Some(hue), t), Color { a: 1.0, ..t.background })
+        let row = match t.burn { .Some(b) => laid(b.ink, laid(b.ash, page)), .None => laid(t.selection, page) }
+        assert inks.tile is .None && lowest(inks.ink, [page, row]) >= READ
+        assert contrast(inks.shade, page) >= 1.45 && contrast(inks.ink, inks.shade) >= SEEN && contrast(inks.shade, row) >= 1.4
+        // What keeps back is quieter, and can still be seen well.
+        let quiet = stamp_inks(.None, t)
+        assert contrast(quiet.ink, page) >= READ && contrast(quiet.ink, page) < contrast(inks.ink, page) && contrast(quiet.shade, page) < contrast(inks.shade, page) + 0.01
+    } } }
+    // A color for each tile is the color of its shade.
+    let (red, blue) = (stamp_inks(.Some(0xb9453a), worn(DARK, .Sprite, true)).shade, stamp_inks(.Some(0x3a72b8), worn(DARK, .Sprite, true)).shade)
+    assert red.r > red.b && blue.b > blue.r
+}
+
+test "an icon is drawn once, until the theme is another one, and few are kept" {
+    provide { Native } {
+        let k = Pictures {}
+        k.wear(DARK)
+        let first = k.stamp(a_stamp(.Some(1)), DARK, 54, 2.0)
+        assert first is .Some(_) && k.stamp(a_stamp(.Some(1)), DARK, 54, 2.0) == first && k.stamps.len() == 1
+        k.wear(DARK)
+        assert k.stamps.len() == 1
+        let _ = k.stamp(a_stamp(.None), DARK, 54, 2.0)
+        assert k.stamps.len() == 2
+        k.wear(worn(DARK, .Sprite, false))
+        assert k.stamps.is_empty()
+        for i in 0..MOST_STAMPS + 9 { let _ = k.stamp(a_stamp(.Some(i.to_u32())), worn(DARK, .Sprite, false), 36, 2.0) }
+        assert k.stamps.len() == MOST_STAMPS
+        free_kept(k)
+    }
+}
+
+test "a drawing that has only lines is laid on the grid" {
+    let ring = Shape { lines: RING }.grid()
+    // Closed, so it has an inside, and round.
+    assert ring.is_inside(8, 8) && !ring.is_ink(8, 8) && !ring.is_inside(0, 0) && !ring.is_inside(2, 2) && ring.is_ink(2, 8) && ring.is_ink(13, 8)
+    let half = Shape { lines: RING, solid: "M12 4a8 8 0 0 1 0 16z" }.grid()
+    assert half.is_ink(11, 8) && half.is_inside(5, 8)
+    let check = Shape { lines: CHECK }.grid()
+    assert check.is_open() && check.is_ink(6, 11)
+    // What was drawn by hand comes first, and a path that makes no sense draws nothing.
+    assert a_stamp(.None).shape.grid() == a_picture() && Shape { lines: "nonsense" }.grid() == Pixels {}
+}

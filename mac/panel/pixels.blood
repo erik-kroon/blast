@@ -1,0 +1,69 @@
+/// A picture of 16 by 16 pixels in one ink: how it is written down, and how one is made from a drawing that has only lines.
+namespace blast.mac.panel
+
+/// How many pixels a picture has to a side.
+pub const GRID: u64 = 16
+
+@derive(Copy, Eq)
+pub struct Pixels {
+    /// From the top. In each row the lower half says where there is ink, and the upper half what is inside the picture.
+    priv rows: [u32; 16] = [0; 16]
+}
+
+/// The picture that rows of text show: `#` for ink, `+` for the inside, and `.` for the outside. blast is not built when
+/// one of its own is not 16 by 16.
+pub fn sketch(text: str) -> Pixels {
+    let read = read_sketch(text)
+    assert read is .Some(_)
+    read ?? Pixels {}
+}
+
+priv fn read_sketch(text: str) -> Option<Pixels> {
+    let out = Pixels {}
+    let (x, y): (u64, u64) = (0, 0)
+    let all: [u8] = text
+    for c in all {
+        if c == ' ' { continue }
+        if c == '\n' { if x != GRID { return .None }; x = 0; y += 1; continue }
+        if x == GRID || y == GRID { return .None }
+        match c { '#' => out.ink(x, y), '+' => out.hollow(x, y), '.' => {}, _ => return .None }
+        x += 1
+    }
+    // The last row can do without the end of its line.
+    if x == 0 && y == GRID || x == GRID && y == GRID - 1 { .Some(out) } else { .None }
+}
+
+pub fn Pixels.is_ink(p: Pixels, x: u64, y: u64) -> bool { p.rows[y] >> x.to_u32() & 1 == 1 }
+pub fn Pixels.is_inside(p: Pixels, x: u64, y: u64) -> bool { p.rows[y] >> (x + GRID).to_u32() & 1 == 1 }
+
+/// Whether it is made of strokes alone.
+fn Pixels.is_open(p: Pixels) -> bool {
+    for r in p.rows { if r >> GRID.to_u32() != 0 { return false } }
+    true
+}
+/// Whether ink lies one pixel up and to the left, and none here.
+fn Pixels.is_behind(p: Pixels, x: u64, y: u64) -> bool { x > 0 && y > 0 && p.is_ink(x - 1, y - 1) && !p.is_ink(x, y) }
+
+pub fn Pixels.ink(mut p: Pixels, x: u64, y: u64) {
+    p.rows[y] = p.rows[y] & ~(1u32 << (x + GRID).to_u32()) | 1u32 << x.to_u32()
+}
+
+/// Marks a pixel without ink as inside the picture.
+fn Pixels.hollow(mut p: Pixels, x: u64, y: u64) { p.rows[y] = p.rows[y] | 1u32 << (x + GRID).to_u32() }
+
+/// The picture as `sketch` reads it.
+pub fn Pixels.text(p: Pixels) -> str {
+    let out = ""
+    for y in 0..GRID {
+        for x in 0..GRID { out.push(if p.is_ink(x, y) { "#" } else if p.is_inside(x, y) { "+" } else { "." }) }
+        out.push("\n")
+    }
+    out
+}
+
+impl std.Json for Pixels {
+    fn to_json(x: Pixels, mut out: [u8], mut at: u64) { std.Json.to_json(x.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Pixels fails { std.json.Bad } { read_sketch(std.Json.from_json<str>(bytes, mut at)?) ?? Pixels {} }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Pixels fails { std.json.Bad } { read_sketch(std.Json.from_json_at<str>(bytes, mut at, depth)?) ?? Pixels {} }
+    fn absent() -> Pixels fails { std.json.Bad } { let _ = std.Json.absent<str>()?; Pixels {} }
+}
