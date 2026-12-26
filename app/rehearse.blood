@@ -10,7 +10,10 @@ pub struct Stand {
     pub app: str = "Editor"
     pub folder: Option<str> = .None
     pub selection: Option<str> = .None
-    pub allowed: bool = true
+    /// In which apps blast may do something. With a reach of `.Some`, in the `chosen` ones.
+    pub reach: blast.mac.base.Reach = .All
+    pub chosen: Vec<str> = []
+    pub page: blast.mac.base.Page = .Override
     /// The app in front does not say what is selected, and has to copy it.
     pub mute: bool = false
     pub tabs: Vec<blast.mac.browser.Tab> = []
@@ -34,6 +37,11 @@ pub struct Stand {
     /// The test's own clipboard. A sandbox allows none.
     pub board: Option<blast.mac.clipboard.Board> = .None
     priv late: Vec<Done> = []
+}
+
+/// Why nothing can be done in `app`, or nothing when it can.
+priv fn Stand.bars(s: Stand, deed: Deed, app: str) -> Option<Trouble> {
+    match s.reach.barred(app, s.chosen) { .Some(why) => .Some(not_allowed(deed, why, s.page)), .None => .None }
 }
 
 /// Whether `act` only touches files and processes of the test itself.
@@ -72,7 +80,7 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
                 return .Space(.Moved { key: key.clone(), takes: all.clone(), out: match std.mem.take(mut s.refuse) { .Some(why) => .Err(Trouble { text: sentence(why) }), .None => .Ok(blast.mac.trash.Outcome { moved }) } })
             }
             if std.mem.take(mut s.refuse) is .Some(why) { return .Did { key: key.clone(), said: .Err(Trouble { text: sentence(why) }) } }
-            if !s.allowed && act is .Place { .. } { return .Did { key: key.clone(), said: .Err(NOT_ALLOWED) } }
+            if act is .Place { .. } && s.bars(.Windows, s.app) is .Some(why) { return .Did { key: key.clone(), said: .Err(why) } }
             if act is .System(id) { if s.on.contains(id) { s.on.retain { o => o != id } } else { s.on.push(id.clone()) } }
             if act is .Paste(_) { return .Ready { key: key.clone() } }
             if act is .Copy(text) { s.clipboard = text.clone() }
@@ -82,13 +90,13 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
         }
         .Look { opening } => {
             let context = blast.core.Context { app: s.app.clone(), folder: s.folder.clone(), selection: s.selection.clone() }
-            .Seen { opening, offers: match s.selection { .Some(text) => offers(text), .None => [] }, seen: blast.mac.access.Seen { context, pid: .Some(1), trouble: if s.allowed { .None } else { .Some(.NotAllowed) } } }
+            .Seen { opening, offers: match s.selection { .Some(text) => offers(text), .None => [] }, seen: blast.mac.access.Seen { context, pid: .Some(1), trouble: match s.reach.barred(s.app, s.chosen) { .Some(why) => .Some(.Barred(why)), .None => .None } } }
         }
-        .Inbox(.Look) => .Inbox(.Caught { link: "", what: if !s.allowed { .Refused(CANT_SEE) } else if s.mute { .Unsure } else { match s.selection { .Some(text) => .Text(text.clone()), .None => .Nothing } } })
+        .Inbox(.Look) => .Inbox(.Caught { link: "", what: if s.bars(.Selected, s.app) is .Some(why) { .Refused(why) } else if s.mute { .Unsure } else { match s.selection { .Some(text) => .Text(text.clone()), .None => .Nothing } } })
         .Clips(.Catch { link, .. }) => { s.log.push("press ⌘C"); .Inbox(.Caught { link: link.clone(), what: match s.selection { .Some(text) => .Text(text.clone()), .None => .Nothing } }) }
-        .Front { opening } => .Front { opening, window: if s.allowed { .Some(blast.windows.WindowId { pid: 1, number: 7 }) } else { .None } }
+        .Front { opening } => .Front { opening, window: if s.bars(.Windows, s.app) is .None { .Some(blast.windows.WindowId { pid: 1, number: 7 }) } else { .None } }
         .Switches { opening, which } => .Switches { opening, all: [(w.1, s.on.contains(w.0)) for w in MAC_SWITCHES if which.contains(w.1)] }
-        .WindowOf { app, key } => .WindowOf { key: key.clone(), app: app.name.clone(), window: if s.allowed { .Ok(blast.windows.WindowId { pid: 2, number: 8 }) } else { .Err(NOT_ALLOWED) } }
+        .WindowOf { app, key } => .WindowOf { key: key.clone(), app: app.name.clone(), window: match s.bars(.Windows, app.name) { .None => .Ok(blast.windows.WindowId { pid: 2, number: 8 }), .Some(why) => .Err(why) } }
         .Tabs(what) => .Tabs(match what {
             .List { turn } => .Listed { turn, tabs: match s.no_tabs { .Some(why) => .Err(why), .None => .Ok(s.tabs.clone()) } }
             .Focus(at) => { s.log.push("show tab ${at.tab}"); .Focused { at: at.clone(), trouble: s.lost(at) } }
@@ -111,7 +119,7 @@ pub fn Stand.answer(mut s: Stand, job: Job) -> Done {
             .AskTabs => { s.log.push("ask about Ardia"); .Settings(.Wrote(.Ok(""))) }
             .Expand { id, .. } => .Settings(.Expanded(Expanded { id, with: .None }))
             .PutBack(_) => .Settings(.Quiet)
-            .SaveLayout(_) => .Settings(.Wrote(.Err(NOT_ALLOWED)))
+            .SaveLayout(_) => .Settings(.Wrote(.Err(not_allowed(.Windows, .Everywhere, s.page))))
             .Facts | .Given | .Permits | .Allow(_) | .AddLink(_) | .DropLink(_) | .AddSnippet { .. } | .DropLayout(_) | .Themes(_) | .KeepPast(_) | .Show(_) => .Rested
         }
         .Snippets(what) => .Snippets(s.answer_snippet(what))
@@ -156,14 +164,14 @@ priv fn Stand.answer_menu(mut s: Stand, job: MenuJob) -> MenuDone {
     match job {
         .Read { turn, app } => {
             let name = match app { .Some(a) => a.name.clone(), .None => s.app.clone() }
-            .Read { turn, menus: if s.allowed { .Ok(made_up_menus(name, s.menus)) } else { .Err(menu_trouble(.NotAllowed, name)) } }
+            .Read { turn, menus: match s.bars(.Menus, name) { .None => .Ok(made_up_menus(name, s.menus)), .Some(why) => .Err(why) } }
         }
-        .Icons { turn, .. } => .Icons { turn, icons: if s.allowed { .Ok(made_up_icons(s.icons)) } else { .Err(menu_trouble(.NotAllowed, "")) } }
+        .Icons { turn, .. } => .Icons { turn, icons: if s.reach == .None { .Err(menu_trouble(.Barred(.Everywhere), "", s.page)) } else { .Ok(made_up_icons(s.icons)) } }
         .Press { choice, .. } => {
             let (key, title) = (choice.row.key.clone(), choice.row.title.clone())
             if std.mem.take(mut s.refuse) is .Some(why) { return .Pressed { key, trouble: .Some(Trouble { text: sentence(why) }) } }
             let there = if choice.menu.is_empty() { s.icons.contains(title) } else { made_up_menus(s.app, s.menus).all.any({ c => c.row.title == title && c.row.detail == choice.row.detail }) }
-            if !there { return .Pressed { key, trouble: .Some(menu_trouble(.Gone, title)) } }
+            if !there { return .Pressed { key, trouble: .Some(menu_trouble(.Gone, title, s.page)) } }
             s.log.push("choose ${if choice.menu.is_empty() { "" } else { "${choice.row.detail} › " }}$title")
             .Pressed { key, trouble: .None }
         }
@@ -211,7 +219,7 @@ pub fn Act.words(a: Act) -> str {
         .Copy(text) => "copy “$text”"
         .CopyFile(path) => "copy the file $path"
         .Paste(text) => "paste “$text”"
-        .AllowWindows => "ask about Accessibility"
+        .AllowWindows => "open the page for other apps"
         .OpenWith { app, path } => "open $path with $app"
         .EditText(path) => "edit $path"
         .QuickLook(path) => "quick look at $path"
@@ -263,7 +271,9 @@ pub const HELP_STEPS: str = """
   copy TEXT               What another app copies, to the test's own clipboard
   board                   Print the text on that clipboard
   mine PID                A process that the test started and may really end
-  forbid, allow           Whether Accessibility is granted
+  forbid, allow           Whether macOS lets blast control other apps
+  choose A, B, ...        It does only in these
+  page-was                System Settings is as it was before macOS 27.3
   slow, late              Hold every answer back, and hand them over
   settings [PAGE]         Open the settings window, off every display, at that page
   use ID [HOW]            Use a control of it: on, off, a place, a number, a text
@@ -283,7 +293,7 @@ pub const HELP_STEPS: str = """
 """
 
 /// Takes steps until the input ends.
-pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, blast.mac.base.Rights, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // Until the lists are in, a search would find nothing.
     load_all(mut r, lanes)
     while next_line() is .Some(line) {
@@ -303,7 +313,7 @@ pub fn rehearse(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, bl
 }
 
 /// Lets everything under way come to rest.
-priv fn settle(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+priv fn settle(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.base.Rights, std.sys.Clock } {
     let quiet: u64 = 0
     while quiet < 2 { quiet = if turn(mut r, lanes, .Some(0.02)) { 0 } else { quiet + 1 } }
 }
@@ -322,7 +332,7 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 /// Does one step, and answers what it prints.
-priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Pb, blast.mac.clipboard.Keys, blast.mac.base.Rights, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let (word, rest): (str, str) = match (try line.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (line.clone(), "") }
     let .Some(s) = std.mem.take(mut r.stand) else { return "" }
     let out = ""
@@ -337,8 +347,10 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "no-tabs" => s.no_tabs = .Some(if rest == "Slow" { .Slow } else { .NotAsked })
         "mine" => s.pids.push((std.num.parse_u64(rest) ?? 0).to_u32())
         "refuse" => s.refuse = .Some(rest.clone())
-        "forbid" => s.allowed = false
-        "allow" => s.allowed = true
+        "forbid" => s.reach = .None
+        "allow" => s.reach = .All
+        "choose" => { s.reach = .Some; s.chosen = [n.trim() for n in rest.split(",")] }
+        "page-was" => s.page = .Accessibility
         "mute" => s.mute = true
         "slow" => s.slow = true
         "late" => { s.slow = false; s.let_go(lanes) }
@@ -404,7 +416,7 @@ priv fn Running.step(mut r: Running, line: str, lanes: Lanes) -> str needs { bla
         "wait" => idle(mut r, lanes, std.num.parse_f64(rest) ?? 0.0)
         "copy" => if board is .Some(b) { if (try b.write_unmarked(rest.replace("\\n", "\n"))) is .Err(t) { out = t.why() } } else { out = "no clipboard to copy to" }
         "board" => out = match board { .Some(b) => b.text() ?? "", .None => "no clipboard" }
-        "mute" | "in" | "mine" | "folder" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "slow" | "late" | "did" => {}
+        "mute" | "in" | "mine" | "folder" | "select" | "clip" | "menus" | "icons" | "tabs" | "no-tabs" | "refuse" | "forbid" | "allow" | "choose" | "page-was" | "slow" | "late" | "did" => {}
         _ => out = "no step called $word"
     }
     out

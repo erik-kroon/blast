@@ -98,7 +98,7 @@ pub enum Act {
     CopyFile(str)
     /// Puts text on the clipboard and presses ⌘V.
     Paste(str)
-    /// Has macOS ask about Accessibility.
+    /// Has macOS offer blast where the person can let it control other apps, and opens that page.
     AllowWindows
     OpenWith { app: str, path: str }
     /// Opens a file to change it: one that can run would only run.
@@ -220,7 +220,7 @@ pub fn Desk.anew(d: Desk) -> Desk { Desk { home: d.home.clone(), folder: d.folde
 
 /// What the workers may call. `main` provides it, in this one place.
 pub bundle Hands = {
-    blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
+    blast.mac.base.Rights.Live, blast.mac.base.RightsSys, blast.mac.apps.Native, blast.mac.access.Access.Live, blast.mac.access.Mac, blast.mac.browser.Ardia.Live, blast.mac.browser.Ae,
     blast.mac.login.Login.Live, blast.mac.login.Mac, blast.mac.typing.Permit.Live, blast.mac.typing.Mac, blast.mac.clipboard.Pb, blast.mac.clipboard.Pics, blast.mac.clipboard.Naps, blast.mac.clipboard.Keys.Mac, blast.mac.clipboard.KeySys, Pixels, std.os.Libc,
     blast.space.Disk, blast.space.Programs, blast.mac.trash.Bin, blast.mac.menus.Bars.Live, blast.mac.menus.Mac, blast.procs.Kernel, blast.procs.Power, blast.procs.Apps, blast.procs.Registry, blast.procs.Links, blast.procs.Cores, blast.procs.Volumes, blast.files.Mac
 }
@@ -310,7 +310,7 @@ pub fn work(move job: Job, mut desk: Desk, displays: [blast.windows.Display]) ->
 
 /// Does `act` at once, and answers what there is to say of it.
 pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displays: [blast.windows.Display]) -> str
-    needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    needs { blast.mac.apps.Machine, blast.mac.access.Access, blast.mac.base.Rights, blast.mac.clipboard.Pb, blast.mac.base.Cf, std.sys.Clock, std.sys.Random } fails { Trouble } {
     match act {
         .Open(_) | .Reveal(_) | .Quit { .. } | .Hide(_) | .System(_) | .OpenWith { .. } | .EditText(_) | .QuickLook(_) => {
             let said = try { ask_machine(act)? } catch {
@@ -322,13 +322,14 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
             "Copied $said"
         }
         .Place { id, on } => {
-            let _ = try { blast.mac.access.run(id, on, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why) }
+            let _ = try { blast.mac.access.run(id, on, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why, blast.mac.base.Rights.page()) }
             ""
         }
         .Arrange(layout) => {
-            let out = try { blast.mac.access.apply_layout(layout, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why) }
+            let out = try { blast.mac.access.apply_layout(layout, displays, desk.gap, mut desk.memory)? } catch { why => fail window_trouble(why, blast.mac.base.Rights.page()) }
             let words = [m.says() for m in out.missing]
             for (app, why) in out.refused { words.push("$app stayed where it was: ${why.says()}") }
+            if out.moved == 0 && !out.refused.is_empty() && out.refused[0].1 is .Barred(why) { fail not_allowed(.Windows, why, blast.mac.base.Rights.page()) }
             if out.moved == 0 && !words.is_empty() { fail Trouble { text: sentence(words[0]) } }
             if words.is_empty() { "" } else { sentence(std.text.join(words, ". ")) }
         }
@@ -345,8 +346,8 @@ pub fn do_act(act: Act, board: blast.mac.clipboard.Board, mut desk: Desk, displa
         .Paste(text) => { put(board, text)?; "" }
         .AllowWindows => {
             // This puts blast on the list, and the page is where the person finds it if macOS asks only once.
-            blast.mac.access.Access.ask()
-            let page: Act = .Open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            blast.mac.base.Rights.ask()
+            let page: Act = .Open(blast.mac.base.RIGHTS_PAGE)
             do_act(page, board, mut desk, displays)?
         }
         // `work` does these, as more than a sentence comes of them.
@@ -380,14 +381,13 @@ priv fn ask_machine(act: Act) -> str needs { blast.mac.apps.Machine } fails { bl
     ""
 }
 
-priv fn window_trouble(why: blast.mac.access.Refused) -> Trouble { if why is .NotAllowed { NOT_ALLOWED } else { Trouble { text: sentence(why.says()) } } }
+priv fn window_trouble(why: blast.mac.access.Refused, page: blast.mac.base.Page) -> Trouble {
+    match why { .Barred(b) => not_allowed(.Windows, b, page), _ => Trouble { text: sentence(why.says()) } }
+}
 
 pub fn put(board: blast.mac.clipboard.Board, text: str) needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
     try { board.write_text(text)? } catch { why => fail Trouble { text: sentence(why.why()) } }
 }
-
-/// Said whenever Accessibility is missing.
-pub const NOT_ALLOWED: Trouble = Trouble { text: "blast can’t move windows until you allow it under Accessibility.", fix: .AllowWindows }
 
 /// The text on the clipboard now.
 pub fn copied(board: blast.mac.clipboard.Board) -> str needs { blast.mac.clipboard.Pb, blast.mac.base.Cf } fails { Trouble } {
@@ -396,9 +396,10 @@ pub fn copied(board: blast.mac.clipboard.Board) -> str needs { blast.mac.clipboa
 }
 
 /// The front one of an app's windows.
-priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { blast.mac.access.Access, std.sys.Clock } fails { Trouble } {
-    let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why) }
+priv fn window_of(app: blast.mac.apps.App) -> blast.windows.WindowId needs { blast.mac.access.Access, blast.mac.base.Rights, std.sys.Clock } fails { Trouble } {
+    let all = try { blast.mac.access.windows()? } catch { why => fail window_trouble(why, blast.mac.base.Rights.page()) }
     for w in all.windows { if app.id == .Some(w.app.clone()) && !w.minimized { return w.id } }
+    if all.barred.any({ a => app.id == .Some(a.id.clone()) }) { fail not_allowed(.Windows, .In { app: app.name.clone() }, blast.mac.base.Rights.page()) }
     fail Trouble { text: "${app.name} has no window open here." }
 }
 

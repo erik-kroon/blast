@@ -145,7 +145,7 @@ All permissions are in **Settings › Permissions**. Each one is optional, and b
 
 | Permission | What it is for |
 | --- | --- |
-| Accessibility | Moving windows, pasting, searching menus, using the text you selected |
+| Accessibility, called **System & App Protection Override** since macOS 27.3 | Moving windows, pasting, searching menus, using the text you selected. Since 27.3 you can choose single apps for it, and Blast tells you when it is about another one |
 | Full Disk Access | Finding all of your files, and all that an app leaves behind |
 | Clipboard | Clipboard history. Choose “Always Allow”, or macOS asks each time |
 

@@ -16,12 +16,12 @@ pub struct Seen {
     pub context: blast.core.Context
     /// The front app, for doing something to it later.
     pub pid: Option<i32>
-    /// Why the folder or the selection may be missing: `.NotAllowed`, or `.Silent` when time ran out.
+    /// Why the folder or the selection may be missing: `.Barred`, or `.Silent` when time ran out.
     pub trouble: Option<Refused>
 }
 
-/// What is known within `CONTEXT_NS`. Without the permission that is the app, and a terminal's folder.
-pub fn context() -> Seen needs { Access, std.sys.Clock, std.sys.Fs } {
+/// What is known within `CONTEXT_NS`. In an app that blast may not control that is its name, and a terminal's folder.
+pub fn context() -> Seen needs { Access, blast.mac.base.Rights, std.sys.Clock, std.sys.Fs } {
     let began = std.sys.Clock.now()
     let out = Seen { context: blast.core.Context {}, pid: .None, trouble: .None }
     let pool = Access.open()
@@ -30,13 +30,14 @@ pub fn context() -> Seen needs { Access, std.sys.Clock, std.sys.Fs } {
     out.context.app = app.name.clone()
     out.pid = .Some(app.pid)
     let focused: Option<Element> = .None
-    if Access.allowed() {
+    let barred = blast.mac.base.Rights.barred(app.pid)
+    if barred is .Some(why) { out.trouble = .Some(.Barred(why)) } else {
         try {
             let (document, control) = document_of(app.pid, Limit { until: began + DOCUMENT_NS, each: DOCUMENT_NS })?
             focused = control
             out.context.folder = folder_of(document)
         } catch { why => out.trouble = .Some(why) }
-    } else { out.trouble = .Some(.NotAllowed) }
+    }
     if out.context.folder is .None { out.context.folder = shell_folder(app.pid) }
     if focused is .Some(control) {
         // An app that already failed to answer is not asked again.
@@ -70,7 +71,7 @@ pub enum Selected {
     /// It does not say. Something may be selected all the same.
     Unsure
     /// blast may not ask.
-    NotAllowed
+    Barred(blast.mac.base.Barred)
 }
 
 fn selected_in(control: Element, l: Limit) -> Selected needs { Access, std.sys.Clock } fails { Refused } {
@@ -91,11 +92,11 @@ fn selected_in(control: Element, l: Limit) -> Selected needs { Access, std.sys.C
 priv const SELECTED_NS: u64 = 200_000_000
 
 /// What is selected in the app in front, for when the person asks for it, and the ID of that app.
-pub fn selected() -> (Selected, str) needs { Access, std.sys.Clock } {
+pub fn selected() -> (Selected, str) needs { Access, blast.mac.base.Rights, std.sys.Clock } {
     let pool = Access.open()
     defer Access.close(pool)
     let .Some(app) = Access.front() else { return (.Nothing, "") }
-    if !Access.allowed() { return (.NotAllowed, app.id) }
+    if blast.mac.base.Rights.barred(app.pid) is .Some(why) { return (.Barred(why), app.id) }
     let l = limit(SELECTED_NS, SELECTED_NS)
     let what = try {
         match element_in(Access.read(app_element(app.pid)?, ["AXFocusedUIElement"], l.wait()?)?, 0) { .Some(control) => selected_in(control, l)?, .None => Selected.Unsure }

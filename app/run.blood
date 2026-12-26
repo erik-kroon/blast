@@ -69,7 +69,7 @@ pub fn open(stage: blast.mac.panel.Stage, move stand: Option<Stand>) -> Running 
 }
 
 /// Waits for something to happen, at most `seconds`, and answers it. False if nothing did.
-pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+pub fn turn(mut r: Running, lanes: Lanes, seconds: Option<f64>) -> bool needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.base.Rights, std.sys.Clock } {
     let inputs = r.panel.next(seconds)
     r.blast.now = std.time.wall_ns()
     for input in inputs {
@@ -120,7 +120,7 @@ pub fn Running.redraw(mut r: Running) needs { blast.mac.panel.Native } {
 }
 
 /// Gives every job to its worker. The window is as it should be by now.
-pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys } {
+pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.base.Rights } {
     for job in move r.blast.take_jobs() {
         // Only this thread may ask which key types a c.
         if job is .Clips(.Catch { link, .. }) && r.stand is .None { job = .Clips(.Catch { copy: blast.mac.clipboard.Keys.code_of('c') ?? blast.mac.clipboard.USUAL_C, link: link.clone() }) }
@@ -137,12 +137,12 @@ pub fn Running.hand_out(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Na
     }
     // Only the main thread may ask which key types a v.
     let pressed = try paste_and_step(back)
-    let said: Result<str, Trouble> = match pressed { .Ok(_) => .Ok(""), .Err(why) => .Err(Trouble { text: why.why(), fix: if why is .NoAccess { .AllowWindows } else { .Again } }) }
+    let said: Result<str, Trouble> = match pressed { .Ok(_) => .Ok(""), .Err(.Barred(why)) => .Err(not_allowed(.Paste, why, blast.mac.base.Rights.page())), .Err(why) => .Err(Trouble { text: why.why() }) }
     lanes.answer(.Did { key, said })
 }
 
 /// ⌘V, and the caret back to where a snippet wants it.
-priv fn paste_and_step(back: u64) needs { blast.mac.clipboard.Keys } fails { blast.mac.clipboard.Trouble } {
+priv fn paste_and_step(back: u64) needs { blast.mac.clipboard.Keys, blast.mac.base.Rights } fails { blast.mac.clipboard.Trouble } {
     blast.mac.clipboard.paste()?
     go_back(back)?
 }
@@ -424,6 +424,8 @@ pub fn start(home: str, how: Start) -> u8
     }
     let r = open(if trial is .Some(_) { .Away } else { .Desktop }, if trial is .Some(_) { .Some(Stand { own }) } else { .None })
     r.blast.config.home = at.home.clone()
+    // The first page may name it, before a worker has said how things are.
+    if trial is .None { r.blast.room.facts.page = blast.mac.base.Rights.page() }
     r.blast.take_config(read_config(at.root))
     // One that a terminal starts has the permissions of the terminal, and those say nothing of blast.
     let build: str = if how.bundle is .Some(_) || trial is .Some(_) { match own_program() { .Some(p) => p.build.name(), .None => "" } } else { "" }
@@ -456,7 +458,7 @@ pub fn start(home: str, how: Start) -> u8
 priv struct Outside { door: blast.mac.settings.Door, bar: Option<blast.mac.settings.MenuBar> = .None, says: str = "", first: bool }
 
 /// One turn of the loop that serves the person.
-priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.settings.Run, std.sys.Clock } {
+priv fn serve_turn(mut r: Running, lanes: Lanes, mut o: Outside) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.base.Rights, blast.mac.settings.Run, std.sys.Clock } {
     if r.blast.settings.in_bar() != o.bar.is_some() {
         o.bar = match o.bar { .Some(m) => { m.remove(); .None }, .None => .Some(blast.mac.settings.MenuBar.show(o.door)) }
         o.says = ""
@@ -488,7 +490,7 @@ priv fn serve_person(mut r: Running, lanes: Lanes, show: bool) needs { Hands, bl
 
 /// Ends what the person's commands run, and waits for all that they count on: what was learned last, a note on its way to the
 /// disk, the answer to the one who asked blast to end.
-pub fn finish(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, std.sys.Clock } {
+pub fn finish(mut r: Running, lanes: Lanes) needs { blast.mac.panel.Native, blast.mac.access.Access, blast.mac.menus.Bars, blast.mac.clipboard.Keys, blast.mac.base.Rights, std.sys.Clock } {
     r.blast.stop_all_runs()
     let end = std.perf.now_ns() + LAST_NS
     while (r.blast.still_owed() > 0 || r.blast.any_run()) && std.perf.now_ns() < end { let _ = turn(mut r, lanes, .Some(0.05)) }

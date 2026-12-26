@@ -1,9 +1,8 @@
-/// Pasting into the front app: ⌘V, pressed for the person. It needs the Accessibility permission.
+/// Pasting into the front app: ⌘V, pressed for the person, where they let blast press keys.
 namespace blast.mac.clipboard
 
 @target(os: "macos")
 pub shareable extern service KeySys {
-    fn trusted() -> u8 = "AXIsProcessTrusted"
     fn event(source: Option<blast.mac.base.Ref>, code: u16, down: u8) -> Option<blast.mac.base.Ref> = "CGEventCreateKeyboardEvent"
     fn set_flags(event: blast.mac.base.Ref, flags: u64) = "CGEventSetFlags"
     fn post(tap: u32, event: blast.mac.base.Ref) = "CGEventPost"
@@ -32,8 +31,6 @@ priv const USUAL_V: u16 = 9
 pub fn presses_of(code: u16) -> Vec<Press> { [Press { code, down: true, flags: COMMAND }, Press { code, down: false, flags: COMMAND }] }
 
 pub shareable service Keys {
-    /// Whether macOS lets blast press keys.
-    fn allowed() -> bool
     /// The key that types `letter` while ⌘ is held, in the person's keyboard layout.
     fn code_of(letter: u8) -> Option<u16>
     fn press(p: Press) fails { Trouble }
@@ -41,19 +38,18 @@ pub shareable service Keys {
 
 /// The real keyboard. macOS answers `code_of` on the main thread only.
 pub layer Keys.Mac: Keys needs { blast.mac.base.Cf, KeySys } {
-    fn allowed() -> bool { KeySys.trusted() != 0 }
     fn code_of(letter: u8) -> Option<u16> { code_typing(letter) }
     fn press(p: Press) fails { Trouble } {
         let event = event_for(p)?
-        // `kCGSessionEventTap`
+        // `kCGSessionEventTap`. Keys that are posted lower down do not arrive where the person chose single apps.
         KeySys.post(1, event)
         blast.mac.base.Cf.release(event)
     }
 }
 
 /// Pastes the clipboard into the front app. blast's own window has to be gone first.
-pub fn paste() needs { Keys } fails { Trouble } {
-    if !Keys.allowed() { fail Trouble.NoAccess }
+pub fn paste() needs { Keys, blast.mac.base.Rights } fails { Trouble } {
+    if blast.mac.base.Rights.barred_in_front() is .Some(why) { fail Trouble.Barred(why) }
     for p in presses_of(Keys.code_of('v') ?? USUAL_V) { Keys.press(p)? }
 }
 

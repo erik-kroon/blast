@@ -56,8 +56,10 @@ struct FakeApp {
 }
 
 struct World {
-    allowed: bool = true
-    /// `allowed` still says yes, and every question fails.
+    reach: blast.mac.base.Reach = .All
+    /// The apps in which blast may do something, by name, with a reach of `.Some`.
+    chosen: Vec<str> = []
+    /// `reach` still says yes, and every question fails.
     revoked: bool = false
     asked: u64 = 0
     front: i32 = 0
@@ -92,8 +94,11 @@ const BUTTONS: u64 = 500_000
 /// An app's element is its pid in millions; a window adds its number, and its green button half a million.
 fn element_for(pid: i32, part: u64) -> Element { Element { raw: pid.to_u64() * APP + part } }
 
-layer Access.Fake(move world: Shared<Mutex<World>>): Access, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
-    fn allowed() -> bool { Shared.with_mutex(world) { w => w.allowed } }
+layer Access.Fake(move world: Shared<Mutex<World>>): Access, blast.mac.base.Rights, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn reach() -> blast.mac.base.Reach { Shared.with_mutex(world) { w => w.reach } }
+    fn barred(pid: i32) -> Option<blast.mac.base.Barred> { Shared.with_mutex(world) { w => w.barred(pid) } }
+    fn barred_in_front() -> Option<blast.mac.base.Barred> { Shared.with_mutex(world) { w => w.barred(w.front) } }
+    fn page() -> blast.mac.base.Page { .Override }
     fn ask() { Shared.with_mutex(world) { w => w.asked += 1 } }
     fn front() -> Option<App> { Shared.with_mutex(world) { w => w.front_app() } }
     fn apps() -> Vec<App> { Shared.with_mutex(world) { w => [a.app.clone() for a in w.apps] } }
@@ -143,7 +148,7 @@ fn pair_of<K: Eq, V: std.Clone>(pairs: Vec<(K, V)>, key: K) -> Option<V> {
 /// Takes the app's time for one answer, or the caller's patience if that is shorter.
 fn charge(world: Shared<Mutex<World>>, e: Element, wait: u64) needs { std.sys.Clock.TestControl } fails { Refused } {
     let (takes, gone, allowed) = Shared.with_mutex(world) { w => w.cost(e) }
-    if !allowed { fail .NotAllowed }
+    if !allowed { fail .Barred(.Everywhere) }
     if takes > wait {
         std.sys.Clock.TestControl.advance(std.time.Duration { ns: wait.to_i64() })
         fail .Silent
@@ -156,7 +161,7 @@ fn charge(world: Shared<Mutex<World>>, e: Element, wait: u64) needs { std.sys.Cl
 fn World.cost(mut w: World, e: Element) -> (u64, bool, bool) {
     w.questions += 1
     let pid = (e.raw / APP).to_i32()
-    let allowed = w.allowed && !w.revoked
+    let allowed = w.barred(pid) is .None && !w.revoked
     for a in mut w.apps {
         if a.app.pid != pid { continue }
         if a.hung || a.answers == 0 { return (std.u64.MAX, false, allowed) }
@@ -166,6 +171,13 @@ fn World.cost(mut w: World, e: Element) -> (u64, bool, bool) {
         return (a.slow, false, allowed)
     }
     (0, true, allowed)
+}
+
+/// Whether the person lets blast control the app with this process number.
+fn World.barred(w: World, pid: i32) -> Option<blast.mac.base.Barred> {
+    let name = ""
+    for a in w.apps { if a.app.pid == pid { name = a.app.name.clone() } }
+    w.reach.barred(name, w.chosen)
 }
 
 fn World.front_app(w: World) -> Option<App> {

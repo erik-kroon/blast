@@ -1,7 +1,7 @@
 /// Noticing and replacing keywords, with a person who types, clicks and leaves at the worst moments.
 namespace blast.mac.typing
 
-fn after_typing(text: str) -> (str, Vec<str>) needs { Permit, Keyboard, Desk, std.sys.Clock } {
+fn after_typing(text: str) -> (str, Vec<str>) needs { blast.mac.base.Rights, Keyboard, Desk, std.sys.Clock } {
     let m = run(mac(text), [";sig"], 0)
     (m.apps[0].text.clone(), m.told.clone())
 }
@@ -182,18 +182,17 @@ test "of two keywords that begin alike the longer can be typed, and the shorter 
     }
 }
 
-test "without the permission nothing starts, and only ask makes macOS ask" {
+test "without the permission nothing starts" {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
-        Desk.change { m => m = FakeMac { allowed: false, ..mac(";sig") } }
+        Desk.change { m => m = FakeMac { reach: .None, ..mac(";sig") } }
         assert ready() == .NotAllowed
         let ended = false
         Desk.with_jobs { jobs => ended = try { listen(jobs) { move _ => () }?; false } catch { NotAllowed {} => true } }
         assert ended
-        Desk.change { m => assert !m.started && m.prompts == 0 && m.heard.is_empty() }
-        ask()
-        Desk.change { m => assert m.prompts == 1; m.allowed = true }
+        Desk.change { m => assert !m.started && m.heard.is_empty() }
+        Desk.change { m => m.reach = .All }
         assert ready() == .Yes
         Desk.change { m => m.apps[0].password = true }
         assert ready() == .SecureInput
@@ -204,6 +203,26 @@ test "without the permission nothing starts, and only ask makes macOS ask" {
         }
         assert !ended
         Desk.change { m => assert !m.started }
+    }
+}
+
+test "a keyword expands in the apps that the person chose, and no key is read in the others" {
+    // The first app, then the second, then the first again.
+    let m = mac(";sig")
+    let plan = typed("2;sig1", 100 * MS)
+    for x in mut plan { x.0 += 1_000 * MS }
+    m.plan.append_move(move plan)
+    let more = typed(";sig", 100 * MS)
+    for x in mut more { x.0 += 3_000 * MS }
+    m.plan.append_move(move more)
+    m.reach = .Some
+    m.chosen = ["1"]
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.Clock.Test, Keyboard.Fake(fresh(), jobs) } {
+        let out = run(m, [";sig"], 0)
+        assert out.told == ["typed ;sig", "replaced", "typed ;sig", "replaced"]
+        assert out.apps[0].text == "Kind regardsKind regards" && out.apps[1].text == ";sig" && out.apps[1].read == 0 && out.apps[1].asked == 0
     }
 }
 

@@ -46,7 +46,9 @@ struct FakeApp {
 struct Node { title: str = "", key: Key = Key {}, enabled: bool = true, parts: Vec<u64> = [], icon: Option<u64> = .None, path: str = "" }
 
 struct World {
-    allowed: bool = true
+    reach: blast.mac.base.Reach = .All
+    /// The apps in which blast may do something, by name, with a reach of `.Some`.
+    chosen: Vec<str> = []
     apps: Vec<FakeApp> = []
     /// Each app's elements. An element keeps its number when the menus change, as real ones do.
     nodes: Vec<Vec<Node>> = []
@@ -68,8 +70,12 @@ shareable service Desk {
 
 const APP: u64 = 1_000_000
 
-layer Bars.Fake(move world: Shared<Mutex<World>>): Bars, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
-    fn allowed() -> bool { Shared.with_mutex(world) { w => w.allowed } }
+layer Bars.Fake(move world: Shared<Mutex<World>>): Bars, blast.mac.base.Rights, Desk needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn reach() -> blast.mac.base.Reach { Shared.with_mutex(world) { w => w.reach } }
+    fn barred(pid: i32) -> Option<blast.mac.base.Barred> { Shared.with_mutex(world) { w => w.barred(pid) } }
+    fn barred_in_front() -> Option<blast.mac.base.Barred> { Shared.with_mutex(world) { w => w.barred(w.front) } }
+    fn page() -> blast.mac.base.Page { .Override }
+    fn ask() {}
     fn apps() -> Vec<App> { Shared.with_mutex(world) { w => [a.app.clone() for a in w.apps] } }
     fn screens() -> Vec<Screen> { [LAPTOP] }
     fn open() -> Pool { Shared.with_mutex(world) { w => w.pools += 1 }; Pool { held: .None } }
@@ -135,9 +141,16 @@ fn charge(world: Shared<Mutex<World>>, e: Element, wait: u64) needs { std.sys.Cl
     if takes > wait { fail .Silent }
 }
 
+/// Whether the person lets blast control the app with this process number.
+fn World.barred(w: World, pid: i32) -> Option<blast.mac.base.Barred> {
+    let name = ""
+    for a in w.apps { if a.app.pid == pid { name = a.app.name.clone() } }
+    w.reach.barred(name, w.chosen)
+}
+
 fn World.cost(mut w: World, e: Element) -> u64 fails { Trouble } {
     w.questions += 1
-    if !w.allowed { fail .NotAllowed }
+    if w.barred((e.raw / APP).to_i32()) is .Some(why) { fail .Barred(why) }
     let a = w.app_at((e.raw / APP).to_i32())?
     if w.apps[a].answers == 0 { return std.u64.MAX }
     w.apps[a].answers -= 1

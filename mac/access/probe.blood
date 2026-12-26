@@ -49,8 +49,6 @@ extern service Stage {
 
 /// The real service, with one of the probe's own programs as the app in front.
 layer blast.mac.access.Access.Staged(move pid: i32): blast.mac.access.Access needs { blast.mac.access.Access } {
-    /// A program may ask itself without the permission. Asking another one still fails without it.
-    fn allowed() -> bool { true }
     fn front() -> Option<blast.mac.access.App> { .Some(blast.mac.access.App { pid, id: "blast.probe", name: "probe" }) }
     fn apps() -> Vec<blast.mac.access.App> { [blast.mac.access.App { pid, id: "blast.probe", name: "probe" }] }
     ..
@@ -132,7 +130,7 @@ fn make_window() -> blast.mac.base.Ref needs { blast.mac.base.Cf, Stage } {
 }
 
 /// The program. Its `main` is in `app/probes.blood`, since a package that another one uses cannot have one.
-pub fn run(args: [str]) -> u8 needs { blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn run(args: [str]) -> u8 needs { blast.mac.base.Rights, blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let mode: str = if args.len() > 0 { args[0].clone() } else { "own" }
     match mode {
         "own" => own()
@@ -142,19 +140,19 @@ pub fn run(args: [str]) -> u8 needs { blast.mac.base.Cf, blast.mac.access.Access
     }
 }
 
-fn own() -> u8 needs { blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+fn own() -> u8 needs { blast.mac.base.Rights, blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let r = Report {}
     let before = front_pid()
     let app = start()
     let real = blast.mac.access.Access.displays()
-    say("permission: ${if blast.mac.access.Access.allowed() { "given" } else { "not given" }}")
+    say("permission: ${if blast.mac.base.Rights.reach() != .None { "given" } else { "not given" }}")
     r.check("displays", real.len() > 0 && sound(real), "${real.len()} found")
     if real.len() == 0 { say("no display: is this a sandbox?"); return 1 }
     for d in real { for f in far() { if blast.windows.home_of(f.frame, [d.clone(), f.clone()]) != .Some(1) { say("a real display is where the test window goes"); return 1 } } }
     let w = make_window()
     let me = Stage.own_pid()
     let id = blast.windows.WindowId { pid: me, number: Stage.number(w).to_u32() }
-    provide { blast.mac.access.Access.Staged(me) } {
+    provide { blast.mac.access.Access.Staged(me), blast.mac.base.Rights.OfItself } {
         moves(mut r, w, id, real[0].frame.h)
         try { layouts(mut r, w, id, real[0].frame.h)? } catch { why => r.check("the window list and layouts", false, why.says()) }
         context_checks(mut r, w)
@@ -185,7 +183,7 @@ fn seen_by_appkit(w: blast.mac.base.Ref, main_height: f64) -> blast.windows.Rect
 
 const ROUNDS: u64 = 40
 
-fn moves(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } {
+fn moves(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.base.Rights, blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } {
     let memory = blast.windows.Memory.new()
     let displays = far()
     let times: Vec<Taken> = []
@@ -222,7 +220,7 @@ fn moves(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_
 }
 
 /// Lists this program's one window, saves it as a layout, moves it away, and puts it back.
-fn layouts(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } fails { blast.mac.access.Refused } {
+fn layouts(mut r: Report, w: blast.mac.base.Ref, id: blast.windows.WindowId, main_height: f64) needs { blast.mac.base.Rights, blast.mac.access.Access, Stage, std.sys.Stdio, std.sys.Clock } fails { blast.mac.access.Refused } {
     let memory = blast.windows.Memory.new()
     let home = blast.mac.access.run("window.top-right", .Some(id), far(), 8.0, mut memory)?
     let listed = blast.mac.access.windows()?.windows
@@ -245,7 +243,7 @@ fn below(e: blast.mac.access.Element, role: str, depth: u64) -> Option<blast.mac
     .None
 }
 
-fn context_checks(mut r: Report, w: blast.mac.base.Ref) needs { blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+fn context_checks(mut r: Report, w: blast.mac.base.Ref) needs { blast.mac.base.Rights, blast.mac.base.Cf, blast.mac.access.Access, Stage, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let folder = scratch("document")
     let file = text("$folder/a file.txt")
     let _ = try { std.sys.write_text("$folder/a file.txt", "x")?; true } catch { std.sys.IoError { .. } => false }
@@ -365,13 +363,13 @@ fn stage() -> u8 needs { blast.mac.base.Cf, Stage, std.sys.Stdio, std.sys.Clock 
     0
 }
 
-fn other() -> u8 needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+fn other() -> u8 needs { blast.mac.base.Rights, blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let r = Report {}
     try { drive(mut r)? } catch { std.sys.IoError { .. } => r.check("the second program could be started", false, "") }
     if r.failed == 0 { 0 } else { 1 }
 }
 
-fn drive(mut r: Report) needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn drive(mut r: Report) needs { blast.mac.base.Rights, blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(std.sys.Command { args: ["stage"], ..std.sys.command(std.sys.Process.self_path()?) }, std.sys.SpawnOptions.piped())?
     defer std.sys.IoChild.abort(move child)
     let heard = std.bytes.Bytes.new()
@@ -379,20 +377,20 @@ fn drive(mut r: Report) needs { blast.mac.access.Access, std.sys.Stdio, std.sys.
     let number = std.num.parse_u64((heard.to_str() ?? "").trim()) ?? 0
     let id = blast.windows.WindowId { pid: child.pid().to_i32(), number: number.to_u32() }
     r.check("a second program shows its window", number > 0, "")
-    let allowed = blast.mac.access.Access.allowed()
+    let (allowed, page) = (blast.mac.base.Rights.barred(id.pid) is .None, blast.mac.base.Rights.page().name())
     let before = front_pid()
-    provide { blast.mac.access.Access.Staged(id.pid) } {
+    provide { blast.mac.access.Access.Staged(id.pid), blast.mac.base.Rights.OfItself } {
         let memory = blast.windows.Memory.new()
         if !allowed {
             let got = try blast.mac.access.run("window.left-half", .Some(id), far(), 0.0, mut memory)
-            r.check("without the permission macOS refuses, and blast says so", got == .Err(.NotAllowed), "")
-            say("Not checked: moving another program's window. Give this terminal the permission in System Settings, Privacy & Security, Accessibility, and run this again.")
+            r.check("without the permission macOS refuses, and blast says so", got == .Err(.Barred(.Everywhere)), "")
+            say("Not checked: moving another program's window. Let this terminal control other apps in System Settings, under Privacy & Security, $page, and run this again.")
         } else { driven(mut r, id, mut memory) }
     }
     r.check("the front app stayed the same", front_pid() == before, "")
 }
 
-fn driven(mut r: Report, id: blast.windows.WindowId, mut memory: blast.windows.Memory) needs { blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+fn driven(mut r: Report, id: blast.windows.WindowId, mut memory: blast.windows.Memory) needs { blast.mac.base.Rights, blast.mac.access.Access, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let times: Vec<u64> = []
     let off: u64 = 0
     let now = match (try blast.mac.access.run("window.maximize", .Some(id), far(), 0.0, mut memory)) { .Ok(at) => at, .Err(why) => { r.check("moving another program's window", false, why.says()); return } }

@@ -83,7 +83,7 @@ pub fn choices(app: str, id: str, move all: Vec<Choice>, off: Vec<str>, cut: boo
 }
 
 /// Does `job` on a worker.
-pub fn work_menus(move job: MenuJob) -> MenuDone needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.apps.Machine, std.sys.Clock } {
+pub fn work_menus(move job: MenuJob) -> MenuDone needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.base.Rights, blast.mac.apps.Machine, std.sys.Clock } {
     match job {
         .Read { turn, app } => .Read { turn, menus: try { .Ok(read_menus(app)?) } catch { why => .Err(why) } }
         .Icons { turn, screens } => .Icons { turn, icons: try { .Ok(read_icons(screens)?) } catch { why => .Err(why) } }
@@ -92,12 +92,12 @@ pub fn work_menus(move job: MenuJob) -> MenuDone needs { blast.mac.menus.Bars, b
             // blast has only just gone, and its keyboard goes back to the app below.
             std.sys.Clock.sleep(std.time.millis(40))
             let done = try press_choice(choice, screens)
-            .Pressed { key: choice.row.key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(menu_trouble(why, choice.row.title)) } }
+            .Pressed { key: choice.row.key.clone(), trouble: match done { .Ok(_) => .None, .Err(why) => .Some(menu_trouble(why, choice.row.title, blast.mac.base.Rights.page())) } }
         }
     }
 }
 
-priv fn press_choice(c: Choice, screens: [blast.mac.menus.Screen]) needs { blast.mac.menus.Bars, std.sys.Clock } fails { blast.mac.menus.Trouble } {
+priv fn press_choice(c: Choice, screens: [blast.mac.menus.Screen]) needs { blast.mac.menus.Bars, blast.mac.base.Rights, std.sys.Clock } fails { blast.mac.menus.Trouble } {
     match c.does {
         .Item { pid, item } => { let _ = blast.mac.menus.press(pid, item)? }
         .Icon(icon) => blast.mac.menus.open_icon(icon, screens)?
@@ -105,7 +105,7 @@ priv fn press_choice(c: Choice, screens: [blast.mac.menus.Screen]) needs { blast
     }
 }
 
-priv fn read_menus(app: Option<blast.mac.apps.App>) -> Choices needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.apps.Machine, std.sys.Clock } fails { Trouble } {
+priv fn read_menus(app: Option<blast.mac.apps.App>) -> Choices needs { blast.mac.menus.Bars, blast.mac.access.Access, blast.mac.base.Rights, blast.mac.apps.Machine, std.sys.Clock } fails { Trouble } {
     let (pid, id, name): (i32, str, str) = match app {
         .Some(a) => {
             let copies = blast.mac.apps.running_of(a)
@@ -114,14 +114,14 @@ priv fn read_menus(app: Option<blast.mac.apps.App>) -> Choices needs { blast.mac
         }
         .None => match blast.mac.access.Access.front() { .Some(a) => (a.pid, a.id.clone(), a.name.clone()), .None => fail Trouble { text: "No app is in front, so there are no menus to search." } }
     }
-    let found = try { blast.mac.menus.menus(pid)? } catch { why => fail menu_trouble(why, name) }
+    let found = try { blast.mac.menus.menus(pid)? } catch { why => fail menu_trouble(why, name, blast.mac.base.Rights.page()) }
     let all: Vec<Choice> = Vec.with_capacity(found.items.len())
     for item in found.items { all.push(Choice { row: item.row(id), menu: item.path[0].clone(), does: .Item { pid, item: item.clone() } }) }
     choices(name, id, move all, [i.path[i.path.len() - 1].clone() for i in found.disabled], !found.whole)
 }
 
-priv fn read_icons(screens: [blast.mac.menus.Screen]) -> Choices needs { blast.mac.menus.Bars, std.sys.Clock } fails { Trouble } {
-    let found = try { blast.mac.menus.icons(screens)? } catch { why => fail menu_trouble(why, "") }
+priv fn read_icons(screens: [blast.mac.menus.Screen]) -> Choices needs { blast.mac.menus.Bars, blast.mac.base.Rights, std.sys.Clock } fails { Trouble } {
+    let found = try { blast.mac.menus.icons(screens)? } catch { why => fail menu_trouble(why, "", blast.mac.base.Rights.page()) }
     let all: Vec<Choice> = []
     for i in found.all {
         let name: str = if i.name.is_empty() { i.app.name.clone() } else { i.name.clone() }
@@ -132,9 +132,9 @@ priv fn read_icons(screens: [blast.mac.menus.Screen]) -> Choices needs { blast.m
 }
 
 /// Why nothing was chosen. `what` is what the person picked, or the app.
-pub fn menu_trouble(why: blast.mac.menus.Trouble, what: str) -> Trouble {
+pub fn menu_trouble(why: blast.mac.menus.Trouble, what: str, page: blast.mac.base.Page) -> Trouble {
     match why {
-        .NotAllowed => Trouble { text: "blast can’t read or choose menus until you allow it under Accessibility.", fix: .AllowWindows }
+        .Barred(b) => not_allowed(.Menus, b, page)
         .NoMenus => Trouble { text: "$what has no menus." }
         .Gone => Trouble { text: "“$what” isn’t there any more, so nothing was chosen." }
         .Disabled => Trouble { text: "The app doesn’t allow “$what” right now." }
@@ -282,7 +282,7 @@ pub fn Blast.do_menu(mut b: Blast, verb: blast.core.Verb, line: Line) {
     if choice is .None { choice = choice_named(b.menus.icons, key) }
     if choice is .None && b.menus.last is .Some(last) && last.row.key == key { choice = .Some(last.clone()) }
     let .Some(c) = choice else {
-        b.failed(verb, line, menu_trouble(.Gone, line.row.title))
+        b.failed(verb, line, menu_trouble(.Gone, line.row.title, b.room.facts.page))
         return
     }
     if b.is_open() { b.apply(.Hotkey) }

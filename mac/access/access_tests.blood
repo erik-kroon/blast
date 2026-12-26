@@ -19,14 +19,14 @@ fn world(move apps: Vec<FakeApp>) -> Shared<Mutex<World>> { Shared.new_mutex<Wor
 fn ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
 
 /// The command's result, or why it was refused.
-fn attempt(id: str, mut m: blast.windows.Memory) -> Result<blast.windows.Rect, Refused> needs { Access, std.sys.Clock } { try run("window.$id", .None, Access.displays(), 0.0, mut m) }
+fn attempt(id: str, mut m: blast.windows.Memory) -> Result<blast.windows.Rect, Refused> needs { blast.mac.base.Rights, Access, std.sys.Clock } { try run("window.$id", .None, Access.displays(), 0.0, mut m) }
 
-fn focus_refusal(pid: i32, number: u32) -> Option<Refused> needs { Access, std.sys.Clock } {
+fn focus_refusal(pid: i32, number: u32) -> Option<Refused> needs { blast.mac.base.Rights, Access, std.sys.Clock } {
     try { focus(blast.windows.WindowId { pid, number })?; .None } catch { why => .Some(why) }
 }
 
 /// One command on the front window of `app`, on a fresh desk, and where the window then is.
-fn after(id: str, app: FakeApp) -> (Result<blast.windows.Rect, Refused>, blast.windows.Rect, Vec<str>) needs { Access, Desk, std.sys.Clock } {
+fn after(id: str, app: FakeApp) -> (Result<blast.windows.Rect, Refused>, blast.windows.Rect, Vec<str>) needs { blast.mac.base.Rights, Access, Desk, std.sys.Clock } {
     Desk.change { w => w.apps = [app.clone()]; w.done = [] }
     let m = blast.windows.Memory.new()
     let got = attempt(id, mut m)
@@ -229,16 +229,40 @@ test "an app that animates is told to stop for the move, unless VoiceOver needs 
 
 test "without the permission every call says so, asks nobody, and touches nothing" {
     provide { std.sys.Clock.Test, Access.Fake(world([editor()])) } {
-        Desk.change { w => w.allowed = false }
+        Desk.change { w => w.reach = .None }
         let m = blast.windows.Memory.new()
-        for p in blast.windows.positions() { assert (try run(p.id, .None, Access.displays(), 0.0, mut m)) == .Err(.NotAllowed) }
-        assert (try windows()) is .Err(.NotAllowed)
-        assert (try front_window()) is .Err(.NotAllowed)
-        assert focus_refusal(1, 11) == .Some(.NotAllowed)
-        assert (try save_layout("Work", two(), 0.0)) is .Err(.NotAllowed)
-        assert (try apply_layout(blast.windows.Layout { name: "Work", spots: [] }, two(), 0.0, mut m)) is .Err(.NotAllowed)
+        for p in blast.windows.positions() { assert (try run(p.id, .None, Access.displays(), 0.0, mut m)) == .Err(.Barred(.Everywhere)) }
+        assert (try windows()) is .Err(.Barred(.Everywhere))
+        assert (try front_window()) is .Err(.Barred(.Everywhere))
+        assert focus_refusal(1, 11) == .Some(.Barred(.Everywhere))
+        assert (try save_layout("Work", two(), 0.0)) is .Err(.Barred(.Everywhere))
+        assert (try apply_layout(blast.windows.Layout { name: "Work", spots: [] }, two(), 0.0, mut m)) is .Err(.Barred(.Everywhere))
         assert (Desk.questions(), Desk.asked(), Desk.done().len(), Desk.pools()) == (0, 0, 0, 0)
-        assert Refused.NotAllowed.says().contains("Accessibility")
+    }
+}
+
+test "where only some apps are chosen, a window in another one is left alone and the refusal names its app" {
+    provide { std.sys.Clock.Test, Access.Fake(world([editor(), browser()])) } {
+        Desk.change { w => w.reach = .Some; w.chosen = ["Browser"] }
+        let m = blast.windows.Memory.new()
+        let no: Refused = .Barred(.In { app: "Editor" })
+        assert (try run("window.left-half", .None, Access.displays(), 0.0, mut m)) == .Err(no.clone())
+        assert (try front_window()).err() == .Some(no.clone()) && focus_refusal(1, 11) == .Some(no.clone())
+        assert no.says().contains("Editor") && Desk.questions() == 0 && Desk.done().is_empty()
+        // The other one is listed, moved and brought forward as ever.
+        let all = windows()?
+        assert [w.app_name.clone() for w in all.windows] == ["Browser", "Browser"] && [a.name.clone() for a in all.barred] == ["Editor"] && all.silent.is_empty()
+        let id = all.windows[0].id
+        assert (try run("window.left-half", .Some(id), Access.displays(), 0.0, mut m)) is .Ok(_)
+        focus(id)?
+        assert (try run("window.right-half", .None, Access.displays(), 0.0, mut m)) is .Ok(_)
+        // A layout says of the one that it could not see that it may not, and never that it has no window.
+        Desk.change { w => w.reach = .All }
+        let saved = save_layout("Work", Access.displays(), 0.0)?
+        Desk.change { w => w.reach = .Some }
+        let done = apply_layout(saved, Access.displays(), 0.0, mut m)?
+        assert done.missing.is_empty() && done.refused == [("Editor", no.clone())]
+        assert Desk.pools() == 0
     }
 }
 
@@ -247,8 +271,8 @@ test "a permission that is taken away halfway is reported" {
         // macOS can answer the first check from memory, and then refuse the question itself.
         Desk.change { w => w.revoked = true }
         let m = blast.windows.Memory.new()
-        assert attempt("left-half", mut m) == .Err(.NotAllowed)
-        assert (try windows()) is .Err(.NotAllowed)
+        assert attempt("left-half", mut m) == .Err(.Barred(.Everywhere))
+        assert (try windows()) is .Err(.Barred(.Everywhere))
         assert Desk.pools() == 0
     }
 }
