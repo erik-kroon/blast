@@ -1,0 +1,152 @@
+/// How an action went, for each kind of thing and each one who can hear of it: the window, the notice and a program. Always
+/// one of them, and never two.
+namespace blast
+
+@derive(Copy, Eq, Show)
+priv enum Hearer { Window, Notice, Program }
+
+/// Who heard something since the last time, and what.
+priv fn heard(mut b: Blast) -> Vec<(Hearer, str)> {
+    let out: Vec<(Hearer, str)> = []
+    for j in b.jobs { if j is .Reply { reply, .. } { out.push((.Program, if reply.error is .Some(e) { "${e.code}: ${e.what}" } else { reply.text.clone() })) } }
+    if b.told is .Some(t) { out.push((.Window, t.trouble.text.clone())) } else if b.is_open() && !b.said.is_empty() { out.push((.Window, b.said.clone())) }
+    if b.notice() is .Some(n) { out.push((.Notice, n.text.clone())) }
+    b.jobs = []
+    b.told = .None
+    b.said = ""
+    b.noticed = .None
+    out
+}
+
+/// Something that ends: what was started, how it is told that it worked and that it did not, and the words for it.
+priv struct Ending { verb: blast.core.Verb, key: str, good: Done, bad: Done, says: str }
+
+priv const NO: Trouble = Trouble { text: "It is locked." }
+
+priv fn endings() -> Vec<Ending> {
+    let moved = blast.mac.trash.Outcome { moved: [blast.mac.trash.Moved { from: "/h/a.txt", to: "/t/a.txt" }] }
+    let kept = blast.mac.trash.Outcome { kept: [blast.mac.trash.Kept { path: "/h/a.txt", name: "a.txt", why: "It is locked" }] }
+    let at = blast.mac.browser.At { window: "w", tab: "t" }
+    let changed = InboxNow { list: InboxList.of(blast.texts.Inbox.read("- [ ] milk\n"), ""), found: 1 }
+    [
+        Ending { verb: .Reveal, key: "app:com.test.Slate", good: .Did { key: "app:com.test.Slate", said: .Ok("") }, bad: .Did { key: "app:com.test.Slate", said: .Err(NO) }, says: "" }
+        Ending { verb: .Copy, key: "answer:sum", good: .Did { key: "answer:sum", said: .Ok("") }, bad: .Did { key: "answer:sum", said: .Err(NO) }, says: "Copied" }
+        Ending { verb: .Run, key: "cmd:system.mute", good: .Did { key: "cmd:system.mute", said: .Ok("Muted") }, bad: .Did { key: "cmd:system.mute", said: .Err(NO) }, says: "Muted" }
+        Ending { verb: .Trash, key: "file:/h/a.txt", good: .Binned { key: "file:/h/a.txt", out: moved }, bad: .Binned { key: "file:/h/a.txt", out: kept }, says: "“a.txt” is in the Trash" }
+        Ending { verb: .Close, key: at.key(), good: .Tabs(.Closed { at: at.clone(), trouble: .None }), bad: .Tabs(.Closed { at: at.clone(), trouble: .Some(.Slow) }), says: "Closed" }
+        Ending { verb: .Open, key: at.key(), good: .Tabs(.Focused { at: at.clone(), trouble: .None }), bad: .Tabs(.Focused { at: at.clone(), trouble: .Some(.Slow) }), says: "" }
+        Ending { verb: .Run, key: "menu:x", good: .Menus(.Pressed { key: "menu:x", trouble: .None }), bad: .Menus(.Pressed { key: "menu:x", trouble: .Some(NO) }), says: "" }
+        Ending { verb: .Copy, key: "snippet:Mango.txt", good: .Snippets(.Written { key: "snippet:Mango.txt", form: "", back: 0, paste: false }), bad: .Snippets(.NotWritten { key: "snippet:Mango.txt", form: "", trouble: NO }), says: "Copied" }
+        Ending { verb: .Trash, key: "snippet:Mango.txt", good: .Snippets(.Trashed { key: "snippet:Mango.txt", left: .Ok(mango_snippet()) }), bad: .Snippets(.Trashed { key: "snippet:Mango.txt", left: .Err(NO) }), says: "Moved to the Trash" }
+        Ending { verb: .Trash, key: "note:A.md", good: .Notes(.Trashed { key: "note:A.md", left: .Ok(Titles {}) }), bad: .Notes(.Trashed { key: "note:A.md", left: .Err(NO) }), says: "Moved to the Trash" }
+        Ending { verb: .Finish, key: "item:1", good: .Inbox(.Changed { key: "item:1", form: "", now: .Ok(changed) }), bad: .Inbox(.Changed { key: "item:1", form: "", now: .Err(NO) }), says: "Done" }
+    ]
+}
+
+test "whatever it was, one hears how it went and nobody else does" {
+    for hearer in [Hearer.Window, .Notice, .Program] { for good in [true, false] { for e in endings() {
+        let b = ready()
+        if hearer == .Window { open_it(mut b) }
+        b.expect(e.verb, b.line_for(e.key))
+        if hearer == .Program { b.pending.push(Pending { to: 7, on: .Key(e.key.clone()) }) }
+        // Longer ago than a failure may open blast for.
+        if hearer == .Notice { b.now += SOON + 1 }
+        b.land((if good { e.good } else { e.bad }).clone())
+        let all = heard(mut b)
+        let what = "${e.key} $hearer $good"
+        assert "$what ${b.doing.len()} ${b.pending.len()}" == "$what 0 0"
+        if good && e.says.is_empty() && hearer != .Program { assert "$what ${all.len()}" == "$what 0"; continue }
+        // Copying a snippet closes blast, so that one is always a notice.
+        let by: Hearer = if hearer == .Window && !b.is_open() { .Notice } else { hearer }
+        assert "$what ${all.len()} ${all[0].0}" == "$what 1 $by"
+        if good && hearer != .Program { assert all[0].1.starts_with(e.says) }
+        if hearer == .Program { assert good == !all[0].1.starts_with("failed: ") }
+    } } }
+}
+
+test "a failure right after the pick opens blast, and one that nobody can help with does not" {
+    for fix in [Fix.Again, .Nothing] {
+        let b = ready()
+        b.failed(.Run, b.line_for("cmd:system.mute"), Trouble { text: "No.", fix })
+        assert b.is_open() == (fix == .Again) && heard(mut b) == [(if fix == .Again { Hearer.Window } else { .Notice }, "No.")]
+    }
+}
+
+/// Has a program ask blast for the row with `key`.
+priv fn program_runs(mut b: Blast, key: str) { b.asked(7, Request { args: ["run", key.clone()] }) }
+
+test "a program that adds to the inbox hears of it once it is there, and the person does not" {
+    for good in [true, false] {
+        let b = ready()
+        b.asked(7, Request { args: ["note", "buy", "milk"] })
+        let added: Vec<str> = [key.clone() for j in b.jobs if j is .Inbox(.Add { key, text: "buy milk", .. })]
+        assert added.len() == 1 && heard(mut b).is_empty()
+        // Whatever else comes in meanwhile is no answer.
+        b.land(.Rested)
+        b.tick()
+        assert heard(mut b).is_empty()
+        let now: Result<InboxNow, Trouble> = if good { .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read("- [ ] buy milk\n"), ""), found: 1 }) } else { .Err(NO) }
+        b.land(.Inbox(.Changed { key: added[0].clone(), form: "", now }))
+        assert heard(mut b) == [(Hearer.Program, if good { "Added to your inbox" } else { "failed: It is locked." })]
+    }
+}
+
+test "a program that catches what is selected hears what became of it" {
+    for (what, says) in [(Caught.Text("a thought"), "Added to your inbox"), (.Secret, "failed: Couldn’t add that. blast doesn’t read password fields"), (.Refused(CANT_SEE), "not-allowed: ${CANT_SEE.text}"), (.Nothing, "Done.")] {
+        let b = ready()
+        b.asked(7, Request { args: ["inbox.catch"] })
+        assert b.jobs.any({ j => j is .Inbox(.Look) }) && heard(mut b).is_empty() && !b.can_rest()
+        b.land(.Inbox(.Caught { what: what.clone(), link: "" }))
+        let added: Vec<str> = [key.clone() for j in b.jobs if j is .Inbox(.Add { key, .. })]
+        if !added.is_empty() { b.land(.Inbox(.Changed { key: added[0].clone(), form: "", now: .Ok(InboxNow { list: InboxList.of(blast.texts.Inbox.read("- [ ] a thought\n"), ""), found: 1 }) })) }
+        assert heard(mut b) == [(Hearer.Program, says.clone())]
+    }
+}
+
+test "a program waits while the person is asked for more, and hears when they leave it" {
+    let greet = script("greet.sh", "Greet", .Compact, false, [argument(.Text, "Who", false)])
+    for (key, fills) in [("link:Search the Web", false), ("link:Search the Web", true), ("script:greet.sh", false), ("script:greet.sh", true)] {
+        let b = with_added([greet.clone()])
+        b.apply(.Hotkey)
+        b.jobs = []
+        program_runs(mut b, key)
+        b.tick()
+        let early = heard(mut b)
+        assert "$key ${b.is_open()} ${b.pending.len()} ${if early.is_empty() { "" } else { early[0].1 }}" == "$key true 1 "
+        if !fills {
+            hit(mut b, .Escape)
+            b.tick()
+            assert heard(mut b) == [(Hearer.Program, "taken-back: blast asked the person for more, and they left it.")] && b.pending.is_empty()
+            continue
+        }
+        if key.starts_with("link:") { type_text(mut b, "pears"); hit(mut b, .Return) } else { let _ = b.hear(.Filled { at: 0, text: "Ann" }); let _ = b.hear(.Chord("⌘↵")) }
+        let orders = [o.id for j in b.jobs if j is .Extra(.Start(o))]
+        b.tick()
+        assert b.pending.len() == 1
+        b.said = ""
+        b.jobs = []
+        b.land(if key.starts_with("link:") { .Did { key: key.clone(), said: .Ok("") } } else { .Extra(.Order(.Over { id: orders[0], how: .Well, ms: 5, said: "Hello Ann" })) })
+        assert heard(mut b) == [(Hearer.Program, if key.starts_with("link:") { "Done." } else { "Hello Ann" })]
+    }
+}
+
+test "a script that ends with a line says it in the notice when blast is closed" {
+    for how in [blast.extend.Ended.Well, .Code(3)] {
+        let b = with_added([script("vpn.sh", "Toggle VPN", .Silent, false, [])])
+        type_text(mut b, "toggle")
+        hit(mut b, .Return)
+        let all = orders(mut b)
+        assert !b.is_open()
+        b.land(.Extra(.Order(.Over { id: all[0].id, how, ms: 5, said: "Connected" })))
+        assert !b.is_open() && heard(mut b) == [(Hearer.Notice, if how == .Well { "Connected" } else { "“Toggle VPN”: Connected" })]
+    }
+}
+
+test "what cannot even begin is no success for the program that asked" {
+    let b = loaded()
+    b.room.facts.snippets = [("Gone.txt", "Gone", "")]
+    b.snippets = .Some(.Ok(mango_snippet()))
+    program_runs(mut b, "snippet:Gone.txt")
+    let all = heard(mut b)
+    assert all.len() == 1 && all[0].0 == .Program && all[0].1.starts_with("failed: ") && !b.is_open()
+}

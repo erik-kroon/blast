@@ -1,0 +1,115 @@
+/// How something went that the person or a program started. It ends in one of three ways, and each kind of thing says only
+/// which. Who hears of it is decided here, once: the command line if it asked, and otherwise the person, in the window while
+/// that is open and in a notice when it is not. What a kind does afterwards, such as ⌘Z or the row to pick, stays with it.
+namespace blast
+
+/// Something that was started, until `Blast.went` ends it.
+pub struct Doing { pub verb: blast.core.Verb, pub line: Line, at: i64 }
+
+pub enum Went {
+    /// With what there is to say. With nothing, `word_after` has the usual word.
+    Done(str)
+    Failed(Trouble)
+    /// The person was asked for more, and thought better of it.
+    TakenBack
+}
+
+pub fn Went.of(move said: Result<str, Trouble>) -> Went { match move said { .Ok(words) => .Done(words), .Err(why) => .Failed(why) } }
+
+/// Something that did not happen, shown over the rows until the person answers.
+pub struct Told { trouble: Trouble, verb: blast.core.Verb, line: Line }
+
+/// How long after a pick its failure may still open the window. Any later, and it would take the keyboard
+/// from whatever the person does by then.
+priv const SOON: i64 = 3_000_000_000
+
+/// Remembers what was started, until `went` says how it ended.
+pub fn Blast.expect(mut b: Blast, verb: blast.core.Verb, line: Line) { b.doing.push(Doing { verb, line: line.clone(), at: b.now }) }
+
+/// What was started with the row `key`, and has not ended.
+pub fn Blast.begun(b: Blast, key: str) -> Option<view Doing> { match b.doing.find_index({ d => d.line.row.key == key }) { .Some(i) => b.doing.get_view(i), .None => .None } }
+
+/// Ends what was started with the row `key`, and tells whoever waits to hear it.
+pub fn Blast.went(mut b: Blast, key: str, move how: Went) {
+    let doing: Option<Doing> = match b.doing.find_index({ d => d.line.row.key == key }) { .Some(i) => (try b.doing.swap_remove(i)).ok(), .None => .None }
+    if b.answer_cli(key, how) { return }
+    match move how {
+        .Done(words) => b.say(if words.is_empty() && doing is .Some(d) { word_after(d.verb, d.line, 1) } else { words })
+        .Failed(why) => b.tell(why, move doing)
+        .TakenBack => {}
+    }
+}
+
+/// The same for what failed before it had begun.
+pub fn Blast.failed(mut b: Blast, verb: blast.core.Verb, line: Line, why: Trouble) {
+    b.expect(verb, line)
+    b.went(line.row.key, .Failed(why.clone()))
+}
+
+/// What was started with the row `key` goes on under the row `next`, and whoever waits to hear of the one hears of the other.
+pub fn Blast.goes_on(mut b: Blast, key: str, next: str) {
+    b.doing.retain { d => d.line.row.key != key }
+    for p in mut b.pending { if p.on == Waits.Key(key.clone()) { p.on = .Key(next.clone()) } }
+}
+
+/// Whether blast waits for the person to say more about the row with `key`: what goes into its blanks, a text, or a yes.
+priv fn Blast.asks_about(b: Blast, key: str) -> bool {
+    if b.told is .Some(t) && t.trouble.fix == .Sure && t.line.row.key == key { return true }
+    if b.layer() is .Some(l) && l.over is .Ask { line, .. } && line.row.key == key { return true }
+    b.form is .Some(f) && (f.purpose is .Blanks { line, .. } && line.row.key == key || f.purpose is .Arguments { file, .. } && blast.core.key_of(.Script, file) == key)
+}
+
+/// Whatever was over at once and had nothing to say went well. A program that asked for it hears so.
+pub fn Blast.over_at_once(mut b: Blast, key: str) { if b.begun(key) is .None && !b.asks_about(key) { let _ = b.answer_cli(key, .Done("")) } }
+
+/// What a program asked for, and the person was asked more about, was taken back when neither is so any more.
+pub fn Blast.end_left(mut b: Blast) {
+    for key in [k.clone() for p in b.pending if p.on is .Key(k)] { if b.begun(key) is .None && !b.asks_about(key) { b.went(key, .TakenBack) } }
+}
+
+/// Says that something is done.
+pub fn Blast.say(mut b: Blast, words: str) {
+    if words.is_empty() { return }
+    if b.is_open() { b.said = words.clone() } else { b.notify(words, false) }
+}
+
+/// Shows why something did not happen, and opens blast to say so if the pick was only just made.
+priv fn Blast.tell(mut b: Blast, why: Trouble, move doing: Option<Doing>) {
+    if why.fix == .Nothing { if b.is_open() { b.said = why.text.clone() } else { b.notify(why.text, true) }; return }
+    let .Some(d) = move doing else { b.report(why.text); return }
+    if !b.is_open() {
+        // A notice is gone in seconds, so the window says it once more.
+        if b.now - d.at > SOON { b.report(why.text); b.notify(why.text, true); return }
+        b.apply(.Hotkey)
+    }
+    b.told = .Some(Told { trouble: why.clone(), verb: d.verb, line: d.line.clone() })
+}
+
+/// The person's answer to what went wrong. False when they went on typing instead.
+pub fn Blast.answer_trouble(mut b: Blast, input: blast.mac.panel.Input) -> bool {
+    match input {
+        // Whoever holds Return for too long has not said yes.
+        .Key(.Return) if b.held_down => {}
+        .Key(.Return) | .Click { on: .Agree, .. } => {
+            let .Some(told) = std.mem.take(mut b.told) else { return true }
+            let line = match told.trouble.fix {
+                .Again | .Open | .Sure | .Nothing => { b.press(told.line, told.verb); return true }
+                .AllowWindows => b.line_for(blast.core.key_of(.Command, ALLOW_WINDOWS))
+                .Automation => b.line_for(AUTOMATION)
+                .Clipboard => b.line_for("pane:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard")
+            }
+            b.press(line, b.usual(line))
+        }
+        .Key(.Escape) | .Click { on: .Cancel, .. } => b.told = .None
+        .Left => b.apply(.Hotkey)
+        .Typed(text) => {
+            // The text box says so again when nothing was typed.
+            if b.box_says() != text {
+                b.told = .None
+                return false
+            }
+        }
+        _ => {}
+    }
+    true
+}

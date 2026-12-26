@@ -35,7 +35,7 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
         .Files => b.files.leave()
         .Clipboard => b.clips.leave()
         // Nothing is read while nobody looks, and the next look starts afresh.
-        .Processes | .Ports => { b.procs = Procs.new(); b.jobs.push(.Procs(.Close)) }
+        .Processes | .Ports | .ThisMac => { b.procs = Procs.new(); if !(screen is .Processes | .Ports | .ThisMac) { b.jobs.push(.Procs(.Close)) } }
         .Uninstall => b.removal = Removal.new()
         // It keeps what it found for whoever comes back soon.
         .Disk => { b.space = b.space.anew(); b.jobs.push(.Space(.Close)) }
@@ -45,6 +45,7 @@ pub fn Blast.visit(mut b: Blast, screen: blast.core.Screen) {
     match screen {
         .Processes => { b.procs = Procs.new(b.settings.busiest, b.now); b.jobs.push(.Procs(.Open)) }
         .Ports => { b.procs = Procs.new(.Cpu, b.now); b.jobs.push(.Procs(.Ports)) }
+        .ThisMac => { b.jobs.push(.Procs(.Mac)); b.jobs.push(.Free) }
         .Uninstall => b.start_removal()
         .Disk => { b.space = b.space.anew(); b.jobs.push(.Space(.Open)) }
         _ => {}
@@ -62,6 +63,8 @@ priv fn Blast.ask(mut b: Blast, screen: blast.core.Screen, query: str) {
         .Disk => b.begin_space()
         // A refresh every second brings them up to date, and no letter waits for that.
         .Processes | .Ports => if b.procs.list is .None { b.question.wait_long(b.procs.since) }
+        // The rows and what they say come in one frame.
+        .ThisMac => if b.mac.told is .None { b.question.wait() }
         .Search | .Uninstall | .Emoji | .Snippets | .Inbox | .Menus => {}
     }
 }
@@ -71,7 +74,7 @@ pub fn Blast.begin(mut b: Blast, screen: blast.core.Screen, query: str) {
     b.ask(screen, query)
     let page = b.fill(screen, query)
     // The main list shows what it did for the few milliseconds until a worker answers, and no "Nothing" meanwhile.
-    if !b.question.waits() || screen != .Search || b.mac.open { b.page = move page }
+    if !b.question.waits() || screen != .Search { b.page = move page }
     if !b.question.waits() { b.show_rows() }
 }
 
@@ -80,11 +83,11 @@ priv fn Blast.way(b: Blast, screen: blast.core.Screen) -> Way {
     match screen {
         .Files | .Clipboard | .Notes | .Uninstall | .Emoji | .Snippets | .Inbox | .Menus => .Whole
         // Return ends what it is on, so no refresh may move a row.
-        .Processes | .Ports => .InPlace
+        .Processes | .Ports | .ThisMac => .InPlace
         // In order, until the person does something.
         .Disk => if b.question.touched && b.page.len() > 0 { .InPlace } else { .Whole }
         // Whoever reads on finds each row where it was. A layer is a list of its own.
-        .Search => if b.layer() is .Some(_) { .Whole } else if b.mac.open { .InPlace } else { .Below }
+        .Search => if b.layer() is .Some(_) { .Whole } else { .Below }
     }
 }
 
@@ -324,7 +327,7 @@ priv fn moved_name(moved: [blast.mac.trash.Moved]) -> str { if moved.len() == 1 
 
 /// What came of moving files to the Trash. `key` is the row it was for.
 pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
-    let doing = b.done_with(key)
+    let gone = ""
     if !out.moved.is_empty() {
         let what = moved_name(out.moved)
         let went = [m.from.clone() for m in out.moved]
@@ -332,15 +335,17 @@ pub fn Blast.land_binned(mut b: Blast, key: str, out: blast.mac.trash.Outcome) {
         b.binned = .Some(Bin { moved: out.moved.clone(), what: what.clone(), many: out.moved.len() > 1, main: b.on(.Search) })
         b.settle_item_undo()
         b.files_moved()
-        b.say(if b.is_open() { "$what is in the Trash. ⌘Z puts it back" } else { "$what is in the Trash" })
+        gone = if b.is_open() { "$what is in the Trash. ⌘Z puts it back" } else { "$what is in the Trash" }
+        // What stayed is said over this.
+        if !out.kept.is_empty() { b.say(gone) }
     }
-    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }, doing) }
+    b.went(key, match out.kept.get_view(0) { .Some(k) => .Failed(Trouble { text: "“${k.name}” stayed where it is. ${sentence(k.why)}" }), .None => if gone.is_empty() { .TakenBack } else { .Done(gone) } })
 }
 
 /// What came of putting them back.
 pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
-    let doing = b.done_with(blast.core.key_of(.Choice, PUT_BACK))
-    let .Some(bin) = b.binned.clone() else { return }
+    let key = blast.core.key_of(.Choice, PUT_BACK)
+    let .Some(bin) = b.binned.clone() else { b.went(key, .Done("")); return }
     let back = [m.to.clone() for m in out.moved]
     b.files_back(back)
     let left = [m.clone() for m in bin.moved if out.kept.any({ k => k.path == m.from })]
@@ -350,5 +355,5 @@ pub fn Blast.land_restored(mut b: Blast, out: blast.mac.trash.Outcome) {
     if b.on(.Uninstall) && left_none { b.removal_undone() }
     b.files_moved()
     b.space_back(back, bin.row)
-    if out.kept.get_view(0) is .Some(k) { b.tell(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }, doing) } else { b.say(if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" }) }
+    b.went(key, match out.kept.get_view(0) { .Some(k) => .Failed(Trouble { text: "“${k.name}” is still in the Trash. ${sentence(k.why)}" }), .None => .Done(if bin.many { "${bin.what} are back where they were" } else { "${bin.what} is back where it was" }) })
 }
