@@ -231,6 +231,8 @@ If a color would make text hard to read, blast adjusts it. `blast config check` 
 
 **Scripts** in any language show up in search. Put an executable file in `~/.config/blast/scripts/`.
 
+What you run this way does not get Blast's permissions. A command, a script, a hook or a plugin's program that wants to control other apps, or to read what macOS protects, has to ask for that itself, and macOS names it when it does.
+
 **Plugins** are a folder with a `plugin.json` and a `main.js`. They can add commands, rows in search, lists, pages, forms, and actions on files, processes and text. blast draws them, so they look and feel like the rest.
 
 ```js

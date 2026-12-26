@@ -4,6 +4,9 @@ priv bundle Real = { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs,
 
 priv fn shell(script: str) -> Program { Program { path: "/bin/sh", args: ["-c", script.clone()], folder: "/" } }
 
+/// The variables of this test, for programs that start as they are.
+fn own_variables() -> Environment needs { std.sys.Env } { Environment { through: .None, ..Environment.read("") } }
+
 /// Everything a job writes, and how it ends.
 priv fn finish(mut j: Job) -> (str, Ended) {
     let out = Transcript {}
@@ -23,7 +26,7 @@ test "arguments reach a program exactly as they are" {
         let odd = ["$(touch /tmp/no)", "a b", "`id`", "\"; echo x", "*", ""]
         let args: Vec<str> = ["-c", "for a in \"$$@\"; do printf '[%s]' \"$$a\"; done", "sh"]
         for o in odd { args.push(o.clone()) }
-        let j = start(Program { path: "/bin/sh", args, folder: "/" }, Environment.read())?
+        let j = start(Program { path: "/bin/sh", args, folder: "/" }, own_variables())?
         assert finish(mut j) == ("[$(touch /tmp/no)][a b][`id`][\"; echo x][*][]", Ended.Well)
         j.close()
     }
@@ -31,7 +34,7 @@ test "arguments reach a program exactly as they are" {
 
 test "output arrives while the job still runs" {
     provide { Real } {
-        let j = start(shell("echo one; sleep 5; echo two"), Environment.read())?
+        let j = start(shell("echo one; sleep 5; echo two"), own_variables())?
         let began = std.sys.Clock.now()
         assert j.next(3000) == .Output("one\n")
         assert std.sys.Clock.now() - began < 2_000_000_000
@@ -43,7 +46,7 @@ test "output arrives while the job still runs" {
 test "a stop reaches everything the job started" {
     provide { Real } {
         // One child listens to the request to end. The other ignores it, and is forced.
-        let j = start(shell("sleep 60 & echo $$!; (trap '' TERM; sleep 60 & wait) & echo $$!; wait"), Environment.read())?
+        let j = start(shell("sleep 60 & echo $$!; (trap '' TERM; sleep 60 & wait) & echo $$!; wait"), own_variables())?
         let seen = Transcript {}
         while seen.text.lines().len() < 2 { if j.next(3000) is .Output(t) { seen.add(t) } else { break } }
         let pids = seen.text.lines()
@@ -60,7 +63,7 @@ test "a stop reaches everything the job started" {
 
 test "a job is over when its own process is, and what it left running goes on" {
     provide { Real } {
-        let j = start(shell("sleep 30 & echo $$!"), Environment.read())?
+        let j = start(shell("sleep 30 & echo $$!"), own_variables())?
         let began = std.sys.Clock.now()
         let (said, how) = finish(mut j)
         assert how == .Well
@@ -77,18 +80,18 @@ test "a failure keeps its code, and errors can be read apart" {
     provide { Real } {
         let p = shell("echo out; echo bad >&2; exit 3")
         p.merged = false
-        let j = start(p, Environment.read())?
+        let j = start(p, own_variables())?
         assert finish(mut j) == ("out\n", Ended.Code(3))
         assert j.errors() == "bad\n"
         j.close()
-        let gone = try start(Program { path: "/nowhere/x", folder: "/" }, Environment.read())
+        let gone = try start(Program { path: "/nowhere/x", folder: "/" }, own_variables())
         if move gone is .Ok(j) { j.stop(); assert false }
     }
 }
 
 test "a character cut in two is put together again" {
     provide { Real } {
-        let j = start(shell("printf '\\346\\227'; sleep 0.2; printf '\\245!'"), Environment.read())?
+        let j = start(shell("printf '\\346\\227'; sleep 0.2; printf '\\245!'"), own_variables())?
         let (said, _) = finish(mut j)
         assert said == "日!"
         j.close()
@@ -112,10 +115,10 @@ test "a flood keeps only its newest part" {
 
 test "Homebrew's folders are on the path" {
     provide { Real } {
-        let j = start(shell("echo $$PATH $$EXTRA"), Environment.read())?
+        let j = start(shell("echo $$PATH $$EXTRA"), own_variables())?
         let (said, _) = finish(mut j)
         assert said.contains("/opt/homebrew/bin") && said.contains("/usr/bin")
         j.close()
-        assert Environment.read().with([("EXTRA", "1")]).contains("EXTRA=1")
+        assert own_variables().with([("EXTRA", "1")]).contains("EXTRA=1")
     }
 }

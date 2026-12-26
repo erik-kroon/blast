@@ -33,7 +33,7 @@ A person may have several programs of one name, or an app that was built from an
 ]
 ```
 
-- `program`: `blast.run("t3", ...)` starts the file that the person chose, and the first `t3` on the path until then. A shell, `env`, `xargs` and `osascript` cannot be chosen.
+- `program`: `blast.run("t3", ...)` starts the file that the person chose, and the first `t3` on the path until then. A shell, `env`, `xargs` and `osascript` cannot be chosen. The program does not get Blast's own permissions on this Mac. What it needs from macOS, it asks for itself.
 - `scheme`: `blast.preferences.scheme` is what the person chose, and `t3code` until then. Start every link with it: `blast.preferences.scheme + "://threads/1"`.
 
 The choice is part of the permission. When it changes, in the settings window or in the file behind it, blast refuses the calls that need the permission until the person allows it again. Neither type can have a `default`, and a permission has one preference at most.

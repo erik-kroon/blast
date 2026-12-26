@@ -1,0 +1,77 @@
+/// What the person runs is started through blast itself, which gives up blast's permissions on the way: see
+/// `Environment.through`. A small script stands in for blast here. The real step is `blast.mac.apps.become`, and
+/// `build/blast apart PROGRAM ARGS...` tries it.
+namespace blast.extend
+
+priv fn put_program(path: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    path.clone()
+}
+
+/// It says that a program came through it, and becomes the program as blast does.
+priv fn step_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_program("$folder/step", "#!/bin/sh\n[ \"$$1\" = apart ] || exit 99\nshift\nTHROUGH=yes exec \"$$@\"\n")?
+}
+
+/// Why `p` did not start, or nothing when it did.
+priv fn kept_from(p: Program, e: Environment) -> Option<std.sys.IoKind> needs { std.sys.Fs, std.sys.Process } {
+    match move (try start(p, e)) { .Ok(j) => { j.stop(); .None }, .Err(why) => .Some(why.kind) }
+}
+
+test "a program of the person's comes through blast, and nothing about it is different" {
+    provide { Real } {
+        let temp = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = own_variables().through(step_in(temp.path())?)
+        // Its words, its folder, its variables and its code.
+        let args: Vec<str> = ["-c", "printf '%s|' \"$$@\"; printf '%s %s %s' \"$$THROUGH\" \"$$EXTRA\" \"$$PWD\"; echo no >&2; exit 7", "sh", "a b", "$(id)", "", "*"]
+        let j = start(Program { path: "/bin/sh", args, folder: "/usr", env: [("EXTRA", "1")], merged: false }, e)?
+        assert finish(mut j) == ("a b|$(id)||*|yes 1 /usr", Ended.Code(7)) && j.errors() == "no\n"
+        j.close()
+        // It is the process that was started, and what it starts ends with it.
+        let j = start(shell("echo $$$$; sleep 60 & echo $$!; wait"), e)?
+        let seen = Transcript {}
+        while seen.text.lines().len() < 2 { if j.next(3000) is .Output(t) { seen.add(t) } else { break } }
+        let pids = [std.num.parse_u64(l) ?? 0 for l in seen.text.lines()]
+        assert pids.len() == 2 && pids[0] == j.pid.to_u64()
+        j.stop(200)
+        for _ in 0..100 { if alive(pids[1]) { std.sys.Clock.sleep(std.time.millis(10)) } }
+        assert !alive(pids[1])
+    }
+}
+
+test "without blast in between nothing is started, and what cannot start is noticed" {
+    provide { Real } {
+        let temp = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let mark = "${temp.path()}/ran"
+        let touch = Program { path: "/usr/bin/touch", args: [mark.clone()], folder: "/" }
+        for gone in ["", "/nowhere/blast"] { assert kept_from(touch, own_variables().through(gone)) is .Some(_) }
+        assert !std.sys.Fs.exists(mark)?
+        let e = own_variables().through(step_in(temp.path())?)
+        assert kept_from(Program { path: "/nowhere/x", folder: "/" }, e) is .Some(.NotFound)
+        for no in ["/usr", "/etc/hosts"] { assert kept_from(Program { path: no.clone(), folder: "/" }, e) is .Some(.Denied) }
+        assert kept_from(Program { path: "/bin/ls", folder: "/nowhere" }, e) is .Some(_) && kept_from(Program { path: "/bin/ls", folder: "/" }, e) is .None
+    }
+}
+
+test "a plugin's program and the person's shell come through blast too" {
+    provide { Real } {
+        let temp = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = own_variables().through(step_in(temp.path())?)
+        let nowhere = own_variables().through("/nowhere/blast")
+        let _ = put_program("${temp.path()}/told", "#!/bin/sh\n/bin/cat; printf ' %s' \"$$THROUGH\"\n")?
+        let told = ProgramRequest { name: "told", args: [], input: "hello", home: "/" }
+        let said = run_program(told, temp.path(), e, 5000, { => true })
+        assert said is .Ok(v) && v.get_view("text") is .Some(t) && t is .Str(s) && s == "hello yes"
+        assert run_program(told, temp.path(), nowhere, 5000, { => true }) is .Err(_)
+        // The shell reads the person's files, and those can start anything.
+        let shell = put_program("${temp.path()}/shell", "#!/bin/sh\nshift 3\nPATH=\"/through-$$THROUGH:$$PATH\" exec /bin/sh -c \"$$1\"\n")?
+        let vars: Vec<(str, str)> = [("SHELL", shell), ("PATH", "/usr/bin:/bin")]
+        assert login_path("/", Environment.of(vars).through("${temp.path()}/step")).starts_with("/through-yes:")
+        assert login_path("/", Environment.of(vars).through("/nowhere/blast")) == "/usr/bin:/bin"
+    }
+}

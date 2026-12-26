@@ -34,12 +34,12 @@ pub enum Progress {
 
 priv const MS: u64 = 1_000_000
 
-pub fn start(p: Program, e: Environment) -> Job needs { std.sys.Process } fails { std.sys.IoError } {
+/// Starts `p` without blast's own permissions: see `Environment.through`.
+pub fn start(p: Program, e: Environment) -> Job needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let how = std.sys.SpawnOptions.piped()
     how.stdin = .Null
     if p.merged { how.stderr = .MergeStdout }
-    let cmd = std.sys.command(p.path)
-    cmd.args = p.args.clone()
+    let cmd = e.command(p.path, p.args)?
     cmd.cwd = p.folder.clone()
     cmd.env = .Some(e.with(p.env))
     let child = std.sys.spawn_io(cmd, how)?
@@ -49,10 +49,16 @@ pub fn start(p: Program, e: Environment) -> Job needs { std.sys.Process } fails 
 
 /// The variables that programs get. A worker cannot read them, so the app reads them once when it starts and
 /// passes them on.
-@derive(Eq) pub struct Environment { priv vars: Vec<(str, str)> }
+@derive(Eq)
+pub struct Environment {
+    priv vars: Vec<(str, str)>
+    /// blast itself, which every program is started through.
+    priv through: Option<str> = .None
+}
 
-/// blast's own variables. An app that starts at login gets a short `PATH`, so the places Homebrew uses are added.
-pub fn Environment.read() -> Environment needs { std.sys.Env } {
+/// blast's own variables, for programs that are started through `blast`, the file of blast itself. An app that starts at
+/// login gets a short `PATH`, so the places Homebrew uses are added.
+pub fn Environment.read(blast: str) -> Environment needs { std.sys.Env } {
     let vars: Vec<(str, str)> = []
     let path = "/usr/bin:/bin:/usr/sbin:/sbin"
     for v in std.sys.Env.vars_bytes() {
@@ -61,7 +67,22 @@ pub fn Environment.read() -> Environment needs { std.sys.Env } {
     }
     for more in ["/opt/homebrew/bin", "/usr/local/bin"] { if !":$path:".contains(":$more:") { path = "$path:$more" } }
     vars.push(("PATH", path))
-    Environment { vars: move vars }
+    Environment { vars: move vars, through: .Some(blast.clone()) }
+}
+
+/// The same variables, for programs that are started through `blast`: it gives up blast's permissions and then becomes the
+/// program. macOS would let them use those otherwise, and control this Mac or read every file with them.
+pub fn Environment.through(move e: Environment, blast: str) -> Environment { Environment { through: .Some(blast.clone()), ..e } }
+
+/// `program` with `args`, as it is to be started. What cannot start is noticed here, since blast itself always can.
+fn Environment.command(e: Environment, program: str, args: [str]) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(own) = e.through else { return std.sys.Command { args: args.to_vec(), ..std.sys.command(program) } }
+    let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(program))?
+    if !(found.kind is .File) || found.mode & 73 == 0 { fail std.sys.io(.Denied, program) }
+    let out = std.sys.command(own)
+    out.args = ["apart", program.clone()]
+    for a in args { out.args.push(a.clone()) }
+    out
 }
 
 pub fn Environment.get(e: Environment, name: str) -> str {
@@ -69,7 +90,8 @@ pub fn Environment.get(e: Environment, name: str) -> str {
     ""
 }
 
-/// Exactly these variables. A test uses it, so that no program it starts can find the person's own files.
+/// Exactly these variables. A test uses it, so that no program it starts can find the person's own files. Until `through`
+/// says otherwise, a program starts as it is.
 pub fn Environment.of(vars: Vec<(str, str)>) -> Environment { Environment { vars: vars.clone() } }
 
 /// Every variable as `NAME=value`, with `extra` in place of any of the same name.
