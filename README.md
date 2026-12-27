@@ -38,21 +38,16 @@ The numbers are from `blast bench` on an Apple M6 with macOS 27.3, on 26 Decembe
 
 ## Install
 
-There is no download yet, so you build it, which takes about a minute. You need a Mac with Apple silicon, macOS 15 or later, Apple’s command line tools (`xcode-select --install`), and [Blood](https://blood-lang.org) 0.0.23, the language Blast is written in.
+**[Download Blast](https://github.com/erik-kroon/blast/releases/latest)**, open the disk image, and drag Blast to Applications. You need a Mac with Apple silicon and macOS 15 or later. It is signed by Drastic AB and checked by Apple.
 
-```sh
-git clone https://github.com/erik-kroon/blast.git
-cd blast
-scripts/bundle --install
-open /Applications/Blast.app
-```
+Or [build it yourself](docs/building.md), which takes about a minute.
 
 To move windows and paste for you, Blast needs one permission. The rest works without. It is in **System Settings › Privacy & Security**:
 
 - From macOS 27.3 on, under **System & App Protection Override**. You can also choose only some apps for Blast to control.
 - Before that, under **Accessibility**.
 
-macOS forgets this with every new build, unless you [sign Blast with a certificate of your own](docs/building.md#keep-your-permissions).
+The download keeps this permission when you put a newer version in its place. If you build Blast yourself, macOS forgets it with every new build, unless you [sign Blast with a certificate of your own](docs/building.md#keep-your-permissions).
 
 ## The first five minutes
 
@@ -180,7 +175,7 @@ The guide says [what Blast sees, and when](docs/guide.md#what-blast-sees).
 - It runs on Macs with Apple silicon only. There will be no Windows or Linux version.
 - There will be no AI chat and no extension store.
 - It can search the open tabs of one browser, Ardia.
-- It is young: version 0.1.0, in English, and not signed by Apple.
+- It is young: version 0.1.0, and in English only.
 
 ## Build it, change it
 

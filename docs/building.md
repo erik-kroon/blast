@@ -35,9 +35,9 @@ A certificate that you make yourself ends that:
 
 `scripts/bundle --dmg` also packs `build/Blast-0.1.0.dmg`, about 6 MB, for Macs with Apple silicon.
 
-It is not signed with a certificate from Apple yet, so macOS stops it the first time on a Mac that downloads it. Open **System Settings › Privacy & Security** there and choose **Open Anyway**.
+Without a certificate from Apple, macOS stops it the first time on a Mac that downloads it. Open **System Settings › Privacy & Security** there and choose **Open Anyway**.
 
-With a membership in Apple's Developer Program that goes away. Once per Mac:
+The [releases](https://github.com/erik-kroon/blast/releases) have such a certificate, and Apple has checked them. To make one like that you need a membership in Apple's Developer Program. Once per Mac:
 
 1. In **Keychain Access › Certificate Assistant** choose **Request a Certificate From a Certificate Authority**, and save the request to disk.
 2. At [developer.apple.com](https://developer.apple.com/account/resources/certificates/add) make a **Developer ID Application** certificate from it, and open what you download.
@@ -48,6 +48,8 @@ Then every release is one command. It signs Blast, has Apple check the app and t
 ```sh
 scripts/bundle --sign "Developer ID Application" --notarize blast
 ```
+
+The app brings the licenses of what is in it. When Blast takes in code from somewhere new, put its license into [`licenses`](../licenses).
 
 ## Work on it
 
