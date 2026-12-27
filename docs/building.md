@@ -33,7 +33,7 @@ A certificate that you make yourself ends that:
 
 ## A disk image
 
-`scripts/bundle --dmg` also packs `build/Blast-0.1.0.dmg`, about 6 MB, for Macs with Apple silicon.
+`scripts/bundle --dmg` also packs `build/Blast-0.1.0.dmg`, about 9 MB, for Macs with Apple silicon.
 
 Without a certificate from Apple, macOS stops it the first time on a Mac that downloads it. Open **System Settings › Privacy & Security** there and choose **Open Anyway**.
 
